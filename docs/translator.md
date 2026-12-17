@@ -21,7 +21,7 @@ The translator compiles basic blocks of Blackfin+ code to host machine code with
 | `tests/translate_boot.rs` | the real boot chain on both tiers, MMR traces byte-identical |
 | `tests/translate_smc.rs` | self-modifying code, DMA invalidation with its negative control, restore; the code cache across a store into code and a changed guest byte |
 | `tests/translate_bench.rs` | instructions/s on the benchmark programs and on the boot path (ignored) |
-| `tests/precompile.rs` | pre-translation: a precompiled program compiles nothing and runs as the interpreter; parallel and single-threaded passes write the same file |
+| `tests/precompile.rs` | pre-translation: a precompiled program compiles nothing and runs as the interpreter; parallel and single-threaded passes write the same file; a cancelled pass writes no file, a cancel flag never set changes nothing |
 
 ## Why Cranelift
 
@@ -251,6 +251,8 @@ With a cold cache (a new build: the code version hashes all of `cpu-bf/src`) eve
 **Parallel and exact.** The jobs are compiled in batches of 2,048 on `threads` threads, each with its own `Jit` (Cranelift module and contexts; the code version is checked equal), and inserted in the order found, so the file is the same as a single-threaded pass's (`tests/precompile.rs`, `parallel_compiles_store_a_single_threaded_compiles_bytes`). A template is a function of the block alone; `EMU_XY_CODE_CACHE_VERIFY` compares each hit with a fresh compile in the run's own module.
 
 **Installed at promotion, not at first sight.** Installing every pre-translated block at first sight would install several times the blocks a warm run does and run slower than warm throughout (more code, more table conflicts). With the `PROMOTED` flag a pre-translated block waits for its promotion as an uncached one does, and is then installed from the cache instead of compiled; the run promotes the same blocks as a warm one, and from the next run on they are installed at first sight.
+
+**Cancel.** `Translator::precompile_with` takes an optional `&AtomicBool` (the window sets it when it is closed during the pass: `docs/frontend.md`, "Start-up status"). The pass reads it before each block it discovers or keys, in each compile thread before each job, every 65,536 words of the pointer scan and once more before it writes; once set it returns at once with `PrecompileReport::cancelled`, the batch in flight dropped. Nothing of a cancelled pass is written: the pass holds its store (`Store::hold`, a flag behind the same lock as the store's changes, so a save running on another thread either copied its entries before the hold or sees it) from its start until it completes, and a held store writes nothing, neither the pass's own save, nor `save_all` (the window's periodic and signal saves), nor the core's drop. `emu-xy precompile` holds both cores' stores from the board's build, so the run to the mark's compiles are written only with that core's completed pass. A file present is therefore always a completed pass's (`--if-missing` stays right). The flag is host-side only: unset, the pass and its file are the same (`tests/precompile.rs`, `a_cancel_flag_never_set_changes_nothing`, `a_cancelled_pass_stops_and_writes_no_cache_file`).
 
 **Not state.** The pass adds cache entries and nothing else; the run that reads them is the run without them, for the reason given under promotion at first sight (the tiers are interchangeable and a block's key covers everything its code depends on). The translator the pass ran on is dropped (its loop bottoms are ahead of its guest's).
 

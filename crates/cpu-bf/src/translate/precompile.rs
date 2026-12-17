@@ -28,9 +28,18 @@
 //!
 //! Not state: the pass adds cache entries and nothing else the guest could see; the translator it
 //! ran on is meant to be dropped (its discovery fetched through the bus, as a run's does).
+//!
+//! Cancel: the caller may pass a flag ([`Translator::precompile_with`]) that the pass reads
+//! between blocks (discovered, keyed or compiled) and between batches of the pointer scan; once
+//! it is set the pass stops, reports [`PrecompileReport::cancelled`] and writes nothing: the
+//! store is held ([`super::codecache::Store::hold`]) from the start of the pass until it
+//! completes, so neither the pass, nor a periodic or signal save meanwhile, nor the translator's
+//! drop writes a file of a pass cut short. The flag is host-side only: it decides when the pass
+//! stops, never what it translates.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cpu_api::{Bus, TrapSlot};
 
@@ -109,6 +118,14 @@ pub struct PrecompileReport {
     pub pin_refused: u64,
     pub pin_ns: u64,
     pub pin_bytes: u64,
+    /// The pass was cancelled ([`Translator::precompile_with`]'s flag): it stopped early and
+    /// wrote nothing; the counts are what it had done.
+    pub cancelled: bool,
+}
+
+/// Whether the caller's cancel flag is set.
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 /// A block to compile: what `promote` would hand the emitter, owned.
@@ -214,22 +231,31 @@ impl Translator {
         seeds: &[u32],
         threads: usize,
     ) -> Result<PrecompileReport, String> {
-        self.precompile_with(bus, seeds, threads, &mut |_| {})
+        self.precompile_with(bus, seeds, threads, &mut |_| {}, None)
     }
 
     /// [`Translator::precompile`], calling `progress` with the report so far after each batch
     /// of blocks compiled (the window's start-up card: `blocks` found, `added` compiled). The
     /// callback only reads; the pass and the cache it writes are the same.
+    ///
+    /// `cancel`: once set (from any thread), the pass stops at the next block or batch of the
+    /// pointer scan, well under a second, and returns its report with `cancelled` set, having
+    /// written nothing; the store stays held ([`Translator::hold_code_cache`]), so the
+    /// translator's drop writes nothing either. Unset, the pass is the same as without one.
     pub fn precompile_with(
         &mut self,
         bus: &mut dyn Bus,
         seeds: &[u32],
         threads: usize,
         progress: &mut dyn FnMut(&PrecompileReport),
+        cancel: Option<&AtomicBool>,
     ) -> Result<PrecompileReport, String> {
         if self.code_cache.is_none() {
             return Err("precompile: no code cache is set".into());
         }
+        // Nothing writes the file until the pass completes (a periodic or signal save meanwhile
+        // included); released before the pass's own save below.
+        self.hold_code_cache(true);
         // Nothing runs during the pass: no translated code references these.
         self.graveyard.clear();
         let mode = self.interp.supervisor();
@@ -292,6 +318,12 @@ impl Translator {
             }
             let mut done: AddrSet = AddrSet::default();
             while let Some(pc) = queue.pop_front() {
+                if cancelled(cancel) {
+                    return Ok(PrecompileReport {
+                        cancelled: true,
+                        ..rep
+                    });
+                }
                 if !done.insert(pc) {
                     continue;
                 }
@@ -336,7 +368,7 @@ impl Translator {
                 };
                 self.add_job(job, &mut keys, &mut pending, &mut rep);
                 if pending.len() >= BATCH {
-                    self.compile_jobs(&mut pending, &mut rep);
+                    self.compile_jobs(&mut pending, &mut rep, cancel);
                     progress(&rep);
                 }
             }
@@ -345,10 +377,16 @@ impl Translator {
             // structures, return addresses saved on stacks), as further seeds.
             if !scanned {
                 scanned = true;
-                let more = pointer_seeds(bus, &code_pages, &seen);
+                let more = pointer_seeds(bus, &code_pages, &seen, cancel);
                 rep.pointers = more.len() as u64;
                 ptr_seeds.extend(more.iter().copied());
                 queue.extend(more);
+            }
+            if cancelled(cancel) {
+                return Ok(PrecompileReport {
+                    cancelled: true,
+                    ..rep
+                });
             }
             if !again && queue.is_empty() {
                 break;
@@ -361,6 +399,12 @@ impl Translator {
         if k.len() > k0.len() {
             let k0 = k0.clone();
             for &pc in &order {
+                if cancelled(cancel) {
+                    return Ok(PrecompileReport {
+                        cancelled: true,
+                        ..rep
+                    });
+                }
                 if pc & 1 != 0 || self.interp.trapped(pc) {
                     continue;
                 }
@@ -397,7 +441,7 @@ impl Translator {
                 };
                 self.add_job(job, &mut keys, &mut pending, &mut rep);
                 if pending.len() >= BATCH {
-                    self.compile_jobs(&mut pending, &mut rep);
+                    self.compile_jobs(&mut pending, &mut rep, cancel);
                     progress(&rep);
                 }
             }
@@ -413,6 +457,12 @@ impl Translator {
             .collect();
         let mut done: AddrSet = AddrSet::default();
         for pc in hot {
+            if cancelled(cancel) {
+                return Ok(PrecompileReport {
+                    cancelled: true,
+                    ..rep
+                });
+            }
             if !done.insert(pc) || self.interp.trapped(pc) {
                 continue;
             }
@@ -433,17 +483,37 @@ impl Translator {
             };
             self.add_job(job, &mut keys, &mut pending, &mut rep);
             if pending.len() >= BATCH {
-                self.compile_jobs(&mut pending, &mut rep);
+                self.compile_jobs(&mut pending, &mut rep, cancel);
                 progress(&rep);
             }
         }
-        self.compile_jobs(&mut pending, &mut rep);
+        self.compile_jobs(&mut pending, &mut rep, cancel);
         progress(&rep);
         if let Some(l) = self.cache_log.as_mut() {
             let _ = l.flush();
         }
+        // The last look: a pass cancelled by now (during its last batch, or by the callback)
+        // stays held and writes nothing.
+        if cancelled(cancel) {
+            return Ok(PrecompileReport {
+                cancelled: true,
+                ..rep
+            });
+        }
+        self.hold_code_cache(false);
         self.save_code_cache()?;
         Ok(rep)
+    }
+
+    /// Hold the persistent code cache's file (`on`: nothing writes it, not even the drop) or
+    /// let it be written again ([`super::codecache::Store::hold`]). The pass holds it while it
+    /// runs; a caller that runs the guest to a mark before the pass (`emu-xy precompile`) holds
+    /// it from the start, so that what that run compiled is not written by a pass cut short
+    /// either.
+    pub fn hold_code_cache(&mut self, on: bool) {
+        if let Some(c) = self.code_cache.as_mut() {
+            c.hold(on);
+        }
     }
 
     /// Discover the block at `pc` in mode `sup` as `get_block` would with loop bottoms `k`: the
@@ -578,8 +648,14 @@ impl Translator {
     }
 
     /// Compile the pending jobs on `rep.threads` threads and add their templates to the cache in
-    /// the order queued.
-    fn compile_jobs(&mut self, pending: &mut Vec<Job>, rep: &mut PrecompileReport) {
+    /// the order queued. Cancelled (`cancel` set) meanwhile: the threads stop at their next job
+    /// and nothing of the batch is added (the pass then stops).
+    fn compile_jobs(
+        &mut self,
+        pending: &mut Vec<Job>,
+        rep: &mut PrecompileReport,
+        cancel: Option<&AtomicBool>,
+    ) {
         if pending.is_empty() {
             return;
         }
@@ -592,11 +668,18 @@ impl Translator {
         let out: Vec<Option<Template>> = if threads <= 1 {
             let infos: Vec<BlockInfo<'_>> = pending.iter().map(|j| self.job_info(j)).collect();
             let jit = &mut self.jit;
-            infos.iter().map(|i| jit.template(i, flat, false)).collect()
+            infos
+                .iter()
+                .map_while(|i| (!cancelled(cancel)).then(|| jit.template(i, flat, false)))
+                .collect()
         } else {
             let infos: Vec<BlockInfo<'_>> = pending.iter().map(|j| self.job_info(j)).collect();
-            compile_parallel(&infos, flat, threads, self.jit.version())
+            compile_parallel(&infos, flat, threads, self.jit.version(), cancel)
         };
+        if cancelled(cancel) {
+            pending.clear();
+            return;
+        }
         let cc = self.code_cache.as_mut().expect("checked by precompile");
         for (job, t) in pending.iter().zip(&out) {
             match t {
@@ -670,11 +753,13 @@ pub(crate) fn prologue(insns: &[Decoded]) -> bool {
 /// even addresses in `code_pages` (4 KiB pages holding a discovered block) and not in `seen`:
 /// candidate block starts the static successors miss, reached through a pointer. A value that
 /// is not code costs a discovery and at worst a useless entry, never a wrong one (a block hits
-/// only when a run discovers the same block).
+/// only when a run discovers the same block). `cancel` set: it stops within [`SCAN_STEP`] words
+/// (what it found so far is returned; the pass then stops).
 pub(crate) fn pointer_seeds(
     bus: &mut dyn Bus,
     code_pages: &HashSet<u32>,
     seen: &AddrSet,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<u32> {
     let mut windows = Vec::new();
     bus.ram_windows(&mut |w| windows.push((w.base(), w.len())));
@@ -685,6 +770,9 @@ pub(crate) fn pointer_seeds(
         let end = u64::from(base) + u64::from(len);
         let mut a = u64::from(base.next_multiple_of(4));
         while a + 4 <= end {
+            if (a / 4) % SCAN_STEP == 0 && cancelled(cancel) {
+                return out;
+            }
             if let Ok(v) = bus.read(a as u32, cpu_api::Width::B4) {
                 let v = v as u32;
                 if v & 1 == 0
@@ -701,13 +789,18 @@ pub(crate) fn pointer_seeds(
     out
 }
 
+/// Words of the pointer scan between looks at the cancel flag.
+const SCAN_STEP: u64 = 1 << 16;
+
 /// Compile `infos` on `threads` threads, each with its own module (whose code version must be
-/// `version`); the templates in `infos`' order.
+/// `version`); the templates in `infos`' order. `cancel` set: each thread stops at its next job
+/// (the caller then drops the batch).
 fn compile_parallel(
     infos: &[BlockInfo<'_>],
     flat: bool,
     threads: usize,
     version: u128,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<Option<Template>> {
     let mut out: Vec<Option<Template>> = (0..infos.len()).map(|_| None).collect();
     let parts: Vec<Vec<(usize, Option<Template>)>> = std::thread::scope(|s| {
@@ -718,7 +811,9 @@ fn compile_parallel(
                     assert_eq!(jit.version(), version, "one code version in the process");
                     (t..infos.len())
                         .step_by(threads)
-                        .map(|i| (i, jit.template(&infos[i], flat, false)))
+                        .map_while(|i| {
+                            (!cancelled(cancel)).then(|| (i, jit.template(&infos[i], flat, false)))
+                        })
                         .collect::<Vec<_>>()
                 })
             })

@@ -137,7 +137,8 @@ other platforms that is the only way.
   audio device's figures for the panel. A message is a `u32` length and its bytes; both ends are
   one build, so the format is not versioned.
 - **Ending:** closing the window sends Quit and waits for the emulator process, which saves the
-  code cache as the thread did. A window that dies closes the socket, which the emulator takes
+  code cache as the thread did (during `--precompile`'s pass it cancels the pass and ends at
+  once: "Start-up status" below). A window that dies closes the socket, which the emulator takes
   as Quit (it exits within about a second, saving). An emulator that dies leaves the window
   open with `STOPPED: the emulator process ended`.
 - **Logs:** both processes write to the same stderr; the emulator's lines are the platform's
@@ -254,7 +255,18 @@ message in `frontend::wire`; host-side only, nothing reaches the guest):
   cores' passes, count the blocks found and compiled (`Translator::precompile_with`) under a
   sliding bar, since the number of blocks is known only when the discovery ends. On a 10-thread
   M-series host this takes about 35 s once per build. A failure goes to the status bar and the
-  window compiles as it runs.
+  window compiles as it runs. Closing the window (or Ctrl+Q, `--quit-after`, a window that
+  dies) during the pass cancels it: a Quit or a closed command channel sets `RunConfig::quit` at
+  once (`runner::watch_quit`, a thread in front of the emulation thread's channel, which the
+  thread itself reads only between slices), the pass reads it between turns of the run and
+  between blocks of the translation (`PrecompileArgs::cancel`, `Translator::precompile_with`),
+  no board is built, and the emulator process ends within a fraction of a second (measured on
+  the factory OS board, M-series: 0.05 to 0.08 s from the window's quit to the process's end,
+  against 37 to 50 s before, when it finished the pass and built the board first). A core's cache file is written only when its translation completes: closed during the
+  slave's pass the master's file stays and the slave's is not written; closed before, neither is
+  (not the run's compiles either), and the next `--precompile` start does the pass again. Tests:
+  `runner::tests::a_quit_reaches_a_factory_still_building_the_platform`,
+  `crates/cli/tests/precompile_cancel.rs`.
 - **Building the board** or **Restoring a snapshot** (`[os] restore`), then **Restoring the
   fast-start snapshot** when there is one.
 - **Booting to the fast-start mark** (a run from reset that will write the fast-start file):

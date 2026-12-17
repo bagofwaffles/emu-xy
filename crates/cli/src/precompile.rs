@@ -14,6 +14,8 @@ use board::{BoardFile, Tier};
 use cpu_api::Cpu;
 use cpu_bf::translate::{codecache, PrecompileReport, Translator};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The command line of `precompile`.
@@ -37,7 +39,16 @@ pub struct PrecompileArgs {
     /// there with `--if-missing`), delete the cache files of other code versions
     /// (`codecache::prune`: `<role>-<version>.ccache` only).
     pub prune: bool,
+    /// Not an option of the command line: a flag another thread sets to stop the pass early (the
+    /// window's quit while it pre-translates). The run to the mark stops at its next turn and
+    /// the translation at its next block; [`execute_with`] then returns [`CANCELLED`], and no
+    /// cache file is written for a core whose translation did not complete (the stores are held,
+    /// `Translator::hold_code_cache`). `None`, or never set: the pass as without it.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
+
+/// The error of a pass stopped by [`PrecompileArgs::cancel`].
+pub const CANCELLED: &str = "precompile: cancelled; no cache file written for an unfinished core";
 
 /// The window's fast-start mark (`frontend::fast_start::DEFAULT_MARK_MS`): the OS's main screen.
 pub const DEFAULT_MARK_MS: u64 = 10_000;
@@ -181,10 +192,21 @@ pub fn execute_with(
         Observers::NONE
     };
     let mut b = board_from_file(&file, core("master"), core("slave"), obs)?;
+    // What the run to the mark compiles is written by each core's completed translation (or the
+    // drop after it), never by a pass cut short: the stores are held until then.
+    for id in [MASTER, SLAVE] {
+        b.machine().with_core(id, |cpu, _| {
+            if let Some(t) = translator(cpu) {
+                t.hold_code_cache(true);
+            }
+        });
+    }
+    let cancel = a.cancel.as_deref();
+    let stop = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let mark_ns = mark_ms.saturating_mul(1_000_000);
     match progress.as_deref_mut() {
         None => {
-            b.run(mark_ns, u64::MAX, |_| false);
+            b.run(mark_ns, u64::MAX, |_| stop());
         }
         Some(f) => loop {
             let now = b.machine().now_ns();
@@ -192,14 +214,17 @@ pub fn execute_with(
                 guest_ns: now,
                 mark_ns,
             });
-            if now >= mark_ns {
+            if now >= mark_ns || stop() {
                 break;
             }
-            b.run((now + RUN_STEP_NS).min(mark_ns), u64::MAX, |_| false);
+            b.run((now + RUN_STEP_NS).min(mark_ns), u64::MAX, |_| stop());
             if b.machine().now_ns() == now {
                 break;
             }
         },
+    }
+    if stop() {
+        return Err(CANCELLED.into());
     }
     let ran = t0.elapsed();
     let now = b.machine().now_ns();
@@ -221,9 +246,12 @@ pub fn execute_with(
         let r = b
             .machine()
             .with_core(id, |cpu, bus| match translator(cpu) {
-                Some(t) => t.precompile_with(bus, &seeds, threads, &mut tell),
+                Some(t) => t.precompile_with(bus, &seeds, threads, &mut tell, cancel),
                 None => Err(format!("precompile: the {role} core is not a translator")),
             })?;
+        if r.cancelled {
+            return Err(CANCELLED.into());
+        }
         parts.push(format!("{role} {}", part(&r)));
     }
     let total = t0.elapsed();

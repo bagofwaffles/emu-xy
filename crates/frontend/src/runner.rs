@@ -8,7 +8,8 @@
 //! guest audio yet, `audio_lead` 0) it keeps guest time from leading wall time, as before.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -280,6 +281,11 @@ pub struct RunConfig {
     pub audio_lead: Duration,
     /// The rewind ring (`--rewind`, [`crate::rewind`]); `None` (the default): off.
     pub rewind: Option<crate::rewind::RewindConfig>,
+    /// Set by [`spawn`]'s thread as soon as a [`Command::Quit`] is sent to it or its channel
+    /// closes, even while the platform is still being built: long start-up work in the factory
+    /// (the window's `--precompile`) reads it to stop early, so that closing the window then
+    /// ends the process at once. Host-side only; nothing of it reaches the guest.
+    pub quit: Arc<AtomicBool>,
 }
 
 impl Default for RunConfig {
@@ -291,6 +297,7 @@ impl Default for RunConfig {
             max_lag: Duration::from_millis(100),
             audio_lead: Duration::from_millis(80),
             rewind: None,
+            quit: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1106,7 +1113,8 @@ impl<P: Platform> Engine<P> {
 }
 
 /// Start the emulation thread. The platform is built on that thread by `factory`, so it need
-/// not be `Send`. The thread ends on [`Command::Quit`] or when the command channel closes.
+/// not be `Send`. The thread ends on [`Command::Quit`] or when the command channel closes; either
+/// also sets [`RunConfig::quit`] at once, for a factory still building the platform.
 pub fn spawn<P, F>(
     factory: F,
     cfg: RunConfig,
@@ -1142,9 +1150,36 @@ where
         let lead = lead_frames(cfg.audio_lead, a.rate);
         a.ring.set_cushion(lead, lead / 2);
     }
+    let rx = watch_quit(rx, cfg.quit.clone())?;
     std::thread::Builder::new()
         .name("emu-xy emulation".into())
         .spawn(move || run(factory, cfg, audio, shared, rx, gdb))
+}
+
+/// The commands of `rx`, in order, on a new channel, through a thread that sets `quit` when it
+/// passes on a [`Command::Quit`] or `rx` closes (and then ends, closing the new channel). The
+/// emulation thread reads its commands only between slices, and not at all while its factory
+/// builds the platform; this is how a quit reaches it meanwhile ([`RunConfig::quit`]).
+pub(crate) fn watch_quit(
+    rx: Receiver<Command>,
+    quit: Arc<AtomicBool>,
+) -> std::io::Result<Receiver<Command>> {
+    let (tx, out) = channel();
+    std::thread::Builder::new()
+        .name("emu-xy commands".into())
+        .spawn(move || {
+            for c in rx {
+                let last = c == Command::Quit;
+                if last {
+                    quit.store(true, Ordering::Relaxed);
+                }
+                if tx.send(c).is_err() || last {
+                    break;
+                }
+            }
+            quit.store(true, Ordering::Relaxed);
+        })?;
+    Ok(out)
 }
 
 fn publish_to<P: Platform>(eng: &mut Engine<P>, shared: &Mutex<Published>, speed: Option<f64>) {
@@ -1579,6 +1614,49 @@ mod tests {
         assert!(p.status.guest_ns >= 50_000_000);
         assert_eq!(p.status.inputs, 1);
         assert!(p.frame_seq > 0);
+    }
+
+    /// A factory still building the platform (the window's `--precompile`) sees a Quit, or the
+    /// channel closing (the window gone), through `RunConfig::quit` at once, and the thread then
+    /// ends without building anything.
+    #[test]
+    fn a_quit_reaches_a_factory_still_building_the_platform() {
+        for close in [false, true] {
+            let shared = Arc::new(Mutex::new(Published::default()));
+            let (tx, rx) = channel();
+            let cfg = RunConfig::default();
+            let quit = cfg.quit.clone();
+            let (seen_tx, seen_rx) = channel();
+            let h = spawn(
+                move |_| -> Result<FakePlatform, PlatformError> {
+                    let t0 = Instant::now();
+                    while !quit.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(20) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = seen_tx.send((quit.load(Ordering::Relaxed), Instant::now()));
+                    Err(PlatformError::Failed("quit while starting".into()))
+                },
+                cfg,
+                None,
+                shared.clone(),
+                rx,
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            if close {
+                drop(tx);
+            } else {
+                tx.send(Command::Quit).unwrap();
+            }
+            h.join().unwrap();
+            let (seen, at) = seen_rx.recv().unwrap();
+            assert!(seen, "close {close}: the factory did not see the quit");
+            let took = at.duration_since(sent);
+            assert!(took < Duration::from_secs(1), "close {close}: {took:?}");
+            let st = shared.lock().unwrap().status.clone();
+            assert!(st.stopped.is_some(), "{st:?}");
+        }
     }
 
     #[test]

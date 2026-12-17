@@ -165,3 +165,101 @@ fn a_translator_without_a_code_cache_refuses_the_pass() {
     let _ = cpu.regs();
     assert!(cpu.precompile(&mut bus, &[CODE_BASE], 1).is_err());
 }
+
+/// The cache files in `dir` (name, bytes), sorted; none for a missing directory.
+fn cache_files(dir: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".ccache"))
+        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// [`precompile`] through `precompile_with` with a cancel flag, which `set_at` sets: before the
+/// pass (`Some(0)`), or from the progress callback at its `n`th call (`Some(n)`: the last call
+/// comes after the last batch is compiled, before the file is written). The translator is
+/// dropped before this returns, as a caller drops it after the pass.
+fn precompile_cancel(name: &str, dir: &std::path::Path, set_at: Option<usize>) -> PrecompileReport {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut cpu, mut bus, prog) = load_translator_tier(name, u32::MAX).unwrap();
+    cpu.set_code_cache(dir, "master").unwrap();
+    let mut seeds = vec![CODE_BASE];
+    for s in ["main", "isr3", "handler", "ivg14"] {
+        seeds.extend(prog.symbols.get(s).copied());
+    }
+    let cancel = AtomicBool::new(set_at == Some(0));
+    let mut calls = 0;
+    let mut tell = |_: &PrecompileReport| {
+        calls += 1;
+        if set_at == Some(calls) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    cpu.precompile_with(&mut bus, &seeds, 2, &mut tell, Some(&cancel))
+        .unwrap()
+}
+
+#[test]
+fn a_cancelled_pass_stops_and_writes_no_cache_file() {
+    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+        return;
+    }
+    let name = "bench_mixed";
+    // Set before the pass: it stops at once, having compiled nothing.
+    let dir = cache_dir("cancel-before");
+    let r = precompile_cancel(name, &dir, Some(0));
+    assert!(r.cancelled, "{r:?}");
+    assert_eq!((r.added, r.bytes), (0, 0), "{r:?}");
+    assert!(
+        cache_files(&dir).is_empty(),
+        "{:?}",
+        cache_files(&dir).len()
+    );
+    // Set part-way, after every block is compiled and before the file is written: the store
+    // holds them all, yet neither the pass nor the translator's drop writes it.
+    let r = precompile_cancel(name, &dir, Some(1));
+    assert!(r.cancelled, "{r:?}");
+    assert!(r.added > 0, "it had compiled blocks: {r:?}");
+    assert!(
+        cache_files(&dir).is_empty(),
+        "a cancelled pass wrote a file"
+    );
+    // Nothing of it is left behind: a full pass in that directory writes what it writes in a
+    // fresh one, and its report counts nothing as cached.
+    let full = precompile(name, &dir, 2);
+    assert!(!full.cancelled && full.cached == 0, "{full:?}");
+    let fresh = cache_dir("cancel-fresh");
+    precompile(name, &fresh, 2);
+    let (a, b) = (cache_files(&dir), cache_files(&fresh));
+    assert_eq!(a.len(), 1);
+    assert!(a == b, "the files differ");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fresh);
+}
+
+#[test]
+fn a_cancel_flag_never_set_changes_nothing() {
+    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+        return;
+    }
+    for &name in &["bench_mixed", "loop_nested", "chain"] {
+        let (plain, flag) = (cache_dir("plain"), cache_dir("flag"));
+        let untimed = |r: PrecompileReport| PrecompileReport { threads: 0, ..r };
+        let a = untimed(precompile(name, &plain, 2));
+        let b = untimed(precompile_cancel(name, &flag, None));
+        assert!(!b.cancelled);
+        assert_eq!(a, b, "{name}");
+        let (fa, fb) = (cache_files(&plain), cache_files(&flag));
+        assert_eq!(fa.len(), 1, "{name}: one file");
+        assert!(fa == fb, "{name}: the files differ");
+        let _ = std::fs::remove_dir_all(&plain);
+        let _ = std::fs::remove_dir_all(&flag);
+    }
+}

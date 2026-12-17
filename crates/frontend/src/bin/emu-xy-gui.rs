@@ -2675,6 +2675,9 @@ fn spawn_emulation(
             let boot = args.boot.clone();
             let history = args.history;
             let precompile = args.precompile;
+            // set at once by a Quit (the window closed) or a closed channel, even while the
+            // pass below runs (`RunConfig::quit`)
+            let quit = cfg.quit.clone();
             let status = shared.clone();
             runner::spawn_with(
                 move |start| {
@@ -2725,8 +2728,12 @@ fn spawn_emulation(
                     let failed = (precompile
                         && start == Start::First
                         && matches!(file.cpu.tier, Tier::Translator | Tier::Timed))
-                    .then(|| precompile_if_missing(&path, boot.clone(), &status))
+                    .then(|| precompile_if_missing(&path, boot.clone(), &status, &quit))
                     .flatten();
+                    // the window closed during the pass: no board to build, the thread ends
+                    if start == Start::First && quit.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(PlatformError::Failed("quit while starting".into()));
+                    }
                     let mut p = OsPlatform::start_with(&file, fast.as_ref(), &mut |s| {
                         show_phase(&status, Some(s));
                     });
@@ -2814,10 +2821,13 @@ fn show_phase(shared: &Mutex<Published>, s: Option<Startup>) {
 /// `--precompile` (`docs/frontend.md`, "Start-up status"): `emu-xy precompile BOARD
 /// --if-missing --prune` on the emulation thread, its progress on the start-up card. Returns
 /// the line for the status bar when it failed (the window then compiles as it runs, as before).
+/// `quit` set (the window closed) stops the pass within a fraction of a second, writing no cache
+/// file for a core it had not finished (`cli::precompile::PrecompileArgs::cancel`).
 fn precompile_if_missing(
     board: &Path,
     boot: Option<board::boot::BootSource>,
     shared: &Mutex<Published>,
+    quit: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<String> {
     use cli::precompile::{execute_with, PrecompileArgs, Progress};
     const PHASE: &str = "Translating the firmware ahead of time";
@@ -2826,6 +2836,7 @@ fn precompile_if_missing(
         boot,
         if_missing: true,
         prune: true,
+        cancel: Some(quit.clone()),
         ..PrecompileArgs::default()
     };
     let mut tell = |p: Progress| {
@@ -2859,6 +2870,10 @@ fn precompile_if_missing(
             None
         }
         Ok(None) => None,
+        Err(e) if e == cli::precompile::CANCELLED => {
+            eprintln!("emu-xy-gui: {e} (quit during pre-translation)");
+            None
+        }
         Err(e) => {
             let line = format!("precompile failed: {e}; the window compiles as it runs");
             eprintln!("emu-xy-gui: {line}");

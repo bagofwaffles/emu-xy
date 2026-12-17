@@ -419,6 +419,10 @@ struct Added {
     /// entries and every added one).
     changes: u64,
     saved: u64,
+    /// Held ([`Store::hold`]): nothing writes the file while set (a save, [`save_all`], the
+    /// core's drop). Behind the same lock as the changes, so a save either copied its entries
+    /// before the hold was taken or sees it.
+    held: bool,
 }
 
 /// One core's cache file: read whole when the core is configured, written back when the core is
@@ -506,7 +510,7 @@ impl Shared {
         let copied = {
             let a = self.new.lock().unwrap_or_else(|e| e.into_inner());
             mark(SaveMark::Locked);
-            let r = (a.changes != a.saved).then(|| {
+            let r = (a.changes != a.saved && !a.held).then(|| {
                 let replaced: HashSet<u128> = a
                     .index
                     .keys()
@@ -747,8 +751,18 @@ impl Store {
         a.changes += 1;
     }
 
+    /// Hold the file (`on`) or let it be written again: while held, nothing writes it (neither
+    /// [`Store::save`], nor [`save_all`] from another thread, nor the core's drop); the changes
+    /// stay in memory. Pre-translation holds the store while it runs, so that a pass cut short
+    /// leaves no file a later run would take for a complete one (`docs/translator.md`,
+    /// "Pre-translation"). A store still held when it is dropped writes nothing.
+    pub fn hold(&mut self, on: bool) {
+        self.added().held = on;
+    }
+
     /// Write the file now if something changed since the last write (the whole old entries not
-    /// replaced, then every added one), to a temporary file renamed over the old one.
+    /// replaced, then every added one), to a temporary file renamed over the old one; nothing
+    /// while held ([`Store::hold`]).
     pub fn save(&mut self) -> Result<(), String> {
         self.shared.save(&mut |_| {}).map(|_| ())
     }

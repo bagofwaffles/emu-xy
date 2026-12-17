@@ -254,6 +254,10 @@ installs a block from the cache instead of interpreting it 128 times and then sp
   unpatchable ones, and the run's and the pass's times. `--if-missing` does nothing, silently,
   when the directory holds both cores' files of this build's code version (`emu-xy-gui --precompile`,
   which `tools/run-gui.sh` passes, does the same in the window's emulator process, with `--prune`).
+  A core's file is written only once its translation completes (the stores are held until then,
+  the run's compiles included), so a file present is a completed pass's; the window cancels its
+  pass when it is closed (`docs/frontend.md`, "Start-up status"; `docs/translator.md`,
+  "Pre-translation").
 - `--prune`: once both cores' files of this build's code version are in the directory (written
   by this pass, or already there with `--if-missing`), delete the cache files of every other
   code version: the files named `<role>-<32 hex digits>.ccache` whose digits are not this
