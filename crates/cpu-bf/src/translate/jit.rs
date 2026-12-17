@@ -135,6 +135,15 @@ impl Jit {
         // since inline RAM access splits each load and store into blocks whose edges
         // `single_pass` spills at, `backtracking` costs ~70% more compile time and still saves
         // ~8% of the OS run.
+        //
+        // x86-64 Cranelift emits a `return_call` (a chained block's tail call, `emit.rs`) only
+        // in functions that keep a frame pointer, and panics while emitting it otherwise; the
+        // AArch64 back end has no such requirement, so its code stays as it was.
+        let frame_pointers = if cfg!(target_arch = "x86_64") {
+            "true"
+        } else {
+            "false"
+        };
         #[cfg_attr(
             not(all(target_os = "macos", target_arch = "aarch64")),
             allow(unused_mut)
@@ -144,6 +153,7 @@ impl Jit {
                 ("opt_level", opt),
                 ("regalloc_algorithm", "backtracking"),
                 ("enable_verifier", verifier),
+                ("preserve_frame_pointers", frame_pointers),
             ],
             default_libcall_names(),
         )
