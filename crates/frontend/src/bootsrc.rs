@@ -53,7 +53,7 @@ impl Downloader {
             return;
         }
         let Some(dir) = board::boot::waffle_boot_dir() else {
-            *s = Download::Done(Err("no per-user folder (HOME unset)".into()));
+            *s = Download::Done(Err(board::boot::NO_CONFIG_DIR.into()));
             return;
         };
         *s = Download::Busy(progress_text(Progress::Asking));

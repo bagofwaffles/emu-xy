@@ -45,6 +45,14 @@ pub fn config_dir_from(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Opti
     Some(dir.join("emu-xy"))
 }
 
+/// Why [`config_dir`] is `None`: the variable it needed is unset (`EMU_XY_CONFIG_DIR` overrides
+/// it on every host).
+pub const NO_CONFIG_DIR: &str = if cfg!(windows) {
+    "no per-user folder (APPDATA unset)"
+} else {
+    "no per-user folder (HOME unset)"
+};
+
 /// Where the downloaded waffle-boot lives: [`config_dir`]`/waffle-boot`.
 pub fn waffle_boot_dir() -> Option<PathBuf> {
     Some(config_dir()?.join("waffle-boot"))
@@ -229,7 +237,8 @@ mod tests {
             config_dir_from(&env(&[("EMU_XY_CONFIG_DIR", "/c"), ("HOME", "/h")])),
             Some(PathBuf::from("/c"))
         );
-        let home = config_dir_from(&env(&[("HOME", "/h")])).unwrap();
+        // (Windows reads APPDATA, the others HOME)
+        let home = config_dir_from(&env(&[("HOME", "/h"), ("APPDATA", "/h")])).unwrap();
         assert!(
             home.starts_with("/h") && home.ends_with("emu-xy"),
             "{home:?}"
