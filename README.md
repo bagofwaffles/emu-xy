@@ -2,8 +2,6 @@
 
 An emulator for the teenage engineering OP-XY: two ADSP-BF703 (Blackfin+) cores, their peripherals and the board around them.
 
-This is an independent project. It is not affiliated with, endorsed by or supported by teenage engineering; OP-XY and teenage engineering are names of their owner, used here only to say what the emulator runs.
-
 ![The emulator's window: the device face with the OS running on its display, and under it the monitors for speed, audio, both CPUs, memory, I/O and the translator](docs/ui/window.png)
 
 Status: the OS boots and runs on the custom Blackfin+ core with its Cranelift translator; the window shows the device face, plays audio and takes keys, knobs and MIDI. Playing runs a little faster than real time on an Apple M1 Pro; a cold boot is about half speed. Not yet a release. [`docs/README.md`](docs/README.md) lists the design pages.
@@ -30,5 +28,7 @@ Some tests compare against reference runs and oracle fixtures made with the main
 - **Speed.** A cold boot runs at about half real time; fast start (a snapshot at 10 s) hides it after the first run. Heavy songs can fall below real time.
 - **The display model accepts more than the panel does.** It renders CPU writes into the SMC bank and ignores pin function enables, so a bootloader driving the panel in ways the real unit does not accept still draws correctly here.
 - **Hosts.** Built and run on macOS on Apple silicon only so far; the Windows and Linux code paths are untested.
+
+This is an independent project. It is not affiliated with, endorsed by or supported by teenage engineering; OP-XY and teenage engineering are names of their owner, used here only to say what the emulator runs.
 
 Licence: MIT. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
