@@ -1423,8 +1423,8 @@ the machine snapshot and Ctrl+R the input recording; neither is this.)
   `video REC mm:ss` row and the title ends in `REC` (guest time recorded). A restart, reload,
   snapshot load or rewind ends the recording. Files go to `~/Movies/emu-xy/` (`~/Videos/emu-xy`
   off macOS; or `--capture-dir`) as `emu-xy-video-STAMP.mp4`.
-- **Encoding.** If an `ffmpeg` executable is on `PATH`, the writer runs it as a separate program
-  (it is not linked or shipped, and its licence is not ours): the frames are piped to it as raw
+- **Encoding.** If an `ffmpeg` executable (`ffmpeg.exe` on Windows) is on `PATH`, the writer runs it as a
+  separate program (it is not linked or shipped, and its licence is not ours): the frames are piped to it as raw
   RGB, encoded to H.264 (`libx264`, CRF 16, yuv420p) at 2x by pixel replication, the audio goes
   to a 16-bit WAV beside it, and at the stop the two are muxed into the `.mp4` with AAC audio and
   the intermediates removed. Without `ffmpeg` the recording stays lossless: `NAME.rgb` (raw RGB24

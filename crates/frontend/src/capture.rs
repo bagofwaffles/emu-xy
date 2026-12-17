@@ -197,11 +197,12 @@ enum Msg {
     End(u64),
 }
 
-/// An `ffmpeg` on `PATH`, if there is one.
+/// An `ffmpeg` on `PATH`, if there is one (`ffmpeg.exe` on Windows).
 pub fn find_ffmpeg() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&path)
-        .map(|d| d.join("ffmpeg"))
+        .map(|d| d.join(&name))
         .find(|p| p.is_file())
 }
 
@@ -479,11 +480,21 @@ impl Writer {
         } else {
             self.rate
         };
-        let wav = with_ext(&self.base, "wav");
-        if let Some((ff, mut child)) = self.enc.take() {
+        // The WAV is complete: closed before ffmpeg reads it and it is removed (Windows keeps
+        // the name of a file that is open).
+        let Writer {
+            base,
+            enc,
+            raw,
+            wav,
+            ..
+        } = self;
+        drop(wav);
+        let wav = with_ext(&base, "wav");
+        if let Some((ff, mut child)) = enc {
             drop(child.stdin.take());
             let st = child.wait().map_err(e)?;
-            let video = with_ext(&self.base, "video.mp4");
+            let video = with_ext(&base, "video.mp4");
             if !st.success() || failed.is_some() {
                 return Err(format!(
                     "ffmpeg ended with {st}{}; the audio is in {}",
@@ -491,7 +502,7 @@ impl Writer {
                     wav.display()
                 ));
             }
-            let out = with_ext(&self.base, "mp4");
+            let out = with_ext(&base, "mp4");
             let st = Process::new(&ff)
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(&video)
@@ -514,14 +525,14 @@ impl Writer {
             let _ = std::fs::remove_file(&wav);
             return Ok(out);
         }
-        if let Some(mut r) = self.raw.take() {
+        if let Some(mut r) = raw {
             r.flush().map_err(e)?;
         }
         if let Some(f) = failed {
             return Err(f);
         }
-        let rgb = with_ext(&self.base, "rgb");
-        let mp4 = with_ext(&self.base, "mp4");
+        let rgb = with_ext(&base, "rgb");
+        let mp4 = with_ext(&base, "mp4");
         let txt = format!(
             "# no ffmpeg was found on PATH; this makes {mp4} from the raw frames and the audio:\n\
              ffmpeg -f rawvideo -pix_fmt rgb24 -s {UI_W}x{UI_H} -r {VIDEO_FPS} -i '{rgb}' -i '{wav}' \
@@ -532,7 +543,7 @@ impl Writer {
             rgb = rgb.display(),
             wav = wav.display(),
         );
-        std::fs::write(with_ext(&self.base, "txt"), txt).map_err(e)?;
+        std::fs::write(with_ext(&base, "txt"), txt).map_err(e)?;
         Ok(rgb)
     }
 }
@@ -692,7 +703,7 @@ mod tests {
         assert_eq!(out, dir.join("v.mp4"));
         assert!(!dir.join("v.wav").exists() && !dir.join("v.video.mp4").exists());
         // ffprobe, beside ffmpeg, says what is in it
-        let probe = ff.with_file_name("ffprobe");
+        let probe = ff.with_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
         if probe.is_file() {
             let o = Process::new(probe)
                 .args([
