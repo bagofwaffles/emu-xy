@@ -231,6 +231,27 @@ pub trait Bus {
         let _ = cycles;
     }
 
+    /// Bulk access for a functional model (the boot ROM's memory routines and boot kernel,
+    /// `crates/rom`), which otherwise moves bytes one [`Bus::read`] at a time: fill `buf` with
+    /// the bytes at `addr..addr + buf.len()` in one step and answer `true`, but only where
+    /// that is all the reads would have done (plain RAM or ROM, every byte in it). `false`
+    /// leaves `buf` as it was and the caller reads as before. The default is `false`.
+    fn read_plain_run(&mut self, addr: u32, buf: &mut [u8]) -> bool {
+        let _ = (addr, buf);
+        false
+    }
+
+    /// The store counterpart of [`Bus::read_plain_run`]: store `data` at `addr` upward in one
+    /// step and answer `true`, but only where the result is exactly that of the caller's
+    /// [`Bus::write`]s of it, made in address order, the first of `first` bytes (of one when
+    /// `data` is shorter), each later one touching the bytes before it (the bus
+    /// keeps the same record of RAM written behind the core's back, `docs/interfaces.md`).
+    /// `false` stores nothing; the caller writes as before. The default is `false`.
+    fn write_plain_run(&mut self, addr: u32, data: &[u8], first: usize) -> bool {
+        let _ = (addr, data, first);
+        false
+    }
+
     /// The store counterpart of [`Bus::read_untraced`].
     fn write_untraced(&mut self, addr: u32, width: Width, value: u64) -> Result<(), BusFault> {
         self.write(addr, width, value)

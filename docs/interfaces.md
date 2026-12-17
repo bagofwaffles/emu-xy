@@ -176,7 +176,9 @@ device (`DeviceCtx::ram_write`, DMA), by `Bus::write`/`write_untraced` (a functi
 bus, a scripted core) as `[start, end)`, in order; a range that overlaps or touches the last
 entry is merged into it (the consumers see the union either way, as ranges or as the
 bus's bytes at drain time). `load` (images), `mirror_store` (the core's own store, mirrored),
-`restore` and `Bus::write_checked` do not add to it. `write_checked` is the store of a core that
+`restore` and `Bus::write_checked` do not add to it. `Bus::write_plain_run` (a functional
+model's bulk store, `docs/rom.md` "Bulk memory") adds what the writes it stands for would have:
+its first write's range, then the rest, which touches it. `write_checked` is the store of a core that
 has already checked it against the code it caches: cpu-bf's stores that the translator's store
 barrier (`code_written`) follows use it, those of compiled code (`h_store`) and of natively
 compiled instructions run in the interpreted tier (`run_tier0`); the core's other stores (the slow

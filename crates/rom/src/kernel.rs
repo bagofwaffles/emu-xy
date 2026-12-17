@@ -511,6 +511,12 @@ impl Kernel {
 /// Fill `count` bytes at `addr` with the bytes of `word` (little-endian) in order.
 fn fill(bus: &mut dyn Bus, addr: u32, count: u32, word: u32) -> Result<(), StopReason> {
     let w = word.to_le_bytes();
+    // RAM in one step where the bus can (`Bus::write_plain_run`): the loop's bytes, the word
+    // repeated, the first write a word when there is one.
+    let run: Vec<u8> = (0..count as usize).map(|j| w[j & 3]).collect();
+    if bus.write_plain_run(addr, &run, if count >= 4 { 4 } else { 1 }) {
+        return Ok(());
+    }
     let mut k = 0u32;
     while k < count {
         let a = addr.wrapping_add(k);
@@ -527,6 +533,10 @@ fn fill(bus: &mut dyn Bus, addr: u32, count: u32, word: u32) -> Result<(), StopR
 }
 
 fn write_bytes(bus: &mut dyn Bus, addr: u32, data: &[u8]) -> Result<(), StopReason> {
+    // RAM in one step where the bus can, as `fill`.
+    if bus.write_plain_run(addr, data, if data.len() >= 4 { 4 } else { 1 }) {
+        return Ok(());
+    }
     let mut k = 0usize;
     while k < data.len() {
         let a = addr.wrapping_add(k as u32);

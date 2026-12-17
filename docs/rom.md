@@ -160,6 +160,17 @@ are added to the model's and to `Cpu::instructions` before `RomCore::run` return
 same run: `cli/tests/os_snap.rs` compares the translator, which uses the service, with the
 interpreter, which has none.
 
+### Bulk memory
+
+`memcpy`, `memmove` and `memset`, the boot kernel's FILL blocks and the payloads it writes move
+their bytes in one step where the bus allows it: `Bus::read_plain_run` and
+`Bus::write_plain_run` (`docs/interfaces.md`) answer `true` only where the bytes are all the
+accesses would have done, plain RAM (and ROM, for reads) inside one region, and the bus keeps the
+record of RAM written behind the core's back that the byte or word writes would have left. Any
+other range (an MMR, a window, a bus with a data cache in front, `cpu_api::CachedBus`, whose
+default answers `false`) takes the loops of single accesses as before. The OS's own `memcpy` and
+`memset` calls were a twelfth of a cold boot's host time that way.
+
 ### Loop registers at the hand-over (observed)
 
 The model clears `LC0` and `LC1` whenever it hands control to guest code (an INIT block, the

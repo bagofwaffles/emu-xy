@@ -291,3 +291,60 @@ fn plain_reads_and_writes_across_regions_match_the_full_path() {
     assert!(bus.write(0x0400_0000, Width::B4, 1).is_err());
     assert_eq!(bus.read(0x0400_0000, Width::B4).unwrap(), 0);
 }
+
+/// `Bus::write_plain_run` leaves the bus as the writes it stands for would: the same bytes
+/// and the same record (compared through whole snapshots), whatever the record held before;
+/// outside RAM it does nothing and says so.
+#[test]
+fn write_plain_run_is_the_writes_it_stands_for() {
+    let a = STORE;
+    let before: [&[(u32, Width)]; 6] = [
+        &[],
+        &[(a + 2, Width::B1)],
+        &[(a + 8, Width::B4)],
+        &[(a - 4, Width::B4)],
+        &[(a + 1, Width::B2), (a + 64, Width::B1)],
+        &[(NOW, Width::B4)],
+    ];
+    for prior in before {
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 13, 16] {
+            for first in [1usize, 4] {
+                let data: Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+                let mut x = SystemBus::new(CoreId(0), MemoryMap::bf703());
+                let mut y = SystemBus::new(CoreId(0), MemoryMap::bf703());
+                for bus in [&mut x, &mut y] {
+                    for &(p, w) in prior {
+                        bus.write(p, w, 0xab).unwrap();
+                    }
+                }
+                // the caller's writes: the first of `first` bytes when they are there, then
+                // as wide as `first` while that many are left, then single bytes
+                let mut k = 0;
+                while k < len {
+                    let w = if first == 4 && len - k >= 4 { 4 } else { 1 };
+                    let mut v = [0u8; 8];
+                    v[..w].copy_from_slice(&data[k..k + w]);
+                    let width = if w == 4 { Width::B4 } else { Width::B1 };
+                    x.write(a + k as u32, width, u64::from_le_bytes(v)).unwrap();
+                    k += w;
+                }
+                assert!(y.write_plain_run(a, &data, first));
+                let (mut sx, mut sy) = (Vec::new(), Vec::new());
+                x.snapshot(&mut sx).unwrap();
+                y.snapshot(&mut sy).unwrap();
+                assert!(sx == sy, "prior {prior:?} len {len} first {first}");
+            }
+        }
+    }
+    let mut b = SystemBus::new(CoreId(0), MemoryMap::bf703());
+    let mut s0 = Vec::new();
+    b.snapshot(&mut s0).unwrap();
+    assert!(!b.write_plain_run(DMA, &[1, 2, 3, 4], 4), "an MMR");
+    assert!(!b.write_plain_run(0xef00_0000, &[1], 1), "the ROM");
+    let mut s1 = Vec::new();
+    b.snapshot(&mut s1).unwrap();
+    assert!(s0 == s1);
+    let mut buf = [0u8; 4];
+    assert!(!b.read_plain_run(DMA, &mut buf), "an MMR");
+    assert!(b.read_plain_run(STORE, &mut buf) && buf == [0; 4]);
+}

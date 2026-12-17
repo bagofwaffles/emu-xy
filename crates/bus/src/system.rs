@@ -237,6 +237,33 @@ impl Memories {
         Ok(())
     }
 
+    /// `data` stored at `addr` upward as `Bus::write`s of RAM in address order would store it,
+    /// the first of `first` bytes (one when fewer are left), the rest touching it: one copy, and the record those writes
+    /// leave (the first range merged or pushed as its own write's, every later one merges into
+    /// the last, so one range for them all does the same). `false` when the run is not RAM in
+    /// one region, or ends at the top of the address space (where a write's range wraps):
+    /// nothing stored.
+    fn write_run(&mut self, addr: u32, data: &[u8], first: usize) -> bool {
+        let Ok((i, r)) = self.locate(addr, data.len()) else {
+            return false;
+        };
+        if r.kind != RegionKind::Ram || u64::from(addr) + data.len() as u64 > u64::from(u32::MAX) {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let off = (addr - r.base) as usize;
+        self.data[i].bytes_mut()[off..off + data.len()].copy_from_slice(data);
+        let first = if first <= data.len() { first.max(1) } else { 1 } as u32;
+        let end = addr + data.len() as u32;
+        self.record(addr, addr + first);
+        if addr + first < end {
+            self.record(addr + first, end);
+        }
+        true
+    }
+
     /// Add `[start, end)` to the record, merged into the last range when the two overlap or
     /// touch (a copy loop, a stack of pushes): the consumers see the union either way, as
     /// ranges for `Cpu::invalidate` or as the bus's current bytes.
@@ -1385,6 +1412,22 @@ impl Bus for SystemBus {
             RegionKind::SystemMmr | RegionKind::CoreMmr => self.mmr_write(addr, width, value, true),
             RegionKind::Window => self.window_write(addr, width, value),
         }
+    }
+
+    /// RAM or ROM reads have no effect but the bytes.
+    fn read_plain_run(&mut self, addr: u32, buf: &mut [u8]) -> bool {
+        match self.shared.mem.slice(addr, buf.len()) {
+            Some(s) => {
+                buf.copy_from_slice(s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A RAM store has no effect but the bytes and the record (`write`'s RAM arm).
+    fn write_plain_run(&mut self, addr: u32, data: &[u8], first: usize) -> bool {
+        self.shared.mem.write_run(addr, data, first)
     }
 
     fn write_checked(&mut self, addr: u32, width: Width, value: u64) -> Result<(), BusFault> {

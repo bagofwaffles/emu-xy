@@ -343,12 +343,18 @@ fn copy(bus: &mut dyn Bus, dst: u32, src: u32, n: u32) -> Result<(), StopReason>
     guard(n)?;
     // Read everything first: a correct memmove, and memcpy's overlap behaviour as the function
     // oracle models it.
-    let mut buf = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        buf.push(rd8(bus, src.wrapping_add(i))?);
+    // Plain memory in one step where the bus can (`Bus::read_plain_run`), the same bytes and
+    // effects as the byte loops.
+    let mut buf = vec![0u8; n as usize];
+    if !bus.read_plain_run(src, &mut buf) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = rd8(bus, src.wrapping_add(i as u32))?;
+        }
     }
-    for (i, b) in buf.into_iter().enumerate() {
-        wr8(bus, dst.wrapping_add(i as u32), b)?;
+    if !bus.write_plain_run(dst, &buf, 1) {
+        for (i, &b) in buf.iter().enumerate() {
+            wr8(bus, dst.wrapping_add(i as u32), b)?;
+        }
     }
     Ok(())
 }
@@ -554,8 +560,10 @@ pub fn call_with(
         Op::Memcpy | Op::Memmove => copy(bus, a, b, c)?,
         Op::Memset => {
             guard(c)?;
-            for i in 0..c {
-                wr8(bus, a.wrapping_add(i), b as u8)?;
+            if !bus.write_plain_run(a, &vec![b as u8; c as usize], 1) {
+                for i in 0..c {
+                    wr8(bus, a.wrapping_add(i), b as u8)?;
+                }
             }
         }
         Op::Memchr => {
