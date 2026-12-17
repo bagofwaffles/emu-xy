@@ -1111,13 +1111,16 @@ mod tests {
             user_map_path_from(&env(&[("EMU_XY_CONFIG_DIR", "/c"), ("HOME", "/h")])),
             Some("/c/keymap.txt".into())
         );
-        let home = user_map_path_from(&env(&[("HOME", "/h")])).unwrap();
+        // (Windows reads APPDATA, the others HOME)
+        let home = user_map_path_from(&env(&[("HOME", "/h"), ("APPDATA", "/h")])).unwrap();
         if cfg!(target_os = "macos") {
             assert_eq!(
                 home,
                 std::path::PathBuf::from("/h/Library/Application Support/emu-xy/keymap.txt")
             );
-        } else if !cfg!(windows) {
+        } else if cfg!(windows) {
+            assert_eq!(home, std::path::PathBuf::from("/h/emu-xy/keymap.txt"));
+        } else {
             assert_eq!(
                 home,
                 std::path::PathBuf::from("/h/.config/emu-xy/keymap.txt")

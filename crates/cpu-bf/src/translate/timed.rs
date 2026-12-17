@@ -173,10 +173,15 @@ pub unsafe extern "C" fn h_fetch(ctx: *mut super::ctx::Ctx, block: u64, _: u32) 
 /// itself, the page being certified. `kind`: the width in bytes, plus 8 for a store, the
 /// instruction's static cost in bits 8 to 31 (`Interp::timed_own`) and its pc in the high
 /// word.
+/// Called only from the pinned tier's code (unused on a host without it).
 ///
 /// # Safety
 /// As `helpers::h_load`.
 #[allow(unsafe_code)]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub unsafe extern "C" fn h_price(ctx: *mut super::ctx::Ctx, addr: u64, kind: u64) -> u64 {
     // SAFETY: as `helpers::h_load`.
     let tr = unsafe { (*ctx).tr.as_mut().unwrap() };
@@ -353,7 +358,12 @@ pub(crate) fn cycles_left(budget: i64) -> i64 {
 }
 
 /// The cycles (or, untimed, the instructions) run since the dispatch entered, as translated
-/// code left `ctx.budget` (before a call-out: before the calling instruction).
+/// code left `ctx.budget` (before a call-out: before the calling instruction). Pinned tier only
+/// (unused on a host without it).
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub(crate) fn cycles_done(ctx: &super::ctx::Ctx) -> u64 {
     (ctx.run_budget.div_euclid(ctx.unit) - ctx.budget.div_euclid(ctx.unit)).max(0) as u64
 }

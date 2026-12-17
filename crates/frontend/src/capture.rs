@@ -59,8 +59,9 @@ pub fn stamp(t: SystemTime) -> String {
     )
 }
 
+/// The user's home folder: `HOME`, on Windows `USERPROFILE` (where `Pictures` and `Videos` are).
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }

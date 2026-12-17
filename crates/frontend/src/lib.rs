@@ -56,8 +56,10 @@ pub mod os;
 pub mod pacing;
 pub mod platform;
 pub mod png;
-#[cfg(unix)]
 pub mod reload;
+/// The two-process transport is a Unix socket; elsewhere the window runs the emulator on a
+/// thread of its own process (`docs/frontend.md`, "Two processes").
+#[cfg(unix)]
 pub mod remote;
 pub mod resample;
 pub mod rewind;

@@ -154,7 +154,7 @@ fn run_fetch(args: &[String]) -> Result<String, String> {
             s => return Err(format!("unknown option {s}\n{USAGE}")),
         }
     }
-    let dir = dir.ok_or("no per-user folder (HOME unset); give --dir")?;
+    let dir = dir.ok_or(format!("{}; give --dir", board::boot::NO_CONFIG_DIR))?;
     let mut last = None;
     let f = cli::fetch::fetch_latest(&url, &dir, &mut |p| {
         let line = match p {

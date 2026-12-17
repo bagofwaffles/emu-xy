@@ -15,8 +15,8 @@
 //! the default one-cycle-per-instruction mode it counts as the interpreter counts it.
 
 mod block;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod codecache;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod codemem;
 pub mod ctx;
 mod emit;
@@ -28,6 +28,7 @@ mod jit;
 mod map;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod pin;
+mod pinstats;
 pub(crate) mod plan;
 mod precompile;
 pub(crate) mod timed;
@@ -35,6 +36,7 @@ mod wait;
 mod walk;
 mod warm;
 
+pub use pinstats::PinStats;
 pub use precompile::PrecompileReport;
 pub use walk::WalkReport;
 
@@ -203,7 +205,12 @@ pub struct Translator {
     /// Dispatches before a block is compiled (`set_tier_after`).
     tier_after: u32,
     /// Dispatches before a block is compiled into the pinned tier, while that tier runs
-    /// (`PIN_AFTER`; `EMU_XY_PIN_AFTER` overrides it, for measuring).
+    /// (`PIN_AFTER`; `EMU_XY_PIN_AFTER` overrides it, for measuring). Unread on a host without
+    /// the tier.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     pin_after: u32,
     /// Compile a budget-tail single on a pc's `single_after`th tail (`SINGLE_AFTER`).
     single_after: u32,
@@ -1064,10 +1071,12 @@ impl Translator {
         self.pin.as_ref().and_then(|p| p.counts(pc))
     }
 
-    /// The pinned tier's counters, when it is on.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub fn pin_stats(&self) -> Option<pin::PinStats> {
-        self.pin.as_ref().map(|p| p.stats)
+    /// The pinned tier's counters, when it is on (always `None` on a host without the tier).
+    pub fn pin_stats(&self) -> Option<PinStats> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return self.pin.as_ref().map(|p| p.stats);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        None
     }
 
     /// Benchmarks only (a block timing harness): link block `start`'s static

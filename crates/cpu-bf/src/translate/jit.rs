@@ -135,6 +135,10 @@ impl Jit {
         // since inline RAM access splits each load and store into blocks whose edges
         // `single_pass` spills at, `backtracking` costs ~70% more compile time and still saves
         // ~8% of the OS run.
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
         let mut builder = JITBuilder::with_flags(
             &[
                 ("opt_level", opt),
