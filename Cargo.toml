@@ -23,3 +23,15 @@ license = "MIT"
 
 [profile.release]
 debug = 1
+
+# Binary releases (tools/release-macos.sh): one codegen unit and whole-program LTO, no symbols in
+# the binaries; their line tables go to a separate .dSYM (split-debuginfo) kept beside the archive
+# to symbolicate crash reports. The guest's code is the translator's either way: the emulator's
+# speed is the same as `release` (docs/release.md).
+[profile.dist]
+inherits = "release"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+strip = true
+lto = "fat"
+codegen-units = 1
