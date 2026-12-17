@@ -69,8 +69,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # The runner's checkout and Cargo home mapped to fixed names in the binaries, as the
+      # release scripts do (docs/release.md, "What the binaries do not contain").
       - name: Release build
-        run: cargo build --release --locked --bin emu-xy --bin emu-xy-gui
+        run: |
+          export RUSTFLAGS="--remap-path-scope=object --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/emu-xy"
+          cargo build --release --locked --bin emu-xy --bin emu-xy-gui
 
       - name: Collect binaries
         run: |
