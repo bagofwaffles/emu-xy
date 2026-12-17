@@ -1,0 +1,88 @@
+# Build and test on the two hosts emu-xy targets, and keep the release binaries of each run as
+# artifacts. Nothing is published. docs/building.md describes the same steps by hand.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # No incremental build: CI builds once.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe: ""
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # .gitattributes turns line-ending conversion off too; this covers a checkout of an
+      # older commit without it.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # rustup is on both runner images; rust-toolchain.toml names the toolchain and its
+      # components, which this installs.
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target list --installed
+          rustc -Vv
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tests that need firmware images ($OPXY_IMAGES), a waffle-boot image ($WAFFLE_BOOT_LDR),
+      # the maintainers' reference runs or a Blackfin toolchain report themselves skipped.
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        run: cargo build --release --locked --bin emu-xy --bin emu-xy-gui
+
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          cp "target/release/emu-xy${{ matrix.exe }}" "target/release/emu-xy-gui${{ matrix.exe }}" dist/
+          cp LICENSE dist/
+          ls -l dist
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: emu-xy-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

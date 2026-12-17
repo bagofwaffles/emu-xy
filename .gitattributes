@@ -1,0 +1,4 @@
+# Check every file out byte for byte as committed (LF), on every host: no line-ending
+# conversion. Test inputs, golden files and the translator's code version (which hashes the
+# sources, crates/cpu-bf/build.rs) must be the same on Windows as on macOS.
+* -text
