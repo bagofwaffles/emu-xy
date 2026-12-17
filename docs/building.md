@@ -14,7 +14,8 @@ cargo build --release --bin emu-xy --bin emu-xy-gui
 
 They land in `target/release/`. The checks a change must pass are in `CONTRIBUTING.md`;
 `.github/workflows/ci.yml` runs them on both hosts and keeps each run's release binaries as
-artifacts (nothing is published).
+artifacts (nothing is published); the binaries are built in a job of their own, so they are kept
+even when a check fails.
 
 ## macOS (Apple silicon)
 
