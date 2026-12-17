@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "program": "test",
+ "language": "Blackfin:LE:32:BF70x",
+ "blocks": [],
+ "entries": [
+  "88000100",
+  "88000200",
+  "88000300"
+ ]
+}

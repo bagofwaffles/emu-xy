@@ -1,0 +1,18 @@
+[package]
+name = "board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bus = { path = "../bus" }
+cpu-api = { path = "../cpu-api" }
+devices = { path = "../devices" }
+images = { path = "../images" }
+rom = { path = "../rom" }
+trace = { path = "../trace" }
+
+[dev-dependencies]
+cpu-bf = { path = "../cpu-bf" }
+gdb = { path = "../gdb" }

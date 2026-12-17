@@ -1,0 +1,3261 @@
+#![forbid(unsafe_code)]
+//! `emu-xy-gui`: the emulator's window. With `--board <toml>` it drives the OS board
+//! ([`frontend::os::OsPlatform`]); without (or with `--fake`) the test pattern
+//! ([`frontend::fake::FakePlatform`]). `docs/frontend.md`.
+//!
+//! The UI runs on the main thread (winit and, on macOS, the cpal stream need it): an eframe
+//! (egui) window. The platform
+//! runs on the emulation thread (`frontend::runner`) of a second process, which this one starts
+//! from its own executable with `--engine SOCKET` and talks to over that socket
+//! (`frontend::remote`; the audio device is that process's), or with `--single-process` on a
+//! thread of this one. See `--help` and `docs/frontend.md`, "Two processes".
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use board::boot::BootSource;
+use board::{BoardFile, Tier};
+use devices::script::{Event, Input};
+use eframe::egui;
+use frontend::audio::AudioOut;
+use frontend::capture;
+use frontend::debug::DebugCommand;
+use frontend::debugger::{self, DebuggerUi, Edit};
+use frontend::face::{self, FaceState, Target};
+use frontend::fake::FakePlatform;
+use frontend::fast_start::{self, FastStart};
+use frontend::gui::face_view::{self, FaceView};
+use frontend::gui::menu;
+use frontend::gui::panel::{self, PanelEvent};
+use frontend::gui::storage::{StorageEvent, StorageView};
+use frontend::gui::window::{self, Tab, UiEvent};
+use frontend::hostkeys::RawKey;
+use frontend::keyedit::{KeyEditor, KeyOutcome, VolumeSync};
+use frontend::keymap::{self, KeyMap, Mapper, KEYS};
+use frontend::leds::BLINK;
+use frontend::meter::MeterView;
+use frontend::metrics::Monitor;
+use frontend::midi_io;
+use frontend::os::{load_board_file, OsPlatform};
+use frontend::platform::PlatformError;
+use frontend::platform::LEDS;
+use frontend::runner::{
+    self, AudioSink, Command, CommandLink, Published, RunConfig, Start, Startup,
+};
+use frontend::settings::{self, Settings};
+use frontend::storage::StorageCommand;
+use frontend::ui::{self, Hotkey, PanelButton};
+use frontend::view::{self, Orientation, ViewOpts};
+
+const HELP: &str = "\
+emu-xy-gui: the OP-XY emulator window (docs/frontend.md)
+
+usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
+
+  --board PATH           run the OS board of this board file (`[os]`, as `emu-xy run`)
+  --flash PATH           boot from this SPI flash image (1 MiB, a unit's dump) instead of the board
+                         file's boot source (docs/board.md, \"Boot source\"; needs --board)
+  --bootloader PATH      boot this bootloader LDR from a flash the emulator builds around it; the
+                         value waffle-boot names the downloaded waffle-boot, the default when the
+                         board file gives neither `[images] flash` nor `bootloader` (needs --board)
+  --fake                 run the fake test pattern
+  (neither)              run what the Settings tab set up: the imported firmware and the chosen
+                         bootloader (the board file it writes, board.toml in the per-user
+                         folder); until that is complete, the test pattern with Settings open
+
+  --scale S              initial face size: 500 x S points wide (default: 1200 points, at
+                         which a 2x screen draws the display in the face's glass 1:1;
+                         resizing the window rescales the face, keeping the glass at 2:1,
+                         1:1 or 1:2 where it can)
+  --ui-scale N           the debug panel's scale, a whole number (default 1)
+  --display-zoom Z       the display under the face: off, or 1, 1.5 or 2 x its 480 x 222
+                         points (default off, or as last set; also Ctrl+Z)
+  --density N            device pixels per point the face is drawn at, 1 to 3 (default: the
+                         screen's scale factor, followed as the window moves)
+  --no-panel             start with the debug panel collapsed (Ctrl+D shows it)
+  --tab T                the side panel's first tab: monitors (default), storage or settings
+  --orientation O        the display under the face: landscape (the UI as drawn, default) or panel
+                         (the raw portrait GRAM); also Ctrl+O
+  --swap-rb, --invert    colour toggles (also Ctrl+B, Ctrl+I)
+  --config PATH          key/MIDI map file (`name = value` lines over the built-in table); without
+                         it the key editor's own file is read (Ctrl+K; docs/frontend.md, \"The key editor\")
+  --dump-config          print the map in use in that format and exit
+  --capture-dir DIR      where screenshots and videos go (default ~/Pictures/emu-xy and
+                         ~/Movies/emu-xy)
+  --no-audio             do not open an audio device
+  --audio-lead-ms N      audio kept queued while it plays, the cushion against slow slices
+                         (default 80; it adds that much key-to-sound delay; 0: no cushion)
+  --no-midi              do not open MIDI ports
+  --midi-in NAME         open only MIDI inputs whose name contains NAME (default: all)
+  --midi-out NAME        forward the platform's MIDI out to the first port matching NAME
+  --list-ports           list MIDI ports and exit
+  --usb-midi             the guest's USB MIDI as virtual MIDI ports OP-XY (emu) (CoreMIDI, ALSA,
+                         JACK; needs --board, which then gets `[usb] host = true` if it lacks it)
+  --usb-audio            play the guest's USB Audio capture stream (iso IN 0x85) instead of the
+                         DAC tap; needs --board, which then gets `[usb] host` and `audio = true`
+  --fake-speed R         make the fake platform run at R x real time at most (e.g. 0.036)
+  --unthrottled          do not pace to real time (also Ctrl+T)
+  --quit-after S         close the window after S seconds, as Ctrl+Q does (scripted runs); the
+                         log's last line says the guest time reached
+  --window-shot-after S  save a screenshot of the window (as Ctrl+Shift+G) S seconds after it
+                         opens (scripted checks; --capture-dir says where)
+  --single-process       run the emulator on a thread of the window's process (default: in a
+                         process of its own, which the window starts and talks to over a socket;
+                         the audio device is then the emulator's)
+  --break CORE:ADDR      a debugger breakpoint from the start (core master or slave, the address
+                         in hex; repeatable): the guest pauses there (Ctrl+E shows the debugger)
+  --gdb PORT             serve the GDB stub on 127.0.0.1:PORT from the emulator while the window
+                         runs (`target remote :PORT`); an attached GDB has the cores (break,
+                         watch, step, continue); the window shows where they stopped
+  --rewind               keep a ring of checkpoints of the guest (every 500 ms of guest time) for the
+                         debugger's `rewind SECONDS` (Ctrl+Shift+Left: 1 s) and `rc`
+                         (reverse-continue); costs about 14 ms of host time a checkpoint on the
+                         OS board (docs/frontend.md, \"Rewind\")
+  --rewind-every-ms N    guest time between checkpoints (default 500)
+  --rewind-keep N        checkpoints kept at most (default 20)
+  --rewind-mb N          memory the ring may hold, MB (default 1024)
+  --history N            keep the last N instructions each core executed for the debugger's History
+                         section (how did I get here); the cores then run in the interpreter, about
+                         12 times the host time (docs/frontend.md, \"History\"; needs --board)
+  --watch-images         reload (as Ctrl+Shift+B) when a file the board file names changes on disk:
+                         the board file, the flash or bootloader, [os] os and emmc, [names] elf (polled
+                         twice a second; needs --board)
+  --listen SOCKET        run the emulator without a window, waiting for windows on the Unix socket
+                         SOCKET (a path; a bare name goes in the temporary directory); it keeps
+                         running when a window closes; the emulator options go here
+  --attach SOCKET        open a window onto the emulator listening at SOCKET (one at a time);
+                         Ctrl+Q detaches and leaves it running, Ctrl+Shift+Q stops it too
+  --snapshot PATH        snapshot file for Ctrl+S / Ctrl+L (default emu-xy.snap)
+  --record PATH          recording file for Ctrl+R / Ctrl+P; recording starts at once if given
+  --boot-from-reset      boot from reset even if there is a fast-start snapshot, and write it again
+                         at the main screen (`[os] fast_start_ms`, default 10000)
+  --no-fast-start        neither restore nor write the fast-start snapshot (docs/frontend.md)
+  --precompile           when the code cache holds no file of this build (a new build, an empty
+                         cache), translate the firmware ahead of time before the board starts,
+                         as `emu-xy precompile BOARD --if-missing --prune` does, with the window
+                         up and its progress on the start-up card (tools/run-gui.sh passes it)
+  --scenario FILE        apply an input script's events at their guest times from power-on, as
+                         `emu-xy run --scenario` does (e.g. `0ms keystatus 0000000100000000`);
+                         needs --board; boots from reset with fast start off
+
+Keys: Ctrl+H shows which computer key is which OP-XY key, and the other hotkeys; Ctrl+K the key
+editor; Ctrl+D the debug panel; Ctrl+Z the display's zoom; Ctrl+Space pause, Ctrl+G screenshot of
+the display (Ctrl+Shift+G of the window), Ctrl+V record a video, Ctrl+Q quit (Escape does not
+quit), Ctrl+Shift+R restart (an emulator process that ended: start it again), Ctrl+Shift+U restart
+into the bootloader, Ctrl+Shift+B rebuild the board from its files and boot from reset; other keys
+go to the machine through the map. The mouse clicks the keys and knobs of the face and the panel's
+buttons; the wheel over a knob turns it, elsewhere it turns encoder 1 by default. The window
+resizes (the green button: full screen).";
+
+struct Args {
+    /// `--scale`; `None`: `ui::default_face_w`.
+    scale: Option<f32>,
+    ui_scale: u32,
+    /// `--density`; `None`: the screen's.
+    density: Option<u32>,
+    /// `--display-zoom`; `None`: as saved (`settings.txt`), else the default.
+    display_zoom: Option<ui::DisplayZoom>,
+    no_panel: bool,
+    /// `--tab storage`: the side panel starts on the Storage tab.
+    start_storage: bool,
+    /// `--tab settings`.
+    start_settings: bool,
+    orientation: Orientation,
+    swap_rb: bool,
+    invert: bool,
+    config: Option<PathBuf>,
+    dump_config: bool,
+    /// `--capture-dir`: where screenshots and videos go.
+    capture_dir: Option<PathBuf>,
+    no_audio: bool,
+    audio_lead_ms: u64,
+    no_midi: bool,
+    midi_in: Option<String>,
+    midi_out: Option<String>,
+    usb_midi: bool,
+    usb_audio: bool,
+    list_ports: bool,
+    board: Option<PathBuf>,
+    /// `--flash` / `--bootloader`: the boot source in place of the board file's.
+    boot: Option<board::boot::BootSource>,
+    fake: bool,
+    fake_speed: Option<f64>,
+    unthrottled: bool,
+    snapshot: PathBuf,
+    record: Option<PathBuf>,
+    boot_from_reset: bool,
+    no_fast_start: bool,
+    /// `--precompile`: the translation ahead of time on the emulation thread, if missing.
+    precompile: bool,
+    scenario: Option<PathBuf>,
+    /// `--quit-after S`: close the window after S seconds (scripted runs).
+    quit_after: Option<Duration>,
+    /// `--window-shot-after S`: a window shot (as Ctrl+Shift+G) S seconds after it opens.
+    window_shot_after: Option<Duration>,
+    /// `--single-process`: the emulator on a thread of the window's process.
+    single_process: bool,
+    /// `--break CORE:ADDR`: breakpoints set before the first slice.
+    breaks: Vec<(u8, u32)>,
+    /// `--listen SOCKET`: a headless emulator that waits for windows (`--attach`).
+    listen: Option<PathBuf>,
+    /// `--attach SOCKET`: a window onto the emulator listening there.
+    attach: Option<PathBuf>,
+    /// `--engine SOCKET` (internal): this process is the emulator the window started.
+    engine: Option<PathBuf>,
+    /// `--gdb PORT`: the GDB server, in the emulator's process.
+    gdb: Option<u16>,
+    /// `--watch-images`: reload when a file the board names changes.
+    watch_images: bool,
+    /// `--rewind` (with `--rewind-every-ms`, `--rewind-keep`, `--rewind-mb`).
+    rewind: Option<frontend::rewind::RewindConfig>,
+    /// `--history N`: each core's last N executed pcs.
+    history: Option<usize>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        scale: None,
+        ui_scale: 1,
+        density: None,
+        display_zoom: None,
+        no_panel: false,
+        start_storage: false,
+        start_settings: false,
+        orientation: Orientation::Landscape,
+        swap_rb: false,
+        invert: false,
+        config: None,
+        dump_config: false,
+        capture_dir: None,
+        no_audio: false,
+        audio_lead_ms: 80,
+        no_midi: false,
+        midi_in: None,
+        midi_out: None,
+        usb_midi: false,
+        usb_audio: false,
+        list_ports: false,
+        board: None,
+        boot: None,
+        fake: false,
+        fake_speed: None,
+        unthrottled: false,
+        snapshot: PathBuf::from("emu-xy.snap"),
+        record: None,
+        boot_from_reset: false,
+        no_fast_start: false,
+        precompile: false,
+        scenario: None,
+        quit_after: None,
+        window_shot_after: None,
+        single_process: false,
+        breaks: Vec::new(),
+        listen: None,
+        attach: None,
+        engine: None,
+        gdb: None,
+        watch_images: false,
+        rewind: None,
+        history: None,
+    };
+    let mut rewind = frontend::rewind::RewindConfig::default();
+    let mut rewind_on = false;
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--scale" => {
+                let s: f32 = val("--scale")?
+                    .parse()
+                    .map_err(|e| format!("--scale: {e}"))?;
+                a.scale = Some(s);
+                if !(0.3..=8.0).contains(&s) {
+                    return Err("--scale: from 0.3 to 8".into());
+                }
+            }
+            "--ui-scale" => {
+                a.ui_scale = val("--ui-scale")?
+                    .parse()
+                    .map_err(|e| format!("--ui-scale: {e}"))?;
+                if !(1..=4).contains(&a.ui_scale) {
+                    return Err("--ui-scale: 1 to 4".into());
+                }
+            }
+            "--density" => {
+                let d: u32 = val("--density")?
+                    .parse()
+                    .map_err(|e| format!("--density: {e}"))?;
+                if !(1..=ui::MAX_DENSITY).contains(&d) {
+                    return Err(format!("--density: 1 to {}", ui::MAX_DENSITY));
+                }
+                a.density = Some(d);
+            }
+            "--display-zoom" => {
+                let v = val("--display-zoom")?;
+                a.display_zoom = Some(
+                    ui::DisplayZoom::parse(&v)
+                        .ok_or(format!("--display-zoom: off, 1, 1.5 or 2, not {v}"))?,
+                );
+            }
+            "--no-panel" => a.no_panel = true,
+            "--tab" => match val("--tab")?.as_str() {
+                "monitors" => (a.start_storage, a.start_settings) = (false, false),
+                "storage" => (a.start_storage, a.start_settings) = (true, false),
+                "settings" => (a.start_storage, a.start_settings) = (false, true),
+                t => return Err(format!("--tab: monitors, storage or settings, not {t}")),
+            },
+            "--orientation" => {
+                a.orientation = match val("--orientation")?.as_str() {
+                    "landscape" => Orientation::Landscape,
+                    "panel" => Orientation::Panel,
+                    o => return Err(format!("--orientation: unknown {o}")),
+                }
+            }
+            "--swap-rb" => a.swap_rb = true,
+            "--invert" => a.invert = true,
+            "--config" => a.config = Some(val("--config")?.into()),
+            "--dump-config" => a.dump_config = true,
+            "--capture-dir" => a.capture_dir = Some(val("--capture-dir")?.into()),
+            "--no-audio" => a.no_audio = true,
+            "--audio-lead-ms" => {
+                a.audio_lead_ms = val("--audio-lead-ms")?
+                    .parse()
+                    .map_err(|e| format!("--audio-lead-ms: {e}"))?
+            }
+            "--no-midi" => a.no_midi = true,
+            "--midi-in" => a.midi_in = Some(val("--midi-in")?),
+            "--midi-out" => a.midi_out = Some(val("--midi-out")?),
+            "--list-ports" => a.list_ports = true,
+            "--usb-midi" => a.usb_midi = true,
+            "--usb-audio" => a.usb_audio = true,
+            "--board" => a.board = Some(val("--board")?.into()),
+            o @ ("--flash" | "--bootloader") => {
+                if a.boot.is_some() {
+                    return Err("--flash and --bootloader: give one boot source".into());
+                }
+                a.boot = Some(board::boot::BootSource::from_option(o, &val(o)?)?);
+            }
+            "--fake" => a.fake = true,
+            "--fake-speed" => {
+                let r: f64 = val("--fake-speed")?
+                    .parse()
+                    .map_err(|e| format!("--fake-speed: {e}"))?;
+                a.fake_speed = Some(r);
+            }
+            "--unthrottled" => a.unthrottled = true,
+            "--snapshot" => a.snapshot = val("--snapshot")?.into(),
+            "--record" => a.record = Some(val("--record")?.into()),
+            "--boot-from-reset" => a.boot_from_reset = true,
+            "--no-fast-start" => a.no_fast_start = true,
+            "--precompile" => a.precompile = true,
+            "--scenario" => a.scenario = Some(val("--scenario")?.into()),
+            "--single-process" => a.single_process = true,
+            "--quit-after" => {
+                let v: f64 = val("--quit-after")?
+                    .parse()
+                    .map_err(|e| format!("--quit-after: {e}"))?;
+                if !(v > 0.0 && v < 1e6) {
+                    return Err("--quit-after: seconds above 0".into());
+                }
+                a.quit_after = Some(Duration::from_secs_f64(v));
+            }
+            "--window-shot-after" => {
+                let v: f64 = val("--window-shot-after")?
+                    .parse()
+                    .map_err(|e| format!("--window-shot-after: {e}"))?;
+                if !(0.0..1e6).contains(&v) {
+                    return Err("--window-shot-after: seconds, 0 or more".into());
+                }
+                a.window_shot_after = Some(Duration::from_secs_f64(v));
+            }
+            "--break" => a.breaks.push(debugger::parse_break(&val("--break")?)?),
+            "--listen" => a.listen = Some(val("--listen")?.into()),
+            "--attach" => a.attach = Some(val("--attach")?.into()),
+            "--engine" => a.engine = Some(val("--engine")?.into()),
+            "--watch-images" => a.watch_images = true,
+            "--rewind" => rewind_on = true,
+            "--history" => {
+                a.history = Some(
+                    val("--history")?
+                        .parse()
+                        .ok()
+                        .filter(|&n| (1..=1 << 24).contains(&n))
+                        .ok_or("--history: a count of instructions, 1 to 16777216")?,
+                )
+            }
+            "--rewind-every-ms" | "--rewind-keep" | "--rewind-mb" => {
+                let name = arg.clone();
+                let n: u64 = val(&name)?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or(format!("{name}: a whole number, 1 or more"))?;
+                match name.as_str() {
+                    "--rewind-every-ms" => rewind.every_ns = n * 1_000_000,
+                    "--rewind-keep" => rewind.keep = n as usize,
+                    _ => rewind.budget = (n as usize).saturating_mul(1 << 20),
+                }
+            }
+            "--gdb" => {
+                a.gdb = Some(
+                    val("--gdb")?
+                        .parse()
+                        .map_err(|e| format!("--gdb: a TCP port: {e}"))?,
+                )
+            }
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            o => return Err(format!("unknown argument {o} (see --help)")),
+        }
+    }
+    if rewind_on {
+        a.rewind = Some(rewind);
+    }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    // what the fast start's timing lines count from (docs/frontend.md "Fast start")
+    let t0 = Instant::now();
+    frontend::os::keep_compiled_blocks();
+    match run(t0) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("emu-xy-gui: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--scenario`'s events, checked against the board as `emu-xy run` checks them. A USB read or
+/// dump writes into an output directory, which the window does not have.
+fn scenario_events(path: &Path, board: &BoardFile) -> Result<Vec<Event>, String> {
+    let events = frontend::os::read_script(path).map_err(|e| format!("--scenario: {e}"))?;
+    board::os_usb::check_events(board.usb.as_ref(), &events)
+        .map_err(|e| format!("--scenario: {e}"))?;
+    if let Some(e) = events
+        .iter()
+        .find(|e| matches!(e.input, Input::MscRead { .. } | Input::MscDump { .. }))
+    {
+        return Err(format!(
+            "--scenario: a usb msc read or dump ({} ns) needs an output directory: use \
+             `emu-xy run --scenario ... --out DIR`",
+            e.at_ns
+        ));
+    }
+    Ok(events)
+}
+
+fn run(t0: Instant) -> Result<(), String> {
+    let mut args = parse_args()?;
+    let start_storage = args.start_storage;
+    if args.boot_from_reset && args.no_fast_start {
+        return Err("--boot-from-reset and --no-fast-start exclude each other".into());
+    }
+    if args.fake && args.board.is_some() {
+        return Err("--fake and --board exclude each other".into());
+    }
+    if args.boot.is_some() && args.board.is_none() {
+        return Err(
+            "--flash and --bootloader need --board (the fake platform boots nothing)".into(),
+        );
+    }
+    if args.usb_midi && args.board.is_none() {
+        return Err("--usb-midi needs --board (the fake platform has no USB)".into());
+    }
+    if args.usb_audio && args.board.is_none() {
+        return Err("--usb-audio needs --board (the fake platform has no USB)".into());
+    }
+    if args.watch_images && args.board.is_none() {
+        return Err(
+            "--watch-images needs --board (it watches the files the board file names)".into(),
+        );
+    }
+    if args.scenario.is_some() && args.board.is_none() {
+        return Err("--scenario needs --board".into());
+    }
+    if args.history.is_some() && args.board.is_none() && args.attach.is_none() {
+        return Err("--history needs --board (the fake platform has no cores)".into());
+    }
+    if args.scenario.is_some() && args.boot_from_reset {
+        return Err(
+            "--scenario and --boot-from-reset exclude each other (--scenario boots from \
+                    reset and writes no fast-start snapshot)"
+                .into(),
+        );
+    }
+    if args.attach.is_some() {
+        if args.board.is_some() || args.fake || args.scenario.is_some() {
+            return Err(
+                "--attach opens a window onto a running emulator: its options (--board, --fake, \
+                 --scenario, ...) go to the `--listen` that started it"
+                    .into(),
+            );
+        }
+        if args.single_process || args.listen.is_some() {
+            return Err("--attach excludes --single-process and --listen".into());
+        }
+        if args.gdb.is_some()
+            || args.watch_images
+            || args.rewind.is_some()
+            || args.history.is_some()
+        {
+            return Err(
+                "--gdb, --watch-images, --rewind and --history are the emulator's: give them to \
+                 the `--listen` the window attaches to"
+                    .into(),
+            );
+        }
+    }
+    if args.listen.is_some() && args.single_process {
+        return Err("--listen excludes --single-process (it is the emulator's process)".into());
+    }
+    #[cfg(not(unix))]
+    if args.listen.is_some() || args.attach.is_some() {
+        return Err("--listen and --attach need Unix sockets (macOS, Linux)".into());
+    }
+    // Without --board (and not --fake, an emulator process or an attached window) the window
+    // runs what its Settings tab set up (`frontend::setup`): the board file it writes from it,
+    // or, while something is missing, the fake pattern with the Settings tab open.
+    let board_given = args.board.clone();
+    let setup_dir = board::boot::config_dir();
+    let setup = setup_dir
+        .as_deref()
+        .map(frontend::setup::Setup::load)
+        .unwrap_or_default();
+    let setup_mode = args.board.is_none()
+        && !args.fake
+        && args.engine.is_none()
+        && args.attach.is_none()
+        && args.listen.is_none();
+    let mut setup_extra: Vec<String> = Vec::new();
+    let mut open_settings = args.start_settings;
+    if setup_mode {
+        match setup_dir.as_deref().map(|d| setup.write_board(d)) {
+            Some(Ok(p)) => {
+                eprintln!(
+                    "emu-xy-gui: running the Settings tab's board {}",
+                    p.display()
+                );
+                setup_extra = vec!["--board".into(), p.display().to_string()];
+                args.board = Some(p);
+            }
+            Some(Err(why)) => {
+                eprintln!("emu-xy-gui: nothing to run yet: {why}; see the Settings tab");
+                open_settings = true;
+            }
+            None => open_settings = true,
+        }
+    }
+    // A bad board file fails here, before the window opens; the images are read on the
+    // emulation thread.
+    let board = match &args.board {
+        Some(p) => {
+            let mut f = load_board_file(p)?;
+            if let Some(b) = &args.boot {
+                f.set_boot(b.clone());
+            }
+            eprintln!("emu-xy-gui: boot source: {}", f.boot().describe());
+            if args.usb_midi && frontend::os::with_usb_host(&mut f) {
+                eprintln!(
+                    "emu-xy-gui: --usb-midi: [usb] host = true added to {}",
+                    p.display()
+                );
+            }
+            if args.usb_audio && frontend::os::with_usb_audio(&mut f) {
+                eprintln!(
+                    "emu-xy-gui: --usb-audio: [usb] host = true, audio = true added to {}",
+                    p.display()
+                );
+            }
+            Some(f)
+        }
+        None => None,
+    };
+    // --scenario: read and checked here, so that a bad script fails before the window opens.
+    let scenario = match (&args.scenario, &board) {
+        (Some(p), Some(f)) => Some(scenario_events(p, f)?),
+        _ => None,
+    };
+    #[cfg(unix)]
+    if let Some(socket) = &args.engine {
+        return run_engine(&args, board.as_ref(), scenario, t0, socket);
+    }
+    #[cfg(unix)]
+    if let Some(socket) = &args.listen {
+        let socket = frontend::remote::socket_at(socket);
+        return run_listen(&args, board.as_ref(), scenario, t0, &socket);
+    }
+    if args.list_ports {
+        let (ins, outs) = midi_io::port_names()?;
+        println!("MIDI in:");
+        ins.iter().for_each(|n| println!("  {n}"));
+        println!("MIDI out:");
+        outs.iter().for_each(|n| println!("  {n}"));
+        return Ok(());
+    }
+    // The map: --config, else the key editor's file (if it reads), else the built-in table.
+    let user_map = keymap::user_map_path();
+    // what the window remembers (the audio view, the display's zoom)
+    let settings_path = settings::settings_path();
+    let saved = Settings::load(settings_path.as_deref());
+    let map = match &args.config {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            KeyMap::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?
+        }
+        None => match user_map.as_deref().map(keymap::load_map) {
+            Some(Ok(Some(m))) => {
+                if let (false, Some(p)) = (args.dump_config, &user_map) {
+                    eprintln!("emu-xy-gui: key map {}", p.display());
+                }
+                m
+            }
+            Some(Err(e)) => {
+                eprintln!("emu-xy-gui: key map: {e}; using the built-in map");
+                KeyMap::default_map()
+            }
+            _ => KeyMap::default_map(),
+        },
+    };
+    if args.dump_config {
+        print!("{}", map.to_text());
+        return Ok(());
+    }
+    let mapper = Mapper::new(map);
+
+    let shared = Arc::new(Mutex::new(Published::default()));
+    let (tx, rx) = channel::<Command>();
+    // every sender of commands goes through the link, which a restart points at the new emulator
+    let link = CommandLink::new(tx);
+    // The emulator in its own process (the default on Unix), or on a thread of this one
+    // (--single-process), or a listening one (--attach). In two processes the audio device is
+    // the emulator's.
+    #[cfg(unix)]
+    let two = !args.single_process;
+    #[cfg(not(unix))]
+    let two = false;
+    let audio = if two { None } else { open_audio(&args) };
+    let emu = if two {
+        #[cfg(unix)]
+        {
+            if let Some(path) = &args.attach {
+                let path = frontend::remote::socket_at(path);
+                let a = frontend::remote::Attached::connect(path.clone(), &shared, rx)
+                    .map_err(|e| format!("--attach: {e}"))?;
+                eprintln!("emu-xy-gui: attached to {}", path.display());
+                Emu::Attached(a)
+            } else {
+                let mut fwd: Vec<String> = std::env::args().skip(1).collect();
+                fwd.extend(setup_extra.iter().cloned());
+                let exe = std::env::current_exe().map_err(|e| format!("emulator process: {e}"))?;
+                let p = frontend::remote::Spawned::start(
+                    exe,
+                    fwd,
+                    frontend::remote::socket_path(),
+                    &shared,
+                    rx,
+                )
+                .map_err(|e| format!("emulator process: {e}"))?;
+                eprintln!(
+                    "emu-xy-gui: emulator process {} at {} ms",
+                    p.id(),
+                    t0.elapsed().as_millis()
+                );
+                Emu::Process(p)
+            }
+        }
+        #[cfg(not(unix))]
+        unreachable!()
+    } else {
+        let sink = audio_sink(audio.as_ref());
+        Emu::Thread(spawn_emulation(
+            &args,
+            board.as_ref(),
+            scenario,
+            t0,
+            sink,
+            shared.clone(),
+            rx,
+        )?)
+    };
+    // --watch-images: the emulator's; in one process it is here
+    if !two {
+        start_watcher(&args, {
+            let l = link.clone();
+            move |c| l.send(c)
+        });
+    }
+    // --break: an emulator process this window starts sets them itself (it has the arguments,
+    // before its first slice); one in this process or one attached to gets them from here
+    if !emu.spawned() {
+        for c in break_commands(&args) {
+            link.send(c);
+        }
+    }
+    let record_path = args
+        .record
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("emu-xy.rec"));
+    if let Some(p) = &args.record {
+        link.send(Command::StartRecording(p.clone()));
+    }
+    // MIDI on its own thread: CoreMIDI's set-up takes about 0.6 s, at times several seconds,
+    // and the window (and a fast start's first frame) does not wait for it; the ports join
+    // the loop when they are open.
+    let (midi_tx, midi_rx) = channel::<Vec<u8>>();
+    let midi_want = MidiWant {
+        no_midi: args.no_midi,
+        midi_in: args.midi_in.clone(),
+        midi_out: args.midi_out.clone(),
+        usb_midi: args.usb_midi,
+    };
+    let usb_tx = link.clone();
+    let midi_open = Some(
+        std::thread::Builder::new()
+            .name("emu-xy midi".into())
+            .spawn(move || open_midi(&midi_want, &midi_tx, usb_tx))
+            .map_err(|e| format!("MIDI thread: {e}"))?,
+    );
+
+    let opts = ViewOpts {
+        orientation: args.orientation,
+        swap_rb: args.swap_rb,
+        invert: args.invert,
+    };
+    // The window is sized in points; the picture and the layout are in device pixels (points
+    // times the density), so that a 2x screen shows one picture pixel per device pixel.
+    let geo = ui::Geometry {
+        orientation: opts.orientation,
+        ui: args.ui_scale,
+        density: args.density.unwrap_or(1),
+        zoom: args.display_zoom.or(saved.display_zoom).unwrap_or_default(),
+        panel: !args.no_panel,
+    };
+    let (w0, h0) = ui::natural_size(
+        &geo,
+        args.scale
+            .map_or(ui::default_face_w(geo.ui), |s| (500.0 * s) as u32),
+    );
+    let board_name = args
+        .board
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let saved_at = user_map.as_deref().map_or_else(
+        || "nowhere (no home directory)".to_string(),
+        |p| p.display().to_string(),
+    );
+    // the volume goes to each boot when it reaches the fast start's mark (the fake: at once;
+    // an attached window: the default mark)
+    let mark_ns = match (&board, args.attach.is_some()) {
+        (Some(f), _) => FastStart::new(f, PathBuf::new(), fast_start::Mode::On).mark_ns,
+        (None, true) => fast_start::DEFAULT_MARK_MS * 1_000_000,
+        (None, false) => 0,
+    };
+    let keys = Arc::new(Mutex::new(VecDeque::new()));
+    let stop_waker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let meter_shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gui = Gui {
+        args,
+        t0,
+        link,
+        shared: shared.clone(),
+        emu: Some(emu),
+        boot_source: board.as_ref().map(BoardFile::boot),
+        downloader: Default::default(),
+        setup,
+        setup_dir,
+        board_given,
+        importer: Default::default(),
+        settings_on: open_settings,
+        settings_sections: Vec::new(),
+        stop_shown: false,
+        audio,
+        mapper,
+        user_map,
+        saved_at,
+        record_path,
+        midi_rx,
+        midi_open,
+        midi: Some(Midi::default()),
+        opts,
+        geo,
+        board_name,
+        title: String::new(),
+        start: Instant::now(),
+        screen: vec![0u32; (view::UI_W * view::UI_H) as usize],
+        enlarged: (
+            view::UI_W,
+            view::UI_H,
+            vec![0u32; (view::UI_W * view::UI_H) as usize],
+        ),
+        mon: Monitor::new(),
+        meter: MeterView::new(),
+        settings: saved,
+        settings_path,
+        meter_shown: meter_shown.clone(),
+        native_menu: None,
+        dbg: DebuggerUi::new(),
+        last_hit: None,
+        phase_clock: Default::default(),
+        last_frame: None,
+        seen_seq: 0,
+        held: HashSet::new(),
+        snap: Published::default(),
+        redraw: true,
+        face_in: FaceInput::default(),
+        mouse_was_down: false,
+        captured: None,
+        grab: None,
+        vol_grab: None,
+        click_up: None,
+        help_on: false,
+        storage: StorageView::default(),
+        storage_on: start_storage,
+        storage_asked: None,
+        editor: KeyEditor::default(),
+        volume_sync: VolumeSync::new(mark_ns),
+        last_saved: None,
+        seen_video_saved: None,
+        note: None,
+        monitors: Vec::new(),
+        debugger: Vec::new(),
+        keys_sections: Vec::new(),
+        lines_at: Instant::now() - Duration::from_secs(1),
+        where_n: ui::WHERE_MIN,
+        asm_lines: debugger::ASM_BEFORE + debugger::ASM_AFTER,
+        column: FaceView::new(),
+        display_lay: None,
+        first_shown: false,
+        drawn_once: false,
+        phase_logged: String::new(),
+        stop_emulator: false,
+        keys: keys.clone(),
+        quitting: false,
+        shots: channel(),
+        shot_taken: false,
+        press_in_column: false,
+        stop_waker: stop_waker.clone(),
+    };
+    // the menu bar and the status bar take some of the window's height
+    let (w0, h0) = (w0, h0 + CHROME_H * geo.ui);
+    eprintln!("emu-xy-gui: window {w0} x {h0} points");
+    run_window(gui, keys, (w0, h0), shared, [stop_waker, meter_shown])
+}
+
+/// The menu bar's and the status bar's height, points at UI scale 1.
+const CHROME_H: u32 = 48;
+
+/// The window's event loop (eframe on winit, the glow renderer). Ends when the window has
+/// closed and [`Gui::finish`] has stopped (or detached from) the emulator.
+fn run_window(
+    gui: Gui,
+    keys: Keys,
+    size: (u32, u32),
+    shared: Arc<Mutex<Published>>,
+    [stop_waker, meter_shown]: [Arc<std::sync::atomic::AtomicBool>; 2],
+) -> Result<(), String> {
+    let mut builder = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event();
+    // macOS: the menu bar is ours (`frontend::gui::native_menu`), not winit's default one
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::EventLoopBuilderExtMacOS::with_default_menu(&mut builder, false);
+    let event_loop = builder.build().map_err(|e| format!("window: {e}"))?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("emu-xy")
+            .with_inner_size([size.0 as f32, size.1 as f32])
+            .with_min_inner_size([320.0, 240.0])
+            .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Glow,
+        ..eframe::NativeOptions::default()
+    };
+    let scale = gui.geo.ui;
+    let app = eframe::create_native(
+        "emu-xy",
+        options,
+        Box::new(move |cc| {
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut gui = gui;
+            frontend::gui::install_fonts(&cc.egui_ctx);
+            frontend::gui::style(&cc.egui_ctx, scale);
+            spawn_waker(cc.egui_ctx.clone(), shared, stop_waker, meter_shown);
+            #[cfg(target_os = "macos")]
+            {
+                let tree = gui.menu_tree();
+                match frontend::gui::native_menu::NativeMenu::new(&tree, cc.egui_ctx.clone()) {
+                    Ok(m) => gui.native_menu = Some(m),
+                    Err(e) => eprintln!("emu-xy-gui: {e}; the menus are in the window"),
+                }
+            }
+            Ok(Box::new(gui))
+        }),
+        &event_loop,
+    );
+    let mut host = RawKeys {
+        app,
+        keys,
+        mods: winit::keyboard::ModifiersState::empty(),
+    };
+    event_loop
+        .run_app(&mut host)
+        .map_err(|e| format!("window: {e}"))
+}
+
+/// The raw key events, as the window takes them from winit before eframe sees them.
+type Keys = Arc<Mutex<VecDeque<KeyIn>>>;
+
+/// What the window takes from winit itself.
+enum KeyIn {
+    Key(RawKey),
+    /// The window lost the keyboard: what is held is let go.
+    Unfocused,
+}
+
+/// eframe's winit application with the raw key events taken off first (`frontend::hostkeys`:
+/// egui merges the keypad's digits into the digit row's and has no Shift key alone).
+struct RawKeys<'a> {
+    app: eframe::EframeWinitApplication<'a>,
+    keys: Keys,
+    mods: winit::keyboard::ModifiersState,
+}
+
+impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
+    fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.app.resumed(el);
+    }
+
+    fn window_event(
+        &mut self,
+        el: &winit::event_loop::ActiveEventLoop,
+        id: winit::window::WindowId,
+        event: winit::event::WindowEvent,
+    ) {
+        use winit::event::{ElementState, WindowEvent};
+        match &event {
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event: k, .. } => {
+                if let Some(name) = frontend::hostkeys::name_of(k.physical_key) {
+                    if let Ok(mut q) = self.keys.lock() {
+                        q.push_back(KeyIn::Key(RawKey {
+                            name,
+                            down: k.state == ElementState::Pressed,
+                            repeat: k.repeat,
+                            ctrl: self.mods.control_key(),
+                            shift: self.mods.shift_key(),
+                        }));
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Ok(mut q) = self.keys.lock() {
+                    q.push_back(KeyIn::Unfocused);
+                }
+            }
+            _ => {}
+        }
+        self.app.window_event(el, id, event);
+    }
+
+    fn new_events(
+        &mut self,
+        el: &winit::event_loop::ActiveEventLoop,
+        cause: winit::event::StartCause,
+    ) {
+        self.app.new_events(el, cause);
+    }
+
+    fn user_event(&mut self, el: &winit::event_loop::ActiveEventLoop, e: eframe::UserEvent) {
+        self.app.user_event(el, e);
+    }
+
+    fn device_event(
+        &mut self,
+        el: &winit::event_loop::ActiveEventLoop,
+        id: winit::event::DeviceId,
+        e: winit::event::DeviceEvent,
+    ) {
+        self.app.device_event(el, id, e);
+    }
+
+    fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.app.about_to_wait(el);
+    }
+
+    fn suspended(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.app.suspended(el);
+    }
+
+    fn exiting(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.app.exiting(el);
+    }
+
+    fn memory_warning(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.app.memory_warning(el);
+    }
+}
+
+/// The window's state between frames.
+struct Gui {
+    args: Args,
+    t0: Instant,
+    link: CommandLink,
+    shared: Arc<Mutex<Published>>,
+    /// `None` once [`Gui::finish`] has run.
+    emu: Option<Emu>,
+    /// What the master boots (`None`: no board, the fake platform), and waffle-boot's download
+    /// (`frontend::bootsrc`).
+    boot_source: Option<board::boot::BootSource>,
+    downloader: frontend::bootsrc::Downloader,
+    /// The Settings tab (`frontend::setup`): its choices, its folder (the per-user folder),
+    /// the `--board` the window was given (then the firmware is that board file's), the
+    /// firmware import, whether the tab is shown, its sections.
+    setup: frontend::setup::Setup,
+    setup_dir: Option<PathBuf>,
+    board_given: Option<PathBuf>,
+    importer: frontend::setup::Importer,
+    settings_on: bool,
+    settings_sections: Vec<ui::Section>,
+    /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
+    stop_shown: bool,
+    audio: Option<AudioOut>,
+    mapper: Mapper,
+    user_map: Option<PathBuf>,
+    saved_at: String,
+    record_path: PathBuf,
+    midi_rx: Receiver<Vec<u8>>,
+    midi_open: Option<JoinHandle<Midi>>,
+    midi: Option<Midi>,
+    opts: ViewOpts,
+    geo: ui::Geometry,
+    board_name: Option<String>,
+    title: String,
+    start: Instant,
+    screen: Vec<u32>,
+    enlarged: (u32, u32, Vec<u32>),
+    mon: Monitor,
+    meter: MeterView,
+    /// What the window remembers (`settings.txt`) and where.
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    /// The Audio section is on screen (the waker wakes the window for the meter only then).
+    meter_shown: Arc<std::sync::atomic::AtomicBool>,
+    /// The macOS menu bar (`None` elsewhere, or when it could not be built: the menus are then
+    /// drawn in the window).
+    #[cfg(target_os = "macos")]
+    native_menu: Option<frontend::gui::native_menu::NativeMenu>,
+    #[cfg(not(target_os = "macos"))]
+    native_menu: Option<()>,
+    dbg: DebuggerUi,
+    /// The breakpoint the guest last stopped at: a new one selects its core.
+    last_hit: Option<(u8, u32)>,
+    /// When the start-up card's phase began (`frontend::gui::startup`).
+    phase_clock: frontend::gui::startup::PhaseClock,
+    last_frame: Option<devices::display::Frame>,
+    seen_seq: u64,
+    held: HashSet<String>,
+    snap: Published,
+    redraw: bool,
+    /// The face: keys held (from any source), knob pointers.
+    face_in: FaceInput,
+    mouse_was_down: bool,
+    captured: Option<Target>,
+    grab: Option<KnobGrab>,
+    /// The volume knob's drag: the value and the pointer where it started.
+    vol_grab: Option<(i32, f32, f32)>,
+    click_up: Option<(u8, Instant)>,
+    /// Ctrl+H: the legend on the keys and the help window.
+    help_on: bool,
+    editor: KeyEditor,
+    /// The Storage tab (`frontend::gui::storage`): its state, whether it is the tab shown, and
+    /// when the listing was last asked for (it is asked again every 2 s while shown; the
+    /// emulator answers only when something changed).
+    storage: StorageView,
+    storage_on: bool,
+    storage_asked: Option<Instant>,
+    volume_sync: VolumeSync,
+    last_saved: Option<String>,
+    seen_video_saved: Option<String>,
+    note: Option<(String, Instant)>,
+    /// The side panel's sections, rebuilt at most ten times a second.
+    monitors: Vec<ui::Section>,
+    debugger: Vec<ui::Section>,
+    keys_sections: Vec<ui::Section>,
+    lines_at: Instant,
+    /// Each core's "where" list's length and the Code listing's, fitted to the panel.
+    where_n: usize,
+    asm_lines: usize,
+    /// The face and the displays as textures.
+    column: FaceView,
+    /// The column's last layout (the panel's Display row).
+    display_lay: Option<ui::Layout>,
+    /// The first lit frame shown is logged with its time since start (the fast start's measure).
+    first_shown: bool,
+    /// The first frame was drawn (its time logged).
+    drawn_once: bool,
+    /// The last start-up phase logged.
+    phase_logged: String,
+    /// Ctrl+Shift+Q: a window attached to a listening emulator stops it too.
+    stop_emulator: bool,
+    keys: Keys,
+    quitting: bool,
+    /// A window shot's outcome, from the renderer's callback.
+    shots: (Sender<String>, Receiver<String>),
+    /// `--window-shot-after`: taken once.
+    shot_taken: bool,
+    /// The press of the left button began over the column (not the panel, a menu, a window).
+    press_in_column: bool,
+    /// The waker thread (a repaint when the emulator publishes) stops when this is set.
+    stop_waker: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl eframe::App for Gui {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.quitting {
+            return;
+        }
+        let mut actions = Vec::new();
+        let mut inputs = Vec::new();
+        let mut quit = self.before(&ctx, &mut inputs, &mut actions);
+        self.poll_download();
+        let tab = self.tab();
+        let note = self.dbg.note.clone();
+        let prompt = format!(
+            "{} >",
+            debugger::CORE_NAMES
+                .get(usize::from(self.dbg.core))
+                .copied()
+                .unwrap_or("core")
+        );
+        let help = self.help_on.then(|| ui::help_lines(&self.mapper.map));
+        let (message, mcolor) = self.message();
+        let hint = self.emu.as_mut().and_then(Emu::hint);
+        let attached = self.emu.as_ref().is_some_and(Emu::attached);
+        let d = self.density(&ctx);
+        let (legend, selected, blink_on) = self.face_look(&ctx);
+        let volume = self.mapper.knob(face::VOLUME).unwrap_or(0);
+        let fs = FaceState {
+            leds: &self.snap.leds,
+            blink_on,
+            pressed: &self.face_in.pressed,
+            volume,
+            turns: self.face_in.turns,
+            legend: legend.as_deref(),
+            selected,
+        };
+        // a new picture when a frame arrives or the view's switches change
+        let seq = self.seen_seq
+            ^ (u64::from(self.opts.swap_rb) << 62)
+            ^ (u64::from(self.opts.invert) << 61)
+            ^ (u64::from(self.opts.orientation == Orientation::Panel) << 60);
+        let col = face_view::Column {
+            face: &fs,
+            screen: &self.screen,
+            enlarged: (self.enlarged.0, self.enlarged.1, &self.enlarged.2),
+            seq,
+        };
+        let startup_elapsed = self
+            .phase_clock
+            .elapsed(self.snap.status.startup.as_ref(), Instant::now());
+        if self.tab() == Tab::Settings {
+            self.settings_sections = ui::settings_sections(&self.settings_view());
+            if self.downloader.busy()
+                || matches!(self.importer.state(), frontend::setup::Import::Busy(..))
+            {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let mut chrome = window::Chrome {
+            status: &self.snap.status,
+            tab,
+            panel: self.geo.panel,
+            scale: self.geo.ui,
+            monitors: &self.monitors,
+            debugger: &self.debugger,
+            keys: &self.keys_sections,
+            settings: &self.settings_sections,
+            storage: Some(&mut self.storage),
+            note: note.as_ref().map(|(n, c)| (n.as_str(), *c)),
+            prompt: &prompt,
+            line: &mut self.dbg.line,
+            line_focused: self.dbg.focused,
+            help: help.as_deref(),
+            message: (&message, mcolor),
+            hint,
+            switches: window::Switches {
+                orientation: self.opts.orientation,
+                zoom: self.geo.zoom,
+                swap_rb: self.opts.swap_rb,
+                invert: self.opts.invert,
+                help: self.help_on,
+                attached,
+            },
+            debugger_to_top: std::mem::take(&mut self.dbg.to_top),
+            startup_elapsed,
+            live: panel::Live {
+                meter: Some(&self.meter),
+                audio_view: self.settings.audio_view,
+                now_s: Some(self.start.elapsed().as_secs_f64()),
+            },
+            menu_bar: self.native_menu.is_none(),
+        };
+        let tree = menu::tree(&window::menu_state(&chrome));
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let (mut drawn, lay) = window::frame(ui, &mut chrome, &mut self.column, &col, self.geo, d);
+        #[cfg(target_os = "macos")]
+        if let Some(n) = self.native_menu.as_mut() {
+            n.sync(&tree);
+            for id in n.take() {
+                let action = if id == menu::APP_QUIT {
+                    Some(menu::Action::Hotkey(Hotkey::Quit, false))
+                } else {
+                    menu::find(&tree, &id).filter(|i| i.shown).map(|i| i.action)
+                };
+                if let Some(a) = action {
+                    drawn.events.extend(menu::events(a, self.geo.zoom));
+                }
+            }
+        }
+        let _ = &tree;
+        // the window's first frame, and each start-up phase as the card first shows it
+        let phase = self.snap.status.startup.as_ref().map(|s| s.phase.as_str());
+        if !self.drawn_once || phase.is_some_and(|p| p != self.phase_logged) {
+            let at = self.t0.elapsed().as_millis();
+            if !self.drawn_once {
+                self.drawn_once = true;
+                eprintln!("emu-xy-gui: window drawn at {at} ms");
+            }
+            if let Some(p) = phase.filter(|p| *p != self.phase_logged) {
+                eprintln!("emu-xy-gui: start-up card: {p} at {at} ms");
+                self.phase_logged = p.to_string();
+            }
+        }
+        if !self.first_shown && self.last_frame.as_ref().is_some_and(|f| f.display_on) {
+            self.first_shown = true;
+            eprintln!(
+                "emu-xy-gui: first frame shown at {} ms (guest {:.3} s, {})",
+                self.t0.elapsed().as_millis(),
+                self.snap.status.guest_ns as f64 / 1e9,
+                self.snap.status.platform
+            );
+        }
+        for e in drawn.events {
+            self.event(&ctx, e, &mut actions, &mut quit);
+        }
+        self.storage_poll();
+        self.fit(drawn.spare);
+        self.display_lay = Some(lay);
+        self.mouse(&ctx, drawn.column, &lay, &mut inputs);
+        for i in inputs {
+            self.face_in.note(&i);
+            self.send(Command::Input(i));
+        }
+        for a in actions {
+            self.action(&ctx, a);
+        }
+        if quit {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // The title names the program, the platform and the board, and is set only when that
+        // changes (time, speed and audio are in the panel).
+        let mut t = ui::title(&self.snap.status, self.board_name.as_deref());
+        if self.snap.status.video.is_some() {
+            t.push_str("  REC");
+        }
+        if t != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
+            self.title = t;
+        }
+        // the panel's values at ten a second while the guest runs (the waker thread wakes the
+        // window for each new frame); a note goes after 5 s
+        if self.snap.status.stopped.is_none() || self.note.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        // the meter at the display's rate while it shows something moving (signal, a fall, a
+        // hold, a lit clip box) and is on screen; still when silent
+        let shown = self.geo.panel && tab == Tab::Monitors;
+        self.meter_shown
+            .store(shown, std::sync::atomic::Ordering::Relaxed);
+        // and the graphs, which slide every frame while the guest runs
+        if shown && (self.meter.active(ui::LEVEL_FLOOR_DB) || self.graphs_moving()) {
+            ctx.request_repaint();
+        }
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The keys are the window's own (from winit, `RawKeys`). egui gets them only while the
+        // debugger's command line has the keyboard, for its text, and then not those the
+        // window handles itself (Enter, Escape, Tab, Up, Down) nor any with Ctrl (the
+        // hotkeys); otherwise none, so that Tab, Space and Enter never move egui's focus or
+        // press its widgets.
+        let line = self.dbg.focused;
+        raw.events.retain(|e| match e {
+            egui::Event::Key { key, modifiers, .. } => {
+                use egui::Key as K;
+                line && !modifiers.ctrl
+                    && !matches!(
+                        key,
+                        K::Enter | K::Escape | K::Tab | K::ArrowUp | K::ArrowDown
+                    )
+            }
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line,
+            _ => true,
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish();
+    }
+}
+
+impl Gui {
+    fn refresh(&mut self) {
+        self.lines_at = Instant::now() - Duration::from_secs(1);
+    }
+
+    /// Write `settings.txt`; a failure is said in the status bar.
+    fn save_settings(&mut self) {
+        let Some(p) = self.settings_path.as_deref() else {
+            return;
+        };
+        if let Err(e) = self.settings.save(p) {
+            self.note = Some((
+                format!("settings: not saved: {}: {e}", p.display()),
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// The menus as they are now (the macOS menu bar is built from this at the start).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn menu_tree(&self) -> Vec<menu::Menu> {
+        menu::tree(&menu::State {
+            status: &self.snap.status,
+            tab: self.tab(),
+            panel: self.geo.panel,
+            switches: window::Switches {
+                orientation: self.opts.orientation,
+                zoom: self.geo.zoom,
+                swap_rb: self.opts.swap_rb,
+                invert: self.opts.invert,
+                help: self.help_on,
+                attached: self.emu.as_ref().is_some_and(Emu::attached),
+            },
+            audio_view: self.settings.audio_view,
+        })
+    }
+
+    fn send(&self, c: Command) {
+        self.link.send(c);
+    }
+
+    /// The tab the side panel shows: the debugger's or the key editor's while open.
+    fn tab(&self) -> Tab {
+        if self.dbg.open {
+            Tab::Debugger
+        } else if self.editor.on {
+            Tab::Keys
+        } else if self.storage_on {
+            Tab::Storage
+        } else if self.settings_on {
+            Tab::Settings
+        } else {
+            Tab::Monitors
+        }
+    }
+
+    /// Device pixels per point: `--density`, else the screen's (winit's scale factor).
+    fn density(&self, ctx: &egui::Context) -> f32 {
+        match self.args.density {
+            Some(d) => d as f32,
+            None => ctx
+                .pixels_per_point()
+                .round()
+                .clamp(1.0, ui::MAX_DENSITY as f32),
+        }
+    }
+
+    /// The status bar's message: the window's note (5 s), the stop, or the platform's.
+    fn message(&self) -> (String, u32) {
+        let s = &self.snap.status;
+        match (&s.stopped, &self.note) {
+            (Some(e), _) => (format!("STOPPED: {e}"), ui::palette::RED),
+            (None, Some((n, _))) => (n.clone(), ui::palette::WHITE),
+            (None, None) => (s.message.clone(), ui::palette::GREY),
+        }
+    }
+
+    /// Before the chrome is drawn: the keys, MIDI, the emulator's snapshot, the panel's
+    /// sections (ten times a second), a window shot. Returns whether to quit.
+    fn before(
+        &mut self,
+        ctx: &egui::Context,
+        inputs: &mut Vec<Input>,
+        actions: &mut Vec<PanelButton>,
+    ) -> bool {
+        let mut quit = self
+            .args
+            .quit_after
+            .is_some_and(|d| self.start.elapsed() >= d);
+        if let Some(after) = self.args.window_shot_after {
+            if !self.shot_taken && self.start.elapsed() >= after {
+                self.shot_taken = true;
+                actions.push(PanelButton::ShotWindow);
+            }
+        }
+        while let Ok(m) = self.shots.1.try_recv() {
+            self.note = Some((m, Instant::now()));
+        }
+        self.keyboard(ctx, inputs, actions, &mut quit);
+        while let Ok(m) = self.midi_rx.try_recv() {
+            inputs.extend(self.mapper.midi(&m));
+        }
+        self.take_published();
+        // the meter's needles step every frame; the panel's figures at ten a second
+        self.meter.refresh(self.start.elapsed().as_secs_f64());
+        if self.lines_at.elapsed() >= Duration::from_millis(100) {
+            self.sections();
+            self.lines_at = Instant::now();
+        }
+        quit
+    }
+
+    /// The keys from winit: hotkeys, the command line's keys, the key editor's, the device's.
+    fn keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        inputs: &mut Vec<Input>,
+        actions: &mut Vec<PanelButton>,
+        quit: &mut bool,
+    ) {
+        let was_focused = self.dbg.focused;
+        let was_editing = self.editor.on;
+        let raw: Vec<KeyIn> = self
+            .keys
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for k in raw {
+            let k = match k {
+                KeyIn::Key(k) => k,
+                KeyIn::Unfocused => {
+                    // a key let go while another window had the keyboard is never seen
+                    for name in std::mem::take(&mut self.held) {
+                        if let Some(i) = self.mapper.host_key(&name, false) {
+                            inputs.push(i);
+                        }
+                    }
+                    continue;
+                }
+            };
+            if !k.down {
+                if self.held.remove(k.name) {
+                    if let Some(i) = self.mapper.host_key(k.name, false) {
+                        inputs.push(i);
+                    }
+                }
+                continue;
+            }
+            // the command line, with the focus, takes repeats (its text: egui's)
+            if k.repeat && !self.dbg.focused {
+                continue;
+            }
+            let (name, ctrl, shift) = (k.name, k.ctrl, k.shift);
+            // where the key goes (`ui::route_key`): a hotkey, the debugger's command line, the
+            // key editor or the machine; Escape is a key like any other
+            let route = ui::route_key(name, ctrl, shift, self.dbg.focused, self.editor.on);
+            match route {
+                ui::KeyRoute::Hotkey(hk) => self.hotkey(ctx, hk, shift, actions, quit),
+                // the command line has the keyboard: nothing reaches the device; egui edits
+                // the text, the window runs it, goes through its history, changes the core
+                // and gives the keys back
+                ui::KeyRoute::Debugger => {
+                    if !matches!(
+                        name,
+                        "Enter" | "NumPadEnter" | "Escape" | "Tab" | "Up" | "Down"
+                    ) {
+                        continue;
+                    }
+                    if let Edit::Run(cmds) = self.dbg.key(name, shift) {
+                        for c in cmds {
+                            self.send(c);
+                        }
+                        for c in debugger::requests(&mut self.dbg) {
+                            self.send(c);
+                        }
+                    }
+                    self.refresh();
+                }
+                // the key editor has the keyboard: the key is bound, nothing reaches the device
+                ui::KeyRoute::Editor => {
+                    if self.editor.key(&mut self.mapper.map, name) == KeyOutcome::Changed {
+                        self.note = Some((
+                            save_user_map(self.user_map.as_deref(), &self.mapper.map),
+                            Instant::now(),
+                        ));
+                    }
+                    self.refresh();
+                }
+                // Escape is a key like any other (it does not quit): the map's
+                ui::KeyRoute::Device => {
+                    if let Some(i) = self.mapper.host_key(name, true) {
+                        self.held.insert(name.to_string());
+                        inputs.push(i);
+                    }
+                }
+            }
+        }
+        // the command line or the key editor took the keyboard: the device's held keys are
+        // released
+        if (self.dbg.focused && !was_focused) || (self.editor.on && !was_editing) {
+            for name in std::mem::take(&mut self.held) {
+                if let Some(i) = self.mapper.host_key(&name, false) {
+                    inputs.push(i);
+                }
+            }
+        }
+    }
+
+    /// A hotkey (Ctrl held), or the menu item that does what it does.
+    fn hotkey(
+        &mut self,
+        ctx: &egui::Context,
+        hk: Option<Hotkey>,
+        shift: bool,
+        actions: &mut Vec<PanelButton>,
+        quit: &mut bool,
+    ) {
+        let status = self.snap.status.clone();
+        match hk {
+            Some(Hotkey::SaveSnapshot) => {
+                self.send(Command::SaveSnapshot(self.args.snapshot.clone()))
+            }
+            Some(Hotkey::LoadSnapshot) => {
+                self.send(Command::LoadSnapshot(self.args.snapshot.clone()))
+            }
+            Some(Hotkey::ToggleRecord) if status.recording => self.send(Command::StopRecording),
+            Some(Hotkey::ToggleRecord) => {
+                self.send(Command::StartRecording(self.record_path.clone()))
+            }
+            Some(Hotkey::Replay) => self.send(Command::StartReplay(self.record_path.clone())),
+            Some(Hotkey::TogglePause) => self.send(Command::TogglePause),
+            Some(Hotkey::ToggleThrottle) => self.send(Command::SetThrottled(!status.throttled)),
+            Some(Hotkey::CycleOrientation) => {
+                self.opts.orientation = match self.opts.orientation {
+                    Orientation::Landscape => Orientation::Panel,
+                    Orientation::Panel => Orientation::Landscape,
+                };
+                self.geo.orientation = self.opts.orientation;
+                self.redraw = true;
+                self.refresh();
+            }
+            Some(Hotkey::CycleZoom) => {
+                self.geo.zoom = self.geo.zoom.next();
+                self.settings.display_zoom = Some(self.geo.zoom);
+                self.save_settings();
+                self.refresh();
+            }
+            Some(Hotkey::TogglePanel) => {
+                // the window keeps its size: the face takes the panel's room, or gives it back
+                self.geo.panel = !self.geo.panel;
+                self.refresh();
+            }
+            Some(Hotkey::SwapRb) => {
+                self.opts.swap_rb = !self.opts.swap_rb;
+                self.redraw = true;
+            }
+            Some(Hotkey::Invert) => {
+                self.opts.invert = !self.opts.invert;
+                self.redraw = true;
+            }
+            Some(Hotkey::ToggleHelp) => self.help_on = !self.help_on,
+            Some(Hotkey::Screenshot) if shift => actions.push(PanelButton::ShotWindow),
+            Some(Hotkey::Screenshot) => actions.push(PanelButton::ShotDisplay),
+            Some(Hotkey::RestartBootloader) => actions.push(PanelButton::RestartBootloader),
+            Some(Hotkey::ToggleVideo) => actions.push(PanelButton::Video),
+            Some(Hotkey::ToggleKeyEditor) => actions.push(PanelButton::EditKeys),
+            Some(Hotkey::Quit) => *quit = true,
+            Some(Hotkey::QuitEmulator) => {
+                *quit = true;
+                self.stop_emulator = true;
+            }
+            Some(Hotkey::Restart) => actions.push(PanelButton::Restart),
+            Some(Hotkey::Debugger) => {
+                // the debugger's sections take the key editor's place
+                self.editor.set_on(false);
+                // closed: open with the command line focused; open and focused: close; open:
+                // focus the command line
+                match (self.dbg.open, self.dbg.focused) {
+                    (false, _) => (self.dbg.open, self.dbg.focused) = (true, true),
+                    (true, true) => (self.dbg.open, self.dbg.focused) = (false, false),
+                    (true, false) => self.dbg.focused = true,
+                }
+                if self.dbg.open {
+                    // the panel shows the debugger
+                    self.geo.panel = true;
+                }
+                for c in debugger::requests(&mut self.dbg) {
+                    self.send(c);
+                }
+                self.refresh();
+            }
+            Some(Hotkey::Rewind) => {
+                self.send(Command::Debug(DebugCommand::Rewind { ms: 1000 }));
+                self.refresh();
+            }
+            Some(Hotkey::Reload) => {
+                self.send(Command::Reload);
+                self.note = Some(("reload: rebuilding the board".into(), Instant::now()));
+                self.refresh();
+            }
+            Some(Hotkey::Step) => self.send(Command::Debug(DebugCommand::Step {
+                core: self.dbg.core,
+                count: 1,
+            })),
+            None => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// What the chrome asked for.
+    fn event(
+        &mut self,
+        ctx: &egui::Context,
+        e: UiEvent,
+        actions: &mut Vec<PanelButton>,
+        quit: &mut bool,
+    ) {
+        match e {
+            UiEvent::Hotkey(h, shift) => self.hotkey(ctx, Some(h), shift, actions, quit),
+            UiEvent::Panel(PanelEvent::Button(b)) => actions.push(b),
+            UiEvent::Panel(PanelEvent::AudioView(v)) => {
+                self.settings.audio_view = v;
+                self.save_settings();
+            }
+            UiEvent::Panel(PanelEvent::Fold(t)) => {
+                self.dbg.set_fold(&t, None);
+                self.refresh();
+            }
+            UiEvent::Panel(PanelEvent::Timeline { fx, room }) => {
+                if let Some(t) = &self.snap.status.timeline {
+                    if let Some(c) = debugger::timeline_click(t, fx, room) {
+                        self.send(c);
+                    }
+                }
+            }
+            UiEvent::Panel(PanelEvent::ListEntry { row, fx }) => {
+                if let (true, Some(b)) = (self.editor.on, KeyEditor::list_entry(row, fx)) {
+                    self.editor.select(b);
+                    self.refresh();
+                }
+            }
+            UiEvent::Tab(t) => {
+                self.storage_on = t == Tab::Storage;
+                self.settings_on = t == Tab::Settings;
+                match t {
+                    Tab::Settings => {
+                        self.editor.set_on(false);
+                        (self.dbg.open, self.dbg.focused) = (false, false);
+                        self.geo.panel = true;
+                    }
+                    Tab::Storage => {
+                        self.editor.set_on(false);
+                        (self.dbg.open, self.dbg.focused) = (false, false);
+                        self.geo.panel = true;
+                        self.storage_asked = None;
+                    }
+                    Tab::Monitors => {
+                        self.editor.set_on(false);
+                        (self.dbg.open, self.dbg.focused) = (false, false);
+                    }
+                    Tab::Debugger if !self.dbg.open => {
+                        self.hotkey(ctx, Some(Hotkey::Debugger), false, actions, quit)
+                    }
+                    Tab::Keys if !self.editor.on => actions.push(PanelButton::EditKeys),
+                    _ => {}
+                }
+                for c in debugger::requests(&mut self.dbg) {
+                    self.send(c);
+                }
+                self.refresh();
+            }
+            UiEvent::LineFocus(f) => {
+                self.dbg.focused = f;
+                self.refresh();
+            }
+            UiEvent::SaveSnapshotAs(p) => self.send(Command::SaveSnapshot(p)),
+            UiEvent::LoadSnapshotFrom(p) => self.send(Command::LoadSnapshot(p)),
+            UiEvent::ReplayFrom(p) => self.send(Command::StartReplay(p)),
+            UiEvent::Storage(ev) => self.storage_event(ev),
+            UiEvent::Dropped(files) => {
+                // a snapshot loads; an input script replays; anything else goes to the
+                // storage while its tab is shown
+                let mut msg = Vec::new();
+                let mut add = Vec::new();
+                for f in files {
+                    match f.extension().and_then(|e| e.to_str()) {
+                        Some("snap") => {
+                            msg.push(format!("loading {}", f.display()));
+                            self.send(Command::LoadSnapshot(f));
+                        }
+                        Some("rec") => {
+                            msg.push(format!("replaying {}", f.display()));
+                            self.send(Command::StartReplay(f));
+                        }
+                        _ if self.tab() == Tab::Storage => add.push(f),
+                        _ => msg.push(format!(
+                            "{}: not a snapshot (.snap) or a recording (.rec) (View > Storage \
+                             takes other files)",
+                            f.display()
+                        )),
+                    }
+                }
+                if !add.is_empty() {
+                    msg.push(format!("{} to add to the storage", add.len()));
+                    self.storage.ask_add(add);
+                }
+                self.note = Some((format!("dropped: {}", msg.join("; ")), Instant::now()));
+            }
+        }
+    }
+
+    /// The "where" lists and the Code listing as long as the panel has room for: one more row
+    /// for each row's height left over, one fewer for each that did not fit.
+    fn fit(&mut self, spare: Option<(Tab, f32, f32)>) {
+        let Some((tab, spare, row)) = spare else {
+            return;
+        };
+        let (n, lo, hi) = match tab {
+            Tab::Monitors => (&mut self.where_n, ui::WHERE_MIN, ui::WHERE_MAX),
+            Tab::Debugger => (
+                &mut self.asm_lines,
+                debugger::ASM_MIN,
+                debugger::ASM_BEFORE + debugger::ASM_AFTER,
+            ),
+            Tab::Keys | Tab::Storage | Tab::Settings => return,
+        };
+        let m = window::fit(*n, spare, row, lo, hi);
+        if m != *n {
+            *n = m;
+            self.refresh();
+        }
+    }
+
+    /// The mouse on the column: press and release edges of the left button, a drag on a knob
+    /// or the volume knob, the wheel over either (elsewhere it turns the map's wheel encoder).
+    /// Only what happens over the column, not over the panel, a menu or the help.
+    fn mouse(
+        &mut self,
+        ctx: &egui::Context,
+        column: egui::Rect,
+        lay: &ui::Layout,
+        inputs: &mut Vec<Input>,
+    ) {
+        let (pos, down, pressed, wheel) = ctx.input(|i| {
+            let wheel: f32 = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => {
+                        Some(wheel_units(*unit, delta.y))
+                    }
+                    _ => None,
+                })
+                .sum();
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                (wheel != 0.0).then_some(wheel),
+            )
+        });
+        let over = pos.filter(|p| {
+            column.contains(*p)
+                && ctx
+                    .layer_id_at(*p)
+                    .is_none_or(|l| l.order == egui::Order::Background)
+        });
+        if pressed {
+            self.press_in_column = over.is_some();
+        }
+        let mouse_down = down && self.press_in_column;
+        let d = lay.density as f32 / 1.0;
+        let to_px = |p: egui::Pos2| ((p.x - column.left()) * d, (p.y - column.top()) * d);
+        let pos = pos.map(to_px);
+        let target = over.map(to_px).and_then(|(x, y)| ui::hit(lay, x, y));
+        // the key editor: a click on the face selects what the next computer key is bound to
+        let editing_click = self.editor.on && target.is_some();
+        if mouse_down && !self.mouse_was_down && editing_click {
+            if let Some(t) = target {
+                self.editor.select(KeyEditor::target_bind(t));
+                self.refresh();
+            }
+        } else if mouse_down && !self.mouse_was_down {
+            self.captured = target;
+            match target {
+                Some(Target::Key(k)) => inputs.push(Input::Key {
+                    index: k,
+                    down: true,
+                }),
+                Some(Target::Encoder(n)) => {
+                    let (x0, y0) = pos.unwrap_or((0.0, 0.0));
+                    self.grab = Some(KnobGrab {
+                        n,
+                        x0,
+                        y0,
+                        t0: Instant::now(),
+                        sent: 0,
+                        mode: GrabMode::Pending,
+                    });
+                }
+                Some(Target::Volume) => {
+                    let (x0, y0) = pos.unwrap_or((0.0, 0.0));
+                    let v = i32::from(self.mapper.knob(face::VOLUME).unwrap_or(0) as i16);
+                    self.vol_grab = Some((v, x0, y0));
+                }
+                None => {}
+            }
+        } else if mouse_down {
+            if let (Some((v0, x0, y0)), Some((x, y))) = (self.vol_grab, pos) {
+                let v = face::volume_drag(v0, x - x0, y - y0, lay.k);
+                inputs.extend(self.mapper.set_control(face::VOLUME, v));
+            }
+            if let (Some(g), Some((x, y))) = (self.grab.as_mut(), pos) {
+                let (dx, dy) = (x - g.x0, y - g.y0);
+                if g.mode == GrabMode::Pending {
+                    if face::drag_started(dx, dy, lay.k) {
+                        g.mode = GrabMode::Turning;
+                    } else if g.t0.elapsed() >= Duration::from_millis(300) {
+                        inputs.push(Input::Key {
+                            index: g.key(),
+                            down: true,
+                        });
+                        g.mode = GrabMode::Holding;
+                    }
+                }
+                if g.mode == GrabMode::Turning {
+                    let steps = face::drag_steps(dx, dy, lay.k);
+                    if steps != g.sent {
+                        inputs.push(Input::Ctl {
+                            index: g.n,
+                            value: (steps - g.sent) as i16 as u16,
+                        });
+                        g.sent = steps;
+                    }
+                }
+            }
+        } else if self.mouse_was_down {
+            self.vol_grab = None;
+            if let Some(Target::Key(k)) = self.captured.take() {
+                inputs.push(Input::Key {
+                    index: k,
+                    down: false,
+                });
+            }
+            match self.grab.take() {
+                Some(g) if g.mode == GrabMode::Pending => {
+                    // Released before 0.3 s without a drag: a short press, released 80 ms later
+                    // so the press is not lost in the same input slice.
+                    inputs.push(Input::Key {
+                        index: g.key(),
+                        down: true,
+                    });
+                    self.click_up = Some((g.key(), Instant::now()));
+                }
+                Some(g) if g.mode == GrabMode::Holding => inputs.push(Input::Key {
+                    index: g.key(),
+                    down: false,
+                }),
+                _ => {}
+            }
+        }
+        if let Some((k, at)) = self.click_up {
+            if at.elapsed() >= Duration::from_millis(80) {
+                inputs.push(Input::Key {
+                    index: k,
+                    down: false,
+                });
+                self.click_up = None;
+            }
+        }
+        // a hold on a knob, or the short click's release, is timed: look again soon
+        if self.grab.is_some() || self.click_up.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+        self.mouse_was_down = mouse_down;
+        // the wheel over the column; the panel's scroll areas take it over the panel
+        let Some(dy) = wheel.filter(|_| over.is_some()) else {
+            return;
+        };
+        if self.editor.on && target.is_some() {
+            // the wheel over the face does nothing while the editor is on
+            return;
+        }
+        let i = match target {
+            Some(Target::Encoder(n)) => self.mapper.turn(n, dy),
+            Some(Target::Volume) => {
+                let v = i32::from(self.mapper.knob(face::VOLUME).unwrap_or(0) as i16);
+                self.mapper
+                    .set_control(face::VOLUME, v + (dy * 512.0) as i32)
+            }
+            _ => self.mapper.wheel(dy),
+        };
+        inputs.extend(i);
+    }
+
+    /// What a panel button, a menu item or a hotkey asks for.
+    fn action(&mut self, ctx: &egui::Context, a: PanelButton) {
+        let msg = match a {
+            PanelButton::Restart | PanelButton::RestartBootloader => {
+                let bootloader = a == PanelButton::RestartBootloader;
+                let mut msg = String::new();
+                let Some(emu) = self.emu.as_mut() else { return };
+                if emu.ended() {
+                    // the emulator process ended: start it again (attach again), then the
+                    // bootloader's restart on the new one
+                    msg = emu.restart(&self.link, &self.shared);
+                    // the new emulator knows nothing of the debugger's view
+                    self.dbg.names_asked = false;
+                    if self.dbg.open {
+                        for c in debugger::requests(&mut self.dbg) {
+                            self.link.send(c);
+                        }
+                    }
+                }
+                if !emu.ended() && (bootloader || msg.is_empty()) {
+                    self.link.send(Command::Restart { bootloader });
+                    let m = if bootloader {
+                        "restart into the bootloader: booting from power-on"
+                    } else {
+                        "restart: booting again"
+                    };
+                    msg = if msg.is_empty() {
+                        m.into()
+                    } else {
+                        format!("{msg}; {m}")
+                    };
+                }
+                eprintln!("emu-xy-gui: {msg}");
+                msg
+            }
+            PanelButton::ShotDisplay => {
+                let dir = capture::pictures_dir(self.args.capture_dir.as_deref());
+                match &self.last_frame {
+                    Some(f) => saved(
+                        &mut self.last_saved,
+                        capture::save_display(&dir, f, &self.opts),
+                    ),
+                    None => "screenshot: no frame yet".into(),
+                }
+            }
+            PanelButton::ShotWindow => {
+                // the renderer reads the window's pixels after this frame; the callback saves
+                // them (device pixels) and says so
+                let dir = capture::pictures_dir(self.args.capture_dir.as_deref());
+                let tx = self.shots.0.clone();
+                let c = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    let px: Vec<u32> = img
+                        .pixels
+                        .iter()
+                        .map(|p| {
+                            let [r, g, b, _] = p.to_array();
+                            (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+                        })
+                        .collect();
+                    let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+                    let m = match capture::save_png(&dir, "emu-xy-window", w, h, &px) {
+                        Ok(p) => {
+                            eprintln!("emu-xy-gui: window shot {}", p.display());
+                            format!("saved {}", p.display())
+                        }
+                        Err(e) => format!("screenshot: {e}"),
+                    };
+                    let _ = tx.send(m);
+                    c.request_repaint();
+                });
+                ctx.request_repaint();
+                String::new()
+            }
+            PanelButton::Video if self.snap.status.video.is_some() => {
+                self.send(Command::StopVideo);
+                "video: stopping".into()
+            }
+            PanelButton::Video => {
+                let dir = capture::movies_dir(self.args.capture_dir.as_deref());
+                let stamp = capture::stamp(std::time::SystemTime::now());
+                let base =
+                    capture::free_path(&dir, "emu-xy-video", &stamp, "mp4").with_extension("");
+                self.send(Command::StartVideo(base.clone()));
+                format!("video: starting {}", base.display())
+            }
+            PanelButton::EditKeys => {
+                self.editor.set_on(!self.editor.on);
+                if self.editor.on {
+                    (self.dbg.open, self.dbg.focused) = (false, false);
+                    self.geo.panel = true;
+                    for c in debugger::requests(&mut self.dbg) {
+                        self.send(c);
+                    }
+                }
+                String::new()
+            }
+            PanelButton::ClearKey => {
+                if self.editor.clear(&mut self.mapper.map) == KeyOutcome::Changed {
+                    save_user_map(self.user_map.as_deref(), &self.mapper.map)
+                } else {
+                    String::new()
+                }
+            }
+            PanelButton::FetchWaffleBoot => {
+                self.downloader.start(cli::fetch::LATEST_URL);
+                "waffle-boot: downloading the latest release".into()
+            }
+            PanelButton::PickBootloader | PanelButton::PickFlash => {
+                use frontend::setup::BootChoice;
+                let flash = a == PanelButton::PickFlash;
+                let picked = if flash {
+                    rfd::FileDialog::new()
+                        .set_title("A unit's SPI flash image (1 MiB)")
+                        .add_filter("flash image", &["bin"])
+                        .pick_file()
+                } else {
+                    rfd::FileDialog::new()
+                        .set_title("A bootloader (LDR stream)")
+                        .add_filter("LDR stream", &["ldr"])
+                        .pick_file()
+                };
+                match picked {
+                    Some(p) if flash => {
+                        self.setup.flash_file = Some(p.clone());
+                        self.set_choice(BootChoice::Flash(p))
+                    }
+                    Some(p) => {
+                        self.setup.bootloader_file = Some(p.clone());
+                        self.set_choice(BootChoice::Bootloader(p))
+                    }
+                    None => String::new(),
+                }
+            }
+            PanelButton::ImportFirmware => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("A firmware folder (it holds blackfin/bin/os.ldr)")
+                    .pick_folder();
+                match (picked, self.setup_dir.clone()) {
+                    (Some(p), Some(dir)) => match frontend::setup::firmware_root(&p) {
+                        Ok(_) => {
+                            self.importer.start(p, dir);
+                            "firmware: importing".into()
+                        }
+                        Err(e) => format!("firmware: {e}"),
+                    },
+                    (Some(_), None) => "firmware: no per-user folder (HOME unset)".into(),
+                    (None, _) => String::new(),
+                }
+            }
+            PanelButton::BootWaffleBoot => self.set_choice(frontend::setup::BootChoice::WaffleBoot),
+            PanelButton::BootFirmware => self.set_choice(frontend::setup::BootChoice::Firmware),
+            PanelButton::BootFile => match self.setup.bootloader_file.clone() {
+                Some(p) => self.set_choice(frontend::setup::BootChoice::Bootloader(p)),
+                None => String::new(),
+            },
+            PanelButton::BootFlash => match self.setup.flash_file.clone() {
+                Some(p) => self.set_choice(frontend::setup::BootChoice::Flash(p)),
+                None => String::new(),
+            },
+            PanelButton::ApplySettings => self.apply_settings(),
+            PanelButton::ResetKeys => {
+                self.editor.reset(&mut self.mapper.map);
+                // the file goes, so a later built-in map applies
+                match self.user_map.as_deref().map(std::fs::remove_file) {
+                    Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                        format!("keys: {e}")
+                    }
+                    _ => "keys: the built-in map (the key map file is removed)".into(),
+                }
+            }
+        };
+        if !msg.is_empty() {
+            self.note = Some((msg, Instant::now()));
+        }
+        self.refresh();
+    }
+
+    /// A finished download or import: say so; a download the emulator stopped for starts it
+    /// again (Apply). The first stop for want of waffle-boot opens the Settings tab.
+    fn poll_download(&mut self) {
+        let missing = self
+            .boot_source
+            .as_ref()
+            .is_some_and(|s| frontend::bootsrc::missing(s, self.snap.status.stopped.as_deref()));
+        if missing && !self.stop_shown {
+            self.stop_shown = true;
+            (self.settings_on, self.storage_on, self.geo.panel) = (true, false, true);
+            self.editor.set_on(false);
+            (self.dbg.open, self.dbg.focused) = (false, false);
+        }
+        let mut msg = None;
+        if let Some(r) = self.importer.take() {
+            msg = Some(match r {
+                Err(e) => format!("firmware: {e}"),
+                Ok(p) => {
+                    self.setup.firmware = Some(p.clone());
+                    let ok = format!("firmware: imported to {}", p.display());
+                    self.save_setup(&ok)
+                }
+            });
+        }
+        if let Some(r) = self.downloader.take() {
+            msg = Some(match r {
+                Err(e) => format!("waffle-boot: {e}"),
+                Ok(f) if missing && self.setup.boot == frontend::setup::BootChoice::WaffleBoot => {
+                    format!("{}; {}", f.describe(), self.apply_settings())
+                }
+                Ok(f) => format!("{}; Apply and restart boots it", f.describe()),
+            });
+        }
+        if let Some(m) = msg {
+            eprintln!("emu-xy-gui: {m}");
+            self.note = Some((m, Instant::now()));
+        }
+    }
+
+    /// The Settings tab's view.
+    fn settings_view(&self) -> frontend::bootsrc::SettingsView {
+        use frontend::setup;
+        let fw = self.setup.firmware.as_deref();
+        let disp = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+        let board_mode = self.board_given.is_some();
+        let missing = if board_mode {
+            // the board file names the firmware: only the bootloader choice applies
+            match self.setup.boot_source() {
+                Some(BootSource::WaffleBoot) if board::boot::installed().is_none() => {
+                    Some("download waffle-boot, or choose another bootloader".to_string())
+                }
+                Some(BootSource::Bootloader(p) | BootSource::Flash(p)) if !p.is_file() => {
+                    Some(format!("{} is not there; choose it again", p.display()))
+                }
+                None => Some("choose a bootloader".to_string()),
+                _ => None,
+            }
+        } else {
+            self.setup.missing()
+        };
+        frontend::bootsrc::SettingsView {
+            board: disp(&self.board_given),
+            firmware: fw.map(|p| {
+                let v = setup::firmware_version(p).unwrap_or_else(|| "imported".into());
+                format!("{v}, {}", p.display())
+            }),
+            choice: self.setup.boot.clone(),
+            firmware_bootloader: fw.is_some_and(|p| setup::firmware_bootloader(p).is_file()),
+            bootloader_file: disp(&self.setup.bootloader_file),
+            flash_file: disp(&self.setup.flash_file),
+            running: match &self.boot_source {
+                Some(s) => s.describe(),
+                None => "nothing yet (the test pattern)".into(),
+            },
+            missing,
+            can_apply: self.emu.as_ref().is_some_and(Emu::spawned),
+            ..Default::default()
+        }
+        .with_download(&self.downloader)
+        .with_import(&self.importer)
+    }
+
+    /// A Settings tab choice of bootloader, saved; it applies at Apply.
+    fn set_choice(&mut self, c: frontend::setup::BootChoice) -> String {
+        self.setup.boot = c;
+        self.save_setup("settings: chosen; Apply and restart boots it")
+    }
+
+    /// Write `setup.txt`; `ok` or why it was not saved.
+    fn save_setup(&mut self, ok: &str) -> String {
+        match self.setup_dir.as_deref().map(|d| self.setup.save(d)) {
+            Some(Ok(())) => ok.to_string(),
+            Some(Err(e)) => format!("settings: not saved: {e}"),
+            None => "settings: no per-user folder (HOME unset)".into(),
+        }
+    }
+
+    /// Apply: start the emulator again on the Settings tab's choices. Without `--board`, on the
+    /// board file written from them; with `--board`, on that file with the chosen bootloader in
+    /// place of its boot source.
+    fn apply_settings(&mut self) -> String {
+        let src = match self.setup.boot_source() {
+            Some(s) => s,
+            None => return "settings: choose a bootloader".into(),
+        };
+        let Some(emu) = self.emu.as_mut() else {
+            return String::new();
+        };
+        let msg = if self.board_given.is_some() {
+            emu.respawn(&self.link, &self.shared, Some(&src), None)
+        } else {
+            let Some(dir) = self.setup_dir.clone() else {
+                return "settings: no per-user folder (HOME unset)".into();
+            };
+            match self.setup.write_board(&dir) {
+                Ok(board) => emu.respawn(&self.link, &self.shared, None, Some(&board)),
+                Err(e) => return format!("settings: {e}"),
+            }
+        };
+        self.dbg.names_asked = false;
+        if self.emu.as_ref().is_some_and(Emu::spawned) {
+            eprintln!("emu-xy-gui: boot source: {}", src.describe());
+            self.boot_source = Some(src);
+        }
+        msg
+    }
+
+    /// What the Storage tab or a storage menu item asked for (the file dialogs run here).
+    fn storage_event(&mut self, ev: StorageEvent) {
+        match ev {
+            // the unit on the changed storage; the listing again once it runs
+            StorageEvent::Refresh => {
+                self.send(Command::Restart { bootloader: false });
+                self.storage.listing = None;
+            }
+            StorageEvent::PickFiles => {
+                if let Some(v) = rfd::FileDialog::new()
+                    .set_title("Add files to the emulated unit's storage")
+                    .pick_files()
+                {
+                    self.storage.ask_add(v);
+                }
+            }
+            StorageEvent::PickFolder => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Add a folder to the emulated unit's storage")
+                    .pick_folder()
+                {
+                    self.storage.ask_add(vec![p]);
+                }
+            }
+            StorageEvent::PickDestination(items) => {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Save the selected files to this folder")
+                    .pick_folder()
+                {
+                    self.send(Command::Storage(StorageCommand::Export { items, dest }));
+                }
+            }
+            StorageEvent::AskReset => self.storage.ask_reset(),
+            StorageEvent::Run(c) => self.send(Command::Storage(c)),
+        }
+        self.storage_asked = None;
+    }
+
+    /// While the Storage tab is shown: the listing asked for every 2 s (forced the first time).
+    fn storage_poll(&mut self) {
+        if !(self.geo.panel && self.tab() == Tab::Storage) {
+            return;
+        }
+        let due = self
+            .storage_asked
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if due {
+            let force = self.storage_asked.is_none() && self.storage.listing.is_none();
+            self.send(Command::Storage(StorageCommand::List { force }));
+            self.storage_asked = Some(Instant::now());
+        }
+    }
+
+    /// Whether the panel's graphs are sliding: the guest runs (not paused, not stopped) and
+    /// the newest sample is less than two samples old (`gui::panel::graph_shift` holds there).
+    fn graphs_moving(&self) -> bool {
+        let st = &self.snap.status;
+        !st.paused
+            && st.stopped.is_none()
+            && self.mon.sampled_s.is_some_and(|t| {
+                self.start.elapsed().as_secs_f64() - t < 2.0 / frontend::metrics::HISTORY_HZ
+            })
+    }
+
+    /// The emulator's latest snapshot: the frame, the status, the guest's MIDI out, the meter,
+    /// the debugger's view and names.
+    fn take_published(&mut self) {
+        if let Ok(mut p) = self.shared.lock() {
+            if p.frame_seq != self.seen_seq {
+                self.seen_seq = p.frame_seq;
+                self.last_frame = p.frame.take();
+                self.redraw = true;
+                self.mon.update(
+                    self.start.elapsed().as_secs_f64(),
+                    &p.metrics,
+                    p.status.speed,
+                );
+            }
+            self.snap.leds = p.leds;
+            self.snap.status = p.status.clone();
+            self.snap.midi_out = std::mem::take(&mut p.midi_out);
+            self.snap.usb_midi_out = std::mem::take(&mut p.usb_midi_out);
+            self.snap.audio = p.audio;
+            self.meter.add(std::mem::take(&mut p.meter));
+            self.snap.debug.clone_from(&p.debug);
+            if let Some(n) = p.names.take() {
+                self.dbg.set_names(n);
+            }
+            if let Some(l) = p.storage.take() {
+                self.storage.set_listing(l);
+            }
+        }
+        // the window's volume to each boot, at the fast start's mark
+        if self.volume_sync.update(&self.snap.status) {
+            self.send(Command::Input(self.mapper.volume_input()));
+        }
+        if self.snap.status.video_saved != self.seen_video_saved {
+            self.seen_video_saved
+                .clone_from(&self.snap.status.video_saved);
+            if let Some(m) = &self.seen_video_saved {
+                self.last_saved = Some(m.strip_prefix("video: saved ").unwrap_or(m).to_string());
+            }
+        }
+        // a breakpoint or watchpoint the guest stopped at: the debugger shows that core
+        let stop = self
+            .snap
+            .status
+            .hit
+            .or(self.snap.status.watch_hit.map(|w| (w.core, w.at)));
+        if stop != self.last_hit {
+            self.last_hit = stop;
+            if let Some((c, _)) = self.last_hit {
+                self.dbg.core = c;
+                self.refresh();
+            }
+        }
+        if self.midi_open.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(Ok(m)) = self.midi_open.take().map(|h| h.join()) {
+                self.midi = Some(m);
+            }
+        }
+        if let Some(midi) = self.midi.as_mut() {
+            for m in self.snap.usb_midi_out.drain(..) {
+                if let Some(u) = midi.usb.as_mut() {
+                    let _ = u.output.send(&m);
+                }
+            }
+            for m in self.snap.midi_out.drain(..) {
+                if let Some(c) = midi.out.as_mut() {
+                    let _ = c.send(&m);
+                }
+            }
+        }
+        if self.redraw {
+            // the face's glass shows the landscape view; the picture under the face the chosen
+            // orientation's
+            let land = ViewOpts {
+                orientation: Orientation::Landscape,
+                ..self.opts
+            };
+            self.screen = match &self.last_frame {
+                Some(f) => view::render(f, &land).2,
+                None => vec![0; (view::UI_W * view::UI_H) as usize],
+            };
+            self.enlarged = match (&self.last_frame, self.opts.orientation) {
+                (_, Orientation::Landscape) => (view::UI_W, view::UI_H, self.screen.clone()),
+                (Some(f), o) => view::render(
+                    f,
+                    &ViewOpts {
+                        orientation: o,
+                        ..self.opts
+                    },
+                ),
+                (None, o) => {
+                    let (w, h) = view::screen_size(o);
+                    (w, h, vec![0; (w * h) as usize])
+                }
+            };
+            self.redraw = false;
+        }
+    }
+
+    /// The side panel's sections for what the window shows now.
+    fn sections(&mut self) {
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5))
+        {
+            self.note = None;
+        }
+        let audio_report = self
+            .audio
+            .as_ref()
+            .map(AudioOut::report)
+            .or(self.snap.audio);
+        let (hint, restart_why) = match self.emu.as_mut() {
+            Some(e) => (e.hint(), e.restart_refused()),
+            None => (None, None),
+        };
+        let controls = ui::control_rows(
+            restart_why,
+            self.snap.status.video,
+            self.editor.on,
+            self.last_saved.as_deref(),
+        );
+        let mut display = match &self.last_frame {
+            Some(f) => ui::DisplayInfo {
+                seen: true,
+                on: f.display_on,
+                sleeping: f.sleeping,
+                te_pulses: f.te_pulses,
+                madctl: f.madctl,
+                ..ui::DisplayInfo::default()
+            },
+            None => ui::DisplayInfo::default(),
+        };
+        if let Some(l) = &self.display_lay {
+            display = display.of(l);
+        }
+        let midi_ins = self.midi.as_ref().map_or(0, |m| m.ins.len());
+        let ctx = ui::Context {
+            status: &self.snap.status,
+            audio: audio_report.as_ref(),
+            midi_ins,
+            note: self.note.as_ref().map(|(n, _)| n.as_str()),
+            volume: self.mapper.knob(face::VOLUME).unwrap_or(0),
+            display,
+            more: ui::More {
+                hint,
+                meter: Some(&self.meter),
+                controls: Some(&controls),
+                ..ui::More::default()
+            },
+        };
+        self.monitors = ui::panel_with(&ctx, &self.mon, self.where_n).sections;
+        self.debugger = if self.dbg.open {
+            let before = (self.asm_lines / 3).min(debugger::ASM_BEFORE);
+            self.dbg.sections_sized(
+                self.snap.debug.as_ref(),
+                &self.snap.status,
+                &self.mon.now.watches,
+                (before, self.asm_lines - before),
+            )
+        } else {
+            Vec::new()
+        };
+        self.keys_sections = if self.editor.on {
+            self.editor.sections(&self.mapper.map, &self.saved_at)
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// The face's look besides the LEDs and the keys held: the legend while the help or the key
+    /// editor is shown (from the live map), the key editor's selection, and the blink's phase
+    /// (LEDs that blink are lit half of each 500 ms).
+    fn face_look(&self, ctx: &egui::Context) -> (Option<Vec<String>>, Option<usize>, bool) {
+        let blinking = self.snap.leds.iter().any(|v| v & BLINK != 0);
+        let blink_on = (self.start.elapsed().as_millis() / 250).is_multiple_of(2);
+        if blinking {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let legend: Option<Vec<String>> = (self.help_on || self.editor.on).then(|| {
+            (0..KEYS)
+                .map(|k| {
+                    self.mapper
+                        .map
+                        .key_labels(k)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default()
+                })
+                .collect()
+        });
+        let selected = self.editor.on.then(|| self.editor.highlight()).flatten();
+        (legend, selected, blink_on || !blinking)
+    }
+
+    /// Release whatever is held so a recording ends clean, then stop the emulator (or detach).
+    fn finish(&mut self) {
+        let Some(emu) = self.emu.take() else { return };
+        self.stop_waker
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(Target::Key(k)) = self.captured {
+            self.send(Command::Input(Input::Key {
+                index: k,
+                down: false,
+            }));
+        }
+        let knob_held = self
+            .grab
+            .filter(|g| g.mode == GrabMode::Holding)
+            .map(|g| g.key())
+            .or(self.click_up.map(|(k, _)| k));
+        if let Some(k) = knob_held {
+            self.send(Command::Input(Input::Key {
+                index: k,
+                down: false,
+            }));
+        }
+        for name in std::mem::take(&mut self.held) {
+            if let Some(i) = self.mapper.host_key(&name, false) {
+                self.send(Command::Input(i));
+            }
+        }
+        eprintln!(
+            "emu-xy-gui: quit at guest {:.3} s, {:.1} s after the window opened",
+            self.snap.status.guest_ns as f64 / 1e9,
+            self.start.elapsed().as_secs_f64()
+        );
+        // a window attached to a listening emulator leaves it running unless told otherwise
+        self.send(if emu.attached() && !self.stop_emulator {
+            Command::Detach
+        } else {
+            Command::Quit
+        });
+        emu.join();
+        self.midi = None;
+    }
+}
+
+/// The waker: a thread that looks at what the emulator published every 8 ms and asks for a
+/// repaint when a new frame or LED state is there, so that the window paints at the display's
+/// rate and not otherwise (the panel's values come at ten a second, `Gui::ui`). Ends when
+/// `stop` is set.
+fn spawn_waker(
+    ctx: egui::Context,
+    shared: Arc<Mutex<Published>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    meter_shown: Arc<std::sync::atomic::AtomicBool>,
+) {
+    // a level the meter's bars show (`ui::LEVEL_FLOOR_DB`)
+    let audible = 10f32.powf(ui::LEVEL_FLOOR_DB / 20.0);
+    let _ = std::thread::Builder::new()
+        .name("emu-xy waker".into())
+        .spawn(move || {
+            let mut seen = (u64::MAX, [0u16; LEDS]);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(8));
+                let (now, sound) = match shared.lock() {
+                    Ok(p) => (
+                        (p.frame_seq, p.leds),
+                        p.meter.peak[0].max(p.meter.peak[1]) > audible,
+                    ),
+                    Err(_) => break,
+                };
+                // a new frame or LED state; sound for a meter on screen (the window then
+                // paints every frame while the meter moves, `Gui::ui`)
+                let sound = sound && meter_shown.load(std::sync::atomic::Ordering::Relaxed);
+                if now != seen || sound {
+                    seen = now;
+                    ctx.request_repaint();
+                }
+            }
+        });
+}
+
+/// A wheel event's movement in the map's wheel units (one encoder step a unit): a line is one
+/// (a mouse wheel's notch), a trackpad's 20 points one, a page ten.
+fn wheel_units(unit: egui::MouseWheelUnit, dy: f32) -> f32 {
+    match unit {
+        egui::MouseWheelUnit::Line => dy,
+        egui::MouseWheelUnit::Point => dy / 20.0,
+        egui::MouseWheelUnit::Page => dy * 10.0,
+    }
+}
+
+/// `--break`'s breakpoints as debugger commands.
+fn break_commands(args: &Args) -> Vec<Command> {
+    args.breaks
+        .iter()
+        .map(|&(core, addr)| Command::Debug(DebugCommand::Break { core, addr }))
+        .collect()
+}
+
+/// What the panel and the emulation thread are run with.
+fn run_config(args: &Args) -> RunConfig {
+    RunConfig {
+        throttled: !args.unthrottled,
+        audio_lead: Duration::from_millis(args.audio_lead_ms),
+        rewind: args.rewind,
+        ..RunConfig::default()
+    }
+}
+
+/// The audio device, unless --no-audio (a device that does not open is reported and skipped).
+fn open_audio(args: &Args) -> Option<AudioOut> {
+    if args.no_audio {
+        return None;
+    }
+    // room for twice the cushion, so it never fills the ring
+    let ring_ms = 250.max(2 * args.audio_lead_ms + 100);
+    match AudioOut::open(u32::try_from(ring_ms).unwrap_or(u32::MAX)) {
+        Ok(a) => {
+            eprintln!(
+                "emu-xy-gui: audio {} {} Hz {} ch {}",
+                a.device, a.rate, a.channels, a.format
+            );
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("emu-xy-gui: no audio: {e}");
+            None
+        }
+    }
+}
+
+/// What the emulation thread feeds the audio device through.
+fn audio_sink(audio: Option<&AudioOut>) -> Option<AudioSink> {
+    audio.map(|a| AudioSink {
+        ring: a.ring.clone(),
+        rate: a.rate,
+    })
+}
+
+/// The emulator in this process: the board (or the fake) built and stepped on the emulation
+/// thread (`frontend::runner`), fed by `rx` and publishing to `shared`.
+fn spawn_emulation(
+    args: &Args,
+    board: Option<&BoardFile>,
+    scenario: Option<Vec<Event>>,
+    t0: Instant,
+    sink: Option<AudioSink>,
+    shared: Arc<Mutex<Published>>,
+    rx: Receiver<Command>,
+) -> Result<JoinHandle<()>, String> {
+    // Fast start: the snapshot goes beside the code cache (derived from the images, so never in
+    // the repository); without a cache directory there is nowhere to put it.
+    let fast = match &board {
+        Some(_) if args.no_fast_start => None,
+        Some(_) if scenario.is_some() => {
+            eprintln!("emu-xy-gui: fast start: off (--scenario boots from power-on)");
+            None
+        }
+        Some(f) => match f.cpu.code_cache_dir() {
+            Some(dir) => {
+                let mode = if args.boot_from_reset {
+                    fast_start::Mode::BootFromReset
+                } else {
+                    fast_start::Mode::On
+                };
+                Some(FastStart::new(f, dir, mode))
+            }
+            None => {
+                eprintln!(
+                    "emu-xy-gui: fast start: off (no code cache directory: [cpu] code_cache or \
+                     EMU_XY_CODE_CACHE; tools/run-gui.sh sets one)"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let cfg = run_config(args);
+    // --gdb: bound here, so a port in use fails before the emulation thread starts
+    let gdb = match args.gdb {
+        Some(port) => {
+            let l = frontend::gdb_server::GdbListener::bind(port)
+                .map_err(|e| format!("--gdb 127.0.0.1:{port}: {e}"))?;
+            let at = l
+                .local_addr()
+                .map_or_else(|_| format!("127.0.0.1:{port}"), |a| a.to_string());
+            eprintln!("emu-xy-gui: GDB server at {at} (in GDB: `target remote {at}`)");
+            Some(l)
+        }
+        None => None,
+    };
+    match board {
+        // Only the path crosses to the emulation thread; the board is built there (it is !Send).
+        Some(file) => {
+            let first = file.clone();
+            let path = args.board.clone().unwrap_or_default();
+            let (usb_midi, usb_audio) = (args.usb_midi, args.usb_audio);
+            let boot = args.boot.clone();
+            let history = args.history;
+            let precompile = args.precompile;
+            let status = shared.clone();
+            runner::spawn_with(
+                move |start| {
+                    let (file, fast, events) = match start {
+                        Start::First => (first.clone(), fast.clone(), scenario.clone()),
+                        // the board file and its images as they are now: a reload boots from
+                        // reset and fast start (when on) writes its file anew at the mark,
+                        // keyed on the new images' hashes; a restart starts as the first
+                        // start does (restoring that file when there is one for these
+                        // images); a restart into the bootloader boots from power-on with the
+                        // hold condition and no fast start
+                        Start::Reload | Start::Restart | Start::Bootloader => {
+                            // what the old cores compiled is on disk for the new ones
+                            let _ = cpu_bf::translate::codecache::save_all();
+                            let f = reload_board_file(&path, boot.as_ref(), usb_midi, usb_audio)
+                                .map_err(PlatformError::Failed)?;
+                            let mode = match start {
+                                Start::Restart => fast_start::Mode::On,
+                                _ => fast_start::Mode::BootFromReset,
+                            };
+                            let fs = fast.as_ref().filter(|_| start != Start::Bootloader);
+                            let fs = fs.and_then(|_| {
+                                let dir = f.cpu.code_cache_dir()?;
+                                Some(FastStart::new(&f, dir, mode))
+                            });
+                            let ev = match start {
+                                Start::Bootloader => Some(vec![Event {
+                                    at_ns: 0,
+                                    input: Input::KeyStatus(runner::BOOTLOADER_KEY_STATUS),
+                                }]),
+                                _ => scenario.clone(),
+                            };
+                            (f, fs, ev)
+                        }
+                    };
+                    // the storage browser's file: the unit's storage as files were added to it
+                    // (`frontend::storage`); none until something is added
+                    let mut file = file;
+                    let store_dir = frontend::storage::storage_dir();
+                    let stored = frontend::storage::apply(&mut file, &path, store_dir.as_deref());
+                    if let Some(p) = stored.as_ref().filter(|p| p.is_file()) {
+                        eprintln!(
+                            "emu-xy-gui: storage: the unit's storage from {}",
+                            p.display()
+                        );
+                    }
+                    // --precompile: before the first board is built, so its cores find the cache
+                    let failed = (precompile
+                        && start == Start::First
+                        && matches!(file.cpu.tier, Tier::Translator | Tier::Timed))
+                    .then(|| precompile_if_missing(&path, boot.clone(), &status))
+                    .flatten();
+                    let mut p = OsPlatform::start_with(&file, fast.as_ref(), &mut |s| {
+                        show_phase(&status, Some(s));
+                    });
+                    if let (Ok(pl), Some(line)) = (&mut p, failed) {
+                        pl.note(line);
+                    }
+                    if let (Ok(pl), Some(n)) = (&mut p, history) {
+                        pl.set_history(n);
+                    }
+                    if let Ok(pl) = &mut p {
+                        pl.set_storage(stored.clone(), &path);
+                    }
+                    if let (Ok(pl), Some(events)) = (&mut p, events) {
+                        let n = pl.apply_scenario(events)?;
+                        if start == Start::Bootloader {
+                            eprintln!("emu-xy-gui: restart into the bootloader: key status held");
+                        } else {
+                            eprintln!("emu-xy-gui: --scenario: {n} events from power-on");
+                        }
+                    }
+                    if p.is_ok() && start == Start::First {
+                        eprintln!(
+                            "emu-xy-gui: platform ready at {} ms",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    p
+                },
+                cfg,
+                sink,
+                shared,
+                rx,
+                gdb,
+            )
+        }
+        None => {
+            let fake_speed = args.fake_speed;
+            runner::spawn_with(
+                move |_| {
+                    let p = FakePlatform::new();
+                    Ok(match fake_speed {
+                        Some(r) => p.with_speed(r),
+                        None => p,
+                    })
+                },
+                cfg,
+                sink,
+                shared,
+                rx,
+                gdb,
+            )
+        }
+    }
+    .map_err(|e| format!("emulation thread: {e}"))
+}
+
+/// The board file at `path` read again for a reload, with the boot source of `--flash` or
+/// `--bootloader` and what `--usb-midi` and `--usb-audio` add to it.
+fn reload_board_file(
+    path: &Path,
+    boot: Option<&board::boot::BootSource>,
+    usb_midi: bool,
+    usb_audio: bool,
+) -> Result<BoardFile, String> {
+    let mut f = load_board_file(path)?;
+    if let Some(b) = boot {
+        f.set_boot(b.clone());
+    }
+    if usb_midi {
+        frontend::os::with_usb_host(&mut f);
+    }
+    if usb_audio {
+        frontend::os::with_usb_audio(&mut f);
+    }
+    Ok(f)
+}
+
+/// The start-up phase in the published status, for the window's start-up card (host-side only).
+fn show_phase(shared: &Mutex<Published>, s: Option<Startup>) {
+    if let Ok(mut p) = shared.lock() {
+        p.status.startup = s;
+    }
+}
+
+/// `--precompile` (`docs/frontend.md`, "Start-up status"): `emu-xy precompile BOARD
+/// --if-missing --prune` on the emulation thread, its progress on the start-up card. Returns
+/// the line for the status bar when it failed (the window then compiles as it runs, as before).
+fn precompile_if_missing(
+    board: &Path,
+    boot: Option<board::boot::BootSource>,
+    shared: &Mutex<Published>,
+) -> Option<String> {
+    use cli::precompile::{execute_with, PrecompileArgs, Progress};
+    const PHASE: &str = "Translating the firmware ahead of time";
+    let a = PrecompileArgs {
+        board: board.to_path_buf(),
+        boot,
+        if_missing: true,
+        prune: true,
+        ..PrecompileArgs::default()
+    };
+    let mut tell = |p: Progress| {
+        let s = match p {
+            Progress::Run { guest_ns, mark_ns } => Startup::new(
+                PHASE,
+                format!(
+                    "step 1 of 3: running the firmware from reset to {:.1} s guest time, where \
+                     both cores' code is loaded ({:.1} s)",
+                    mark_ns as f64 / 1e9,
+                    guest_ns as f64 / 1e9
+                ),
+            )
+            .at(guest_ns as f64 / mark_ns.max(1) as f64),
+            Progress::Translate { core, role, report } => Startup::new(
+                PHASE,
+                format!(
+                    "step {} of 3: the {role} core's code, {} blocks found, {} compiled; a new \
+                     build does this once",
+                    core + 2,
+                    report.blocks,
+                    report.cached + report.added
+                ),
+            ),
+        };
+        show_phase(shared, Some(s));
+    };
+    match execute_with(&a, Some(&mut tell)) {
+        Ok(Some(line)) => {
+            eprint!("emu-xy-gui: {line}");
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            let line = format!("precompile failed: {e}; the window compiles as it runs");
+            eprintln!("emu-xy-gui: {line}");
+            Some(line)
+        }
+    }
+}
+
+/// `--watch-images`: the watcher thread (`frontend::reload`), sending to the emulation thread.
+fn start_watcher(args: &Args, send: impl Fn(Command) -> bool + Send + 'static) {
+    if let (true, Some(board)) = (args.watch_images, &args.board) {
+        if let Err(e) = frontend::reload::spawn_watcher(board.clone(), args.boot.clone(), send) {
+            eprintln!("emu-xy-gui: --watch-images: {e}");
+        }
+    }
+}
+
+/// The emulator process (`--engine SOCKET`, started by the window): the emulation thread and
+/// the audio device here, the window's commands and this side's snapshots over the socket
+/// (`frontend::remote`). Ends when the emulation thread does (the window quit or went away).
+#[cfg(unix)]
+fn run_engine(
+    args: &Args,
+    board: Option<&BoardFile>,
+    scenario: Option<Vec<Event>>,
+    t0: Instant,
+    socket: &Path,
+) -> Result<(), String> {
+    let stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    let Headless {
+        audio,
+        shared,
+        tx,
+        emu,
+    } = headless_emulator(args, board, scenario, t0)?;
+    let report = || audio.as_ref().map(AudioOut::report);
+    frontend::remote::engine_side(stream, shared, tx, &emu, report)
+        .map_err(|e| format!("emulator process: {e}"))?;
+    let _ = emu.join();
+    Ok(())
+}
+
+/// The emulator side of a window in another process ([`run_engine`], [`run_listen`]): the audio
+/// device, the published state, the command channel (`--break`'s breakpoints queued first, so
+/// they are armed before the first slice), the emulation thread and `--watch-images`' watcher.
+#[cfg(unix)]
+fn headless_emulator(
+    args: &Args,
+    board: Option<&BoardFile>,
+    scenario: Option<Vec<Event>>,
+    t0: Instant,
+) -> Result<Headless, String> {
+    let audio = open_audio(args);
+    let sink = audio_sink(audio.as_ref());
+    let shared = Arc::new(Mutex::new(Published::default()));
+    let (tx, rx) = channel::<Command>();
+    for c in break_commands(args) {
+        let _ = tx.send(c);
+    }
+    let emu = spawn_emulation(args, board, scenario, t0, sink, shared.clone(), rx)?;
+    start_watcher(args, {
+        let t = tx.clone();
+        move |c| t.send(c).is_ok()
+    });
+    Ok(Headless {
+        audio,
+        shared,
+        tx,
+        emu,
+    })
+}
+
+/// What [`headless_emulator`] started.
+#[cfg(unix)]
+struct Headless {
+    audio: Option<AudioOut>,
+    shared: Arc<Mutex<Published>>,
+    tx: Sender<Command>,
+    emu: JoinHandle<()>,
+}
+
+/// A listening emulator (`--listen SOCKET`): the emulation thread and the audio device here,
+/// windows (`--attach SOCKET`) one at a time over the socket (`frontend::remote::serve_windows`).
+/// It runs from the start, a window or not, and ends when a window stops it (Ctrl+Shift+Q) or
+/// the process is ended (Ctrl+C, which saves the code cache).
+#[cfg(unix)]
+fn run_listen(
+    args: &Args,
+    board: Option<&BoardFile>,
+    scenario: Option<Vec<Event>>,
+    t0: Instant,
+    socket: &Path,
+) -> Result<(), String> {
+    let listener = frontend::remote::listen(socket)
+        .map_err(|e| format!("--listen {}: {e}", socket.display()))?;
+    eprintln!(
+        "emu-xy-gui: listening at {} (`emu-xy-gui --attach {}` opens a window)",
+        socket.display(),
+        socket.display()
+    );
+    let Headless {
+        audio,
+        shared,
+        tx,
+        emu,
+    } = headless_emulator(args, board, scenario, t0)?;
+    let report = || audio.as_ref().map(AudioOut::report);
+    let r = frontend::remote::serve_windows(listener, socket, shared, tx, &emu, report);
+    let _ = emu.join();
+    let _ = std::fs::remove_file(socket);
+    r.map_err(|e| format!("--listen: {e}"))
+}
+
+/// Where the emulator runs.
+enum Emu {
+    /// The emulation thread of this process.
+    Thread(JoinHandle<()>),
+    /// The emulator process this window started.
+    #[cfg(unix)]
+    Process(frontend::remote::Spawned),
+    /// A listening emulator (`--attach`).
+    #[cfg(unix)]
+    Attached(frontend::remote::Attached),
+}
+
+impl Emu {
+    /// Whether the emulator has ended (for an attached window: its connection).
+    fn ended(&mut self) -> bool {
+        match self {
+            Emu::Thread(h) => h.is_finished(),
+            #[cfg(unix)]
+            Emu::Process(p) => p.ended(),
+            #[cfg(unix)]
+            Emu::Attached(a) => a.ended(),
+        }
+    }
+
+    /// Start the emulator process again, now, with `src` in place of its boot source and
+    /// `board` in place of its board file if given (the Settings tab's Apply); the outcome for
+    /// the panel's message.
+    fn respawn(
+        &mut self,
+        link: &CommandLink,
+        shared: &Arc<Mutex<Published>>,
+        src: Option<&BootSource>,
+        board: Option<&Path>,
+    ) -> String {
+        match self {
+            #[cfg(unix)]
+            Emu::Process(p) => {
+                if let Some(s) = src {
+                    p.set_boot(&s.to_options());
+                }
+                if let Some(b) = board {
+                    p.set_board(b);
+                }
+                match p.restart(link, shared) {
+                    Ok(()) => format!("emulator process {} started", p.id()),
+                    Err(e) => format!("restart: {e}"),
+                }
+            }
+            Emu::Thread(_) => {
+                "the emulator runs in this process (--single-process): start the window again \
+                 (with --bootloader FILE or --flash FILE for a file)"
+                    .into()
+            }
+            #[cfg(unix)]
+            Emu::Attached(_) => "the emulator is the --listen one's: start it again there".into(),
+        }
+    }
+
+    /// Whether the emulator is a process this window started (with the window's arguments).
+    fn spawned(&self) -> bool {
+        #[cfg(unix)]
+        if let Emu::Process(_) = self {
+            return true;
+        }
+        false
+    }
+
+    /// Whether the window is attached to a listening emulator.
+    fn attached(&self) -> bool {
+        #[cfg(unix)]
+        if let Emu::Attached(_) = self {
+            return true;
+        }
+        false
+    }
+
+    /// Why the panel's Restart buttons are greyed: an emulator thread of this process that
+    /// ended cannot be started again (the window must be). `None`: they work (a running
+    /// emulator boots again; a process that ended is started again, or attached again).
+    fn restart_refused(&mut self) -> Option<&'static str> {
+        match self {
+            Emu::Thread(h) if h.is_finished() => Some(
+                "restart: the emulator thread ended (--single-process); start the window again",
+            ),
+            _ => None,
+        }
+    }
+
+    /// The panel's hint once the emulator has ended: what Ctrl+Shift+R does.
+    fn hint(&mut self) -> Option<&'static str> {
+        if !self.ended() {
+            return None;
+        }
+        match self {
+            Emu::Thread(_) => None,
+            #[cfg(unix)]
+            Emu::Process(_) => Some("Ctrl+Shift+R starts the emulator again"),
+            #[cfg(unix)]
+            Emu::Attached(_) => Some("Ctrl+Shift+R attaches again"),
+        }
+    }
+
+    /// Ctrl+Shift+R once the emulator has ended: start the emulator process again, or attach
+    /// again; the outcome for the panel's message.
+    fn restart(&mut self, link: &CommandLink, shared: &Arc<Mutex<Published>>) -> String {
+        if !self.ended() {
+            return "restart: the emulator is running".into();
+        }
+        match self {
+            Emu::Thread(_) => "restart: only with the emulator in its own process".into(),
+            #[cfg(unix)]
+            Emu::Process(p) => match p.restart(link, shared) {
+                Ok(()) => format!("emulator process {} started again", p.id()),
+                Err(e) => format!("restart: {e}"),
+            },
+            #[cfg(unix)]
+            Emu::Attached(a) => match a.restart(link, shared) {
+                Ok(()) => "attached again".into(),
+                Err(e) => format!("attach: {e}"),
+            },
+        }
+    }
+
+    /// Wait for it to end (after `Command::Quit`, or `Command::Detach` when attached).
+    fn join(self) {
+        match self {
+            Emu::Thread(h) => {
+                let _ = h.join();
+            }
+            #[cfg(unix)]
+            Emu::Process(p) => p.join(),
+            #[cfg(unix)]
+            Emu::Attached(a) => a.join(),
+        }
+    }
+}
+
+/// The MIDI the command line asks for.
+struct MidiWant {
+    no_midi: bool,
+    midi_in: Option<String>,
+    midi_out: Option<String>,
+    usb_midi: bool,
+}
+
+/// The open MIDI connections (dropping them closes them).
+#[derive(Default)]
+struct Midi {
+    ins: Vec<(String, midir::MidiInputConnection<()>)>,
+    out: Option<midir::MidiOutputConnection>,
+    usb: Option<midi_io::UsbPorts>,
+}
+
+/// Open the MIDI inputs (each message to `midi_tx`), the output and, with `--usb-midi`, the
+/// guest's USB MIDI function as virtual ports: what apps send to the destination goes to the
+/// guest's bulk OUT endpoint (through `tx`); what the guest sends comes out of the source.
+fn open_midi(want: &MidiWant, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Midi {
+    let ins = if want.no_midi {
+        Vec::new()
+    } else {
+        midi_io::open_inputs(want.midi_in.as_deref(), midi_tx).unwrap_or_else(|e| {
+            eprintln!("emu-xy-gui: MIDI in: {e}");
+            Vec::new()
+        })
+    };
+    for (n, _) in &ins {
+        eprintln!("emu-xy-gui: MIDI in {n}");
+    }
+    let out = match (&want.midi_out, want.no_midi) {
+        (Some(f), false) => match midi_io::open_output(f) {
+            Ok(Some((n, c))) => {
+                eprintln!("emu-xy-gui: MIDI out {n}");
+                Some(c)
+            }
+            Ok(None) => {
+                eprintln!("emu-xy-gui: no MIDI out port matches {f}");
+                None
+            }
+            Err(e) => {
+                eprintln!("emu-xy-gui: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let usb = if want.usb_midi {
+        match midi_io::open_usb_ports(move |m| {
+            tx.send(Command::UsbMidi(m.to_vec()));
+        }) {
+            Ok(p) => {
+                eprintln!("emu-xy-gui: USB MIDI as {}", midi_io::USB_PORT);
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!("emu-xy-gui: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Midi { ins, out, usb }
+}
+
+/// What the window has sent that the face shows: keys held and knob turns.
+#[derive(Clone, Copy)]
+struct FaceInput {
+    pressed: [bool; LEDS],
+    turns: [i32; 4],
+}
+
+impl Default for FaceInput {
+    fn default() -> Self {
+        FaceInput {
+            pressed: [false; LEDS],
+            turns: [0; 4],
+        }
+    }
+}
+
+impl FaceInput {
+    fn note(&mut self, i: &Input) {
+        match *i {
+            Input::Key { index, down } => {
+                if let Some(p) = self.pressed.get_mut(usize::from(index)) {
+                    *p = down;
+                }
+            }
+            Input::Ctl { index, value } if (1..=4).contains(&index) => {
+                let t = &mut self.turns[usize::from(index - 1)];
+                *t = t.wrapping_add(i32::from(value as i16));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A saved file's message for the panel (and the last saved path).
+fn saved(last: &mut Option<String>, r: std::io::Result<PathBuf>) -> String {
+    match r {
+        Ok(p) => {
+            let p = p.display().to_string();
+            *last = Some(p.clone());
+            format!("saved {p}")
+        }
+        Err(e) => format!("screenshot: {e}"),
+    }
+}
+
+/// Save the key map to the key editor's file (`keymap::user_map_path`); the panel's message.
+fn save_user_map(path: Option<&Path>, map: &KeyMap) -> String {
+    match path {
+        Some(p) => match keymap::save_map(p, map) {
+            Ok(()) => format!("keys: saved {}", p.display()),
+            Err(e) => format!("keys: not saved: {}: {e}", p.display()),
+        },
+        None => "keys: not saved (no home directory)".into(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrabMode {
+    /// Pressed on a knob, not yet a drag or a hold.
+    Pending,
+    /// Dragging: turns only.
+    Turning,
+    /// Held still: the encoder's key is down.
+    Holding,
+}
+
+/// The mouse holding a knob.
+#[derive(Clone, Copy)]
+struct KnobGrab {
+    n: u8,
+    x0: f32,
+    y0: f32,
+    t0: Instant,
+    sent: i32,
+    mode: GrabMode,
+}
+
+impl KnobGrab {
+    fn key(&self) -> u8 {
+        face::KEY_E1 + self.n - 1
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cpu-bf = { path = "../cpu-bf" }
+# The code cache's save on SIGINT/SIGTERM: a flag set by a handler the crate registers, polled by
+# a thread; no unsafe here. MIT OR Apache-2.0.
+signal-hook = { version = "0.3", default-features = false }

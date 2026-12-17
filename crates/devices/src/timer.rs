@@ -1,0 +1,378 @@
+//! The general-purpose timer block (TIMER0, timers 0–7): periodic data events into the SEC.
+//!
+//! HRM Rev 1.0 chapter 21, "General-Purpose Timer (TIMER)". Addresses from Table A-71 (p. 2200):
+//! `TIMER0_RUN` `0x20043004`, `TIMER0_RUN_SET` `0x20043008`, `TIMER0_RUN_CLR` `0x2004300c`,
+//! `TIMER0_STOP_CFG` `0x20043010`, `TIMER0_STOP_CFG_SET` `0x20043014`, `TIMER0_STOP_CFG_CLR`
+//! `0x20043018`, `TIMER0_DATA_IMSK` `0x2004301c`, `TIMER0_STAT_IMSK` `0x20043020`,
+//! `TIMER0_TRG_MSK` `0x20043024`, `TIMER0_TRG_IE` `0x20043028`, `TIMER0_DATA_ILAT`
+//! `0x2004302c`, `TIMER0_STAT_ILAT` `0x20043030`; timer `n`'s `TMR_CFG`, `TMR_CNT`, `TMR_PER`,
+//! `TMR_WID`, `TMR_DLY` at `0x20043060 + 0x20 n`. Timer `n`'s data interrupt is SEC source
+//! `TIMER0_TMR n` = `0xb + n` (Table 8-2, p. 265).
+//!
+//! Behaviour:
+//!
+//! - `RUN` bits 7:0 are R/W, write 1 starts and 0 stops (Table 21-28, p. 960); `RUN_SET` and
+//!   `RUN_CLR` are its R0/W1S and R0/W1C aliases (Tables 21-30, 21-29, p. 961-963), and
+//!   `STOP_CFG_SET`/`STOP_CFG_CLR` likewise for `STOP_CFG` (Tables 21-35, 21-34, p. 966-967;
+//!   `STOP_CFG` is stored, its stop behaviour not modelled). A started timer makes a periodic
+//!   data event every `max(PER, 1000)` SCLK0 cycles, `× 4` core cycles (SCLK0 = CCLK/4 after
+//!   the INIT stage's CGU programming). The 1000 floor is
+//!   the reference boot emulator's guard against a zero period (its source, lines 171–174, 238–247,
+//!   320–328).
+//! - `DATA_ILAT` bits 7:0 are R/W1C and latch only requests `DATA_IMSK` unmasks; a set bit holds
+//!   while masked (Table 21-25, p. 956). An unmasked event latches bit `n` and raises source
+//!   `0xb + n`; a masked one does neither. The next event is due one period after this one's
+//!   due time, so the tick train does not drift. `PER` is re-read at each tick.
+//! - The firmware's timer 7 (`CFG` `0x2c`: TMODE continuous PWMOUT, IRQMODE width-plus-delay,
+//!   `WID` 1, `DLY` 0; Table 21-36, p. 971-972) interrupts once per period. The hardware's first
+//!   interrupt comes `WID + DLY` after the start; the model's comes one period after it (as
+//!   the reference's), and no other mode is modelled.
+//! - A tick of a timer that was stopped is silent; the train ends there, and a start begins a
+//!   new train whose first tick is a period after it: a tick left from an earlier train is
+//!   silent too (a timer stopped and started again within a period does not tick early). The
+//!   timer is not
+//!   counted (`CNT`, read-only per Table 21-37, reads back what was written): the bootloader
+//!   only uses the 1 ms tick of timer 7 (`// observed:` `usb_os_delay_busy`).
+//! - `// observed:` `DATA_IMSK`, `STAT_IMSK`, `TRG_MSK` and `TRG_IE` read 0 before the firmware's
+//!   first write (hold run `mmr.log` lines 204-220); the HRM's reset value is `0xFFFF` (p. 957,
+//!   964, and the TRG_IE/TRG_MSK descriptions). The model keeps the observed 0.
+
+use crate::sec::Request;
+use crate::util::{cycles_ns, DEFAULT_CCLK_HZ};
+use bus::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
+use cpu_api::snap::{SnapRead, SnapWrite};
+use cpu_api::Width;
+use std::io::{Read, Write};
+
+/// The block's base.
+pub const TIMER_BASE: u32 = 0x2004_3000;
+/// `TIMER0_RUN`.
+pub const RUN: u32 = TIMER_BASE + 0x04;
+/// `TIMER0_RUN_SET`.
+pub const RUN_SET: u32 = TIMER_BASE + 0x08;
+/// `TIMER0_RUN_CLR`.
+pub const RUN_CLR: u32 = TIMER_BASE + 0x0c;
+/// `TIMER0_STOP_CFG`.
+pub const STOP_CFG: u32 = TIMER_BASE + 0x10;
+/// `TIMER0_STOP_CFG_SET`, the write-one-to-set alias of `STOP_CFG`.
+pub const STOP_CFG_SET: u32 = TIMER_BASE + 0x14;
+/// `TIMER0_STOP_CFG_CLR`, the write-one-to-clear alias of `STOP_CFG`.
+pub const STOP_CFG_CLR: u32 = TIMER_BASE + 0x18;
+/// `TIMER0_DATA_IMSK`.
+pub const DATA_IMSK: u32 = TIMER_BASE + 0x1c;
+/// `TIMER0_DATA_ILAT`.
+pub const DATA_ILAT: u32 = TIMER_BASE + 0x2c;
+/// Timer 0's `TMR_CFG`; timer `n`'s registers are `0x20 n` further.
+pub const TMR0_CFG: u32 = TIMER_BASE + 0x60;
+/// `TMR_PER` relative to `TMR_CFG`.
+pub const PER_OFFSET: u32 = 8;
+/// The SEC source of timer 0's data interrupt.
+pub const TIMER0_SID: u32 = 0xb;
+/// Timers in the block.
+pub const TIMERS: u32 = 8;
+/// The period floor the reference applies, in SCLK0 cycles.
+pub const MIN_PER: u64 = 1000;
+/// Core cycles per SCLK0 cycle.
+pub const CCLK_PER_SCLK0: u64 = 4;
+
+/// Timer `n`'s `TMR_PER`.
+pub const fn per(n: u32) -> u32 {
+    TMR0_CFG + 0x20 * n + PER_OFFSET
+}
+
+/// The block.
+pub struct Timer {
+    run: u32,
+    ilat: u32,
+    sec: DeviceId,
+    cclk_hz: u64,
+    /// Per timer, the due time of its train's next tick (`ANY_DUE`: any tick, a snapshot's
+    /// before the dues were kept).
+    due: [u64; TIMERS as usize],
+}
+
+/// A timer whose ticks are all its train's.
+const ANY_DUE: u64 = u64::MAX;
+
+impl Timer {
+    /// Timers raising their sources on `sec`, with delays at `cclk_hz`.
+    pub fn new(sec: DeviceId, cclk_hz: u64) -> Timer {
+        Timer {
+            run: 0,
+            ilat: 0,
+            sec,
+            cclk_hz,
+            due: [ANY_DUE; TIMERS as usize],
+        }
+    }
+
+    /// With the default core clock.
+    pub fn with_default_clock(sec: DeviceId) -> Timer {
+        Timer::new(sec, DEFAULT_CCLK_HZ)
+    }
+
+    fn period_ns(&self, ctx: &DeviceCtx<'_>, t: u32) -> u64 {
+        let p = u64::from(ctx.backing_u32(per(t))).max(MIN_PER) * CCLK_PER_SCLK0;
+        cycles_ns(p, self.cclk_hz)
+    }
+
+    /// The event token of a tick of timer `t` due at `due_ns` (the due time rides in the token
+    /// so that a train is drift-free and independent of any other train of the same timer).
+    pub fn tick_token(t: u32, due_ns: u64) -> u64 {
+        u64::from(t & 7) | (due_ns << 4)
+    }
+
+    /// The timer a tick token belongs to.
+    pub fn token_timer(token: u64) -> u32 {
+        (token & 7) as u32
+    }
+
+    /// `RUN` becomes `run`: every timer going from stopped to running starts a train; a
+    /// stopped timer's pending tick is silent.
+    fn set_run(&mut self, ctx: &mut DeviceCtx<'_>, run: u32) {
+        for t in 0..TIMERS {
+            if run & !self.run & (1 << t) != 0 {
+                self.start(ctx, t);
+            }
+        }
+        self.run = run;
+    }
+
+    fn start(&mut self, ctx: &mut DeviceCtx<'_>, t: u32) {
+        let due = ctx.now_ns().saturating_add(self.period_ns(ctx, t));
+        self.due[t as usize] = due;
+        ctx.schedule_at(due, Timer::tick_token(t, due));
+    }
+}
+
+impl Device for Timer {
+    fn name(&self) -> &str {
+        "timer"
+    }
+
+    fn claims(&self) -> Vec<Range> {
+        vec![Range::new(TIMER_BASE, 0x200)]
+    }
+
+    fn read(&mut self, _ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width) -> MmrRead {
+        match addr {
+            RUN => MmrRead::Value(u64::from(self.run)),
+            DATA_ILAT => MmrRead::Value(u64::from(self.ilat)),
+            RUN_SET | RUN_CLR | STOP_CFG_SET | STOP_CFG_CLR => MmrRead::Value(0),
+            _ => MmrRead::Backing,
+        }
+    }
+
+    fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width, value: u64) -> MmrWrite {
+        let v = value as u32 & 0xff;
+        match addr {
+            RUN => self.set_run(ctx, v),
+            RUN_SET => self.set_run(ctx, self.run | v),
+            RUN_CLR => self.set_run(ctx, self.run & !v),
+            STOP_CFG_SET => ctx.set_backing_u32(STOP_CFG, ctx.backing_u32(STOP_CFG) | v),
+            STOP_CFG_CLR => ctx.set_backing_u32(STOP_CFG, ctx.backing_u32(STOP_CFG) & !v),
+            DATA_ILAT => {
+                self.ilat &= !v;
+                return MmrWrite::Backing;
+            }
+            _ => return MmrWrite::Backing,
+        }
+        MmrWrite::Handled
+    }
+
+    fn event(&mut self, ctx: &mut DeviceCtx<'_>, token: u64) {
+        let t = Timer::token_timer(token);
+        let due = token >> 4;
+        let mine = self.due[t as usize];
+        if self.run & (1 << t) == 0 || (mine != ANY_DUE && mine != due) {
+            return;
+        }
+        let next = due.saturating_add(self.period_ns(ctx, t));
+        self.due[t as usize] = next;
+        ctx.schedule_at(next, Timer::tick_token(t, next));
+        ctx.log_fmt(format_args!("timer{t} tick"));
+        if ctx.backing_u32(DATA_IMSK) & (1 << t) == 0 {
+            self.ilat |= 1 << t;
+            ctx.notify(self.sec, Request::Raise(TIMER0_SID + t).encode());
+        }
+    }
+
+    fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
+        w.write_all(b"TMR2")?;
+        w.put_u32(self.run)?;
+        w.put_u32(self.ilat)?;
+        w.put_u64(self.cclk_hz)?;
+        for &d in &self.due {
+            w.put_u64(d)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
+        let mut tag = [0u8; 4];
+        r.read_exact_into(&mut tag)?;
+        if &tag != b"TMR1" && &tag != b"TMR2" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "timer: bad snapshot tag",
+            ));
+        }
+        self.run = r.get_u32()?;
+        self.ilat = r.get_u32()?;
+        self.cclk_hz = r.get_u64()?;
+        self.due = [ANY_DUE; TIMERS as usize];
+        if &tag == b"TMR2" {
+            for d in &mut self.due {
+                *d = r.get_u64()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sec::{self, Sec, SCTL_SEN_IEN};
+    use crate::testutil::*;
+
+    /// The bootloader's timer 7 setup as the notes describe it (a 1 ms tick: PER = SCLK0/1000
+    /// = 100,000 at 100 MHz): mask the data interrupt, write CFG and PER, run.
+    #[test]
+    fn periodic_tick_latches_and_raises() {
+        let (mut b, log) = bus();
+        let sec = add(&mut b, Sec::new());
+        let tmr = add(&mut b, Timer::with_default_clock(sec));
+        w32(&mut b, sec::CCTL0, 1);
+        w32(&mut b, sec::GCTL, 1);
+        w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 7), SCTL_SEN_IEN);
+        w32(&mut b, RUN_CLR, 0x80);
+        w32(&mut b, DATA_ILAT, 0x80);
+        w32(&mut b, DATA_IMSK, 0);
+        w32(&mut b, TMR0_CFG + 0x20 * 7, 0x2c);
+        w32(&mut b, per(7), 100_000);
+        w32(&mut b, RUN_SET, 0x80);
+        assert_eq!(r32(&mut b, RUN), 0x80);
+        assert_eq!(b.timeline().peek_due(), Some(1_000_000), "1 ms at 400 MHz");
+        run_events(&mut b, 1_000_000);
+        assert_eq!(model_lines(&log), ["timer7 tick", "sec raise 12"]);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x80);
+        w32(&mut b, DATA_ILAT, 0x80);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0);
+        w32(&mut b, sec::END, TIMER0_SID + 7);
+        assert_eq!(b.timeline().peek_due(), Some(2_000_000), "no drift");
+        // masked: the tick neither latches nor raises; a stopped timer ticks no more
+        w32(&mut b, DATA_IMSK, 0x80);
+        run_events(&mut b, 2_000_000);
+        assert_eq!(model_lines(&log), ["timer7 tick"]);
+        w32(&mut b, RUN_CLR, 0x80);
+        run_events(&mut b, 5_000_000);
+        assert_eq!(model_lines(&log), Vec::<String>::new());
+        assert!(b.timeline().is_empty());
+        // RUN_SET while running starts no second train; a zero period gets the floor
+        w32(&mut b, per(0), 0);
+        w32(&mut b, RUN_SET, 0x01);
+        w32(&mut b, RUN_SET, 0x01);
+        assert_eq!(b.timeline().len(), 1);
+        assert_eq!(b.timeline().peek_due(), Some(5_000_000 + 10_000));
+        let mut s = Vec::new();
+        b.device(tmr).snapshot(&mut s).unwrap();
+        let mut t2 = Timer::new(sec, 1);
+        t2.restore(&mut s.as_slice()).unwrap();
+        assert_eq!(t2.run, 1);
+        assert_eq!(t2.cclk_hz, DEFAULT_CCLK_HZ);
+    }
+
+    /// A timer stopped and started again within a period: the tick left from the first train
+    /// is silent, and the first tick comes a period after the new start.
+    #[test]
+    fn a_restarted_timer_ticks_a_period_after_its_new_start() {
+        let (mut b, log) = timer7_bus();
+        w32(&mut b, DATA_IMSK, 0);
+        w32(&mut b, RUN_SET, 0x80);
+        run_events(&mut b, 400_000);
+        w32(&mut b, RUN_CLR, 0x80);
+        w32(&mut b, RUN_SET, 0x80);
+        run_events(&mut b, 1_000_000);
+        assert_eq!(
+            model_lines(&log),
+            Vec::<String>::new(),
+            "the old train's tick"
+        );
+        run_events(&mut b, 1_400_000);
+        assert_eq!(model_lines(&log), ["timer7 tick", "sec raise 12"]);
+        // and a snapshot keeps the train's due time
+        let mut s = Vec::new();
+        let mut t = Timer::with_default_clock(DeviceId(0));
+        t.due[7] = 2_400_000;
+        t.snapshot(&mut s).unwrap();
+        let mut t2 = Timer::with_default_clock(DeviceId(0));
+        t2.restore(&mut s.as_slice()).unwrap();
+        assert_eq!(t2.due[7], 2_400_000);
+    }
+
+    fn timer7_bus() -> (bus::SystemBus, Log) {
+        let (mut b, log) = bus();
+        let sec = add(&mut b, Sec::new());
+        add(&mut b, Timer::with_default_clock(sec));
+        w32(&mut b, sec::CCTL0, 1);
+        w32(&mut b, sec::GCTL, 1);
+        w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 7), SCTL_SEN_IEN);
+        w32(&mut b, per(7), 100_000);
+        (b, log)
+    }
+
+    /// HRM Table 21-28: `TIMER_RUN` bits are R/W, write 1 starts and write 0 stops.
+    #[test]
+    fn writing_run_starts_and_stops_timers() {
+        let (mut b, log) = timer7_bus();
+        w32(&mut b, DATA_IMSK, 0);
+        w32(&mut b, RUN, 0x80);
+        assert_eq!(r32(&mut b, RUN), 0x80);
+        assert_eq!(b.timeline().peek_due(), Some(1_000_000));
+        run_events(&mut b, 1_000_000);
+        assert_eq!(model_lines(&log), ["timer7 tick", "sec raise 12"]);
+        w32(&mut b, RUN, 0);
+        assert_eq!(r32(&mut b, RUN), 0);
+        run_events(&mut b, 3_000_000);
+        assert_eq!(model_lines(&log), Vec::<String>::new());
+    }
+
+    /// HRM Tables 21-29, 21-30, 21-34, 21-35: the `_SET` and `_CLR` aliases read 0 and set or
+    /// clear bits of `RUN` and `STOP_CFG`.
+    #[test]
+    fn the_set_and_clear_aliases_read_zero() {
+        let (mut b, _log) = timer7_bus();
+        w32(&mut b, RUN_SET, 0x80);
+        assert_eq!(r32(&mut b, RUN_SET), 0);
+        assert_eq!(r32(&mut b, RUN), 0x80);
+        w32(&mut b, RUN_CLR, 0x80);
+        assert_eq!(r32(&mut b, RUN_CLR), 0);
+        assert_eq!(r32(&mut b, RUN), 0);
+        w32(&mut b, STOP_CFG_SET, 0x80);
+        assert_eq!(r32(&mut b, STOP_CFG_SET), 0);
+        assert_eq!(r32(&mut b, STOP_CFG), 0x80);
+        w32(&mut b, STOP_CFG_CLR, 0x80);
+        assert_eq!(r32(&mut b, STOP_CFG_CLR), 0);
+        assert_eq!(r32(&mut b, STOP_CFG), 0);
+    }
+
+    /// HRM Table 21-25 and p. 956: `DATA_ILAT` latches only requests `DATA_IMSK` unmasks; a
+    /// bit already set holds while masked.
+    #[test]
+    fn a_masked_request_does_not_latch() {
+        let (mut b, log) = timer7_bus();
+        w32(&mut b, DATA_IMSK, 0x80);
+        w32(&mut b, RUN_SET, 0x80);
+        run_events(&mut b, 1_000_000);
+        assert_eq!(model_lines(&log), ["timer7 tick"]);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0);
+        w32(&mut b, DATA_IMSK, 0);
+        run_events(&mut b, 2_000_000);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x80);
+        w32(&mut b, DATA_IMSK, 0x80);
+        run_events(&mut b, 3_000_000);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x80, "held while masked");
+        let _ = model_lines(&log);
+    }
+}

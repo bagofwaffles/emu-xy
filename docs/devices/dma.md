@@ -1,0 +1,57 @@
+# DMA channels 0–21 (`devices::dma`)
+
+**HRM:** chapter 19, "Direct Memory Access (DMA)", checked. Channel `n` (0–17) at
+`0x2007c000 + 0x1000 n` (Tables A-8..A-29); `DSCPTR_NXT` `0x00`, `ADDRSTART` `0x04`, `CFG`
+`0x08`, `XCNT` `0x0c`, `XMOD` `0x10`, `YCNT` `0x14`, `YMOD` `0x18`, `DSCPTR_CUR` `0x24`,
+`DSCPTR_PRV` `0x28`, `ADDR_CUR` `0x2c`, `STAT` `0x30`, `XCNT_CUR` `0x34`, `YCNT_CUR` `0x38`. `CFG`
+(Table 19-26): EN bit 0, WNR bit 1, MSIZE bits 8–10, FLOW bits 12–14 (0 stop, 1 autobuffer, 4
+list, 5 array, 6/7 on-demand), NDSIZE bits 16–18, INT bits 20–21, TWOD bit 26. `STAT` (Table
+19-30): IRQDONE bit 0 (W1C bits 0–2), RUN bits 8–10, PBWID 12–13, MBWID 14–15; IRQDONE is set
+only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2. **Kept as
+observed:** a running channel reads RUN = 1 (`0x100`; HRM: 2 for a data transfer; the bootloader's
+reads of DMA11) and the bus widths read 0 (HRM: 32-bit both sides, `0x6000`; DMA4 reads 1).
+
+**Modelled:** `CFG` with EN starts a transfer. Autobuffer: `STAT` = RUN, `XCNT_CUR`/`ADDR_CUR`
+reset, line `dma<n> autobuffer <addr>+<count>`, nothing arrives by itself. Other flows run at
+once: memory-read units send their bytes to the channel's endpoint, memory-write units leave
+memory alone; descriptors are fetched from RAM (list: `DSCPTR_NXT` chain; array: consecutive from
+`DSCPTR_CUR`), `NDSIZE + 1` words in the order `[next,] addr, cfg, xcnt, xmod`; the line is
+`dma<n>` + ` r<addr>+<bytes>` / ` w<addr>+<bytes>` per unit. Completion 4,000 core cycles later
+(`done_cycles`): `STAT` loses RUN and gains IRQDONE when a unit asked for an interrupt, line `dma<n> done`,
+the channel's source raised if any unit had INT and the board gave the channel a source
+(`dma_sid`: SPI0 TX/RX `0x26`/`0x27`, UART0 TX/RX `0x31`/`0x32`, UART1 TX/RX `0x34`/`0x35`),
+listeners notified (SPI0 for channel 4). `STAT` W1C of bits 0–2; `CFG` without EN drops RUN.
+Everything else is backing: `XMOD`/`YMOD` are never touched by a transfer.
+
+**Pacing.** With `set_pacing(Some(DmaPacing))` (the OS board sets it when both cores keep exact
+memory time, `Cpu::exact_memory_timing`; never in the default build) MDMA0 completes after its
+bytes at its measured rate, 3.0 core cycles a byte (`DmaPacing::MEASURED`), or `done_cycles`
+if that is longer; its DDR bytes reach the cores' timing models at that rate while it runs
+(`DeviceCtx::ddr_stream`) rather than at once. MDMA1/2 likewise (`mdma.md`).
+
+Peer frames (`Reply`) returned by an endpoint are written into the UART's RX ring (channels
+11/13) a delay later: `ADDR_CUR` advances, `XCNT_CUR` counts down and wraps to `XCNT`/`ADDRSTART`;
+line `uart<n> rx <k> bytes`, or `uart<n> rx dropped (dma off)` when the ring is not running
+(with the UART's register path wired, `Dma::set_pio` as the subset installs it, the bytes go to
+the UART's `RBR` queue instead: `uart<n> rx <k> bytes to rbr`). A `dma::Pio::Tx` notification
+from the UART (a core `THR` write) sends one byte to the TX channel's endpoint.
+Injections (`Inject`, fired by `Token::Inject`) ask the endpoint for an unsolicited frame.
+
+**Observed:**
+- `// observed:` the SPI bridge's DMA4/5 use descriptor arrays in L1 scratch (`DSCPTR_CUR` =
+  `0x11b000e0`, `CFG` `0x35021`), split into bounce-slot head, aligned middle and tail
+  (`spi_bridge_dma_add_rx_buf`).
+- `// observed:` `CommUart` TX uses register mode with INT (`CFG` `0x100005`) and the RX ring is an
+  autobuffer (`CFG` `0x1007`) that `CommUart__poll_rx` reads through `ADDR_CUR`/`XCNT_CUR`.
+- `// observed:` spiboot leaves the display's reset timestamp in `DMA9_XMOD` (`0x12345678`) and
+  `DMA9_YMOD` (`CYCLES / 400000`) for the bootloader: the
+  registers must be plain and untouched by transfers; the unit test checks it.
+- `// observed:` the drivers W1C `STAT` before every start (`w 20080030/4=1`).
+
+**Not modelled:** 2-D transfers, `MSIZE` alignment faults, IRQERR/PIRQ, bandwidth, the
+peripheral FIFOs on the other end (paced channels are [stream.md](stream.md)).
+
+**Tests:** `dma::tests` (register mode with and without INT, the timestamp registers,
+descriptor array and list, stop, autobuffer ring wrap, dropped reply, tokens); the replay matches
+every `dma<n> done`, every register-mode line and every `STAT` read; the descriptor-mode lines
+depend on RAM, which the replay does not have.

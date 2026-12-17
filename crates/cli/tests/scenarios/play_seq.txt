@@ -1,0 +1,3 @@
+# PLAY from the 3.6 s snapshot (factory project), sequencer runs ~4.2 s
+3750ms key 0x33 down
+3850ms key 0x33 up

@@ -1,0 +1,17 @@
+# REC held while PLAY starts recording at the first note; S5, C4 C4 E4, STOP, PLAY plays them back (os_controls)
+3800ms key 0x12 down
+3860ms key 0x12 up
+3950ms key 0x32 down
+4050ms key 0x33 down
+4100ms key 0x33 up
+4150ms key 0x32 up
+4400ms key 0x21 down
+4500ms key 0x21 up
+4900ms key 0x21 down
+5000ms key 0x21 up
+5400ms key 0x25 down
+5500ms key 0x25 up
+6200ms key 0x34 down
+6260ms key 0x34 up
+6600ms key 0x33 down
+6660ms key 0x33 up

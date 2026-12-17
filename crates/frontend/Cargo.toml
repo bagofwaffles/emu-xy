@@ -1,0 +1,44 @@
+[package]
+name = "frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# the window: egui on winit with the glow renderer; no default fonts (Inter is ours)
+eframe = { version = "=0.37.0", default-features = false, features = ["glow", "clipboard", "wayland", "x11"] }
+# the raw key events (egui's keys merge the keypad into the digits and lose left/right Shift)
+winit = { version = "=0.30.13", default-features = false }
+# native file dialogs
+rfd = "=0.18.0"
+cpal = "=0.15.3"
+midir = "=0.10.1"
+fontdue = { version = "=0.9.3", default-features = false, features = ["std"] }
+# the font's GSUB table (tabular figures); already in the build through fontdue
+ttf-parser = { version = "=0.21.1", default-features = false, features = ["std", "opentype-layout"] }
+board = { path = "../board" }
+# `--precompile`: the translation ahead of time (`cli::precompile`) in the emulator's process
+cli = { path = "../cli" }
+bus = { path = "../bus" }
+cpu-api = { path = "../cpu-api" }
+cpu-bf = { path = "../cpu-bf" }
+host = { path = "../host" }
+devices = { path = "../devices" }
+# the storage browser reads and writes the card's volumes
+images = { path = "../images" }
+# the register numbering and names the debugger panel shares with the GDB stub
+gdb = { path = "../gdb", features = ["tcp"] }
+rom = { path = "../rom" }
+
+[[bin]]
+name = "emu-xy-gui"
+path = "src/bin/emu-xy-gui.rs"
+
+[dev-dependencies]
+# driving the window's egui UI in tests (MIT OR Apache-2.0)
+egui_kittest = { version = "=0.37.0", default-features = false }
+
+# the native macOS menu bar (MIT OR Apache-2.0)
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "=0.17.2", default-features = false }

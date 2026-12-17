@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bus",
+    "crates/cpu-api",
+    "crates/devices",
+    "crates/rom",
+    "crates/images",
+    "crates/board",
+    "crates/cpu-bf",
+    "crates/trace",
+    "crates/gdb",
+    "crates/frontend",
+    "crates/cli",
+    "crates/host",
+    "crates/oracle",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+debug = 1

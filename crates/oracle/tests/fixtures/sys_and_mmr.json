@@ -1,0 +1,168 @@
+{
+ "version": 1,
+ "track": "test",
+ "program": "test",
+ "ret_bits": 32,
+ "max_steps": 1000,
+ "stack_top": "8fff0000",
+ "magic_ret": "8ffffff0",
+ "frame_lo": "8fef0000",
+ "function": "sys_and_mmr",
+ "entry": "88000100",
+ "body_range": [
+  "88000100",
+  "88000112"
+ ],
+ "body": [
+  "88000100",
+  "88000102",
+  "88000104",
+  "88000106",
+  "88000108",
+  "8800010a",
+  "8800010e",
+  "88000110"
+ ],
+ "rules": {
+  "sys_log": true,
+  "mmr_log": true,
+  "cache_ops_nop": true,
+  "hwloop": true,
+  "blob_range": [
+   "89000000",
+   "89000000"
+  ],
+  "callee_args": {
+   "88000200": 3
+  },
+  "spin_regs": [],
+  "defaults_applied": [
+   "sys_log",
+   "cache_ops_nop",
+   "hwloop"
+  ],
+  "max_steps": 1000,
+  "ret_bits": 32
+ },
+ "image": [
+  {
+   "addr": "88000100",
+   "hex": "3000009000910092400000e3000000931000"
+  },
+  {
+   "addr": "20040000",
+   "hex": "00000000"
+  }
+ ],
+ "cases": [
+  {
+   "index": 0,
+   "status": "ok",
+   "regs": {
+    "R0": "7",
+    "R1": "88f00000",
+    "R2": "5a5a0007",
+    "R3": "5a5a0000",
+    "R4": "5a5a0001",
+    "R5": "5a5a0002",
+    "R6": "5a5a0003",
+    "R7": "5a5a0004",
+    "P0": "5a5a0005",
+    "P1": "5a5a0006",
+    "P2": "5a5a0007",
+    "P3": "5a5a0008",
+    "P4": "5a5a0009",
+    "P5": "5a5a000a",
+    "SP": "8fff0000",
+    "FP": "8ffe0000",
+    "RETS": "8ffffff0",
+    "L0": "0",
+    "L1": "0",
+    "L2": "0",
+    "L3": "0",
+    "LC0": "0",
+    "LC1": "0",
+    "IMASK": "881f"
+   },
+   "args": 3,
+   "max_steps": 1000,
+   "mem": [],
+   "result": {
+    "calls": [
+     {
+      "args": [
+       "1",
+       "88f00000",
+       "0"
+      ],
+      "content": [
+       null,
+       null,
+       null
+      ],
+      "effect": {
+       "r0": "5",
+       "r1": "0",
+       "writes": [
+        {
+         "addr": "88f00000",
+         "hex": "aabbccdd"
+        }
+       ]
+      },
+      "pc": "88000200"
+     }
+    ],
+    "end": "return",
+    "frame_ptrs": 0,
+    "oracle": [],
+    "preserve_bad": [],
+    "r0": "ddccbbaa",
+    "r1": "0",
+    "rom": [],
+    "saved": {
+     "FP": "8ffe0000",
+     "IMASK": "881f",
+     "P3": "5a5a0008",
+     "P4": "5a5a0009",
+     "P5": "5a5a000a",
+     "R4": "5a5a0001",
+     "R5": "5a5a0002",
+     "R6": "5a5a0003",
+     "R7": "5a5a0004",
+     "SP": "8fff0000"
+    },
+    "seq": [
+     "sys cli imask=881f",
+     "mmr r 20040000/4",
+     "mmr w 20040004/4=1234",
+     "sys masked r=20040000 w=20040004-20040007,88001000-88001003",
+     "sys sti imask=881f",
+     "sys call 88000200"
+    ],
+    "status": "ok",
+    "steps": 8,
+    "writes": [
+     {
+      "addr": "20040004",
+      "hex": "34120000"
+     },
+     {
+      "addr": "88001000",
+      "hex": "0000f088"
+     }
+    ]
+   }
+  }
+ ],
+ "coverage": [
+  "88000100",
+  "88000102",
+  "88000104",
+  "88000106",
+  "88000108",
+  "8800010a",
+  "8800010e",
+  "88000110"
+ ]
+}

@@ -1,0 +1,11 @@
+[package]
+name = "oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Oracle fixture runner: replays function-oracle fixtures on any CPU implementation and compares with the oracle's rules"
+
+# No dependencies on purpose: the fixtures are plain JSON written by Gson, read here by a small
+# parser (src/json.rs), so the crate builds offline and adds nothing to the workspace's licence surface.
+[dependencies]

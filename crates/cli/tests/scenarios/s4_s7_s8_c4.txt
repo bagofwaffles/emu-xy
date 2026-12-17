@@ -1,0 +1,13 @@
+# the keys that once went silent late in a run, first: S4, S7, S8 then C4 each.
+3800ms key 0x11 down   # S4
+3860ms key 0x11 up
+4050ms key 0x21 down
+4250ms key 0x21 up
+4500ms key 0x14 down   # S7
+4560ms key 0x14 up
+4750ms key 0x21 down
+4950ms key 0x21 up
+5200ms key 0x15 down   # S8
+5260ms key 0x15 up
+5450ms key 0x21 down
+5650ms key 0x21 up

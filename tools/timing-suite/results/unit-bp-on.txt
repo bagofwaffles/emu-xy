@@ -1,0 +1,145 @@
+source unit master
+mode 3
+magic 0x31525354
+version 1
+syscfg 0x00000306
+bpcfg 0x02778000
+imask 0x0000881f
+dctl 0x0000020f
+ictl 0x00000207
+ipend 0x00008000
+icplb_dflt 0x00000300
+dcplb_dflt 0x00000f00
+syscfg_run 0x00000306
+bpcfg_run 0x02778000
+ictl_run 0x00000207
+dctl_run 0x0000020f
+done 0x0000007c
+icplb_addr 0x11800000 0x04000000 0x08000000 0x80000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000
+icplb_data 0x00060003 0x00051003 0x00041003 0x00091003 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000
+dcplb_addr 0x11800000 0x04000000 0x08000000 0x80000000 0x70000000 0x38000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000
+dcplb_data 0x00060093 0x00055003 0x00045093 0x00095093 0x00084093 0x00010003 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000
+bench nop 301 291 36 35
+bench alu 292 291 36 35
+bench shift 312 291 36 35
+bench mac16 301 291 36 35
+bench mult16 301 291 36 35
+bench ldimm 301 291 36 35
+bench load_l1 292 291 36 35
+bench store_l1 292 291 36 35
+bench bundle 351 291 36 35
+bench pushpop1 1060 1059 36 35
+bench pushpop4 2596 2595 36 35
+bench pushpop7 4132 4131 36 35
+bench link 2051 2049 36 35
+bench link16 2051 2049 36 35
+bench mult32 301 291 36 35
+bench mult32_chain 516 515 36 35
+bench testset_l1 2093 2081 35 35
+bench testset_l2 2050 2050 35 35
+bench testset_ddr 2166 2050 35 35
+bench divs 353 291 36 35
+bench load_use_alu_d0 548 547 548 547
+bench load_use_alu_d1 805 803 805 803
+bench load_use_alu_d2 1092 1059 1092 1059
+bench load_use_alu_d3 1348 1315 1348 1315
+bench load_use_mac_d0 556 547 556 547
+bench load_use_mac_d1 844 803 844 803
+bench load_use_mac_d2 1100 1059 1100 1059
+bench load_use_store 548 547 561 547
+bench load_use_alu_16 548 547 548 547
+bench load_use_alu_blockb 548 547 548 547
+bench load_dag_d0 1316 1315 548 547
+bench load_dag_d1 1316 1315 804 803
+bench load_dag_d2 1340 1315 1093 1059
+bench load_dag_d3 1349 1315 1349 1315
+bench load_dag_d4 1608 1571 1608 1571
+bench dag_raw_p_d0 1572 1571 548 547
+bench dag_raw_p_d1 1572 1571 804 803
+bench dag_raw_p_d2 1588 1571 1093 1059
+bench dag_raw_p_d3 1597 1571 1348 1315
+bench dag_raw_p_d4 1608 1571 1608 1571
+bench dag_raw_i 1892 1827 548 547
+bench dag_raw_m 1828 1827 1537 1536
+bench dag_dag 548 547 548 547
+bench dag_dag_i 548 547 548 547
+bench dag_data 548 547 548 547
+bench compute_raw_alu 548 547 548 547
+bench compute_raw_mac 805 803 556 547
+bench compute_raw_shift 596 547 596 547
+bench mac_result_alu 556 547 556 547
+bench mac_result_mac 844 803 596 547
+bench mult32_result 568 547 556 547
+bench acc_read 658 547 596 547
+bench acc_chain 596 547 596 547
+bench cc_branch 805 803 805 803
+bench cc_branch_t 1092 927 1022 958
+bench sysreg_astat 548 547 548 547
+bench sysreg_rets 548 547 548 547
+bench csync 3906 3875 36 35
+bench csync_after_load 4427 4387 548 547
+bench csync_after_store 5945 5923 548 547
+bench ssync 6803 6722 36 35
+bench ssync_after_store 8843 8770 548 547
+bench ssync_after_mmr_write 15392 15392 5830 5829
+bench mmr_core_read 293 291 293 291
+bench mmr_core_order 1539 1538 772 771
+bench mmr_sys_read_port 12292 12291 293 291
+bench mmr_sys_read_use 12294 12292 548 547
+bench mmr_sys_write 5827 5826 297 291
+bench mmr_sys_write_burst 5827 5826 268 267
+bench br_nt_ok 353 291 36 35
+bench br_nt_miss 2343 1571 36 35
+bench br_t_ok 953 836 36 35
+bench br_t_miss 1470 1423 36 35
+bench br_alt 841 795 292 291
+bench jump_s 1046 1021 36 35
+bench jump_l 699 646 36 35
+bench call_next 701 701 36 35
+bench call_rts 1264 1171 36 35
+bench call_p_rts 1851 1827 36 35
+bench jump_pc_p 1382 1315 36 35
+bench call_pc_p 1319 1315 36 35
+bench lc0_write 2947 2944 36 35
+bench lt0_write_idle 2947 2944 35 35
+bench lb0_write_idle 2946 2944 35 35
+bench lt1_write_active 2948 2944 36 35
+bench inner_loop1 958 896 292 291
+bench inner_loop8 1125 1123 1093 1059
+bench inner_loop8_gap 1381 1379 1156 1123
+bench inner_loop1x4 613 611 548 547
+bench fetch_l2_nops 525 523 11 11
+bench fetch_ddr_nops 596 596 48 48
+bench fetch_ddr_nops_warm 560 523 12 11
+bench fetch_l2_loop4 261 259 67 67
+bench fetch_l2_loop5 326 323 259 259
+bench load_l2 293 291 293 291
+bench load_l2_use 548 547 548 547
+bench load_l2_stream 581 579 581 579
+bench load_rom 318 291 293 291
+bench store_l2 293 291 293 291
+bench store_l2_burst 468 387 268 267
+bench load_ddr_same 293 291 293 291
+bench load_ddr_same_use 548 547 548 547
+bench load_ddr_line 7128 7112 297 291
+bench load_ddr_line_seq 2838 2702 293 291
+bench load_ddr_page 1059 1025 40 39
+bench load_ddr_page8k 309 275 13 12
+bench store_ddr 516 515 293 291
+bench store_ddr_burst 1019 927 268 267
+bench store_ddr_line 1922 1922 297 291
+bench subbank_same 595 547 353 291
+bench load_scratch 293 291 293 291
+bench load_l2_cold 1328 1320 153 147
+bench load_l2_cold_seq 1156 1154 293 291
+bench store_l2_line 380 378 153 147
+bench fetch_l2_cold 98 70 6 6
+bench fetch_ddr_cold_long 925 925 41 5
+bench raise14_rti 364 355 35 35
+bench excpt_rtx 326 323 35 35
+bench dma_l1_same_bank 608 599 580 579
+bench dma_l1_other_block 585 579 580 579
+bench dma_ddr_core_ddr 18603 18031 7128 7090
+bench dma_ddr_rate_w4 70175 70155 53 49
+bench dma_ddr_rate_w16 26243 26223 53 49
+bench dma_ddr_core_ddr_w16 24085 23959 7212 7106

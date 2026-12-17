@@ -1,0 +1,34 @@
+# sound keys S5..S8 (0x12..0x15), then track keys T1..T4 (0x06..0x09),
+# each followed by C4 (0x21). From the 3.6 s snapshot of target/os-content.toml. 0.7 s per key.
+3800ms key 0x12 down   # S5
+3860ms key 0x12 up
+4050ms key 0x21 down
+4250ms key 0x21 up
+4500ms key 0x13 down   # S6
+4560ms key 0x13 up
+4750ms key 0x21 down
+4950ms key 0x21 up
+5200ms key 0x14 down   # S7
+5260ms key 0x14 up
+5450ms key 0x21 down
+5650ms key 0x21 up
+5900ms key 0x15 down   # S8
+5960ms key 0x15 up
+6150ms key 0x21 down
+6350ms key 0x21 up
+6600ms key 0x06 down   # T1
+6660ms key 0x06 up
+6850ms key 0x21 down
+7050ms key 0x21 up
+7300ms key 0x07 down   # T2
+7360ms key 0x07 up
+7550ms key 0x21 down
+7750ms key 0x21 up
+8000ms key 0x08 down   # T3
+8060ms key 0x08 up
+8250ms key 0x21 down
+8450ms key 0x21 up
+8700ms key 0x09 down   # T4
+8760ms key 0x09 up
+8950ms key 0x21 down
+9150ms key 0x21 up

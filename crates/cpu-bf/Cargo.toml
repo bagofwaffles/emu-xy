@@ -1,0 +1,36 @@
+[package]
+name = "cpu-bf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The `FixtureCpu` adapter for the oracle fixture runner (`interp::fixture`).
+oracle = ["dep:oracle"]
+# Timing model items 4 to 6 (docs/timing_model.md): instruction fetch (L1 SRAM versus
+# instruction cache, line fills), data memory (L1 sub-banks, data cache, write policies, L2 and
+# DDR latency), DMA contention on L1. Off by default; the rules are listed either way.
+timing-fetch = []
+timing-data = []
+# DMA contention acts on L1 data accesses, so it needs the data-side model.
+timing-dma = ["timing-data"]
+
+[dependencies]
+cpu-api = { path = "../cpu-api" }
+oracle = { path = "../oracle", optional = true }
+cranelift-codegen = "0.137"
+cranelift-frontend = "0.137"
+cranelift-jit = "0.137"
+cranelift-module = "0.137"
+cranelift-native = "0.137"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+cpu-bf = { path = ".", features = ["oracle"] }
+bus = { path = "../bus" }
+trace = { path = "../trace" }
+rom = { path = "../rom" }
+devices = { path = "../devices" }

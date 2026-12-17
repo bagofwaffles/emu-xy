@@ -1,0 +1,8 @@
+82e00400	lsetup (4, 8) lc0;
+9fe0ff03	lsetup (0x1e, 0x7fe) lc1;
+a2e01010	lsetup (4, 0x20) lc0 = p1;
+f3e02050	lsetup (6, 0x40) lc1 = p5 >> 1;
+c0e0030c	lsetup (0x6) lc0 = 0x3
+d0e00600	lsetup (0xc) lc1 = 0xffffffff
+a2e00514	lsetupz (0x4, 0xa) lc0 = p1
+f2e00828	lsetuplez (0x4, 0x10) lc1 = p2 >> 1

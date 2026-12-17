@@ -1,0 +1,13 @@
+[package]
+name = "images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "OP-XY image tooling: LDR, SPI flash, yaffs2, FAT and eMMC images"
+
+[[bin]]
+name = "opxy-mkemmc"
+path = "src/bin/opxy-mkemmc.rs"
+
+[dependencies]

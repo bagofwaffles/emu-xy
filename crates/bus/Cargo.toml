@@ -1,0 +1,12 @@
+[package]
+name = "bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cpu-api = { path = "../cpu-api" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

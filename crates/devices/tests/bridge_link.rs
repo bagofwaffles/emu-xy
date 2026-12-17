@@ -1,0 +1,1310 @@
+//! The SPI bridge at the controller level, both ends on their own bus and core, one machine:
+//! the master sends a request header and receives the reply through DMA with the PA6/PB15
+//! handshake lines mirrored between the cores, as `spi_bridge_bfm.cpp` and
+//! `spi_bridge_bfs.cpp` drive their registers (described in `docs/devices/bridge.md`). The
+//! "firmware" here is the test, which performs each side's register writes between runs of
+//! the machine, in the order the ISRs would. Run at a one-microsecond quantum and at a large
+//! one; each gives the same handshake order, and two runs at the same quantum give identical
+//! traces.
+
+use bus::{CoreId, DeviceId, Machine, MemoryMap, SystemBus};
+use cpu_api::null::{NullCpu, Op};
+use cpu_api::{Bus, MmrEvent, Width};
+use devices::bridge::{Mirror, MirrorKind, PinMirror, SpiLink, SpiLinkHandle};
+use devices::dma::{self, Dma};
+use devices::gpio::{self, Gpio};
+use devices::sec::{self, Sec, SCTL_SEN_IEN};
+use devices::spi::{self, Role, Spi, SpiConfig};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+const SEC: DeviceId = DeviceId(0);
+const DMA: DeviceId = DeviceId(1);
+const GPIO: DeviceId = DeviceId(2);
+const SPI: DeviceId = DeviceId(4);
+const M: CoreId = CoreId(0);
+const S: CoreId = CoreId(1);
+
+fn hook(log: &Log, core: u8) -> cpu_api::MmrHook {
+    let l = log.clone();
+    Box::new(move |e: &MmrEvent<'_>| {
+        let line = match *e {
+            MmrEvent::Read { addr, width, value } => {
+                format!("{core} r {addr:08x}/{}={value:x}", width.bytes())
+            }
+            MmrEvent::Write { addr, width, value } => {
+                format!("{core} w {addr:08x}/{}={value:x}", width.bytes())
+            }
+            MmrEvent::Line(s) => format!("{core} {s}"),
+        };
+        l.borrow_mut().push(line);
+    })
+}
+
+fn build_bus(core: CoreId, link: &SpiLinkHandle, log: &Log) -> SystemBus {
+    build_bus_with(core, link, log, false)
+}
+
+/// [`build_bus`]; with `slave_rdy`, the slave's SPI2 drives its `SPI_RDY` output onto PA4 and the
+/// mirror carries it to the master's PA6, as the OS board wires them.
+fn build_bus_with(core: CoreId, link: &SpiLinkHandle, log: &Log, slave_rdy: bool) -> SystemBus {
+    let master = core == M;
+    let mut b = SystemBus::new(core, MemoryMap::bf703_with_ddr(0x10_0000));
+    b.set_mmr_hook(Some(hook(log, core.0)));
+    let (status_sid, tx, rx, tx_sid, rx_sid) = if master {
+        (spi::SPI0_STATUS_SID, 4u8, 5u8, 0x26, 0x27)
+    } else {
+        (spi::SPI2_STATUS_SID, 8, 9, 0x2e, 0x2f)
+    };
+    let mut s = Sec::new();
+    s.add_retire_listener(status_sid, SPI);
+    assert_eq!(b.add_device(Box::new(s)).unwrap(), SEC);
+    let mut d = Dma::with_default_clock(SEC);
+    d.set_sid(tx, tx_sid);
+    d.set_sid(rx, rx_sid);
+    d.set_paced(tx, SPI);
+    d.set_paced(rx, SPI);
+    assert_eq!(b.add_device(Box::new(d)).unwrap(), DMA);
+    // initial inputs mirror the other side's initial outputs: PA6 high (slave busy), PC5
+    // high (no attention), PB15 high (the master's chip select released)
+    let mut g = if master {
+        Gpio::new([0x40, 0, 0x20])
+    } else {
+        Gpio::new([0, 0x8000, 0])
+    };
+    let pa6 = g.add_label("bridge pa6");
+    let attn = g.add_label("bridge attention");
+    let pb15 = g.add_label("bridge pb15");
+    g.add_listener(DeviceId(3));
+    if master {
+        // PA6's function 2 is SPI0_RDY (as `bootloader::install_with` wires it)
+        g.add_pin_listener(gpio::PORT_A, spi::RDY_PIN_MASK, SPI);
+    }
+    assert_eq!(b.add_device(Box::new(g)).unwrap(), GPIO);
+    let mirrors = if master {
+        vec![Mirror {
+            port: gpio::PORT_C,
+            bit: 11,
+            kind: MirrorKind::Level,
+            target_core: S,
+            target_gpio: GPIO,
+            target_port: gpio::PORT_B,
+            target_bit: 15,
+            label: pb15,
+            delay_ns: 0,
+        }]
+    } else {
+        vec![
+            Mirror {
+                port: gpio::PORT_A,
+                bit: 4,
+                kind: MirrorKind::LowWhenFer,
+                target_core: M,
+                target_gpio: GPIO,
+                target_port: gpio::PORT_A,
+                target_bit: 6,
+                label: pa6,
+                delay_ns: 0,
+            },
+            Mirror {
+                port: gpio::PORT_B,
+                bit: 2,
+                kind: MirrorKind::Level,
+                target_core: M,
+                target_gpio: GPIO,
+                target_port: gpio::PORT_C,
+                target_bit: 5,
+                label: attn,
+                delay_ns: 0,
+            },
+        ]
+    };
+    let mut mirror = PinMirror::new("mirror", mirrors);
+    if slave_rdy && !master {
+        mirror = mirror.with_spi_rdy(link.clone(), spi::SLAVE_RDY_PIN_MUX);
+    }
+    assert_eq!(b.add_device(Box::new(mirror)).unwrap(), DeviceId(3));
+    let (cfg, role) = if master {
+        (SpiConfig::spi0(), Role::Master { peer: (S, SPI) })
+    } else {
+        (SpiConfig::spi2_slave(), Role::Slave)
+    };
+    let mut spi = Spi::new(cfg, role, link.clone(), DMA, SEC);
+    if slave_rdy && !master {
+        spi = spi.with_rdy_gpio(GPIO, gpio::PORT_A);
+    }
+    assert_eq!(b.add_device(Box::new(spi)).unwrap(), SPI);
+    // the SEC: core enabled, the status and DMA sources enabled
+    b.write(sec::CCTL0, Width::B4, 1).unwrap();
+    b.write(sec::GCTL, Width::B4, 1).unwrap();
+    for sid in [status_sid, tx_sid, rx_sid] {
+        b.write(sec::SCTL0 + 8 * sid, Width::B4, u64::from(SCTL_SEN_IEN))
+            .unwrap();
+    }
+    b
+}
+
+fn w(m: &mut Machine, core: CoreId, addr: u32, v: u32) {
+    m.with_bus(core, |b| b.write(addr, Width::B4, u64::from(v)).unwrap());
+}
+
+fn r(m: &mut Machine, core: CoreId, addr: u32) -> u32 {
+    m.with_bus(core, |b| b.read(addr, Width::B4).unwrap() as u32)
+}
+
+fn words(m: &mut Machine, core: CoreId, addr: u32, ws: &[u32]) {
+    for (i, &x) in ws.iter().enumerate() {
+        w(m, core, addr + 4 * i as u32, x);
+    }
+}
+
+fn step(m: &mut Machine, log: &Log, what: &str) {
+    log.borrow_mut().push(format!("-- {what}"));
+    let t = m.now_ns() + 200_000;
+    m.run_until(t);
+}
+
+const SPI0: u32 = spi::SPI0_BASE;
+const SPI2: u32 = spi::SPI2_BASE;
+const DESC: u32 = 0x11b0_00e0;
+const HDR_RX: u32 = 0x11b0_0100;
+const HDR_TX: u32 = 0x11b0_0180;
+const PAD: u32 = 0x11b0_01c0;
+const REQ: u32 = 0x11b0_0200;
+const REPLY: u32 = 0x11b0_0300;
+
+/// One echo request (`0x0a`, argument `0x12345678`) and its 8-byte reply.
+fn exchange(quantum_ns: u64) -> Vec<String> {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(quantum_ns);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+
+    // -- init, both sides (SpiBridgeBfs__init / SpiBridgeBfm::init)
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DIR_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DATA_SET), 0x4);
+    w(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DIR_SET), 0x4);
+    w(&mut m, S, SPI2 + spi::CTL, 0x510);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10010);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10018);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2510);
+    w(&mut m, S, SPI2 + spi::TFIFO, 0);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10101);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DIR_SET), 0x800);
+    w(&mut m, M, SPI0 + spi::CTL, 0x510 | 0x2082);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x10010 | 8);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x10018);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    step(&mut m, &log, "init");
+    assert_eq!(
+        r(&mut m, M, gpio::reg(gpio::PORT_A, gpio::DATA)) & 0x40,
+        0x40,
+        "slave busy"
+    );
+
+    // -- A: the slave arms the header receive (arm_header_rx / start_rx) and hands PA4 over
+    words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 3, 4]);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    w(&mut m, S, SPI2 + spi::IMSK_CLR, 0x400);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    step(&mut m, &log, "A slave armed");
+    assert_eq!(
+        r(&mut m, M, gpio::reg(gpio::PORT_A, gpio::DATA)) & 0x40,
+        0,
+        "slave ready"
+    );
+
+    // -- B: the master asserts CS and sends the 12-byte header (send_header_args)
+    words(&mut m, M, REQ, &[0x0a, 0x1234_5678, 0]);
+    words(&mut m, M, DESC, &[REQ, 0x0013_0221, 3, 4]);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_CLR), 0x800);
+    w(&mut m, M, SPI0 + spi::STAT, 0xffff_ffff);
+    w(&mut m, M, dma::reg(4, dma::STAT), 1);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::TWC, 3);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    step(&mut m, &log, "B header sent");
+    let got: Vec<u32> = m.with_bus(S, |b| {
+        (0..3)
+            .map(|i| b.read(HDR_RX + 4 * i, Width::B4).unwrap() as u32)
+            .collect()
+    });
+    assert_eq!(
+        got,
+        [0x0a, 0x1234_5678, 0],
+        "the header landed in the slave's RAM"
+    );
+    assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+    assert_eq!(r(&mut m, M, SPI0 + spi::ILAT) & spi::STAT_TF, spi::STAT_TF);
+    assert_eq!(r(&mut m, M, dma::reg(4, dma::STAT)), dma::STAT_IRQDONE);
+
+    // -- C: the master's TX DMA ISR unmasks TF; the TF ISR masks, clears, disables (the header
+    // releases CS) and finds the slave still busy with the header: it waits for PA6 to rise
+    w(&mut m, M, dma::reg(4, dma::STAT), 1);
+    w(&mut m, M, SPI0 + spi::IMSK_SET, 0x800);
+    w(&mut m, M, SPI0 + spi::IMSK_CLR, 0x800);
+    w(&mut m, M, SPI0 + spi::STAT, 0x800);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x10018);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2592);
+    step(&mut m, &log, "C master TF handled");
+
+    // -- D: the slave's RX DMA ISR: the echo reply is built but the master is not ready
+    // (PB15 low), so it is parked and SPI2 released (FER_CLR, EN and REN off)
+    w(&mut m, S, dma::reg(9, dma::STAT), 1);
+    words(&mut m, S, HDR_TX, &[0x0a, !0x1234_5678u32]);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10014);
+    step(&mut m, &log, "D slave parked");
+    assert_eq!(
+        r(&mut m, M, gpio::reg(gpio::PORT_A, gpio::DATA)) & 0x40,
+        0x40,
+        "slave busy"
+    );
+
+    // -- E: the master's PA6 rise: CS released, the request's handler wants the 8-byte reply
+    // but the slave is busy: the receive is parked until PA6 falls
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    step(&mut m, &log, "E cs released");
+    assert_eq!(
+        r(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DATA)) & 0x8000,
+        0x8000
+    );
+
+    // -- F: the slave's PB15 interrupt starts the parked reply: TX mode, the descriptor list
+    // (header, pad), TWC 2, TEN, EN, PA4 to SPI2
+    words(
+        &mut m,
+        S,
+        DESC,
+        &[HDR_TX, 0x0003_5321, 1, 8, PAD, 0x0013_0321, 1, 8],
+    );
+    w(&mut m, S, SPI2 + spi::CTL, 0x6510);
+    w(&mut m, S, SPI2 + spi::STAT, 0xffff_ffff);
+    w(&mut m, S, dma::reg(8, dma::STAT), 1);
+    w(&mut m, S, dma::reg(8, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(8, dma::CFG), 0x3_5021);
+    w(&mut m, S, SPI2 + spi::TWC, 2);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10115);
+    w(&mut m, S, SPI2 + spi::CTL, 0x6511);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    step(&mut m, &log, "F reply armed");
+
+    assert_eq!(
+        r(&mut m, S, dma::reg(8, dma::STAT)),
+        dma::STAT_IRQDONE,
+        "the list ran into the FIFO"
+    );
+    assert_eq!(link.borrow().s2m_len(), 2);
+
+    // -- G: the master's PA6 fall: CS asserted, the receive started (start_rx_dma)
+    words(&mut m, M, DESC, &[REPLY, 0x0013_0323, 1, 8]);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_CLR), 0x800);
+    w(&mut m, M, dma::reg(5, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(5, dma::CFG), 0x3_5023);
+    w(&mut m, M, SPI0 + spi::RWC, 2);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    step(&mut m, &log, "G reply clocked");
+    let got: Vec<u32> = m.with_bus(M, |b| {
+        (0..2)
+            .map(|i| b.read(REPLY + 4 * i, Width::B4).unwrap() as u32)
+            .collect()
+    });
+    assert_eq!(
+        got,
+        [0x0a, !0x1234_5678u32],
+        "the reply landed in the master's RAM"
+    );
+    assert_eq!(r(&mut m, M, dma::reg(5, dma::STAT)), dma::STAT_IRQDONE);
+    assert_eq!(
+        r(&mut m, S, SPI2 + spi::ILAT) & spi::STAT_TF,
+        spi::STAT_TF,
+        "slave TF"
+    );
+
+    // -- H: the slave's TX DMA ISR unmasks TF; its TF ISR takes PA4 back, masks, disables
+    // TEN (the pad is dropped), clears, stops DMA8
+    w(&mut m, S, dma::reg(8, dma::STAT), 1);
+    w(&mut m, S, SPI2 + spi::IMSK_SET, 0x800);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::IMSK_CLR, 0x800);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10114);
+    w(&mut m, S, SPI2 + spi::STAT, 0x800);
+    w(&mut m, S, dma::reg(8, dma::CFG), 0x3_5020);
+    step(&mut m, &log, "H slave done");
+    assert_eq!(link.borrow().s2m_len(), 0, "nothing left on the link");
+
+    // -- I: the master's RX DMA ISR: REN off, EN off, the slave is busy: CS released
+    w(&mut m, M, dma::reg(5, dma::STAT), 1);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x1001c);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2592);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    step(&mut m, &log, "I done");
+    assert_eq!(
+        r(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DATA)) & 0x8000,
+        0x8000
+    );
+
+    let l = log.borrow().clone();
+    l
+}
+
+fn handshake(trace: &[String]) -> Vec<String> {
+    trace
+        .iter()
+        .filter(|l| l.contains("bridge ") || l.starts_with("--"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn request_and_reply_in_both_directions() {
+    let fine = exchange(1_000);
+    let coarse = exchange(100_000);
+    let expected = [
+        "-- init",
+        "-- A slave armed",
+        "0 bridge pa6 low",
+        "-- B header sent",
+        "1 bridge pb15 low",
+        "-- C master TF handled",
+        "-- D slave parked",
+        "0 bridge pa6 high",
+        "-- E cs released",
+        "1 bridge pb15 high",
+        "-- F reply armed",
+        "0 bridge pa6 low",
+        "-- G reply clocked",
+        "1 bridge pb15 low",
+        "-- H slave done",
+        "0 bridge pa6 high",
+        "-- I done",
+        "1 bridge pb15 high",
+    ];
+    assert_eq!(handshake(&fine), expected);
+    assert_eq!(handshake(&coarse), expected);
+    // the data path's model lines, in order, the same at both quanta
+    let data = |t: &[String]| -> Vec<String> {
+        t.iter()
+            .filter(|l| {
+                l.contains("burst")
+                    || l.contains("clocked")
+                    || l.contains("dma")
+                    || l.contains("sec raise")
+            })
+            .cloned()
+            .collect()
+    };
+    assert_eq!(data(&fine), data(&coarse));
+    assert!(data(&fine).iter().any(|l| l == "0 spi0 burst 3"));
+    assert!(data(&fine).iter().any(|l| l == "1 spi2 clocked 3"));
+    assert!(data(&fine).iter().any(|l| l == "1 sec raise 2f"));
+    assert!(data(&fine).iter().any(|l| l == "0 sec raise 27"));
+    assert!(data(&fine).iter().any(|l| l == "1 sec raise 2d"));
+}
+
+#[test]
+fn two_runs_give_identical_traces() {
+    assert_eq!(exchange(1_000), exchange(1_000));
+    assert_eq!(exchange(100_000), exchange(100_000));
+}
+
+/// HRM Table A-55 / A-57: `IMSK` is at `0x30` (`0x2c` is not a register); `IMSK_SET`/`CLR`
+/// set and clear the mask that `IMSK` reads.
+#[test]
+fn imsk_reads_at_0x30() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(1_000);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    for (core, base) in [(M, SPI0), (S, SPI2)] {
+        w(&mut m, core, base + spi::IMSK_SET, 0xc00);
+        w(&mut m, core, base + spi::IMSK_CLR, 0x400);
+        assert_eq!(r(&mut m, core, base + 0x30), 0x800);
+        assert_eq!(r(&mut m, core, base + 0x2c), 0, "0x2c is not IMSK");
+    }
+}
+
+const PAYLOAD: u32 = 0x11b0_0400;
+
+/// The master clocks `twc` words of `sent` (its TX DMA holds all of `sent`) in one burst into a slave whose RX DMA is armed for a 3-word
+/// header; the slave then re-arms DMA9 from each of `rearm` (descriptor `[addr, cfg, xcnt,
+/// xmod]`) in turn, as the OS's header-done ISR does for the payload, without disabling SPI2.
+fn burst_then_rearm(sent: &[u32], twc: u32, rearm: &[[u32; 4]]) -> Machine {
+    burst_with_program(sent, &[REQ, 0x0013_0221, sent.len() as u32, 4], twc, rearm)
+}
+
+/// [`burst_then_rearm`] with the master's DMA4 descriptor array `program` (descriptors of
+/// `[addr, cfg, xcnt, xmod]`) over `sent` stored at `REQ`.
+fn burst_with_program(sent: &[u32], program: &[u32], twc: u32, rearm: &[[u32; 4]]) -> Machine {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(1_000);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    w(&mut m, S, SPI2 + spi::CTL, 0x510);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10010);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10018);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2510);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10101);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DIR_SET), 0x800);
+    w(&mut m, M, SPI0 + spi::CTL, 0x510 | 0x2082);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x10010 | 8);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x10018);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    step(&mut m, &log, "init");
+    // the slave arms the 3-word header receive with RX flow control on (CTL 0x2_2511:
+    // FCEN, FCCH = 0 (RX), FCWM = 50%)
+    words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 3, 4]);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    step(&mut m, &log, "slave armed");
+    words(&mut m, M, REQ, sent);
+    words(&mut m, M, DESC, program);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_CLR), 0x800);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::TWC, twc);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    // the link shows the master's burst pending until it completes
+    assert!(link.borrow().burst_pending(), "burst scheduled");
+    step(&mut m, &log, "burst sent");
+    assert!(!link.borrow().burst_pending(), "burst complete");
+    for d in rearm {
+        assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+        w(&mut m, S, dma::reg(9, dma::STAT), 1);
+        w(&mut m, S, dma::reg(9, dma::CFG), 0);
+        words(&mut m, S, DESC, d);
+        w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+        w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+        step(&mut m, &log, "slave re-armed");
+    }
+    m
+}
+
+fn ram(m: &mut Machine, core: CoreId, addr: u32, n: u32) -> Vec<u32> {
+    m.with_bus(core, |b| {
+        (0..n)
+            .map(|i| b.read(addr + 4 * i, Width::B4).unwrap() as u32)
+            .collect()
+    })
+}
+
+/// A request header and its payload in one burst (the OS's ClockSync request: 12-byte
+/// header, 11-byte payload padded to 12). The words past the header DMA's end stay in the RX
+/// FIFO while RX flow control holds the master (HRM p. 29-9, 29-61) and the re-armed DMA
+/// drains them.
+#[test]
+fn words_past_the_header_reach_the_rearmed_dma() {
+    let sent = [0x000b_b90b, 1, 2, 0x4433_2211, 0x8877_6655, 0xccbb_aa99];
+    let mut m = burst_then_rearm(&sent, sent.len() as u32, &[[PAYLOAD, 0x0013_0223, 3, 4]]);
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), sent[..3]);
+    assert_eq!(ram(&mut m, S, PAYLOAD, 3), sent[3..]);
+    assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+}
+
+/// An 11-byte payload DMA (MSIZE 1) takes the word that holds its last byte whole: the pad
+/// byte is dropped, and the next header starts at its own first byte.
+#[test]
+fn a_byte_dma_finishing_mid_word_drops_the_rest_of_the_word() {
+    let sent = [
+        0x000b_b90b,
+        1,
+        2,
+        0x4433_2211,
+        0x8877_6655,
+        0xccbb_aa99,
+        0x0a,
+        0x1234_5678,
+        0,
+    ];
+    let mut m = burst_then_rearm(
+        &sent,
+        sent.len() as u32,
+        &[[PAYLOAD, 0x0013_0023, 0xb, 1], [HDR_RX, 0x0013_0223, 3, 4]],
+    );
+    assert_eq!(
+        ram(&mut m, S, PAYLOAD, 3),
+        [0x4433_2211, 0x8877_6655, 0x00bb_aa99]
+    );
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), [0x0a, 0x1234_5678, 0]);
+}
+
+/// A header and a payload read from an address that is not word-aligned, as the OS's
+/// CPU-link stream request sends a slice of its transmit ring (`spi_bridge_bfm`
+/// at `0x11a01478`, `// observed:` DMA4 programs `11b00440+c` then `80004eb2+94` at 3.489 s).
+/// The DMA streams the descriptors' elements into 32-bit peripheral words without a gap
+/// (HRM p. 19-22, work unit transitions: a descriptor chain does not pause the channel, and
+/// PSIZE stays the same within it), so the slave receives the payload bytes in order. Before
+/// the fix, a TX staging read that ended mid-word sent a zero-padded word and the payload
+/// arrived with zero bytes inserted and its tail lost (the slave's sample-map commit was one
+/// of the lost CPU-link messages).
+#[test]
+fn a_payload_from_an_unaligned_address_arrives_unshifted() {
+    const BYTES: u32 = 0x94;
+    let mut sent = vec![0x0094_b90b, 1, 2, 0, 0, 0, 0, 0];
+    // REQ + 0x20.. holds bytes 0, 1, 2, ...; the payload starts at byte 2
+    sent.extend((0..0x26u32).map(|i| u32::from_le_bytes([0, 1, 2, 3].map(|k| (4 * i + k) as u8))));
+    let program = [
+        REQ,
+        0x0003_5221, // 3 words, MSIZE 4, descriptor array, no interrupt
+        3,
+        4,
+        REQ + 0x22,
+        0x0013_0121, // MSIZE 2 from a half-word-aligned address
+        BYTES / 2,
+        2,
+    ];
+    let words_out = 3 + BYTES / 4;
+    let mut m = burst_with_program(
+        &sent,
+        &program,
+        words_out,
+        &[[PAYLOAD, 0x0013_0223, BYTES / 4, 4]],
+    );
+    let want: Vec<u32> = (0..BYTES / 4)
+        .map(|i| u32::from_le_bytes([0, 1, 2, 3].map(|k| (2 + 4 * i + k) as u8)))
+        .collect();
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), sent[..3]);
+    assert_eq!(ram(&mut m, S, PAYLOAD, BYTES / 4), want);
+}
+
+/// ClockSync's second phase: the master's TX DMA holds a 12-byte header but `TWC` is 2. The
+/// DMA fills the TX FIFO past the word count and completes (its done ISR is what unmasks TF);
+/// the SPI clocks 2 words. Disabling SPI0 clears the TX FIFO (HRM p. 29-75), so the third word
+/// does not lead the next transfer.
+#[test]
+fn master_tx_dma_completes_past_twc_and_disable_clears_the_fifo() {
+    let mut m = burst_then_rearm(&[0x0b, 0x1111_1111, 0x2222_2222], 2, &[]);
+    assert_eq!(r(&mut m, M, dma::reg(4, dma::STAT)), dma::STAT_IRQDONE);
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 2);
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    w(&mut m, M, SPI0 + spi::CTL, 0x2592);
+    words(&mut m, M, REQ, &[0x77]);
+    words(&mut m, M, DESC, &[REQ, 0x0013_0221, 1, 4]);
+    w(&mut m, M, dma::reg(4, dma::STAT), 1);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::TWC, 1);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    step(&mut m, &log, "one word");
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), [0x0b, 0x1111_1111, 0x77]);
+}
+
+/// Both ends driven by registers, as waffle-boot's bridge does it (described, not its code):
+/// the slave arms a receive and polls `STAT` until RFE clears before each `RFIFO` read; the
+/// master sends words, polling TFF clear before each `TFIFO` write, and waits for TF; the
+/// slave then answers by filling its TX FIFO while TFF is clear, and the master receives with
+/// RTI and a word count, polling RFE before each `RFIFO` read (HRM Table 29-31, p. 29-11).
+/// Before RFE was modelled the slave read `RFIFO` before the master had sent anything and got
+/// zeros. A receive-initiated master clocks only what its RX FIFO has room for (p. 29-12), so
+/// a reply longer than the FIFO arrives whole, in order, as the reads free room.
+#[test]
+fn register_driven_ends_poll_rfe_and_tff() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(1_000);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    let stat = |m: &mut Machine, core: CoreId| {
+        let base = if core == M { SPI0 } else { SPI2 };
+        r(m, core, base + spi::STAT)
+    };
+    // the slave: 32-bit words, RX flow control, enabled; a receive armed (REN)
+    w(&mut m, S, SPI2 + spi::CTL, 0x2400);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2401);
+    w(&mut m, S, SPI2 + spi::STAT, 0xffff_ffff);
+    w(&mut m, S, SPI2 + spi::RXCTL, 1);
+    step(&mut m, &log, "slave armed");
+    assert_eq!(
+        stat(&mut m, S) & spi::STAT_RFE,
+        spi::STAT_RFE,
+        "nothing sent yet"
+    );
+    // the master: 32-bit words, master, enabled; send three words with TWC
+    w(&mut m, M, SPI0 + spi::CTL, 0x403);
+    assert_eq!(
+        stat(&mut m, M) & (spi::STAT_RFE | spi::STAT_TFF),
+        spi::STAT_RFE
+    );
+    w(&mut m, M, SPI0 + spi::STAT, 0xffff_ffff);
+    w(&mut m, M, SPI0 + spi::TWC, 3);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0xd);
+    for x in [0x01, 0x0a, 0xa5a5_5a5a] {
+        assert_eq!(stat(&mut m, M) & spi::STAT_TFF, 0, "room to write");
+        w(&mut m, M, SPI0 + spi::TFIFO, x);
+    }
+    assert_eq!(stat(&mut m, M) & spi::STAT_TF, spi::STAT_TF, "TWC reached");
+    w(&mut m, M, SPI0 + spi::TXCTL, 0);
+    w(&mut m, M, SPI0 + spi::STAT, spi::STAT_TF);
+    assert_eq!(stat(&mut m, M) & spi::STAT_TF, 0, "TF is W1C");
+    step(&mut m, &log, "request sent");
+    let mut got = Vec::new();
+    while stat(&mut m, S) & spi::STAT_RFE == 0 {
+        got.push(r(&mut m, S, SPI2 + spi::RFIFO));
+    }
+    assert_eq!(got, [0x01, 0x0a, 0xa5a5_5a5a]);
+    // the slave's reply, twelve words: the TX FIFO takes eight, then TFF
+    w(&mut m, S, SPI2 + spi::TXCTL, 1);
+    let reply: Vec<u32> = (0..12).map(|k| 0x100 + k).collect();
+    let mut out = 0;
+    while out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
+        w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
+        out += 1;
+    }
+    assert_eq!(out, spi::FIFO_DEPTH, "TFF at the FIFO's depth");
+    // the master receives with RTI and RWC = 12; it clocks eight, as many as fit
+    w(&mut m, M, SPI0 + spi::RWC, 12);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0xd);
+    assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 8, "stops at a full RX FIFO");
+    step(&mut m, &log, "eight clocked");
+    // the slave drains what came in (the master's idle words) and tops up its TX FIFO
+    while stat(&mut m, S) & spi::STAT_RFE == 0 {
+        r(&mut m, S, SPI2 + spi::RFIFO);
+    }
+    while out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
+        w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
+        out += 1;
+    }
+    assert_eq!(out, reply.len());
+    let mut got = Vec::new();
+    for _ in 0..reply.len() {
+        assert_eq!(stat(&mut m, M) & spi::STAT_RFE, 0, "a word waits");
+        got.push(r(&mut m, M, SPI0 + spi::RFIFO));
+    }
+    assert_eq!(got, reply);
+    assert_eq!(stat(&mut m, M) & spi::STAT_RFE, spi::STAT_RFE);
+    assert_eq!(stat(&mut m, M) & spi::STAT_RF, spi::STAT_RF, "RWC reached");
+    assert!(
+        !log.borrow().iter().any(|l| l.contains("overrun")),
+        "no word lost"
+    );
+}
+
+/// A reply session after the bridge has switched to quad I/O, both ends by registers, as
+/// waffle-boot drives it (described, not its code). The slave's send has only its transmit
+/// channel on: it fills its TX FIFO while TFF is clear, keeps writing as TFF clears, and ends
+/// once every word is written, TFS reads empty and `STAT.SPIF` (bit 0) is set. The master
+/// receives with RTI and `RWC`, polling RFE before each `RFIFO` read. Before SPIF was
+/// modelled the slave's send never saw it and waited for its word timeout; it must also not
+/// see it before the master has clocked the last word (HRM Table 29-31, p. 29-74).
+#[test]
+fn quad_io_slave_send_ends_on_spif() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(1_000);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    let stat = |m: &mut Machine, core: CoreId| {
+        let base = if core == M { SPI0 } else { SPI2 };
+        r(m, core, base + spi::STAT)
+    };
+    let sent = |s: u32| (s >> 16) & 7 == 4 && s & spi::STAT_SPIF != 0;
+    for (core, base) in [(M, SPI0), (S, SPI2)] {
+        assert_eq!(r(&mut m, core, base + spi::STAT), 0x0044_0001, "HRM reset");
+    }
+    // both ends: quad I/O (MIOM 2), 32-bit words; the master with MSTR
+    w(&mut m, S, SPI2 + spi::CTL, 0x20_0400);
+    w(&mut m, S, SPI2 + spi::CTL, 0x20_0401);
+    w(&mut m, M, SPI0 + spi::CTL, 0x20_0402);
+    w(&mut m, M, SPI0 + spi::CTL, 0x20_0403);
+    // the slave's send: transmit only, the FIFO filled while TFF is clear
+    w(&mut m, S, SPI2 + spi::TXCTL, 1);
+    let reply: Vec<u32> = (0..12).map(|k| 0x5100 + k).collect();
+    let mut out = 0;
+    while out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
+        w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
+        out += 1;
+    }
+    assert_eq!(out, spi::FIFO_DEPTH);
+    assert_eq!(stat(&mut m, S) & spi::STAT_SPIF, 0, "words wait to go out");
+    // the master's receive: RTI and RWC = 12; it clocks what its RX FIFO has room for
+    w(&mut m, M, SPI0 + spi::RWC, 12);
+    w(&mut m, M, SPI0 + spi::RXCTL, 5);
+    step(&mut m, &log, "eight clocked");
+    // the slave's poll loop, one pass per step of the machine
+    let mut got = Vec::new();
+    let mut ended_at = None;
+    for pass in 0..64 {
+        if out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
+            w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
+            out += 1;
+        }
+        // a fresh read: one taken before the last write can show the FIFO drained with that word
+        // still to go
+        if out == reply.len() && sent(stat(&mut m, S)) {
+            ended_at = Some(pass);
+            break;
+        }
+        // the master reads one word while one waits
+        if stat(&mut m, M) & spi::STAT_RFE == 0 {
+            got.push(r(&mut m, M, SPI0 + spi::RFIFO));
+        }
+        step(&mut m, &log, "pass");
+    }
+    assert!(ended_at.is_some(), "the send saw SPIF");
+    assert_eq!(
+        r(&mut m, M, SPI0 + spi::RWCR),
+        12,
+        "ended after the last word"
+    );
+    assert_eq!(stat(&mut m, S) & 0x0044_0001, 0x0044_0001, "slave idle");
+    while stat(&mut m, M) & spi::STAT_RFE == 0 {
+        got.push(r(&mut m, M, SPI0 + spi::RFIFO));
+    }
+    assert_eq!(got, reply);
+    assert_eq!(stat(&mut m, M) & spi::STAT_RF, spi::STAT_RF, "RWC reached");
+    assert_eq!(
+        stat(&mut m, M) & spi::STAT_SPIF,
+        spi::STAT_SPIF,
+        "master idle"
+    );
+    assert!(!log.borrow().iter().any(|l| l.contains("overrun")));
+}
+
+/// Two cores with the bridge's ready line as the master's flow control: the slave's PA4 an
+/// output driven high, handed to SPI2 (FER) while a transfer is armed, mirrored to the master's
+/// PA6, which the master routes to `SPI0_RDY` (function 2, FER) with `CTL.FCEN` (active low).
+fn flow_controlled_pair() -> (Machine, Log, SpiLinkHandle) {
+    pair_with(false)
+}
+
+fn pair_with(slave_rdy: bool) -> (Machine, Log, SpiLinkHandle) {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(1_000);
+    for core in [M, S] {
+        let bus = build_bus_with(core, &link, &log, slave_rdy);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DIR_SET), 0x10);
+    w(
+        &mut m,
+        M,
+        gpio::reg(gpio::PORT_A, gpio::MUX),
+        spi::RDY_PIN_MUX << 12,
+    );
+    w(
+        &mut m,
+        M,
+        gpio::reg(gpio::PORT_A, gpio::FER_SET),
+        spi::RDY_PIN_MASK,
+    );
+    (m, log, link)
+}
+
+/// The slave's ready line, PA4: handed to SPI2 (low at the master) or taken back (high).
+fn slave_ready(m: &mut Machine, ready: bool) {
+    let r = if ready { gpio::FER_SET } else { gpio::FER_CLR };
+    w(m, S, gpio::reg(gpio::PORT_A, r), 0x10);
+}
+
+/// waffle-boot's `stat` request (described, not its code): one 9-word master send, by
+/// registers, with flow control on PA6. The slave receives it in two parts: the 3-word header,
+/// then, after taking its ready line back and re-arming, the 6-word payload. While the line is
+/// high the master starts no word (HRM p. 29-9): the payload waits in its TX FIFO, `STAT.FCS`
+/// reads the stall, TF waits for the count, and nothing reaches a slave whose receive is off.
+/// Before the stall was modelled the master clocked the payload into the gap and the slave
+/// lost it.
+#[test]
+fn master_stalls_while_the_slave_drops_ready_mid_send() {
+    let (mut m, log, _link) = flow_controlled_pair();
+    let stat = |m: &mut Machine, core: CoreId| {
+        let base = if core == M { SPI0 } else { SPI2 };
+        r(m, core, base + spi::STAT)
+    };
+    let req: Vec<u32> = [0x0017_0122, 0, 0]
+        .into_iter()
+        .chain((0..6).map(|k| 0x6661_7900 + k))
+        .collect();
+    // the slave: 32-bit words, RX flow control (FCWM 50%), enabled, a receive armed, the
+    // ready line handed over
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2400);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2401);
+    w(&mut m, S, SPI2 + spi::RXCTL, 1);
+    slave_ready(&mut m, true);
+    // the master: 32-bit words, FCEN, master, enabled
+    w(&mut m, M, SPI0 + spi::CTL, 0x2403);
+    step(&mut m, &log, "slave armed");
+    assert_eq!(stat(&mut m, M) & spi::STAT_FCS, 0, "PA6 low: ready");
+    // the master's send: TWC = 9, the header first
+    w(&mut m, M, SPI0 + spi::STAT, 0xffff_ffff);
+    w(&mut m, M, SPI0 + spi::TWC, 9);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0xd);
+    for &x in &req[..3] {
+        assert_eq!(stat(&mut m, M) & spi::STAT_TFF, 0);
+        w(&mut m, M, SPI0 + spi::TFIFO, x);
+    }
+    step(&mut m, &log, "header sent");
+    // the slave takes the header, ends that part and takes its ready line back
+    let mut got = Vec::new();
+    while stat(&mut m, S) & spi::STAT_RFE == 0 {
+        got.push(r(&mut m, S, SPI2 + spi::RFIFO));
+    }
+    assert_eq!(got, req[..3]);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0);
+    slave_ready(&mut m, false);
+    step(&mut m, &log, "slave between parts");
+    assert_eq!(stat(&mut m, M) & spi::STAT_FCS, spi::STAT_FCS, "PA6 high");
+    // the master writes the payload while TFF is clear: it waits in the TX FIFO
+    for &x in &req[3..] {
+        assert_eq!(stat(&mut m, M) & spi::STAT_TFF, 0);
+        w(&mut m, M, SPI0 + spi::TFIFO, x);
+    }
+    step(&mut m, &log, "payload written");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 3, "no word started");
+    let s = stat(&mut m, M);
+    assert_eq!(s & (spi::STAT_TF | spi::STAT_SPIF), 0, "words wait");
+    assert_eq!((s >> 16) & 7, 0, "TFS: not empty");
+    // the slave re-arms for the payload and hands the line over again: the master resumes
+    w(&mut m, S, SPI2 + spi::RXCTL, 1);
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "slave re-armed");
+    let s = stat(&mut m, M);
+    assert_eq!(s & spi::STAT_FCS, 0);
+    assert_eq!(s & spi::STAT_TF, spi::STAT_TF, "TWC reached");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 9);
+    let mut got = Vec::new();
+    while stat(&mut m, S) & spi::STAT_RFE == 0 {
+        got.push(r(&mut m, S, SPI2 + spi::RFIFO));
+    }
+    assert_eq!(got, req[3..], "the payload whole, in order");
+    let lines = log.borrow();
+    assert!(!lines.iter().any(|l| l.contains("overrun")));
+    let rdy: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("rdy") || l.contains("spi2 clocked"))
+        .map(String::as_str)
+        .collect();
+    // the first resume: FCEN was set while PA6 was still high, a stall the `CTL` write began
+    // (no line); the slave is told of the header (one word per write), then of the six payload
+    // words in one burst, only after it re-armed
+    assert_eq!(
+        rdy,
+        [
+            "0 spi0 rdy resume",
+            "1 spi2 clocked 1",
+            "1 spi2 clocked 1",
+            "1 spi2 clocked 1",
+            "0 spi0 rdy stall",
+            "0 spi0 rdy resume",
+            "1 spi2 clocked 6",
+        ]
+    );
+}
+
+/// A DMA-fed burst when the slave drops ready part-way: the word in flight completes, no new
+/// one starts (HRM p. 29-9, "the current transfer continues"), and the rest go when ready
+/// returns. 32-bit words at `CLK` = 1 take 640 ns each; the line rises 1 µs into the burst (one
+/// quantum), during the second word.
+#[test]
+fn dma_burst_stops_after_the_word_in_flight() {
+    let (mut m, log, link) = flow_controlled_pair();
+    let sent: Vec<u32> = (0..8).map(|k| 0xd000 + k).collect();
+    // the slave: an 8-word receive by DMA9, RX flow control, the ready line handed over
+    words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 8, 4]);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "slave armed");
+    // the master: DMA4 with the 8 words, TWC = 8, one burst
+    words(&mut m, M, REQ, &sent);
+    words(&mut m, M, DESC, &[REQ, 0x0013_0221, 8, 4]);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    w(&mut m, M, SPI0 + spi::TWC, 8);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    let t0 = m.now_ns();
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    assert!(link.borrow().burst_pending(), "burst scheduled");
+    assert_eq!(t0 % 1_000, 0, "on a quantum boundary");
+    m.run_until(t0 + 1_000);
+    slave_ready(&mut m, false);
+    m.run_until(t0 + 20_000);
+    assert!(!link.borrow().burst_pending(), "the cut burst ended");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 2, "one done, one in flight");
+    assert_eq!(r(&mut m, S, SPI2 + spi::RWCR), 2);
+    assert_eq!(ram(&mut m, S, HDR_RX, 2), sent[..2]);
+    assert_eq!(
+        r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_FCS,
+        spi::STAT_FCS
+    );
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "ready again");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 8);
+    assert_eq!(ram(&mut m, S, HDR_RX, 8), sent);
+    assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+    let bursts: Vec<String> = log
+        .borrow()
+        .iter()
+        .filter(|l| l.contains("spi0 burst") || l.contains("rdy"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        bursts,
+        [
+            "0 spi0 rdy stall",
+            "0 spi0 burst 2",
+            "0 spi0 rdy resume",
+            "0 spi0 burst 6",
+        ]
+    );
+}
+
+/// [`flow_controlled_pair`] with the slave's SPI2 driving PA4 while the pin is handed to it: PA4's
+/// `PORT_MUX` function 2 (`SPI2_RDY`, data sheet Table 8), as waffle-boot's slave sets it.
+fn slave_rdy_pair() -> (Machine, Log, SpiLinkHandle) {
+    let (mut m, log, link) = pair_with(true);
+    w(
+        &mut m,
+        S,
+        gpio::reg(gpio::PORT_A, gpio::MUX),
+        spi::SLAVE_RDY_PIN_MUX << 8,
+    );
+    (m, log, link)
+}
+
+/// The log lines that show the flow: the slave's output, the master's stall and its bursts,
+/// the slave told of clocked words, and any error.
+fn flow_lines(log: &Log) -> Vec<String> {
+    log.borrow()
+        .iter()
+        .filter(|l| {
+            [
+                "ready",
+                " rdy ",
+                "spi0 burst",
+                "spi2 clocked",
+                "underrun",
+                "overrun",
+                "held",
+            ]
+            .iter()
+            .any(|k| l.contains(k))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pa6_high(m: &mut Machine) -> bool {
+    r(m, M, gpio::reg(gpio::PORT_A, gpio::DATA)) & 0x40 != 0
+}
+
+/// Transmit flow control, by registers (waffle-boot's reply, described, not its code): the slave
+/// sets transmit flow control (`CTL` `0x6510`, then with EN; after the link the quad I/O
+/// `0x00206510`), loads `TWC` with the reply's 4 words, enables TEN with TWCEN (and REN in single
+/// I/O), writes the first 2 words and hands PA4 to SPI2. The master receives with `RWC` = 4 and RTI
+/// by registers, with flow control on PA6. HRM p. 29-9: the slave deasserts `SPI_RDY` whenever its
+/// TX FIFO is empty (FCWM 0), and the master starts no word while it is deasserted, so the master
+/// stops after the second word and goes on one word per word the slave writes; no word is clocked
+/// out of an empty TX FIFO (no TUR). The slave's `TWC` counts down and TF sets with the last word.
+#[test]
+fn master_stalls_on_an_empty_slave_tx_fifo() {
+    for slave_ctl in [0x6510u32, 0x20_6510] {
+        let quad = slave_ctl & 0x30_0000 != 0;
+        let (mut m, log, link) = slave_rdy_pair();
+        let reply = [0xe000_0001u32, 0xe000_0002, 0xe000_0003, 0xe000_0004];
+        w(&mut m, S, SPI2 + spi::CTL, slave_ctl);
+        w(&mut m, S, SPI2 + spi::CTL, slave_ctl | 1);
+        w(&mut m, S, SPI2 + spi::STAT, 0xb000_0ff0);
+        w(&mut m, S, SPI2 + spi::TWC, 4);
+        if !quad {
+            w(&mut m, S, SPI2 + spi::RXCTL, 1);
+        }
+        w(&mut m, S, SPI2 + spi::TXCTL, 9);
+        for &x in &reply[..2] {
+            w(&mut m, S, SPI2 + spi::TFIFO, x);
+        }
+        slave_ready(&mut m, true);
+        step(&mut m, &log, "slave reply set up");
+        assert!(!pa6_high(&mut m), "two words to go: ready");
+        // the master's receive: 32-bit words, FCEN, master; RWC = 4, REN|RTI|RWCEN
+        w(&mut m, M, SPI0 + spi::CTL, 0x2403);
+        w(&mut m, M, SPI0 + spi::RWC, 4);
+        w(&mut m, M, SPI0 + spi::RXCTL, 0xd);
+        step(&mut m, &log, "master receiving");
+        assert_eq!(
+            r(&mut m, M, SPI0 + spi::RWCR),
+            2,
+            "stopped at the empty TX FIFO"
+        );
+        assert!(pa6_high(&mut m), "deasserted");
+        assert_eq!(
+            r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_FCS,
+            spi::STAT_FCS
+        );
+        assert_eq!(r(&mut m, S, SPI2 + spi::TWC), 2, "two to go");
+        assert_eq!(r(&mut m, S, SPI2 + spi::STAT) & spi::STAT_TF, 0);
+        for (k, &x) in reply[2..].iter().enumerate() {
+            w(&mut m, S, SPI2 + spi::TFIFO, x);
+            step(&mut m, &log, "a word written");
+            assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 3 + k as u32);
+        }
+        let s = r(&mut m, S, SPI2 + spi::STAT);
+        assert_eq!(
+            s & (spi::STAT_TF | spi::STAT_TUR | spi::STAT_TC),
+            spi::STAT_TF
+        );
+        assert_eq!(r(&mut m, S, SPI2 + spi::TWC), 0);
+        assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_RF, spi::STAT_RF);
+        let got: Vec<u32> = (0..4).map(|_| r(&mut m, M, SPI0 + spi::RFIFO)).collect();
+        assert_eq!(got, reply, "{slave_ctl:#x}");
+        assert_eq!(link.borrow().words_s2m, 4);
+        assert_eq!(
+            flow_lines(&log),
+            // PA6 fell before the master set FCEN: no stall to resume from
+            [
+                "1 spi2 ready deassert",
+                "1 spi2 ready assert",
+                "0 spi0 burst 2",
+                "1 spi2 clocked 2",
+                "1 spi2 ready deassert",
+                "0 spi0 rdy stall",
+                "1 spi2 ready assert",
+                "0 spi0 rdy resume",
+                "0 spi0 burst 1",
+                "1 spi2 clocked 1",
+                "1 spi2 ready deassert",
+                "0 spi0 rdy stall",
+                "1 spi2 ready assert",
+                "0 spi0 rdy resume",
+                "0 spi0 burst 1",
+                "1 spi2 clocked 1",
+                "1 spi2 ready deassert",
+                "0 spi0 rdy stall",
+            ],
+            "{slave_ctl:#x}"
+        );
+    }
+}
+
+/// Transmit flow control, a DMA-fed burst: the master receives 6 words into DMA5 (one burst), the
+/// slave has written 3. The burst ends after the third word, the master stalls while the slave's TX
+/// FIFO is empty, and resumes with a second burst when the slave writes the rest; the words arrive
+/// whole and in order, none from an empty FIFO.
+#[test]
+fn dma_burst_stalls_on_an_empty_slave_tx_fifo_and_resumes() {
+    let (mut m, log, link) = slave_rdy_pair();
+    let reply: Vec<u32> = (0..6).map(|k| 0xf000 + k).collect();
+    w(&mut m, S, SPI2 + spi::CTL, 0x6510);
+    w(&mut m, S, SPI2 + spi::CTL, 0x6511);
+    w(&mut m, S, SPI2 + spi::TWC, 6);
+    w(&mut m, S, SPI2 + spi::TXCTL, 9);
+    for &x in &reply[..3] {
+        w(&mut m, S, SPI2 + spi::TFIFO, x);
+    }
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "slave reply set up");
+    words(&mut m, M, DESC, &[REPLY, 0x0013_0223, 6, 4]);
+    w(&mut m, M, dma::reg(5, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(5, dma::CFG), 0x3_5023);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2403);
+    w(&mut m, M, SPI0 + spi::RWC, 6);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x1001d);
+    assert!(link.borrow().burst_pending(), "burst scheduled");
+    step(&mut m, &log, "first burst");
+    assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 3);
+    assert!(pa6_high(&mut m));
+    assert_eq!(
+        r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_FCS,
+        spi::STAT_FCS
+    );
+    for &x in &reply[3..] {
+        w(&mut m, S, SPI2 + spi::TFIFO, x);
+    }
+    step(&mut m, &log, "rest written");
+    assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 6);
+    assert_eq!(ram(&mut m, M, REPLY, 6), reply);
+    assert_eq!(r(&mut m, M, dma::reg(5, dma::STAT)), dma::STAT_IRQDONE);
+    assert_eq!(
+        r(&mut m, S, SPI2 + spi::STAT) & (spi::STAT_TF | spi::STAT_TUR),
+        spi::STAT_TF
+    );
+    let bursts: Vec<String> = flow_lines(&log)
+        .into_iter()
+        .filter(|l| l.contains("burst") || l.contains("rdy"))
+        .collect();
+    assert_eq!(
+        bursts,
+        // the three late words are written before PA6's fall reaches the master: one burst
+        [
+            "0 spi0 burst 3",
+            "0 spi0 rdy stall",
+            "0 spi0 rdy resume",
+            "0 spi0 burst 3",
+            "0 spi0 rdy stall",
+        ]
+    );
+}
+
+/// Receive flow control (waffle-boot's request, described, not its code): the slave sets receive
+/// flow control with the half-full watermark (`CTL` `0x00022510`, then with EN; after the link the
+/// quad I/O `0x00222510`), enables REN, hands PA4 over and reads `RFIFO` while RFE is clear. The
+/// master sends 5 words by registers (`TWC` = 5, TEN|TTI|TWCEN). With 32-bit words the RX FIFO
+/// holds 2, so one waiting word is half full: the slave deasserts and the master stalls with the
+/// rest in its TX FIFO until the slave reads (HRM p. 29-9). Nothing is lost or held, and the
+/// master's TF sets with the fifth word.
+#[test]
+fn slave_rx_half_full_holds_the_master() {
+    for slave_ctl in [0x2_2510u32, 0x22_2510] {
+        let (mut m, log, _link) = slave_rdy_pair();
+        let req: Vec<u32> = (0..5).map(|k| 0x1000_0000 + k).collect();
+        w(&mut m, S, SPI2 + spi::CTL, slave_ctl);
+        w(&mut m, S, SPI2 + spi::CTL, slave_ctl | 1);
+        w(&mut m, S, SPI2 + spi::RXCTL, 1);
+        slave_ready(&mut m, true);
+        w(&mut m, M, SPI0 + spi::CTL, 0x2403);
+        step(&mut m, &log, "slave armed");
+        assert!(!pa6_high(&mut m));
+        w(&mut m, M, SPI0 + spi::TWC, 5);
+        w(&mut m, M, SPI0 + spi::TXCTL, 0xd);
+        for &x in &req {
+            assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TFF, 0);
+            w(&mut m, M, SPI0 + spi::TFIFO, x);
+        }
+        step(&mut m, &log, "request written");
+        assert_eq!(
+            r(&mut m, M, SPI0 + spi::TWCR),
+            1,
+            "one word, then the watermark"
+        );
+        assert_eq!(r(&mut m, M, SPI0 + spi::TWC), 4, "TWC counts down");
+        assert!(pa6_high(&mut m));
+        let s = r(&mut m, M, SPI0 + spi::STAT);
+        assert_eq!(s & (spi::STAT_FCS | spi::STAT_TF), spi::STAT_FCS);
+        let mut got = Vec::new();
+        while got.len() < req.len() {
+            assert_eq!(
+                r(&mut m, S, SPI2 + spi::STAT) & spi::STAT_RFE,
+                0,
+                "{got:x?}"
+            );
+            got.push(r(&mut m, S, SPI2 + spi::RFIFO));
+            step(&mut m, &log, "slave read a word");
+        }
+        assert_eq!(got, req, "{slave_ctl:#x}");
+        assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TF, spi::STAT_TF);
+        let lines = flow_lines(&log);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("held") || l.contains("overrun")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("spi2 clocked 1"))
+                .count(),
+            5
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("rdy stall")).count(),
+            5,
+            "{lines:?}"
+        );
+    }
+}
+
+/// The assumption that keeps the factory path: a header and payload in one master burst (the master
+/// does not obey ready, as the factory OS's master with PA6 a GPIO) into a slave with RX flow
+/// control at the half-full watermark and DMA9 armed for the 3-word header. The payload words wait
+/// in the RX FIFO past the program's end (`rx held`); they do not deassert the slave's output, so
+/// the master's PA6 stays low, and the re-armed DMA drains them.
+#[test]
+fn words_held_past_the_rx_program_keep_ready_asserted() {
+    let (mut m, log, _link) = pair_with(true);
+    let sent = [0x000b_b90b, 1, 2, 0x4433_2211, 0x8877_6655, 0xccbb_aa99];
+    w(
+        &mut m,
+        M,
+        gpio::reg(gpio::PORT_A, gpio::FER_CLR),
+        spi::RDY_PIN_MASK,
+    );
+    w(
+        &mut m,
+        S,
+        gpio::reg(gpio::PORT_A, gpio::MUX),
+        spi::SLAVE_RDY_PIN_MUX << 8,
+    );
+    words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 3, 4]);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "slave armed");
+    assert!(!pa6_high(&mut m));
+    words(&mut m, M, REQ, &sent);
+    words(&mut m, M, DESC, &[REQ, 0x0013_0221, 6, 4]);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::TWC, 6);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x2593);
+    step(&mut m, &log, "burst sent");
+    assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+    assert!(!pa6_high(&mut m), "held words keep ready asserted");
+    w(&mut m, S, dma::reg(9, dma::STAT), 1);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    words(&mut m, S, DESC, &[PAYLOAD, 0x0013_0223, 3, 4]);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    step(&mut m, &log, "slave re-armed");
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), sent[..3]);
+    assert_eq!(ram(&mut m, S, PAYLOAD, 3), sent[3..]);
+    let lines = log.borrow();
+    assert!(
+        !lines.iter().any(|l| l.contains("bridge pa6 high")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("ready deassert")));
+}

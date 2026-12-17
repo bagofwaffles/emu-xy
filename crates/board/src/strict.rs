@@ -1,0 +1,520 @@
+//! `[strict]`: behaviours of the silicon the emulator otherwise forgives, each behind its own key
+//! and off by default, so that a board file without the table runs, hashes and snapshots as it
+//! did before the table existed (`docs/board.md`, "Strict behaviours").
+
+use cpu_api::Cpu;
+
+/// The `[strict]` keys.
+pub const STRICT_KEYS: &[&str] = &[
+    "self_nest",
+    "ram_fill",
+    "unclaimed_mmr",
+    "emmc_cmd_ns",
+    "emmc_data_ns",
+    "emmc_busy_ns",
+    "emmc_switch_ns",
+    "emmc_erase_ns",
+    "cycles_offset",
+    "uart_baud",
+    "uart_gate",
+    "peer_crc",
+    "codec_boot_ns",
+    "codec_clocks",
+    "irq_idle_high",
+    "emmc_ri_enabled",
+    "emmc_stream",
+    "emmc_idmac_lag_ns",
+];
+
+/// The `[strict]` table as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrictSection {
+    /// `self_nest`: SYSCFG.SNEN is obeyed (PRM "Self-Nesting of Core Interrupts", p. 4-43;
+    /// `cpu_bf::interp::cec`).
+    pub self_nest: bool,
+    /// `ram_fill`: every RAM region of both chips holds this 32-bit word, little-endian and
+    /// repeated, at power-on instead of zeros; the boot ROM's memory initialisation then zeroes
+    /// what it zeroes (L2 and L1, HRM Table 36-11 and p. 36-5), so with the default `BCODE` the
+    /// pattern survives in DDR. `None`: zeros.
+    pub ram_fill: Option<u32>,
+    /// `unclaimed_mmr`: a system MMR access no device model claims completes with nothing
+    /// stored (a read returns 0) and raises the core's hardware error on the chip's SEC (PRM
+    /// p. 4-47, HRM Table 8-2's `SYS_C0_HW_ERR`, `bus::UnmappedMmr::BusError`). Off: such an
+    /// MMR is storage, as it was.
+    pub unclaimed_mmr: bool,
+    /// `emmc_cmd_ns`: the eMMC card's response latency, ns, added to every command with a
+    /// response (`devices::rsi::RsiConfig::cmd_ns`). `None`: 0.
+    pub emmc_cmd_ns: Option<u64>,
+    /// `emmc_data_ns`: the card's read access time, ns, before a read's data phase
+    /// (`RsiConfig::data_ns`). `None`: 0.
+    pub emmc_data_ns: Option<u64>,
+    /// `emmc_busy_ns`: how long the card stays busy (programming, READY_FOR_DATA clear) after a
+    /// write, and after an erase or a switch without a time of its own (`RsiConfig::program_ns`).
+    /// `None`: 0.
+    pub emmc_busy_ns: Option<u64>,
+    /// `emmc_switch_ns`: the card's busy time after a CMD6 switch other than a flush
+    /// (`RsiConfig::switch_ns`). `None`: `emmc_busy_ns`'s.
+    pub emmc_switch_ns: Option<u64>,
+    /// `emmc_erase_ns`: the card's busy time after a CMD38 erase (`RsiConfig::erase_ns`).
+    /// `None`: `emmc_busy_ns`'s.
+    pub emmc_erase_ns: Option<u64>,
+    /// `cycles_offset`: the cores' `CYCLES2:CYCLES` differ by this many cycles from reset on,
+    /// the slave's ahead when positive and the master's when negative, as two chips whose
+    /// counters did not start together would. `None`: both start at 0 (PRM: CYCLES resets to 0).
+    pub cycles_offset: Option<i64>,
+    /// `uart_baud`: a UART transmit DMA transfer completes at the line rate of `UART_CLK` and
+    /// `UART_CTL`'s frame (`devices::dma::UartStrict::baud`). Off: 4000 core cycles whatever its
+    /// length.
+    pub uart_baud: bool,
+    /// `uart_gate`: a UART moves transmit bytes only with `CTL.EN` and `IMSK.ETBEI`, receive bytes
+    /// only with `CTL.EN` and `IMSK.ERBFI` (`devices::dma::UartStrict::gate`).
+    pub uart_gate: bool,
+    /// `peer_crc`: the PSoC and Nordic peers drop a frame whose CRC-8 is wrong, logged
+    /// (`devices::teserial::Framer::set_check`). Off: the check byte is not read.
+    pub peer_crc: bool,
+    /// `codec_boot_ns`: after a software reset (a write to register 0) the codec's registers are
+    /// back at their defaults and it NAKs its address for this long; its boot flags (`0x1880`,
+    /// `0x1980` bit 7) read set only after it (`devices::twi::Codec`). `None`: the reset is
+    /// instant, as before.
+    pub codec_boot_ns: Option<u64>,
+    /// `codec_clocks`: the codec drives the TDM bus's clocks (both SPORTs) only while its FLL,
+    /// its system clock and AIF1's bit-clock and frame masters are set; a reset stops them
+    /// (`devices::sport::CodecPort::clocks_run`). Off: the frames run from reset.
+    pub codec_clocks: bool,
+    /// `irq_idle_high`: the slave's three audio interrupt inputs (PA15 from the class-D amplifier,
+    /// PB4 from the codec, PC14 from the headphone DAC) read high while none of their chips
+    /// asserts one. Off: low.
+    pub irq_idle_high: bool,
+    /// `emmc_ri_enabled`: the eMMC controller's IDMAC sets `IDSTS.TI`/`RI` only when `IDINTEN`
+    /// enables them (`devices::rsi::RsiConfig::ri_enabled_only`). Off: whatever `IDINTEN` holds.
+    pub emmc_ri_enabled: bool,
+    /// `emmc_stream`: the eMMC data phase moves each block to or from memory as the card's bus
+    /// delivers it, `DTO` with the last (`RsiConfig::stream`). Off: every byte at the phase's end.
+    pub emmc_stream: bool,
+    /// `emmc_idmac_lag_ns` (implies `emmc_stream`): a read's last block lands this long after `DTO`
+    /// (`RsiConfig::idmac_lag_ns`). `None`: 0.
+    pub emmc_idmac_lag_ns: Option<u64>,
+}
+
+impl StrictSection {
+    /// From the parsed board file; a key that is present must be a boolean.
+    pub fn parse(t: &crate::toml::Toml) -> Result<StrictSection, String> {
+        let flag = |key: &str| -> Result<bool, String> {
+            match (t.bool("strict", key), t.keys("strict").contains(&key)) {
+                (Some(b), _) => Ok(b),
+                (None, false) => Ok(false),
+                (None, true) => Err(format!("[strict] {key} is `true` or `false`")),
+            }
+        };
+        let word = |key: &str| -> Result<Option<u32>, String> {
+            match (t.int("strict", key), t.keys("strict").contains(&key)) {
+                (Some(v), _) => u32::try_from(v)
+                    .map(Some)
+                    .map_err(|_| format!("[strict] {key} is a 32-bit word")),
+                (None, false) => Ok(None),
+                (None, true) => Err(format!("[strict] {key} is a 32-bit word")),
+            }
+        };
+        let ns = |key: &str| -> Result<Option<u64>, String> {
+            match (t.int("strict", key), t.keys("strict").contains(&key)) {
+                (Some(v), _) => u64::try_from(v)
+                    .map(Some)
+                    .map_err(|_| format!("[strict] {key} is a time in ns, 0 or more")),
+                (None, false) => Ok(None),
+                (None, true) => Err(format!("[strict] {key} is a time in ns, 0 or more")),
+            }
+        };
+        Ok(StrictSection {
+            self_nest: flag("self_nest")?,
+            ram_fill: word("ram_fill")?,
+            unclaimed_mmr: flag("unclaimed_mmr")?,
+            emmc_cmd_ns: ns("emmc_cmd_ns")?,
+            emmc_data_ns: ns("emmc_data_ns")?,
+            emmc_busy_ns: ns("emmc_busy_ns")?,
+            emmc_switch_ns: ns("emmc_switch_ns")?,
+            emmc_erase_ns: ns("emmc_erase_ns")?,
+            cycles_offset: t.int("strict", "cycles_offset").map_or_else(
+                || match t.keys("strict").contains(&"cycles_offset") {
+                    true => Err("[strict] cycles_offset is an integer".to_string()),
+                    false => Ok(None),
+                },
+                |v| Ok(Some(v)),
+            )?,
+            uart_baud: flag("uart_baud")?,
+            uart_gate: flag("uart_gate")?,
+            peer_crc: flag("peer_crc")?,
+            codec_boot_ns: ns("codec_boot_ns")?,
+            codec_clocks: flag("codec_clocks")?,
+            irq_idle_high: flag("irq_idle_high")?,
+            emmc_ri_enabled: flag("emmc_ri_enabled")?,
+            emmc_stream: flag("emmc_stream")?,
+            emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
+        })
+    }
+
+    /// The core's share ([`cpu_api::Strict`]).
+    pub fn core(&self) -> cpu_api::Strict {
+        cpu_api::Strict {
+            self_nest: self.self_nest,
+        }
+    }
+
+    /// Fold the keys that are on into the board's config hash (`os_snap::config_hash`): a file
+    /// with none on hashes as one from before the table existed.
+    pub fn hash(&self, h: u64) -> u64 {
+        let h = [
+            (self.self_nest, &b"strict self_nest"[..]),
+            (self.unclaimed_mmr, b"strict unclaimed_mmr"),
+            (self.uart_baud, b"strict uart_baud"),
+            (self.uart_gate, b"strict uart_gate"),
+            (self.peer_crc, b"strict peer_crc"),
+            (self.codec_clocks, b"strict codec_clocks"),
+            (self.irq_idle_high, b"strict irq_idle_high"),
+            (self.emmc_ri_enabled, b"strict emmc_ri_enabled"),
+            (self.emmc_stream, b"strict emmc_stream"),
+        ]
+        .into_iter()
+        .filter(|&(on, _)| on)
+        .fold(h, |h, (_, tag)| crate::os_snap::fnv64(h, tag));
+        let h = match self.ram_fill {
+            Some(w) => crate::os_snap::fnv64(
+                crate::os_snap::fnv64(h, b"strict ram_fill"),
+                &w.to_le_bytes(),
+            ),
+            None => h,
+        };
+        // a time of 0 is the default: it hashes as no key
+        let h = [
+            (self.emmc_cmd_ns, &b"strict emmc_cmd_ns"[..]),
+            (self.emmc_data_ns, b"strict emmc_data_ns"),
+            (self.emmc_busy_ns, b"strict emmc_busy_ns"),
+            (self.codec_boot_ns, b"strict codec_boot_ns"),
+            (self.emmc_idmac_lag_ns, b"strict emmc_idmac_lag_ns"),
+        ]
+        .into_iter()
+        .filter_map(|(v, tag)| v.filter(|&v| v != 0).map(|v| (v, tag)))
+        .fold(h, |h, (v, tag)| {
+            crate::os_snap::fnv64(crate::os_snap::fnv64(h, tag), &v.to_le_bytes())
+        });
+        // these replace emmc_busy_ns's time for their commands, so 0 is a value of its own
+        let h = [
+            (self.emmc_switch_ns, &b"strict emmc_switch_ns"[..]),
+            (self.emmc_erase_ns, b"strict emmc_erase_ns"),
+        ]
+        .into_iter()
+        .filter_map(|(v, tag)| v.map(|v| (v, tag)))
+        .fold(h, |h, (v, tag)| {
+            crate::os_snap::fnv64(crate::os_snap::fnv64(h, tag), &v.to_le_bytes())
+        });
+        match self.cycles_offset {
+            Some(v) if v != 0 => crate::os_snap::fnv64(
+                crate::os_snap::fnv64(h, b"strict cycles_offset"),
+                &v.to_le_bytes(),
+            ),
+            _ => h,
+        }
+    }
+
+    /// Each core's `CYCLES2:CYCLES` after a reset, `[master, slave]` ([`Self::cycles_offset`]).
+    pub fn start_cycles(&self) -> [u64; 2] {
+        match self.cycles_offset.unwrap_or(0) {
+            v if v >= 0 => [0, v as u64],
+            v => [v.unsigned_abs(), 0],
+        }
+    }
+
+    /// Set the reset cores' counters (a no-op without `cycles_offset`).
+    pub fn reset_cycles(&self, cores: [&mut dyn Cpu; 2]) {
+        if self.cycles_offset.unwrap_or(0) == 0 {
+            return;
+        }
+        for (cpu, c) in cores.into_iter().zip(self.start_cycles()) {
+            cpu.regs_mut().set_cycles64(c);
+        }
+    }
+
+    /// The UARTs' share, for both chips' device subsets.
+    pub fn uart(&self) -> devices::dma::UartStrict {
+        devices::dma::UartStrict {
+            baud: self.uart_baud,
+            gate: self.uart_gate,
+        }
+    }
+
+    /// The eMMC card's latencies into its configuration.
+    pub fn emmc(&self, cfg: &mut devices::rsi::RsiConfig) {
+        cfg.cmd_ns = self.emmc_cmd_ns.unwrap_or(0);
+        cfg.data_ns = self.emmc_data_ns.unwrap_or(0);
+        cfg.program_ns = self.emmc_busy_ns.unwrap_or(0);
+        cfg.switch_ns = self.emmc_switch_ns;
+        cfg.erase_ns = self.emmc_erase_ns;
+        cfg.ri_enabled_only = self.emmc_ri_enabled;
+        cfg.idmac_lag_ns = self.emmc_idmac_lag_ns.unwrap_or(0);
+        // a lag is a streamed phase's
+        cfg.stream = self.emmc_stream || cfg.idmac_lag_ns > 0;
+        cfg.flag_done = cfg.ri_enabled_only || cfg.stream;
+    }
+
+    /// One chip's bus: with `unclaimed_mmr` an unclaimed system MMR is a bus error that raises
+    /// `SYS_C0_HW_ERR` on the SEC at `sec`.
+    pub fn bus(&self, b: &mut bus::SystemBus, sec: bus::DeviceId) {
+        if self.unclaimed_mmr {
+            b.set_unmapped_mmr(bus::UnmappedMmr::BusError {
+                sec,
+                token: devices::sec::Request::Raise(devices::sec::SID_C0_HW_ERR).encode(),
+            });
+        }
+    }
+
+    /// The power-on RAM of one chip's bus: `ram_fill`'s word, or zeros (`fill` false keeps
+    /// what the bus holds, a fresh bus's zeros), then the boot ROM's memory initialisation
+    /// for `bcode`.
+    pub fn power_on_ram(&self, b: &mut bus::SystemBus, fill: bool, bcode: u32) {
+        match self.ram_fill {
+            Some(w) => b.fill_ram(w),
+            None if fill => b.zero_ram(0, u32::MAX),
+            None => {}
+        }
+        for (base, len) in rom::preboot::memory_init(bcode) {
+            b.zero_ram(base, len);
+        }
+    }
+
+    /// Give `cpu` the core's share; a core that does not model them is refused when one is on.
+    pub fn apply(&self, cpu: &mut dyn Cpu) -> Result<(), String> {
+        let s = self.core();
+        if s != cpu_api::Strict::default() && !cpu.set_strict(s) {
+            return Err("[strict]: the core does not model these behaviours".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoardFile;
+    use std::path::Path;
+
+    #[test]
+    fn keys_parse_hash_and_default_off() {
+        let off = BoardFile::parse("[os]\n", Path::new("/")).unwrap();
+        assert_eq!(off.strict, StrictSection::default());
+        let explicit = BoardFile::parse("[os]\n[strict]\nself_nest = false\n", Path::new("/"));
+        let explicit = explicit.unwrap();
+        assert_eq!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&explicit),
+            "a key that is off hashes as no table"
+        );
+        let on = BoardFile::parse("[os]\n[strict]\nself_nest = true\n", Path::new("/")).unwrap();
+        assert!(on.strict.self_nest);
+        assert!(on.strict.core().self_nest);
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&on)
+        );
+        let e = BoardFile::parse("[strict]\nself_nest = 1\n", Path::new("/")).unwrap_err();
+        assert!(e.contains("[strict] self_nest is `true` or `false`"), "{e}");
+        let fill = BoardFile::parse("[os]\n[strict]\nram_fill = 0xdeadbeef\n", Path::new("/"));
+        let fill = fill.unwrap();
+        assert_eq!(fill.strict.ram_fill, Some(0xdead_beef));
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&fill)
+        );
+        let u = BoardFile::parse("[os]\n[strict]\nunclaimed_mmr = true\n", Path::new("/"));
+        let u = u.unwrap();
+        assert!(u.strict.unclaimed_mmr);
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&u)
+        );
+        let e = BoardFile::parse(
+            "[os]\n[strict]\nemmc_cmd_ns = 0\nemmc_data_ns = 0\nemmc_busy_ns = 0\n",
+            Path::new("/"),
+        );
+        assert_eq!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&e.unwrap()),
+            "a latency of 0 hashes as no key"
+        );
+        let m = BoardFile::parse(
+            "[os]\n[strict]\nemmc_cmd_ns = 20000\nemmc_data_ns = 300000\nemmc_busy_ns = 2000000\n",
+            Path::new("/"),
+        )
+        .unwrap();
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&m)
+        );
+        let mut cfg = devices::rsi::RsiConfig::default();
+        m.strict.emmc(&mut cfg);
+        assert_eq!(
+            (cfg.cmd_ns, cfg.data_ns, cfg.program_ns),
+            (20_000, 300_000, 2_000_000)
+        );
+        let mut cfg = devices::rsi::RsiConfig::default();
+        off.strict.emmc(&mut cfg);
+        assert_eq!(
+            (cfg.cmd_ns, cfg.data_ns, cfg.program_ns),
+            (0, 0, devices::rsi::RsiConfig::default().program_ns)
+        );
+        // the done-bit line only with a key that concerns it
+        assert!(!cfg.flag_done);
+        for key in ["ri_enabled = true", "stream = true", "idmac_lag_ns = 100"] {
+            let f = BoardFile::parse(&format!("[os]\n[strict]\nemmc_{key}\n"), Path::new("/"));
+            let mut cfg = devices::rsi::RsiConfig::default();
+            f.unwrap().strict.emmc(&mut cfg);
+            assert!(cfg.flag_done, "{key}");
+        }
+        let se = BoardFile::parse(
+            "[os]\n[strict]\nemmc_busy_ns = 300000000\nemmc_switch_ns = 0\nemmc_erase_ns = 50000000\n",
+            Path::new("/"),
+        )
+        .unwrap();
+        let busy = BoardFile::parse("[os]\n[strict]\nemmc_busy_ns = 300000000\n", Path::new("/"));
+        assert_ne!(
+            crate::os_snap::config_hash(&busy.unwrap()),
+            crate::os_snap::config_hash(&se),
+            "a switch time of 0 is not the busy time"
+        );
+        let mut cfg = devices::rsi::RsiConfig::default();
+        se.strict.emmc(&mut cfg);
+        assert_eq!(
+            (cfg.program_ns, cfg.switch_busy_ns(), cfg.erase_busy_ns()),
+            (300_000_000, 0, 50_000_000)
+        );
+        let c = BoardFile::parse("[os]\n[strict]\ncycles_offset = -400\n", Path::new("/"));
+        let c = c.unwrap();
+        assert_eq!(c.strict.start_cycles(), [400, 0]);
+        let c = BoardFile::parse("[os]\n[strict]\ncycles_offset = 1000\n", Path::new("/"));
+        let c = c.unwrap();
+        assert_eq!(c.strict.start_cycles(), [0, 1000]);
+        assert_eq!(off.strict.start_cycles(), [0, 0]);
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&c)
+        );
+        let mut m = cpu_bf::interp::Interp::new();
+        let mut s = cpu_bf::interp::Interp::new();
+        c.strict.reset_cycles([&mut m, &mut s]);
+        assert_eq!((m.regs().cycles64(), s.regs().cycles64()), (0, 1000));
+        let u = BoardFile::parse(
+            "[os]\n[strict]\nuart_baud = true\nuart_gate = true\n",
+            Path::new("/"),
+        );
+        let u = u.unwrap();
+        assert_eq!(
+            u.strict.uart(),
+            devices::dma::UartStrict {
+                baud: true,
+                gate: true
+            }
+        );
+        assert_eq!(off.strict.uart(), devices::dma::UartStrict::default());
+        let none = BoardFile::parse("[os]\n", Path::new("/")).unwrap();
+        for k in [
+            "codec_boot_ns = 5000",
+            "codec_clocks = true",
+            "irq_idle_high = true",
+            "emmc_ri_enabled = true",
+            "emmc_stream = true",
+            "emmc_idmac_lag_ns = 500",
+        ] {
+            let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
+            assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
+        }
+        let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
+        assert!(pc.strict.peer_crc && !off.strict.peer_crc);
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&pc)
+        );
+        assert_ne!(
+            crate::os_snap::config_hash(&off),
+            crate::os_snap::config_hash(&u)
+        );
+        let e = BoardFile::parse("[strict]\nemmc_busy_ns = -5\n", Path::new("/")).unwrap_err();
+        assert!(e.contains("[strict] emmc_busy_ns is a time in ns"), "{e}");
+        let e = BoardFile::parse("[strict]\nram_fill = -1\n", Path::new("/")).unwrap_err();
+        assert!(e.contains("[strict] ram_fill is a 32-bit word"), "{e}");
+        let e = BoardFile::parse("[strict]\nsnen = true\n", Path::new("/")).unwrap_err();
+        assert!(e.contains("[strict] has no key `snen`"), "{e}");
+    }
+
+    #[test]
+    fn apply_reaches_both_tiers() {
+        let s = StrictSection {
+            self_nest: true,
+            ..StrictSection::default()
+        };
+        let mut i = cpu_bf::interp::Interp::new();
+        s.apply(&mut i).unwrap();
+        assert!(i.strict().self_nest);
+        let mut t = cpu_bf::translate::Translator::new();
+        s.apply(&mut t).unwrap();
+        assert!(t.strict().self_nest);
+        let mut n = cpu_api::null::NullCpu::new(Vec::new());
+        assert!(s.apply(&mut n).is_err());
+        StrictSection::default().apply(&mut n).unwrap();
+    }
+
+    /// With `unclaimed_mmr` an unclaimed system MMR raises SID 7 on the SEC; without, storage.
+    #[test]
+    fn unclaimed_mmr_raises_the_core_hardware_error() {
+        use cpu_api::{Bus, Width};
+        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut b = bus::SystemBus::new(bus::CoreId(0), bus::MemoryMap::bf703_with_ddr(0x1000));
+        let l = lines.clone();
+        b.set_mmr_hook(Some(Box::new(move |e: &cpu_api::MmrEvent<'_>| {
+            if let cpu_api::MmrEvent::Line(s) = e {
+                l.borrow_mut().push(s.to_string());
+            }
+        })));
+        let sec = b.add_device(Box::new(devices::sec::Sec::new())).unwrap();
+        StrictSection::default().bus(&mut b, sec);
+        b.write(0x2000_0100, Width::B4, 5).unwrap();
+        assert_eq!(b.read(0x2000_0100, Width::B4).unwrap(), 5, "off: storage");
+        let on = StrictSection {
+            unclaimed_mmr: true,
+            ..StrictSection::default()
+        };
+        on.bus(&mut b, sec);
+        assert_eq!(b.read(0x2000_0100, Width::B4).unwrap(), 0);
+        assert_eq!(
+            *lines.borrow(),
+            ["bus error 20000100", "sec raise 7 (masked)"],
+            "SID 7 is raised; its SCTL.SEN is clear here"
+        );
+    }
+
+    /// The fill reaches DDR; the ROM's initialisation zeroes L2 and L1 unless NOMEMINIT.
+    #[test]
+    fn ram_fill_survives_where_the_rom_does_not_zero() {
+        use cpu_api::{Bus, Width};
+        let s = StrictSection {
+            ram_fill: Some(0x5a5a_a5a5),
+            ..StrictSection::default()
+        };
+        let mut b = bus::SystemBus::new(bus::CoreId(0), bus::MemoryMap::bf703_with_ddr(0x1000));
+        s.power_on_ram(&mut b, false, 0);
+        assert_eq!(b.read(0x8000_0000, Width::B4).unwrap(), 0x5a5a_a5a5);
+        assert_eq!(
+            b.read(0x0800_0000, Width::B4).unwrap(),
+            0,
+            "L2 zeroed by the ROM"
+        );
+        assert_eq!(
+            b.read(0x1180_0000, Width::B4).unwrap(),
+            0,
+            "L1 zeroed by the ROM"
+        );
+        s.power_on_ram(&mut b, true, rom::preboot::BCODE_NOMEMINIT);
+        assert_eq!(b.read(0x0800_0000, Width::B4).unwrap(), 0x5a5a_a5a5);
+        let mut z = bus::SystemBus::new(bus::CoreId(0), bus::MemoryMap::bf703_with_ddr(0x1000));
+        z.write(0x8000_0000, Width::B4, 7).unwrap();
+        StrictSection::default().power_on_ram(&mut z, true, 0);
+        assert_eq!(z.read(0x8000_0000, Width::B4).unwrap(), 0, "no fill: zeros");
+    }
+}

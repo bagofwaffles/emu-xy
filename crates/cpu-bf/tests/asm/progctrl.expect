@@ -1,0 +1,20 @@
+0000	nop;
+1000	rts;
+1100	rti;
+1200	rtx;
+1300	rtn;
+1400	rte;
+2000	idle;
+2300	csync;
+2400	ssync;
+2500	emuexcpt;
+3300	cli r3;
+4400	sti r4;
+5000	jump (p0);
+6100	call (p1);
+7200	call (pc + p2);
+8300	jump (pc + p3);
+9500	raise 5;
+af00	excpt 15;
+b500	testset (p5);
+c200	sti idle r2

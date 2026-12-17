@@ -1,0 +1,17 @@
+[package]
+name = "gdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# A TCP listener for a real GDB (`TcpTransport`). Off by default: tests use the in-memory pipe.
+tcp = []
+
+[dependencies]
+cpu-api = { path = "../cpu-api" }
+bus = { path = "../bus" }
+
+[dev-dependencies]
+cpu-bf = { path = "../cpu-bf" }

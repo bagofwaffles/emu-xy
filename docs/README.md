@@ -1,0 +1,23 @@
+# docs
+
+How emu-xy is built, one page per part. The crate rustdoc is the contract; these pages are the
+map.
+
+- `interfaces.md`: the `Cpu`, `Bus` and `Device` interfaces, what a device may do in a callback,
+  and the determinism rules.
+- `decoder.md`, `interpreter.md`, `translator.md`: the Blackfin+ core: the instruction decoder,
+  the accurate interpreter tier, and the Cranelift translator tier with its invalidation
+  protocol and unsafe sites.
+- `timing_model.md`: what each instruction costs, with its Programming Reference page, and what
+  has not been calibrated against hardware.
+- `wait-loops.md`: how the translator skips provably idle wait loops exactly.
+- `board.md`: the OP-XY board: the two cores, the timeline, the devices, how a run is set up.
+- `devices/`: one page per peripheral model.
+- `rom.md`: the boot ROM model.
+- `images.md`: image formats, the eMMC layout and `opxy-mkemmc`.
+- `cli.md`: the `emu-xy` command line.
+- `frontend.md`: the window: the face, the side panel, audio, MIDI, the storage browser.
+- `gdb.md`: the GDB server.
+- `trace_formats.md`: the `mmr.log` and `trace.log` formats.
+- `fixtures.md`: the oracle fixtures the core is compared against.
+- `ui/golden/`: reference pictures for the face renderer's tests.

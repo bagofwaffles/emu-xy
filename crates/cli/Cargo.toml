@@ -1,0 +1,30 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "emu-xy"
+path = "src/main.rs"
+
+[features]
+# Pass the timing model's flagged items through (docs/timing_model.md).
+timing-fetch = ["cpu-bf/timing-fetch"]
+timing-data = ["cpu-bf/timing-data"]
+timing-dma = ["cpu-bf/timing-dma"]
+
+[dependencies]
+board = { path = "../board" }
+cpu-api = { path = "../cpu-api" }
+cpu-bf = { path = "../cpu-bf" }
+host = { path = "../host" }
+bus = { path = "../bus" }
+rom = { path = "../rom" }
+devices = { path = "../devices" }
+images = { path = "../images" }
+# `fetch`: waffle-boot's release from GitHub over HTTPS (native-tls: the OS's TLS and trust store)
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[dev-dependencies]

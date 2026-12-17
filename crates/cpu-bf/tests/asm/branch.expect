@@ -1,0 +1,14 @@
+1018	if cc jump 0x20;
+ff1d	if cc jump 0x3fe (bp);
+0012	if !cc jump 0xfffffc00
+0814	if !cc jump 0x10 (bp);
+ff23	jump.s 0x7fe;
+0028	jump.s 0xfffff000
+09e22b1a	jump.l 0x123456;
+80e20000	jump.l 0xff000000
+00e3d001	call 0x3a0;
+ffe3f0ff	call 0xffffffe0
+00dc341278560000	jump.a 0x12345678
+01dcffff00ff0000	jump 0xffffff00
+00de000834120000	call.a 0x8001234
+01de010000000000	call 0x10000

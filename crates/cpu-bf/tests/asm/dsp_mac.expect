@@ -1,0 +1,47 @@
+03c00018	mnop;
+03c00a00	a0 = r1.l * r2.l;
+03c11c0c	a0 += r3.h * r4.l (is);
+83c02e12	a0 -= r5.l * r6.h (fu);
+63c03806	a0 = r7.h * r0.h (w32);
+00c00a58	a1 = r1.l * r2.h;
+11c01cd8	a1 += r3.h * r4.h (m);
+12c12e18	a1 -= r5.l * r6.l (m, is);
+00c01306	a1 = r2.l * r3.l, a0 = r2.h * r3.h;
+91c02554	a1 += r4.l * r5.h (m), a0 -= r4.h * r5.l (fu);
+03c00038	r0.l = a0;
+03c05320	r1.l = (a0 = r2.l * r3.l);
+23c02e2f	r4.l = (a0 += r5.h * r6.h) (s2rnd);
+43c0c133	r7.l = (a0 -= r0.l * r1.h) (t);
+07c08018	r2.h = a1;
+24c1e518	r3.h = (a1 = r4.l * r5.l) (iss2);
+75c1b899	r6.h = (a1 += r7.h * r0.l) (m, ih);
+07c04038	r1.h = a1, r1.l = a0;
+c5c09c2e	r2.h = (a1 += r3.l * r4.l), r2.l = (a0 += r3.h * r4.h) (tfu);
+01c0ee27	a1 += r5.l * r6.l, r7.l = (a0 = r5.h * r6.h);
+16c10a0e	r0.h = (a1 -= r1.l * r2.l) (m), a0 += r1.h * r2.h (is);
+0bc00038	r0 = a0;
+0bc09c20	r2 = (a0 = r3.l * r4.l);
+8bc12e2b	r4 = (a0 += r5.l * r6.h) (iu);
+0fc00018	r1 = a1;
+2cc0a5d8	r3 = (a1 = r4.h * r5.h) (s2rnd);
+0fc00038	r1 = a1, r0 = a0;
+0dc1a52e	r3 = (a1 += r4.l * r5.l), r2 = (a0 += r4.h * r5.h) (is);
+00c20a20	r0.l = r1.l * r2.l;
+54c2e580	r3.h = r4.h * r5.l (m, t);
+24c3b827	r6.h = r7.l * r0.l, r6.l = r7.h * r0.h (iss2);
+08c20a20	r0 = r1.l * r2.l;
+1cc3a5c0	r3 = r4.h * r5.h (m, is);
+8cc23727	r5 = r6.l * r7.l, r4 = r6.h * r7.h (fu);
+11c20a20	r0 = r1 * r2;
+01c20a00	a1:0 = r1 * r2
+41c20a08	a1:0 += r1 * r2 (is)
+21c25320	r1 = (a1:0 = r2 * r3) (t)
+89c20131	r5:4 = (a1:0 -= r0 * r1) (fu)
+01c28038	r2 = a1:0
+09c28038	r3:2 = a1:0
+19c20120	r1:0 = r0 * r1
+51c30120	r0 = r0 * r1 (m, is)
+a0c11100	a1:0 = cmul (r2, r1)
+e1c11108	a1:0 += cmul (r2, r1*) (is)
+c2c15120	r1 = (a1:0 = cmul (r2*, r1*)) (t)
+a8c19138	r3:2 = cmul (r2, r1)

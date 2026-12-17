@@ -1,0 +1,18 @@
+/target
+**/*.rs.bk
+.DS_Store
+# Anything under these never enters the repository: real images and fixtures derived from them
+/images/
+/fixtures/
+*.bin
+*.ldr
+*.img
+# The translator's code cache ([cpu] code_cache): host code compiled from the images
+code-cache/
+*.ccache
+# Machine and board snapshots hold the guest's memory (the window's Ctrl+S writes emu-xy.snap where it was started)
+*.snap
+# Maintainer notes kept out of the repository (plan, reports, logs, design history)
+/private/
+# Private instructions for agents
+CLAUDE.local.md

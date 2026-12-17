@@ -1,0 +1,11 @@
+# S5 C4 held; 0x45 index 7 bends up, 6 down, 5 is the volume (os_controls)
+3800ms key 0x12 down
+3860ms key 0x12 up
+4050ms key 0x21 down
+4300ms ctl 7 0x1000
+4500ms ctl 7 0
+4600ms ctl 6 0x1000
+4800ms ctl 6 0
+4900ms ctl 5 0x3000
+5100ms ctl 5 0
+5600ms key 0x21 up

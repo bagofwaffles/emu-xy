@@ -1,0 +1,131 @@
+{
+ "version": 1,
+ "track": "test",
+ "program": "test",
+ "ret_bits": 32,
+ "max_steps": 1000,
+ "stack_top": "8fff0000",
+ "magic_ret": "8ffffff0",
+ "frame_lo": "8fef0000",
+ "function": "rom",
+ "entry": "88000100",
+ "body_range": [
+  "88000100",
+  "88000106"
+ ],
+ "body": [
+  "88000100",
+  "88000104"
+ ],
+ "rules": {
+  "sys_log": true,
+  "rom_model": true,
+  "rom_entries": {
+   "04020610": "u32_div"
+  },
+  "blob_range": [
+   "89000000",
+   "89000000"
+  ],
+  "spin_regs": [],
+  "defaults_applied": [],
+  "max_steps": 1000,
+  "ret_bits": 32
+ },
+ "image": [
+  {
+   "addr": "88000100",
+   "hex": "00e300001000"
+  }
+ ],
+ "cases": [
+  {
+   "index": 0,
+   "status": "ok",
+   "regs": {
+    "R0": "7",
+    "R1": "88f00000",
+    "R2": "5a5a0007",
+    "R3": "5a5a0000",
+    "R4": "5a5a0001",
+    "R5": "5a5a0002",
+    "R6": "5a5a0003",
+    "R7": "5a5a0004",
+    "P0": "5a5a0005",
+    "P1": "5a5a0006",
+    "P2": "5a5a0007",
+    "P3": "5a5a0008",
+    "P4": "5a5a0009",
+    "P5": "5a5a000a",
+    "SP": "8fff0000",
+    "FP": "8ffe0000",
+    "RETS": "8ffffff0",
+    "L0": "0",
+    "L1": "0",
+    "L2": "0",
+    "L3": "0",
+    "LC0": "0",
+    "LC1": "0",
+    "IMASK": "881f"
+   },
+   "args": 3,
+   "max_steps": 1000,
+   "mem": [],
+   "result": {
+    "calls": [],
+    "end": "return",
+    "frame_ptrs": 0,
+    "oracle": [],
+    "preserve_bad": [],
+    "r0": "e",
+    "r1": "7",
+    "rom": [
+     {
+      "in": [
+       "64",
+       "7",
+       "5a5a0007",
+       "5a5a0000",
+       "5a5a0005"
+      ],
+      "next": "88000104",
+      "op": "u32_div",
+      "out": [
+       "e",
+       "7",
+       "5a5a0007",
+       "5a5a0000",
+       "0"
+      ],
+      "pc": "04020610",
+      "step": 1
+     }
+    ],
+    "saved": {
+     "FP": "8ffe0000",
+     "IMASK": "881f",
+     "P3": "5a5a0008",
+     "P4": "5a5a0009",
+     "P5": "5a5a000a",
+     "R4": "5a5a0001",
+     "R5": "5a5a0002",
+     "R6": "5a5a0003",
+     "R7": "5a5a0004",
+     "SP": "8fff0000"
+    },
+    "seq": [],
+    "status": "ok",
+    "steps": 2,
+    "writes": []
+   }
+  },
+  {
+   "index": 1,
+   "status": "runaway after 40000 steps at 88000100"
+  }
+ ],
+ "coverage": [
+  "88000100",
+  "88000104"
+ ]
+}

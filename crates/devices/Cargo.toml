@@ -1,0 +1,16 @@
+[package]
+name = "devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bus = { path = "../bus" }
+cpu-api = { path = "../cpu-api" }
+images = { path = "../images" }
+rom = { path = "../rom" }
+
+[dev-dependencies]
+trace = { path = "../trace" }
+images = { path = "../images" }
