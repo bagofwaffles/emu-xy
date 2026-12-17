@@ -130,7 +130,10 @@ fn a_dead_emulator_process_is_started_again() {
     assert!(killed.success());
     wait_for("the window sees it end", 10, || p.ended());
     let why = shared.lock().unwrap().status.stopped.clone();
-    assert!(why.is_some_and(|w| w.contains("ended")));
+    assert!(
+        why.as_deref().is_some_and(|w| w.contains("ended")),
+        "why the window says it stopped: {why:?}"
+    );
     // Ctrl+Shift+R
     p.restart(&link, &shared).expect("restart");
     assert_ne!(p.id(), first);

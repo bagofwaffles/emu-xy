@@ -151,6 +151,16 @@ pub fn window_side(
                         Err(e) => break format!("bad message from the emulator process: {e}"),
                     },
                     Ok(false) => break "the emulator process ended".into(),
+                    // A process that dies while it writes a snapshot (killed, crashed) closes
+                    // the socket partway through the message: it ended all the same, and the
+                    // reader's "failed to fill whole buffer" would not say so. A reset is the
+                    // peer gone too.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        break "the emulator process ended in the middle of a message".into()
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        break format!("the emulator process ended ({e})")
+                    }
                     Err(e) => break format!("the emulator process's socket: {e}"),
                 }
             };
@@ -793,6 +803,27 @@ mod tests {
         }
         assert_eq!(*got.lock().unwrap(), [Command::TogglePause, Command::Quit]);
         assert!(win_shared.lock().unwrap().status.stopped.is_some());
+    }
+
+    /// An emulator process killed while it writes a snapshot leaves the window half a message:
+    /// the window says it ended, as it does for a clean close.
+    #[test]
+    fn a_socket_closed_inside_a_message_is_the_emulator_ended() {
+        use std::io::Write as _;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let shared = Arc::new(Mutex::new(Published::default()));
+        let (_tx, rx) = channel();
+        let [_writer, reader] = window_side(a, shared.clone(), rx).unwrap();
+        // a 100-byte message, of which only 10 bytes come
+        b.write_all(&100u32.to_le_bytes()).unwrap();
+        b.write_all(&[0; 10]).unwrap();
+        drop(b);
+        reader.join().unwrap();
+        let why = shared.lock().unwrap().status.stopped.clone();
+        assert_eq!(
+            why.as_deref(),
+            Some("the emulator process ended in the middle of a message")
+        );
     }
 
     fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
