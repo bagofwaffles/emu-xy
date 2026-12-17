@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "board"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "bus",
  "cpu-api",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "bus"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "cpu-api",
  "libc",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "board",
  "bus",
@@ -593,11 +593,11 @@ dependencies = [
 
 [[package]]
 name = "cpu-api"
-version = "0.0.0"
+version = "0.3.0"
 
 [[package]]
 name = "cpu-bf"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "bus",
  "cpu-api",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "devices"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "bus",
  "cpu-api",
@@ -1232,7 +1232,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "frontend"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "board",
  "bus",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "gdb"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "bus",
  "cpu-api",
@@ -1505,7 +1505,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "host"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "cpu-bf",
  "signal-hook",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "images"
-version = "0.0.0"
+version = "0.3.0"
 
 [[package]]
 name = "indexmap"
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "oracle"
-version = "0.0.0"
+version = "0.3.0"
 
 [[package]]
 name = "orbclient"
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "rom"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "bus",
  "cpu-api",
@@ -3316,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "trace"
-version = "0.0.0"
+version = "0.3.0"
 dependencies = [
  "cpu-api",
 ]

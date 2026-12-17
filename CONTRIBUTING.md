@@ -28,6 +28,15 @@ A comment pointing to the manual section a model follows, or saying a behaviour 
 
 Given the same images, configuration and input script, a run produces the same results on every platform. The core and device layers don't read wall-clock time or depend on thread scheduling; real time enters only through the front end, as timestamped input events.
 
+## Versions
+
+The workspace's `Cargo.toml` holds the version line, MAJOR.MINOR.0 (now 0.3.0); nobody edits it for an ordinary change. The patch number is counted at build time: `crates/host/build.rs` adds the number of commits since the line began, so the commit that set 0.3.0 builds as 0.3.0 and the tenth after it as 0.3.10. `emu-xy --version`, `emu-xy-gui --version` and the window's About item show it with the commit (`host::VERSION`, `host::COMMIT`).
+
+- The line begins at the tag `vMAJOR.MINOR.0` when the checkout has it, otherwise at the last commit that changed the `version = ` line in `Cargo.toml`.
+- To start a new line (0.4.0, 1.0.0), change the `version = ` line, update `Cargo.lock` (`cargo build` does it) and commit; optionally tag that commit `v0.4.0`. The count starts again from 0.
+- Without git or its full history (a source archive, a shallow clone), the build shows the version in `Cargo.toml` as it is and no commit. Uncommitted changes are not marked.
+- A merge counts every commit it brings in, so the number is the same on every machine for the same commit, not a count of releases.
+
 ## Code
 
 - Rust, with the toolchain pinned in `rust-toolchain.toml`. `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings` should be clean, and `cargo test --workspace` should pass.

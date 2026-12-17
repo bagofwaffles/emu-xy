@@ -10,6 +10,23 @@
 //! cache").
 
 use cpu_bf::translate::codecache::{self, SaveMark, Saved};
+
+/// The version the front ends show: the workspace's MAJOR.MINOR with the patch number counted in
+/// commits since that line began (`build.rs`; CONTRIBUTING.md, "Versions"). Without git history,
+/// the version in `Cargo.toml`.
+pub const VERSION: &str = env!("EMU_XY_VERSION");
+
+/// HEAD's short hash at build time, empty when it is unknown.
+pub const COMMIT: &str = env!("EMU_XY_COMMIT");
+
+/// `NAME VERSION (COMMIT)`, the line `--version` prints.
+pub fn version_line(name: &str) -> String {
+    if COMMIT.is_empty() {
+        format!("{name} {VERSION}")
+    } else {
+        format!("{name} {VERSION} ({COMMIT})")
+    }
+}
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

@@ -23,6 +23,9 @@ boot source boots it ([board.md](board.md), "Boot source"): only when run, never
 It prints what it installed, or that the latest release is already there. `--url` names another
 GitHub API latest-release URL, `--dir` another folder.
 
+`emu-xy --version` (also `emu-xy-gui --version`) prints the version and the commit it was built
+from, for example `emu-xy 0.3.4 (0123456789)` (CONTRIBUTING.md, "Versions").
+
 - `--scenario`: a run directory of the reference boot emulator (with its `<run>.json` beside
   it), a `<run>.json`, or an input script. The reference is the maintainers' whole-image
   emulator; its runs are not public, and the scenario board exists to compare against them. It

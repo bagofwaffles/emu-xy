@@ -23,6 +23,7 @@ const USAGE: &str = "usage:
   emu-xy cost call FILE --base ADDR [--entry ADDR] [--arg N] [--poke ADDR=VALUE]...
                    [--dump ADDR:WORDS]... [--sp ADDR] [--max-insns N] [--report] [COMMON]
   emu-xy cost replay
+  emu-xy --version
 COMMON: [--overrides FILE] [--names TSV] [--top N]
   --overrides  lines 'RULE-KEY VALUE [STATUS]' replacing rule values (e.g. hardware measurements)
   --names      'ADDR<TAB>NAME' lines naming functions in the report
@@ -198,6 +199,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("replay") => return run_board(true, &args[1..]),
         Some("precompile") => return run_precompile(&args[1..]),
         Some("fetch-waffle-boot" | "--fetch-waffle-boot") => return run_fetch(&args[1..]),
+        Some("--version" | "-V") => return Ok(format!("{}\n", host::version_line("emu-xy"))),
         _ => return Err(USAGE.into()),
     }
     let what = it.next().cloned().ok_or(USAGE)?;

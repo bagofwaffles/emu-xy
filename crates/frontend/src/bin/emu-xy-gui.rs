@@ -142,6 +142,7 @@ usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
   --scenario FILE        apply an input script's events at their guest times from power-on, as
                          `emu-xy run --scenario` does (e.g. `0ms keystatus 0000000100000000`);
                          needs --board; boots from reset with fast start off
+  --version              print the version and exit
 
 Keys: Ctrl+H shows which computer key is which OP-XY key, and the other hotkeys; Ctrl+K the key
 editor; Ctrl+D the debug panel; Ctrl+Z the display's zoom; Ctrl+Space pause, Ctrl+G screenshot of
@@ -410,6 +411,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("{}", host::version_line("emu-xy-gui"));
                 std::process::exit(0);
             }
             o => return Err(format!("unknown argument {o} (see --help)")),

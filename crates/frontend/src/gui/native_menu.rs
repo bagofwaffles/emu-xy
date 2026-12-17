@@ -50,7 +50,7 @@ impl NativeMenu {
         let app = Submenu::new("emu-xy", true);
         let about = AboutMetadata {
             name: Some("emu-xy".into()),
-            version: Some(env!("CARGO_PKG_VERSION").into()),
+            version: Some(host::VERSION.into()),
             ..AboutMetadata::default()
         };
         let quit = MenuItem::with_id(APP_QUIT, "Quit emu-xy", true, accelerator("Cmd+Q"));
