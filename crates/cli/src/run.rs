@@ -170,7 +170,14 @@ pub fn read_script(path: &Path) -> Result<Vec<Event>, String> {
     let mut events =
         script::parse(&text).map_err(|e| format!("{}:{}: {}", path.display(), e.line, e.msg))?;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // On Windows canonicalize gives a `\\?\` path, in which Windows takes `/` and `..`
+    // literally; `absolute` gives the plain `C:\...` form.
+    let dir = if cfg!(windows) {
+        std::path::absolute(dir)
+    } else {
+        std::fs::canonicalize(dir)
+    }
+    .unwrap_or_else(|_| dir.to_path_buf());
     script::resolve_paths(&mut events, &dir).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(events)
 }

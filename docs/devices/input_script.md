@@ -125,7 +125,13 @@ Transport 1.0 with SBC-3 and SPC-4 (mass storage), CDC 1.2 with PSTN 1.2 (the se
 - **Files**: `<file>` (write, sendfile) is a host path, relative to the script's directory; the
   CLI makes it absolute, so `inputs.txt` and `inputs.rec` carry the absolute path. Its bytes are
   read when the event is queued (at the start of the run). Paths and names cannot contain
-  whitespace or `#`.
+  whitespace or `#`. `/` separates a path's components on every host (on Windows `\` does
+  too). A path with no root and no drive (`blocks.bin`, `sub/x.bin`, `../x.bin`) is taken
+  from the script's directory; any other (`/abs/x.bin`, and on Windows `C:\x.bin`, `C:/x.bin`,
+  `\x.bin`) is used as written. The resolved path joins the two with the host's separator: on
+  macOS `/dir/sub/x.bin`, exactly as the script and directory spell them, and on Windows
+  `C:\dir\sub\x.bin`, with the script's `/` in the relative part written `\`. That path is
+  what `inputs.txt` and `inputs.rec` echo, and it reads back as the same path.
 - **Outcomes** (`docs/cli.md`, "Outputs"): `usb.log` has one line per thing that happened,
   `cdc.log` the serial bytes, `os_report.txt` the device's READ CAPACITY answer and a summary.
   A USB event's time in `inputs.txt` is when the host applied it: one controller kick (1 µs)

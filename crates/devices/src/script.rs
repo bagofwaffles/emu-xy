@@ -607,12 +607,27 @@ fn parse_usb(w: &[&str]) -> Result<Input, String> {
 /// Make the host paths of `events` (`usb msc write`, `usb cdc sendfile`) that are relative
 /// absolute against `base` (the script's directory), so a recorded run replays from anywhere.
 /// A path the script format cannot carry (whitespace or `#` in it) is an error.
+///
+/// Only a path with neither a root nor a prefix (`blocks.bin`, `sub/x.bin`, `../x.bin`) is
+/// taken from `base`; one with a root or a drive (`/abs/x.bin`, and on Windows `C:\x.bin`,
+/// `C:/x.bin`, `\x.bin`) is kept as written. `/` separates a script's path components on
+/// every host. On Windows, where `\` does too, the relative part is joined with `\`, so the
+/// resolved path (and the `inputs.txt` echo of it) has the host's separators throughout the
+/// part the script wrote. On other hosts the result is `base.join(path)`.
 pub fn resolve_paths(events: &mut [Event], base: &std::path::Path) -> Result<(), String> {
     for e in events {
         if let Input::MscWrite { path, .. } | Input::CdcSendFile { path } = &mut e.input {
             let p = std::path::Path::new(path.as_str());
-            if p.is_relative() {
-                *path = base.join(p).to_string_lossy().into_owned();
+            if !p.has_root()
+                && !matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+            {
+                *path = if cfg!(windows) {
+                    base.join(path.replace('/', "\\"))
+                } else {
+                    base.join(p)
+                }
+                .to_string_lossy()
+                .into_owned();
             }
             if path.contains(|c: char| c.is_whitespace() || c == '#') {
                 return Err(format!(
@@ -804,11 +819,17 @@ mod tests {
         );
         assert!(ev.iter().all(|e| e.input.target() == Target::Usb));
         resolve_paths(&mut ev, std::path::Path::new("/s")).unwrap();
+        // The relative path is joined to the base with the host's separator.
+        let joined = if cfg!(windows) {
+            "/s\\blocks.bin"
+        } else {
+            "/s/blocks.bin"
+        };
         assert_eq!(
             ev[1].input,
             Input::MscWrite {
                 lba: 0x800,
-                path: "/s/blocks.bin".into(),
+                path: joined.into(),
                 blocks: None
             }
         );
@@ -829,6 +850,22 @@ mod tests {
                 Some(&e.input)
             );
         }
+        // `/` separates a relative path's components on every host; on Windows they are
+        // joined with `\`.
+        let mut nested = parse("0 usb cdc sendfile sub/../c.bin").unwrap();
+        resolve_paths(&mut nested, std::path::Path::new("/s")).unwrap();
+        let nested_path = if cfg!(windows) {
+            "/s\\sub\\..\\c.bin"
+        } else {
+            "/s/sub/../c.bin"
+        };
+        assert_eq!(
+            nested[0].input,
+            Input::CdcSendFile {
+                path: nested_path.into()
+            }
+        );
+        assert_eq!(parse(&format(&nested)).unwrap(), nested);
         let mut spaced = parse("0 usb cdc sendfile a.bin").unwrap();
         assert!(resolve_paths(&mut spaced, std::path::Path::new("/x y")).is_err());
     }
