@@ -51,7 +51,11 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
   exit 1
 fi
 
-path_hygiene "$ROOT" "$CARGO_TARGET_DIR"
+# -oso_prefix: the linker's debug map (the stabs dsymutil reads before the binary is stripped)
+# names the object files relative to the working folder, the checkout, instead of absolutely.
+# The stabs are not shipped, but the linker's LC_UUID hashes them: with absolute paths two
+# checkouts of the same commit gave different UUIDs, and so different signatures.
+path_hygiene "$ROOT" "$CARGO_TARGET_DIR" -Clink-arg=-Wl,-oso_prefix,.
 cargo build --locked --profile dist --target "$TARGET" --manifest-path "$ROOT/Cargo.toml" \
   -p cli --bin emu-xy -p frontend --bin emu-xy-gui
 BIN=$CARGO_TARGET_DIR/$TARGET/dist
@@ -134,9 +138,11 @@ if [ "$IDENTITY" = - ]; then SIGN+=(--timestamp=none); else SIGN+=(--timestamp);
 "${SIGN[@]}" "$APP"
 codesign --verify --strict --deep --verbose=1 "$APP"
 
+# Times set to the commit's and the zip made in UTC, so the same commit gives the same zip.
 zip_stage() {
   rm -f "$OUT/$NAME.zip"
-  (cd "$OUT" && ditto -c -k --norsrc --noextattr --keepParent "$NAME" "$NAME.zip")
+  stamp_tree "$STAGE"
+  (cd "$OUT" && TZ=UTC ditto -c -k --norsrc --noextattr --keepParent "$NAME" "$NAME.zip")
 }
 zip_stage
 
@@ -151,7 +157,8 @@ if [ -d "$BIN/emu-xy.dSYM" ] && [ -d "$BIN/emu-xy-gui.dSYM" ]; then
 for d in {a, os.path.realpath(a)}: t = t.replace(d, "/target")
 open(p, "w").write(t)' "$y" "$CARGO_TARGET_DIR"
     done
-  (cd "$BIN" && zip -qrX "$OUT/$NAME-dSYM.zip" emu-xy.dSYM emu-xy-gui.dSYM)
+  stamp_tree "$BIN/emu-xy.dSYM/" "$BIN/emu-xy-gui.dSYM/"
+  (cd "$BIN" && TZ=UTC zip -qrX "$OUT/$NAME-dSYM.zip" emu-xy.dSYM emu-xy-gui.dSYM)
   DSYM=("$OUT/$NAME-dSYM.zip")
 else
   echo "release-macos.sh: no .dSYM beside the binaries; no $NAME-dSYM.zip" >&2

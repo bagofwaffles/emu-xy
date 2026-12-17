@@ -20,6 +20,9 @@
 # check_leaks PATH...
 #   tools/check-leaks.py over the release files: fails, listing the hits, if any names this
 #   machine's user, host or folders.
+#
+# stamp_tree PATH...
+#   Gives everything under PATH HEAD's commit time, for reproducible zips.
 
 path_hygiene() {
   local root=$1 target_dir=$2
@@ -55,4 +58,16 @@ path_hygiene() {
 
 check_leaks() {
   python3 -I "$(dirname "${BASH_SOURCE[0]}")/check-leaks.py" "$@"
+}
+
+# stamp_tree PATH...
+#   Sets the modification (and access) time of everything under PATH to HEAD's commit time, so
+#   that a zip of the same commit is the same file wherever and whenever it is made. Without a
+#   commit (a source archive) it leaves the times alone.
+stamp_tree() {
+  local root t
+  root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+  t=$(TZ=UTC git -C "$root" log -1 --format=%cd --date=format-local:%Y%m%d%H%M.%S 2>/dev/null) || return 0
+  [ -n "$t" ] || return 0
+  find "$@" -exec env TZ=UTC touch -h -t "$t" {} +
 }

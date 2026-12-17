@@ -135,8 +135,10 @@ for f in LICENSE THIRD-PARTY-NOTICES.txt README.txt; do
 open(p, "w", newline="").write(t.replace("\n", "\r\n"))' "$STAGE/$f"
 done
 
-# zip -X: no extra fields (owner ids, extended timestamps).
-(cd "$OUT" && zip -qrX "$NAME.zip" "$NAME")
+# zip -X: no extra fields (owner ids, extended timestamps). Times set to the commit's and the
+# zip made in UTC, so the same commit gives the same zip.
+stamp_tree "$STAGE"
+(cd "$OUT" && TZ=UTC zip -qrX "$NAME.zip" "$NAME")
 
 if ! check_leaks "$STAGE" "$OUT/$NAME.zip"; then
   rm -f "$OUT/$NAME.zip"

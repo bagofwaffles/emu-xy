@@ -198,6 +198,10 @@ version, which is fine. What else is in the files and was checked:
   folders the programs use (`~/Library/Application Support/emu-xy`, `%APPDATA%\emu-xy`) are
   found at run time from `HOME` or `APPDATA`.
 - **Debug info.** The binaries are stripped (no symbol table, no stabs naming object files).
+  The macOS link passes `-oso_prefix .`, so the linker's debug map, which dsymutil reads before
+  the strip, names object files relative to the checkout: the map is not shipped, but the
+  linker's `LC_UUID` is a hash that covers it, and with absolute paths two checkouts of one
+  commit got different UUIDs (and so different signatures).
   The macOS line tables in the `.dSYM` carry the mapped paths (`DW_AT_comp_dir` is
   `/cargo/...` or `/emu-xy`); dsymutil's relocation map in the dSYM
   (`Contents/Resources/Relocations/aarch64/*.yml`) records where the binary was
@@ -211,6 +215,7 @@ version, which is fine. What else is in the files and was checked:
 - **The zips.** `ditto` stores names, permissions, times and the numeric owner and group (501
   and 0 on a typical Mac: Unix ids, no names); `--norsrc --noextattr` keep extended attributes
   out. The Windows zip and the dSYM zip are made with `zip -X`, which stores no owner at all.
+  Every file's time is set to the commit's before zipping, and the zips are made in UTC.
 - **The PE header** of the Windows programs has no link time (`--no-insert-timestamp`).
 
 ### The gate
@@ -232,6 +237,26 @@ by a letter, digit, `_`, `-`, or a `.` with a letter or digit after it. So it ma
 or a capitalised author name in a licence text. Host names are matched without regard to case,
 as substrings when six characters or longer and as whole words when shorter. Paths are matched
 as plain substrings; they are long enough not to occur by chance.
+
+### Reproducibility
+
+Checked by building one commit from two clones in different folders and comparing:
+
+- **macOS**, each clone with its own `target/`: byte-identical releases, the staging folders
+  (binaries, signatures, `Info.plist`), the zip and the dSYM zip.
+- **Windows**, each clone with its own `target/`: the zip's other files are identical, but the
+  programs differ in a few thousand bytes. GNU ld orders the pieces of the import table by the
+  paths of the files they come from, and the build folder is part of those paths, so the DLLs'
+  import descriptors come in another order (the set of imports is the same). Relinking in the
+  same folder gives the same bytes. With the same `CARGO_TARGET_DIR` for both clones (an
+  absolute path outside them, for example `CARGO_TARGET_DIR=/tmp/emu-xy-release`) the two
+  releases are byte-identical, zip included.
+
+The binaries contain the version and commit but no time, path or name of the build machine;
+the toolchain must be the same (the pinned Rust, the same Xcode linker and SDK, the same
+mingw-w64). On macOS a build folder outside the checkout leaves no trace in the files either,
+but the object paths in the linker's debug map are then absolute, so the `LC_UUID` (and with it
+the signature) is the same only for builds that use the same build folder.
 
 ## Windows on x86-64
 
