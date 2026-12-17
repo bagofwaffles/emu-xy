@@ -18,6 +18,12 @@ pub(crate) enum Kind {
     Tier0 = 1,
     Cranelift = 2,
     CacheInstall = 3,
+    /// Never constructed on a host without the pinned tier; its column stays (and stays 0) so
+    /// that reports keep one layout on every host.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     Pinned = 4,
     Walk = 5,
 }
