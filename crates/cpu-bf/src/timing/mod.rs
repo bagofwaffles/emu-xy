@@ -977,10 +977,18 @@ impl TimingModel {
         const TAU_NS: u64 = 10_000_000;
         let dt = self.ddr_dma_at.map_or(0, |t| now_ns.saturating_sub(t));
         self.ddr_dma_at = Some(now_ns);
-        // avg <- avg * tau / (tau + dt) + bytes
-        self.ddr_dma_avg = (u128::from(self.ddr_dma_avg) * u128::from(TAU_NS)
-            / u128::from(TAU_NS + dt)) as u64
-            + bytes;
+        // avg <- avg * tau / (tau + dt) + bytes. Called before every turn of the core, so the
+        // cases that need no division (nothing to decay, no time passed) skip it, and the
+        // division is in `u64` while the product fits: the same value every way.
+        let avg = self.ddr_dma_avg;
+        let decayed = if avg == 0 || dt == 0 {
+            avg
+        } else if let Some(p) = avg.checked_mul(TAU_NS) {
+            p / (TAU_NS + dt)
+        } else {
+            (u128::from(avg) * u128::from(TAU_NS) / u128::from(TAU_NS + dt)) as u64
+        };
+        self.ddr_dma_avg = decayed + bytes;
     }
 
     /// The DDR traffic of the paced DMA streams running now, bytes a microsecond
