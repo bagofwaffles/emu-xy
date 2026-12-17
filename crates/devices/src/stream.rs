@@ -340,18 +340,20 @@ impl PacedChannel {
 
     /// A memory-write channel: store `data` (whole elements) following the program. Returns
     /// what was moved; bytes past the program's end are dropped.
-    pub fn write(&mut self, ctx: &mut DeviceCtx<'_>, data: &[u8]) -> Moved {
+    pub fn write(&mut self, ctx: &mut DeviceCtx<'_>, input: &[u8]) -> Moved {
         ctx.set_dma_channel(u32::from(self.ch));
+        // The carry's buffer is kept from call to call (a peripheral that delivers a byte at
+        // a time into wider elements would otherwise allocate for every byte).
         let mut held = std::mem::take(&mut self.carry);
-        let data = if held.is_empty() {
-            data
-        } else {
-            held.extend_from_slice(data);
-            &held[..]
-        };
+        let from_held = !held.is_empty();
+        if from_held {
+            held.extend_from_slice(input);
+        }
+        let data = if from_held { &held[..] } else { input };
         let mut m = Moved::default();
         let mut off = 0usize;
         let mut elems = 0usize;
+        let mut rest = None;
         while off < data.len() && elems < MAX_ELEMS_PER_CALL {
             let Some(p) = self.prog else {
                 m.finished = true;
@@ -362,7 +364,7 @@ impl PacedChannel {
             }
             let n = p.msize();
             if off + n > data.len() {
-                self.carry = data[off..].to_vec();
+                rest = Some(off);
                 break;
             }
             let _ = ctx.ram_write(p.addr, &data[off..off + n]);
@@ -378,6 +380,18 @@ impl PacedChannel {
                 break;
             }
         }
+        // The bytes short of an element wait for the next call; any others are dropped.
+        match rest {
+            Some(off) if from_held => {
+                held.drain(..off);
+            }
+            Some(off) => {
+                held.clear();
+                held.extend_from_slice(&input[off..]);
+            }
+            None => held.clear(),
+        }
+        self.carry = held;
         self.store_cur(ctx);
         self.report(ctx, &m);
         m
