@@ -1,11 +1,13 @@
 //! The translator's inline multiply and MAC (`docs/translator.md`,
 //! "Multiply and MAC inline") against the interpreter, which still runs `exec::apply_mac` (the
-//! `h_mac` reference): every Dsp32Mac and Dsp32Mult word with fixed register fields (all 2^15
-//! combinations of MMOD, MM, P, W1, OP1, H01, H11, W0, OP0, H00 and H10 in each of the two
-//! formats), alone and as slot 0 of a bundle whose load rewrites a source; a sweep of the
-//! register fields on the hot rows; each on operand sets of edge values (the fractional
-//! MIN x MIN, rounding midpoints, accumulators at the 40-bit limits) and pseudo-random ones,
-//! with ASTAT.RND_MOD and the sticky flags both ways. Compared: the run's count and exit and
+//! `h_mac` reference): every Dsp32Mac and Dsp32Mult word with fixed register fields (all 2^16
+//! combinations of MMOD, MM, P, W1, OP1, H01, H11, W0, OP0, H00 and H10, word bits 9 to 24, in
+//! each of the two formats; MMOD 0 to 7 and MMOD 8 to 15 are two tests that run in parallel; a
+//! debug build takes every eighth combination, which leaves H10, H00 and OP0's low bit clear,
+//! a release build all of them), alone and as slot 0 of a bundle whose load rewrites a source; a
+//! sweep of the register fields on the hot rows (the 32 x 32 Dsp32Mult rows on every MMOD);
+//! each on operand sets of edge values (the fractional MIN x MIN, rounding midpoints,
+//! accumulators at the 40-bit limits) and pseudo-random ones, with ASTAT.RND_MOD and the sticky flags both ways. Compared: the run's count and exit and
 //! the whole register file (ASTAT included). Words that do not decode compare too (both raise
 //! the same exception).
 //!
@@ -19,8 +21,8 @@ use cpu_bf::interp::Interp;
 use cpu_bf::translate::Translator;
 use harness::*;
 
-/// The `Dsp32Mac` (`mult` false) or `Dsp32Mult` word for the 15 option bits `f` (bits 9 to 24 of
-/// the word, the MM bit 20 included) and the register fields.
+/// The `Dsp32Mac` (`mult` false) or `Dsp32Mult` word for the 16 option bits `f` (bits 9 to 24 of
+/// the word: MMOD in 21 to 24, MM in 20) and the register fields.
 fn word(mult: bool, f: u32, dst: u32, s0: u32, s1: u32) -> u32 {
     0xc000_0000 | (u32::from(mult) << 25) | (f << 9) | (dst << 6) | (s0 << 3) | s1
 }
@@ -184,10 +186,10 @@ impl Pair {
     }
 }
 
-/// Every option combination of both formats, alone and bundled, on `dst = R2`, sources R3 and
-/// R1 (the bundle's load writes R1, a source, so the slot must read the bundle's input).
-#[test]
-fn every_mac_word_matches_the_interpreter() {
+/// Every option combination of both formats with the MMOD top bit (word bit 24) `mmod_hi`, alone
+/// and bundled, on `dst = R2`, sources R3 and R1 (the bundle's load writes R1, a source, so the
+/// slot must read the bundle's input). Returns the programs whose word executed, per MMOD.
+fn sweep(mmod_hi: u32) -> [usize; 16] {
     let ops = operand_sets(if cfg!(debug_assertions) { 2 } else { 10 });
     // A debug build compiles every eighth combination (Cranelift is slow unoptimised); the
     // release build all of them: `cargo test --release -p cpu-bf --test mac_inline`.
@@ -195,9 +197,9 @@ fn every_mac_word_matches_the_interpreter() {
     let mut p = Pair::new();
     p.bi.write_mem(DATA_BASE + 0x100, &0x8000_7fffu32.to_le_bytes());
     p.bt.write_mem(DATA_BASE + 0x100, &0x8000_7fffu32.to_le_bytes());
-    let mut n = 0;
+    let mut n = [0usize; 16];
     for mult in [false, true] {
-        for f in (0..1u32 << 15).step_by(step) {
+        for f in (mmod_hi << 15..(mmod_hi + 1) << 15).step_by(step) {
             let w = word(mult, f, 2, 3, 1);
             for bundle in [false, true] {
                 let code = if bundle {
@@ -212,11 +214,31 @@ fn every_mac_word_matches_the_interpreter() {
                 for o in &ops {
                     ran |= p.check(&format!("{w:#010x} bundle {bundle}"), o);
                 }
-                n += usize::from(ran);
+                n[(w >> 21 & 15) as usize] += usize::from(ran);
             }
         }
     }
-    eprintln!("{n} programs executed; translator {:?}", p.t.stats);
+    eprintln!(
+        "MMOD {}..={}: {} programs executed (per MMOD {n:?}); translator {:?}",
+        mmod_hi * 8,
+        mmod_hi * 8 + 7,
+        n.iter().sum::<usize>(),
+        p.t.stats
+    );
+    n
+}
+
+/// MMOD 0 to 7 (word bit 24 clear).
+#[test]
+fn every_mac_word_matches_the_interpreter() {
+    sweep(0);
+}
+
+/// MMOD 8 to 15 (word bit 24 set): TRADMAC's integer modes (`is`, `iss2`, `ih`, `iu`), CMPLXMAC
+/// (13 to 15), and the 32-bit Dsp32Mult `m` modes. A separate test so the halves run in parallel.
+#[test]
+fn every_mac_word_with_mmod_8_to_15_matches_the_interpreter() {
+    sweep(1);
 }
 
 /// The register fields on the rows the factory OS runs most (the `Dreg = Dreg * Dreg` modes and
