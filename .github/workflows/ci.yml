@@ -71,7 +71,7 @@ jobs:
       # Tests that need firmware images ($OPXY_IMAGES), a waffle-boot image ($WAFFLE_BOOT_LDR),
       # the maintainers' reference runs or a Blackfin toolchain report themselves skipped.
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   # The published Windows release is x86_64-pc-windows-gnu, cross-built with mingw-w64
   # (.github/workflows/release.yml); this runs the tests for that target on Windows itself.
@@ -112,7 +112,7 @@ jobs:
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$(cygpath -w "$bin/gcc.exe")" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --workspace --locked --target x86_64-pc-windows-gnu
+        run: cargo test --workspace --locked --no-fail-fast --target x86_64-pc-windows-gnu
 
   release:
     name: release (${{ matrix.name }})
