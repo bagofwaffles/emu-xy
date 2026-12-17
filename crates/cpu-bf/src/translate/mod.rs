@@ -1811,8 +1811,8 @@ impl Translator {
             !single
                 && self.pin.is_some()
                 && (self.interp.timing.is_none() || self.timed.is_some())
-                && self.interp.slot_traps(TrapSlot::Debug).is_empty()
-                && self.interp.slot_traps(TrapSlot::Step).is_empty()
+                && self.interp.slot_free(TrapSlot::Debug)
+                && self.interp.slot_free(TrapSlot::Step)
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
@@ -2025,7 +2025,7 @@ impl Translator {
         let Some(b) = self.blocks[id as usize].as_ref() else {
             return;
         };
-        if func == 0 || !b.sup || b.single || !self.interp.slot_traps(TrapSlot::Step).is_empty() {
+        if func == 0 || !b.sup || b.single || !self.interp.slot_free(TrapSlot::Step) {
             return;
         }
         let slot = ((pc >> 1) & TABLE_MASK) as usize;
@@ -2638,8 +2638,8 @@ impl Translator {
                 // (the Rom slot's addresses are never translated); otherwise the Cranelift tier
                 // runs, whose every entry and link goes through that check.
                 if self.pin.is_some()
-                    && self.interp.slot_traps(TrapSlot::Debug).is_empty()
-                    && self.interp.slot_traps(TrapSlot::Step).is_empty()
+                    && self.interp.slot_free(TrapSlot::Debug)
+                    && self.interp.slot_free(TrapSlot::Step)
                     && self.pin_skip.take() != Some(pc)
                 {
                     let precise = len as u64 > remaining;

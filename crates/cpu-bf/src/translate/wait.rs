@@ -167,7 +167,7 @@ impl Translator {
             && !self.interp.flat
             && self.interp.timing.is_none()
             && self.interp.hooks.mem.is_none()
-            && self.interp.slot_traps(TrapSlot::Step).is_empty()
+            && self.interp.slot_free(TrapSlot::Step)
     }
 
     /// [`Translator::wl_probe`], and the step it asks for.

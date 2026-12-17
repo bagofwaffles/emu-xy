@@ -133,8 +133,10 @@ pub struct Interp {
     pub(crate) hooks: Hooks,
     /// The execution traps per slot (`TrapSlot::index`) and their cached union envelope,
     /// `[trap_lo, trap_lo + trap_len)` (`trap_len` 0 when nothing traps); `trap_one` when the
-    /// union is a single range, which the envelope then is.
+    /// union is a single range, which the envelope then is; `trap_free` per slot, whether it
+    /// holds nothing (asked at every dispatch of the translator).
     traps: [Traps; 3],
+    trap_free: [bool; 3],
     trap_lo: u32,
     trap_len: u32,
     trap_one: bool,
@@ -222,6 +224,7 @@ impl Interp {
     pub(crate) fn replace_traps(&mut self, slot: TrapSlot, traps: Traps) -> Vec<(u32, u32)> {
         let added = traps.added_since(&self.traps[slot.index()]);
         self.traps[slot.index()] = traps;
+        self.trap_free = self.traps.each_ref().map(Traps::is_empty);
         let envs: Vec<(u32, u32)> = self.traps.iter().filter_map(Traps::envelope).collect();
         let lo = envs.iter().map(|e| e.0).min();
         let hi = envs.iter().map(|e| e.1).max();
@@ -236,6 +239,12 @@ impl Interp {
             .sum();
         self.trap_one = shapes == 1 && self.traps.iter().all(|t| t.addrs.is_empty());
         added
+    }
+
+    /// Whether `slot` holds no trap (`slot_traps(slot).is_empty()`, kept with the traps).
+    #[inline]
+    pub(crate) fn slot_free(&self, slot: TrapSlot) -> bool {
+        self.trap_free[slot.index()]
     }
 
     /// `slot`'s traps.
@@ -268,6 +277,7 @@ impl Interp {
             excl: None,
             hooks: Hooks::none(),
             traps: [Traps::EMPTY, Traps::EMPTY, Traps::EMPTY],
+            trap_free: [true; 3],
             trap_lo: 0,
             trap_len: 0,
             trap_one: false,

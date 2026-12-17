@@ -79,7 +79,7 @@ impl Translator {
         let chain = sup;
         Shape {
             chain,
-            table: chain && !single && self.interp.slot_traps(TrapSlot::Step).is_empty(),
+            table: chain && !single && self.interp.slot_free(TrapSlot::Step),
             func_entry: self.interp.hooks.func_entry.is_some(),
             count: !single && self.slow_ops.is_some(),
         }
