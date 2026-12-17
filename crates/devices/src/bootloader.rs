@@ -338,6 +338,7 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     assert_eq!(bus.add_device(spi0)?, ids.spi0);
     let mut uart = Uart::with_dma(ids.dma);
     uart.set_gate(cfg.uart_strict.gate);
+    uart.set_sec(ids.sec);
     assert_eq!(bus.add_device(Box::new(uart))?, ids.uart);
     if cfg.status_defaults {
         crate::defaults::install_status_defaults(bus);
@@ -415,5 +416,53 @@ mod tests {
         assert_eq!(r32(&mut b, spi0::ILAT), spi0::STAT_TF);
         // a second install on the same bus is refused: the claims overlap
         assert!(install(&mut b, Config::new()).is_err());
+    }
+
+    /// The installed UART has the SEC: an unsolicited 15-byte frame from UART0's peer, with
+    /// nobody reading `RBR`, overruns the 9-stage buffer and latches `OE`. With `IMSK.ELSI`
+    /// clear nothing is raised (the factory path, which never sets it); with it set the
+    /// status source `0x30` (HRM Table 8-2) is raised and taken.
+    #[test]
+    fn installed_uart_raises_its_status_source_on_overrun_when_unmasked() {
+        let (mut b, log) = bus();
+        let mut cfg = Config::new();
+        cfg.uart_peers.insert(0, UartPeerConfig::default());
+        cfg.injects = vec![(0, 0x41, 0x42, vec![1; 9])];
+        let ids = install(&mut b, cfg).unwrap();
+        w32(&mut b, sec::CCTL0, 1);
+        w32(&mut b, sec::GCTL, 1);
+        w32(&mut b, sec::SCTL0 + 8 * 0x30, sec::SCTL_SEN_IEN);
+        let stat = crate::uart::reg(0, crate::uart::STAT);
+        let inject = |b: &mut bus::SystemBus, until: u64| {
+            b.fire(ids.dma, dma::Token::Inject(0).encode());
+            run_events(b, until);
+            let lines = model_lines(&log);
+            assert!(
+                lines.iter().any(|l| l.starts_with("uart0 rx ")),
+                "{lines:?}"
+            );
+            lines
+        };
+        // masked: the overrun latches OE and raises nothing
+        let lines = inject(&mut b, 1_000_000);
+        assert!(!lines.iter().any(|l| l.starts_with("sec")), "{lines:?}");
+        assert_eq!(
+            r32(&mut b, stat) & crate::uart::STAT_OE,
+            crate::uart::STAT_OE
+        );
+        assert_eq!(r32(&mut b, sec::CEC_SID), 0);
+        // drain and clear, then unmask ELSI: the next overrun raises 0x30
+        while r32(&mut b, stat) & crate::uart::STAT_DR != 0 {
+            r32(&mut b, crate::uart::reg(0, crate::uart::RBR));
+        }
+        w32(&mut b, stat, crate::uart::STAT_OE);
+        w32(
+            &mut b,
+            crate::uart::reg(0, crate::uart::IMSK_SET),
+            crate::uart::IMSK_ELSI,
+        );
+        let lines = inject(&mut b, 2_000_000);
+        assert!(lines.iter().any(|l| l == "sec raise 30"), "{lines:?}");
+        assert_eq!(r32(&mut b, sec::CEC_SID), 0x30);
     }
 }

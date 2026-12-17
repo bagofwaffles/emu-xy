@@ -330,9 +330,17 @@ mod tests {
             // 1. Two requests by THR, a byte every 10 µs from 1 ms: one tx line. Each reply
             //    lands 50 µs after its frame's delimiter with the RX ring off, so it is
             //    queued for RBR: the two replies come less than 100 µs apart, one rx line.
+            //    The guest reads RBR every 10 µs, keeping up with the 9-stage buffer.
+            let mut rbr = Vec::new();
+            let read = |b: &mut bus::SystemBus, rbr: &mut Vec<u8>| {
+                while r32(b, uart::reg(0, uart::STAT)) & uart::STAT_DR != 0 {
+                    rbr.push(r32(b, uart::reg(0, uart::RBR)) as u8);
+                }
+            };
             let mut t = 1_000_000;
             for &x in f1.iter().chain(&f2) {
                 run_events(&mut b, t);
+                read(&mut b, &mut rbr);
                 w32(&mut b, uart::reg(0, uart::THR), u32::from(x));
                 t += 10_000;
             }
@@ -340,11 +348,14 @@ mod tests {
             let t_f2_end = t - 10_000;
             assert!(t_f2_end - t_f1_end < MERGE_GAP_NS);
             // 2. 100 µs after the last byte, a lone delimiter by THR: a new tx line.
-            run_events(&mut b, t_f2_end + MERGE_GAP_NS);
-            w32(&mut b, uart::reg(0, uart::THR), 0);
-            let mut rbr = Vec::new();
-            while r32(&mut b, uart::reg(0, uart::STAT)) & uart::STAT_DR != 0 {
-                rbr.push(r32(&mut b, uart::reg(0, uart::RBR)) as u8);
+            let mut t = t_f2_end;
+            while t < t_f2_end + 2 * MERGE_GAP_NS {
+                t += 10_000;
+                run_events(&mut b, t);
+                read(&mut b, &mut rbr);
+                if t == t_f2_end + MERGE_GAP_NS {
+                    w32(&mut b, uart::reg(0, uart::THR), 0);
+                }
             }
             assert_eq!(rbr.len(), 16, "two 8-byte replies");
             // 3. With the RX ring running, a request by DMA10 is one tx line and its reply,
