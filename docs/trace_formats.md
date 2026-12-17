@@ -13,7 +13,7 @@ One line per event, in the order the events happened, each terminated by `\n`. T
 | --- | --- | --- |
 | MMR read | `r <addr>/<size>=<value>` | written **after** the device model has produced the value (so `value` is what the program saw) |
 | MMR write | `w <addr>/<size>=<value>` | written **before** the model acts on the write (so the model's own lines follow the `w` line) |
-| Model line | free text | lines from the device models and the board, such as `idle`, `raise <n>`, `rti`, `interrupt <lv> -> <evt>`, `nested <lv> at <pc>` (a same-level entry under `[strict] self_nest`, before its `interrupt` line), `sec raise <sid>[ (masked)]`, `dma<n> done`, `dma<n> autobuffer <addr>+<count>`, `timer<n> tick`, `delay <count>`, `time-forced`, `stub <name>`, `flash <cmd> n=<n>[ at <addr>]`, `flash erase <addr>`, `flash program <addr>+<n>`, `spi0 select`, `spi0 deselect <n>`, `bootkernel ...`, `uart<n> ...`, `bridge ...`, `emuexcpt`, `event after blocked wait` |
+| Model line | free text | lines from the device models and the board, such as `idle`, `raise <n>`, `rti`, `interrupt <lv> -> <evt>`, `nested <lv> at <pc>` (a same-level entry under `[strict] self_nest`, before its `interrupt` line), `sec raise <sid>[ (masked)]`, `dma<n> done`, `dma<n> autobuffer <addr>+<count>`, `timer<n> tick`, `timer<n> pulse end`, `timer<n> delay`, `delay <count>`, `time-forced`, `stub <name>`, `flash <cmd> n=<n>[ at <addr>]`, `flash erase <addr>`, `flash program <addr>+<n>`, `spi0 select`, `spi0 deselect <n>`, `bootkernel ...`, `uart<n> ...`, `bridge ...`, `emuexcpt`, `event after blocked wait` |
 
 Field formats:
 

@@ -1,4 +1,5 @@
-//! The general-purpose timer block (TIMER0, timers 0–7): periodic data events into the SEC.
+//! The general-purpose timer block (TIMER0, timers 0–7): periodic and single-pulse data events
+//! into the SEC.
 //!
 //! HRM Rev 1.0 chapter 21, "General-Purpose Timer (TIMER)". Addresses from Table A-71 (p. 2200):
 //! `TIMER0_RUN` `0x20043004`, `TIMER0_RUN_SET` `0x20043008`, `TIMER0_RUN_CLR` `0x2004300c`,
@@ -26,7 +27,15 @@
 //! - The firmware's timer 7 (`CFG` `0x2c`: TMODE continuous PWMOUT, IRQMODE width-plus-delay,
 //!   `WID` 1, `DLY` 0; Table 21-36, p. 971-972) interrupts once per period. The hardware's first
 //!   interrupt comes `WID + DLY` after the start; the model's comes one period after it (as
-//!   the reference's), and no other mode is modelled.
+//!   the reference's). Every `TMODE` but single-pulse is run as this periodic train.
+//! - Single-pulse PWMOUT (`TMODE` 13, Table 21-36; "Single-Pulse PWMOUT Mode", p. 21-6/21-7):
+//!   `DLY` places the pulse's assertion and `WID` its length, `PER` is unused. At the end of
+//!   the pulse, `DLY + WID` SCLK0 cycles after the start, the timer stops itself and its `RUN`
+//!   bit clears; a new 1 written to `RUN` (or `RUN_SET`) makes another pulse. The data request
+//!   follows `IRQMODE` (p. 21-44): 1 (delay expired) at `DLY`, 2 (width plus delay) at the
+//!   pulse's end, and 0 or 3 (not valid for single pulse) none. `CFG`, `DLY` and `WID` are
+//!   read when the timer starts; there is no 1000-cycle floor (one pulse cannot flood the
+//!   timeline), only a floor of one SCLK0 cycle per event.
 //! - A tick of a timer that was stopped is silent; the train ends there, and a start begins a
 //!   new train whose first tick is a period after it: a tick left from an earlier train is
 //!   silent too (a timer stopped and started again within a period does not tick early). The
@@ -66,6 +75,18 @@ pub const DATA_ILAT: u32 = TIMER_BASE + 0x2c;
 pub const TMR0_CFG: u32 = TIMER_BASE + 0x60;
 /// `TMR_PER` relative to `TMR_CFG`.
 pub const PER_OFFSET: u32 = 8;
+/// `TMR_WID` relative to `TMR_CFG`.
+pub const WID_OFFSET: u32 = 0xc;
+/// `TMR_DLY` relative to `TMR_CFG`.
+pub const DLY_OFFSET: u32 = 0x10;
+/// `TMR_CFG.TMODE` (bits 3:0) for single-pulse PWMOUT (Table 21-36).
+pub const TMODE_SINGLE_PULSE: u32 = 13;
+/// `TMR_CFG.TMODE` for continuous PWMOUT.
+pub const TMODE_CONTINUOUS: u32 = 12;
+/// `TMR_CFG.IRQMODE` (bits 5:4): the delay-expired request.
+pub const IRQMODE_DELAY: u8 = 1;
+/// `TMR_CFG.IRQMODE`: the width-plus-delay-expired request.
+pub const IRQMODE_WIDTH_PLUS_DELAY: u8 = 2;
 /// The SEC source of timer 0's data interrupt.
 pub const TIMER0_SID: u32 = 0xb;
 /// Timers in the block.
@@ -80,6 +101,21 @@ pub const fn per(n: u32) -> u32 {
     TMR0_CFG + 0x20 * n + PER_OFFSET
 }
 
+/// Timer `n`'s `TMR_CFG`.
+pub const fn cfg(n: u32) -> u32 {
+    TMR0_CFG + 0x20 * n
+}
+
+/// Timer `n`'s `TMR_WID`.
+pub const fn wid(n: u32) -> u32 {
+    TMR0_CFG + 0x20 * n + WID_OFFSET
+}
+
+/// Timer `n`'s `TMR_DLY`.
+pub const fn dly(n: u32) -> u32 {
+    TMR0_CFG + 0x20 * n + DLY_OFFSET
+}
+
 /// The block.
 pub struct Timer {
     run: u32,
@@ -87,12 +123,20 @@ pub struct Timer {
     sec: DeviceId,
     cclk_hz: u64,
     /// Per timer, the due time of its train's next tick (`ANY_DUE`: any tick, a snapshot's
-    /// before the dues were kept).
+    /// before the dues were kept); for a single pulse, the due time of the pulse's end.
     due: [u64; TIMERS as usize],
+    /// Bit `n`: timer `n`'s current run is a single pulse (its `TMODE` at the start was 13).
+    single: u32,
+    /// Per timer, the `IRQMODE` its single pulse started with.
+    irqmode: [u8; TIMERS as usize],
 }
 
 /// A timer whose ticks are all its train's.
 const ANY_DUE: u64 = u64::MAX;
+
+/// Token bit marking a single pulse's delay-expired request (the token's due time is still the
+/// pulse's end, which names the run).
+const DELAY_EVENT: u64 = 1 << 3;
 
 impl Timer {
     /// Timers raising their sources on `sec`, with delays at `cclk_hz`.
@@ -103,6 +147,8 @@ impl Timer {
             sec,
             cclk_hz,
             due: [ANY_DUE; TIMERS as usize],
+            single: 0,
+            irqmode: [0; TIMERS as usize],
         }
     }
 
@@ -116,8 +162,14 @@ impl Timer {
         cycles_ns(p, self.cclk_hz)
     }
 
+    /// `n` SCLK0 cycles (at least one) in nanoseconds.
+    fn sclk0_ns(&self, n: u64) -> u64 {
+        cycles_ns(n.max(1) * CCLK_PER_SCLK0, self.cclk_hz)
+    }
+
     /// The event token of a tick of timer `t` due at `due_ns` (the due time rides in the token
     /// so that a train is drift-free and independent of any other train of the same timer).
+    /// Bit 3 is [`DELAY_EVENT`].
     pub fn tick_token(t: u32, due_ns: u64) -> u64 {
         u64::from(t & 7) | (due_ns << 4)
     }
@@ -139,9 +191,40 @@ impl Timer {
     }
 
     fn start(&mut self, ctx: &mut DeviceCtx<'_>, t: u32) {
+        let c = ctx.backing_u32(cfg(t));
+        if c & 0xf == TMODE_SINGLE_PULSE {
+            self.start_single(ctx, t, c);
+            return;
+        }
+        self.single &= !(1 << t);
         let due = ctx.now_ns().saturating_add(self.period_ns(ctx, t));
         self.due[t as usize] = due;
         ctx.schedule_at(due, Timer::tick_token(t, due));
+    }
+
+    /// HRM p. 21-6: the pulse asserts at `DLY` and lasts `WID`; the timer then stops itself.
+    fn start_single(&mut self, ctx: &mut DeviceCtx<'_>, t: u32, c: u32) {
+        let d = u64::from(ctx.backing_u32(dly(t)));
+        let w = u64::from(ctx.backing_u32(wid(t)));
+        let now = ctx.now_ns();
+        let end = now.saturating_add(self.sclk0_ns(d + w));
+        let irqmode = ((c >> 4) & 3) as u8;
+        self.single |= 1 << t;
+        self.irqmode[t as usize] = irqmode;
+        self.due[t as usize] = end;
+        if irqmode == IRQMODE_DELAY {
+            let at = now.saturating_add(self.sclk0_ns(d)).min(end);
+            ctx.schedule_at(at, Timer::tick_token(t, end) | DELAY_EVENT);
+        }
+        ctx.schedule_at(end, Timer::tick_token(t, end));
+    }
+
+    /// An unmasked data request latches `DATA_ILAT` bit `t` and raises the timer's source.
+    fn request(&mut self, ctx: &mut DeviceCtx<'_>, t: u32) {
+        if ctx.backing_u32(DATA_IMSK) & (1 << t) == 0 {
+            self.ilat |= 1 << t;
+            ctx.notify(self.sec, Request::Raise(TIMER0_SID + t).encode());
+        }
     }
 }
 
@@ -187,23 +270,42 @@ impl Device for Timer {
         if self.run & (1 << t) == 0 || (mine != ANY_DUE && mine != due) {
             return;
         }
+        if self.single & (1 << t) != 0 {
+            if token & DELAY_EVENT != 0 {
+                ctx.log_fmt(format_args!("timer{t} delay"));
+                self.request(ctx, t);
+                return;
+            }
+            // HRM p. 21-7: at the end of the pulse the timer stops and its RUN bit clears.
+            self.run &= !(1 << t);
+            self.single &= !(1 << t);
+            ctx.log_fmt(format_args!("timer{t} pulse end"));
+            if self.irqmode[t as usize] == IRQMODE_WIDTH_PLUS_DELAY {
+                self.request(ctx, t);
+            }
+            return;
+        }
+        if token & DELAY_EVENT != 0 {
+            return;
+        }
         let next = due.saturating_add(self.period_ns(ctx, t));
         self.due[t as usize] = next;
         ctx.schedule_at(next, Timer::tick_token(t, next));
         ctx.log_fmt(format_args!("timer{t} tick"));
-        if ctx.backing_u32(DATA_IMSK) & (1 << t) == 0 {
-            self.ilat |= 1 << t;
-            ctx.notify(self.sec, Request::Raise(TIMER0_SID + t).encode());
-        }
+        self.request(ctx, t);
     }
 
     fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
-        w.write_all(b"TMR2")?;
+        w.write_all(b"TMR3")?;
         w.put_u32(self.run)?;
         w.put_u32(self.ilat)?;
         w.put_u64(self.cclk_hz)?;
         for &d in &self.due {
             w.put_u64(d)?;
+        }
+        w.put_u32(self.single)?;
+        for &m in &self.irqmode {
+            w.put_u8(m)?;
         }
         Ok(())
     }
@@ -211,7 +313,7 @@ impl Device for Timer {
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
         let mut tag = [0u8; 4];
         r.read_exact_into(&mut tag)?;
-        if &tag != b"TMR1" && &tag != b"TMR2" {
+        if &tag != b"TMR1" && &tag != b"TMR2" && &tag != b"TMR3" {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "timer: bad snapshot tag",
@@ -221,9 +323,17 @@ impl Device for Timer {
         self.ilat = r.get_u32()?;
         self.cclk_hz = r.get_u64()?;
         self.due = [ANY_DUE; TIMERS as usize];
-        if &tag == b"TMR2" {
+        self.single = 0;
+        self.irqmode = [0; TIMERS as usize];
+        if &tag != b"TMR1" {
             for d in &mut self.due {
                 *d = r.get_u64()?;
+            }
+        }
+        if &tag == b"TMR3" {
+            self.single = r.get_u32()?;
+            for m in &mut self.irqmode {
+                *m = r.get_u8()?;
             }
         }
         Ok(())
@@ -374,5 +484,176 @@ mod tests {
         run_events(&mut b, 3_000_000);
         assert_eq!(r32(&mut b, DATA_ILAT), 0x80, "held while masked");
         let _ = model_lines(&log);
+    }
+
+    /// Timer 6 as the OS's one-shots set it up: single-pulse PWMOUT, IRQMODE width-plus-delay,
+    /// `WID` 1, `DLY` = `us · 100` (SCLK0 100 MHz, so 10 ns a cycle at the default clock).
+    fn timer6_single_pulse(irqmode: u32, dly_cycles: u32) -> (bus::SystemBus, Log, DeviceId) {
+        let (mut b, log) = bus();
+        let sec = add(&mut b, Sec::new());
+        let tmr = add(&mut b, Timer::with_default_clock(sec));
+        w32(&mut b, sec::CCTL0, 1);
+        w32(&mut b, sec::GCTL, 1);
+        w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 6), SCTL_SEN_IEN);
+        w32(&mut b, DATA_IMSK, 0);
+        w32(&mut b, cfg(6), irqmode << 4 | TMODE_SINGLE_PULSE);
+        w32(&mut b, wid(6), 1);
+        w32(&mut b, dly(6), dly_cycles);
+        w32(&mut b, per(6), 0);
+        let _ = model_lines(&log);
+        (b, log, tmr)
+    }
+
+    /// HRM p. 21-6/21-7 and Table 21-36: a single pulse ends `DLY + WID` cycles after the start
+    /// (`PER` unused), interrupts there with IRQMODE 2, and its `RUN` bit clears itself; a new
+    /// 1 written to `RUN_SET` makes another pulse.
+    #[test]
+    fn a_single_pulse_fires_once_and_stops() {
+        let (mut b, log, _) = timer6_single_pulse(2, 100);
+        w32(&mut b, RUN_SET, 0x40);
+        assert_eq!(r32(&mut b, RUN), 0x40, "running during the pulse");
+        assert_eq!(
+            b.timeline().peek_due(),
+            Some(1010),
+            "DLY 100 + WID 1 cycles of 10 ns"
+        );
+        run_events(&mut b, 1009);
+        assert_eq!(model_lines(&log), Vec::<String>::new());
+        run_events(&mut b, 1010);
+        assert_eq!(model_lines(&log), ["timer6 pulse end", "sec raise 11"]);
+        assert_eq!(r32(&mut b, RUN), 0, "the timer stopped itself");
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x40);
+        assert!(b.timeline().is_empty(), "no second pulse is scheduled");
+        run_events(&mut b, 10_000_000);
+        assert_eq!(model_lines(&log), Vec::<String>::new());
+        // acknowledge, then start again: one more pulse, timed from the new start
+        w32(&mut b, DATA_ILAT, 0x40);
+        w32(&mut b, sec::END, TIMER0_SID + 6);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0);
+        w32(&mut b, dly(6), 200);
+        w32(&mut b, RUN_SET, 0x40);
+        assert_eq!(r32(&mut b, RUN), 0x40);
+        assert_eq!(b.timeline().peek_due(), Some(10_000_000 + 2010));
+        run_events(&mut b, 20_000_000);
+        assert_eq!(model_lines(&log), ["timer6 pulse end", "sec raise 11"]);
+        assert_eq!(r32(&mut b, RUN), 0);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x40);
+    }
+
+    /// Table 21-36, IRQMODE 1: the request comes when the count reaches `DLY`; the timer still
+    /// runs to the pulse's end, then stops without a second request.
+    #[test]
+    fn a_delay_expired_single_pulse_requests_at_the_delay() {
+        let (mut b, log, _) = timer6_single_pulse(1, 100);
+        w32(&mut b, wid(6), 50);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 1000);
+        assert_eq!(model_lines(&log), ["timer6 delay", "sec raise 11"]);
+        assert_eq!(r32(&mut b, RUN), 0x40, "the pulse is still being driven");
+        assert_eq!(r32(&mut b, DATA_ILAT), 0x40);
+        run_events(&mut b, 1500);
+        assert_eq!(model_lines(&log), ["timer6 pulse end"]);
+        assert_eq!(r32(&mut b, RUN), 0);
+        assert!(b.timeline().is_empty());
+    }
+
+    /// Table 21-36: IRQMODE 3 (period expired) does not apply to single pulse, so no request;
+    /// a masked request neither latches nor raises. The timer stops either way.
+    #[test]
+    fn a_single_pulse_without_a_valid_request_still_stops() {
+        let (mut b, log, _) = timer6_single_pulse(3, 100);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 2000);
+        assert_eq!(model_lines(&log), ["timer6 pulse end"]);
+        assert_eq!(r32(&mut b, RUN), 0);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0);
+        w32(&mut b, cfg(6), 2 << 4 | TMODE_SINGLE_PULSE);
+        w32(&mut b, DATA_IMSK, 0x40);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 4000);
+        assert_eq!(model_lines(&log), ["timer6 pulse end"]);
+        assert_eq!(r32(&mut b, RUN), 0);
+        assert_eq!(r32(&mut b, DATA_ILAT), 0);
+    }
+
+    /// A single pulse stopped before its end is silent; a start after that is a fresh pulse.
+    #[test]
+    fn a_single_pulse_stopped_early_is_silent() {
+        let (mut b, log, _) = timer6_single_pulse(2, 100);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 500);
+        w32(&mut b, RUN_CLR, 0x40);
+        run_events(&mut b, 5000);
+        assert_eq!(model_lines(&log), Vec::<String>::new());
+        assert_eq!(r32(&mut b, RUN), 0);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 6010);
+        assert_eq!(model_lines(&log), ["timer6 pulse end", "sec raise 11"]);
+    }
+
+    /// The snapshot keeps a pulse in flight (its mode, IRQMODE and end) and a finished pulse
+    /// finished; a `TMR2` snapshot restores as periodic.
+    #[test]
+    fn a_single_pulse_survives_a_snapshot() {
+        let (mut b, log, tmr) = timer6_single_pulse(2, 100);
+        w32(&mut b, RUN_SET, 0x40);
+        let mut s = Vec::new();
+        b.device(tmr).snapshot(&mut s).unwrap();
+        let mut t2 = Timer::with_default_clock(DeviceId(0));
+        t2.restore(&mut s.as_slice()).unwrap();
+        assert_eq!(
+            (t2.run, t2.single, t2.irqmode[6], t2.due[6]),
+            (0x40, 0x40, 2, 1010)
+        );
+        run_events(&mut b, 2000);
+        assert_eq!(model_lines(&log), ["timer6 pulse end", "sec raise 11"]);
+        let mut s = Vec::new();
+        b.device(tmr).snapshot(&mut s).unwrap();
+        let mut t3 = Timer::with_default_clock(DeviceId(0));
+        t3.restore(&mut s.as_slice()).unwrap();
+        assert_eq!(
+            (t3.run, t3.single, t3.ilat),
+            (0, 0, 0x40),
+            "finished stays finished"
+        );
+        // TMR2: run, ilat, clock, dues; no single-pulse state
+        let mut old = Vec::new();
+        old.extend_from_slice(b"TMR2");
+        old.put_u32(0x40).unwrap();
+        old.put_u32(0).unwrap();
+        old.put_u64(DEFAULT_CCLK_HZ).unwrap();
+        for _ in 0..TIMERS {
+            old.put_u64(7).unwrap();
+        }
+        let mut t4 = Timer::with_default_clock(DeviceId(0));
+        t4.single = 0xff;
+        t4.restore(&mut old.as_slice()).unwrap();
+        assert_eq!((t4.run, t4.single, t4.due[6]), (0x40, 0, 7));
+    }
+
+    /// Continuous PWMOUT (`TMODE` 12) with IRQMODE period-expired, and an idle `TMODE`, keep
+    /// the periodic train: a tick every period, without drift, until stopped.
+    #[test]
+    fn continuous_modes_still_repeat() {
+        for c in [3 << 4 | TMODE_CONTINUOUS, 0x2c, 0] {
+            let (mut b, log) = timer7_bus();
+            w32(&mut b, DATA_IMSK, 0);
+            w32(&mut b, cfg(7), c);
+            w32(&mut b, RUN_SET, 0x80);
+            for k in 1..=3u64 {
+                run_events(&mut b, k * 1_000_000);
+                assert_eq!(
+                    model_lines(&log),
+                    ["timer7 tick", "sec raise 12"],
+                    "cfg {c:#x}"
+                );
+                assert_eq!(r32(&mut b, RUN), 0x80, "cfg {c:#x}");
+                w32(&mut b, sec::END, TIMER0_SID + 7);
+                assert_eq!(b.timeline().peek_due(), Some((k + 1) * 1_000_000));
+            }
+            w32(&mut b, RUN_CLR, 0x80);
+            run_events(&mut b, 10_000_000);
+            assert_eq!(model_lines(&log), Vec::<String>::new());
+        }
     }
 }

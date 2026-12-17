@@ -363,7 +363,7 @@ impl ReportOnly {
                 ],
             ),
             ("sport", &["a ", "b "]),
-            ("timer", &["tick"]),
+            ("timer", &["tick", "pulse end", "delay"]),
             ("dma", &["done", "start ", "autobuffer "]),
             ("mdma", &["dma"]),
         ];
@@ -1048,6 +1048,9 @@ mod tests {
             ("sport1 a enabled", Some("sport1 a enabled")),
             ("bridge pa6 high", Some("bridge pa6 high")),
             ("dma5 done", Some("dma5 done")),
+            ("timer7 tick", Some("timer7 tick")),
+            ("timer0 pulse end", Some("timer0 pulse end")),
+            ("timer0 delay", Some("timer0 delay")),
             // a memory address: inside prints, outside goes whole
             ("dma4 r80001000+100", Some("dma4 r80001000+100")),
             ("dma4 w8fff0000+100", None),
@@ -1068,6 +1071,8 @@ mod tests {
             ("dma4 retired", None),
             ("uart0 tx 1", None),
             ("spix burst 1", None),
+            ("timer0 stopped", None),
+            ("timer delay", None),
             ("uart rx 1", None),
         ] {
             assert_eq!(f.line(l).as_deref(), want, "{l}");
