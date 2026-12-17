@@ -21,3 +21,4 @@ map.
 - `trace_formats.md`: the `mmr.log` and `trace.log` formats.
 - `fixtures.md`: the oracle fixtures the core is compared against.
 - `ui/golden/`: reference pictures for the face renderer's tests.
+- `ui/window.png`: the window, as the top README shows it.
