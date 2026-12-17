@@ -24,7 +24,13 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let root = here.join("../..");
+    // The workspace root as a plain prefix of `here` (no `..`), so that `strip_prefix` below
+    // hashes paths relative to it: the version is then the same wherever the checkout is.
+    let root = here
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(&here)
+        .to_path_buf();
     let mut list = Vec::new();
     files(&here.join("src"), &mut list);
     files(&root.join("crates/cpu-api/src"), &mut list);
