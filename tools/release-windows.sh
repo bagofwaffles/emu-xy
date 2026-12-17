@@ -12,7 +12,8 @@
 #
 # Needs: the x86_64-pc-windows-gnu target of the pinned toolchain (rustup target add) and a
 # mingw-w64 cross toolchain whose x86_64-w64-mingw32-gcc is on PATH (Homebrew: mingw-w64). The
-# linker is chosen here, not in .cargo/config.toml, so developers' builds are unaffected.
+# published releases are made by this script on a GitHub macOS runner with Homebrew's mingw-w64
+# (.github/workflows/release.yml). The linker is chosen here, not in .cargo/config.toml, so developers' builds are unaffected.
 # The mingw runtime pieces that get linked in (libgcc, libgcc_eh, winpthreads, the CRT start-up
 # and mingwex) are linked statically, so the programs need only Windows' own DLLs; the script
 # checks the import tables. The mingw-w64 licence text, which its binary distributions must carry,
@@ -122,7 +123,14 @@ emulator runs images you supply.
 
 emu-xy-gui.exe opens a console window beside the main window; it shows the log.
 
-The programs are not signed, so Windows SmartScreen may warn before the first start.
+The programs are not signed (no Authenticode certificate), so Windows may warn before the first
+start. Microsoft Defender SmartScreen says "Windows protected your PC": click More info, then
+Run anyway. Clearing the downloaded mark before unpacking should avoid the question: right-click
+the zip, Properties, tick Unblock, OK. With Smart App Control on (Windows 11) unsigned programs may
+be blocked with no way to allow them one by one. By running them you are trusting this project
+and the copy you downloaded: download it only from
+https://github.com/bagofwaffles/emu-xy/releases and compare its checksum with SHA256SUMS.txt
+there (in PowerShell: Get-FileHash emu-xy-$VERSION-windows-x86_64.zip).
 
 Settings, the key map and the imported firmware's board file are kept in %APPDATA%\\emu-xy.
 

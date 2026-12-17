@@ -19,7 +19,7 @@ map.
 - `cli.md`: the `emu-xy` command line.
 - `frontend.md`: the window: the face, the side panel, audio, MIDI, the storage browser.
 - `gdb.md`: the GDB server.
-- `release.md`: binary releases: the `dist` profile, the macOS package, signing.
+- `release.md`: binary releases: making one (tag, workflow, draft), opening a download, the `dist` profile, the packages, signing.
 - `trace_formats.md`: the `mmr.log` and `trace.log` formats.
 - `fixtures.md`: the oracle fixtures the core is compared against.
 - `ui/golden/`: reference pictures for the face renderer's tests.

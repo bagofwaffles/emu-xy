@@ -1,8 +1,136 @@
 # Binary releases
 
-How a binary release is built, what was decided and why, and what a public release still needs.
-macOS on Apple silicon is built and checked on a Mac; Windows on x86-64 is cross-built there
-but not yet run.
+How a binary release is built and published, what was decided and why, and what a public
+release still needs. macOS on Apple silicon is built and checked on a Mac; Windows on x86-64 is
+cross-built there but not yet run.
+
+The binaries that are published come only from GitHub's runners
+(`.github/workflows/release.yml`), never from a developer's machine. The workflow runs the same
+two scripts, `tools/release-macos.sh` and `tools/release-windows.sh`; they stay usable locally,
+to try the route or look at a package, but zips made locally are not uploaded anywhere.
+
+## Making a release
+
+### The tag
+
+A release is named after the version its binaries print, and that version is counted, not
+written down (CONTRIBUTING.md, "Versions"): 0.3.N at the Nth commit after the 0.3.0 line began.
+So the tag is not chosen: it is `v` followed by what `emu-xy --version` prints at that commit,
+`v0.3.16` for 0.3.16. `tools/version.sh` prints it from git alone, without building (for HEAD,
+or for the commit given), following `crates/host/build.rs`; it fails on a shallow clone rather
+than give the fallback version.
+
+Release tags do not change the count. The build script looks for one tag only, `v` and the
+version in `Cargo.toml` (`v0.3.0`), as the start of the line; `v0.3.16` and the like are never
+read. Two rules follow:
+
+- Tag a commit with the version it builds as. Anything else would be a release whose binaries
+  print another number; the workflow refuses it.
+- Do not create `v0.3.0` (the line's own tag) anywhere but on the commit that set the
+  `version = "0.3.0"` line (4d0e1e7), where the count is 0 anyway. On another commit it would
+  move the start of the line and renumber every build after it, released ones included. For a
+  new line (0.4.0) the same holds: tag `v0.4.0` on the commit that changes the line, or not at
+  all.
+
+Only `main` is pushed to GitHub, and a release tag must be on it.
+
+### Steps
+
+1. On an up to date `main` that is to be released: `tools/version.sh` prints, say, `0.3.20`.
+2. `git tag v0.3.20` (annotated or not) and `git push origin v0.3.20`.
+3. The push starts the `release` workflow. Its `version` job checks out the full history and
+   the tags (`fetch-depth: 0`; a shallow clone would build with the plain `Cargo.toml` version)
+   and fails unless the tag is `v` plus the derived version, points at the commit checked out,
+   and that commit is on `main`. Then two jobs, both on `macos-latest` (Apple silicon; checked at
+   run time), run `tools/release-macos.sh` and, with Homebrew's mingw-w64,
+   `tools/release-windows.sh`, each with its leak gate, and check that the build prints that
+   version and commit. Each keeps its zip as a run artifact; the macOS job also keeps the
+   dSYM zip (90 days), which is not a release file.
+4. The `draft release` job writes `SHA256SUMS.txt`, records a build provenance attestation for
+   the two zips (`actions/attest-build-provenance`), and creates a draft release named
+   `emu-xy VERSION` for the tag with the two zips and the checksums. Its text says which run
+   and commit made it, what the two downloads are, and lists the commit subjects since the
+   previous `v` tag; it describes no features.
+5. Review the draft on GitHub: the files, the text (replace or shorten the commit list, add what
+   the release brings), then publish it by hand. Download the dSYM zip from the run if crash
+   reports of this release are to be symbolicated later.
+
+To try the route without a release, run the workflow by hand (Actions, release, Run workflow)
+with a branch or commit: it builds and keeps the zips as run artifacts and makes no release.
+Given a release tag as the ref, it does what a push of the tag does.
+
+If a run fails after the draft was made, or the draft should be made again, delete the draft
+first: the workflow refuses to make a second one for a tag. A tag pushed by mistake is
+deleted with `git push origin :refs/tags/vX.Y.Z` (before a release is published).
+
+### What the workflow is allowed to do
+
+- Every action is pinned by a commit SHA (checked with `git ls-remote` against the tag named
+  in the comment); `actions/attest-build-provenance` in turn pins `actions/attest` by SHA.
+- Every checkout has `persist-credentials: false`. The workflow's permissions are
+  `contents: read`; only the draft release job has `contents: write`, and `id-token: write` and
+  `attestations: write` for the attestation. No secret is used beyond the workflow's own
+  `GITHUB_TOKEN`; there is no signing key or Apple account.
+- Values from the event (the tag, the input ref) reach the shell only through `env:`.
+- It runs on tag pushes and by hand only, never for pull requests. One run per ref at a time;
+  a second waits rather than cancelling the first.
+
+### Checking a download
+
+`SHA256SUMS.txt` beside the zips: `shasum -a 256 FILE` (macOS) or `Get-FileHash FILE`
+(PowerShell) must give the same hash. That catches a damaged or swapped file but not a release
+page that was changed as a whole. `gh attestation verify FILE --repo bagofwaffles/emu-xy` checks
+the attestation: that the file was built by this repository's workflow, from which commit.
+
+### What the owner still decides
+
+When to release and from which commit, the release text, and publishing the draft. The rest of
+the open points are in "What a public release still needs from the owner" below.
+
+## Opening a downloaded copy
+
+The macOS app is signed ad hoc and not notarized, and the Windows programs are not signed, by
+decision: there is no Apple Developer ID or code signing certificate. So both systems warn on
+first start. Each package's `README.txt` says what to do; this is the same text with what was
+and was not checked.
+
+### macOS
+
+A zip downloaded with a browser carries the quarantine attribute, and unpacking it (Archive
+Utility, `ditto`) passes it on to the app. Gatekeeper then refuses to open the app at first,
+saying Apple cannot verify it is free of malware (some macOS versions say the app is damaged).
+
+- **macOS 15 (Sequoia) and later**: the Control-click Open shortcut no longer gets past
+  Gatekeeper. Try to open the app once and click Done; then System Settings, Privacy &
+  Security, scroll to Security, where the app is named as blocked: Open Anyway, the user's
+  password, and Open Anyway again in the dialog that follows.
+- **macOS 11 to 14**: Control-click (or right-click) the app in Finder, Open, then Open in the
+  dialog. The Open Anyway button exists there too (System Preferences, Security & Privacy,
+  General, on macOS 12 and earlier).
+- **Any version, Terminal**: `xattr -dr com.apple.quarantine /Applications/emu-xy.app` removes
+  the attribute from the app and everything in it; it then opens as a locally built app does.
+
+What the user trusts by doing this: that the zip is the one this project's workflow built, and
+the project itself. Gatekeeper's two checks, a known developer and Apple's malware scan of a
+notarized app, are skipped for this app (not turned off for others). The checksums and the
+attestation above are how a user can check the first part.
+
+Checked on this machine (macOS 26): a quarantined zip unpacked with `ditto` gives a quarantined
+app, `spctl --assess` rejects it, and after `xattr -dr com.apple.quarantine` the attribute is
+gone and the bundle's `emu-xy` runs. Not checked: the dialogs and the Open Anyway route on any
+macOS version (nothing here was clicked through), which message a given version shows, and
+macOS 11 to 15 at all. The steps follow Apple's documentation for opening an app from an
+unidentified developer.
+
+### Windows
+
+A downloaded zip carries the Mark of the Web, and Explorer passes it on to the files it unpacks.
+Microsoft Defender SmartScreen then shows "Windows protected your PC" on the first start of an
+unsigned program: More info, then Run anyway. Unblocking the zip before unpacking it
+(Properties, Unblock) removes the mark, so the question should not come. With Smart App Control
+on (Windows 11) unsigned programs may be blocked outright, with no exception for one program.
+The trust is the same as on macOS. None of this has been checked: there is no Windows machine
+here.
 
 ## macOS on Apple silicon
 
@@ -72,11 +200,13 @@ notarization requires, that needs one entitlement, `com.apple.security.cs.allow-
 sandboxed, it plays audio but does not record any, CoreMIDI, file dialogs, the Unix socket to
 its emulator process, the loopback GDB stub and the HTTPS download of waffle-boot need none.
 
-The script signs both binaries with the hardened runtime and that file: ad hoc (`codesign -s
--`) by default; with `EMU_XY_SIGN_IDENTITY` a Developer ID identity with a secure timestamp;
-with `EMU_XY_NOTARY_PROFILE` as well, it submits the zip to the notary service, staples the
-ticket to the app and zips it again. The last two have not been run: there is no signing
-identity on the build machine.
+The script signs both binaries with the hardened runtime and that file, ad hoc (`codesign -s
+-`). Apple silicon runs no unsigned code, and the entitlement is attached at signing, so the ad
+hoc signature is needed even without a Developer ID. The published releases are signed this way
+and are not notarized ([Opening a downloaded copy](#opening-a-downloaded-copy)). For anyone who
+has a Developer ID, the script can also sign with it (`EMU_XY_SIGN_IDENTITY`, with a secure
+timestamp) and notarize (`EMU_XY_NOTARY_PROFILE`: submit the zip, staple the ticket, zip
+again); neither has been run, and the workflow uses neither.
 
 ### What the binaries need
 
@@ -124,25 +254,20 @@ From reading the code, not observed:
 - Started from Finder the working directory is `/`. The machine snapshot (Ctrl+S, default
   `emu-xy.snap`) and the input recording (Ctrl+R, default `emu-xy.rec`) are written relative to
   it and will fail. They belong in the per-user folder or a save dialog.
-- A downloaded ad hoc signed zip is quarantined: Gatekeeper refuses to open the app ("cannot be
-  verified" or "damaged"), and the way round (System Settings, Privacy and Security, Open
-  Anyway, or `xattr -dr com.apple.quarantine`) is not something to ask of a new user.
+- A downloaded copy has to be allowed once ([Opening a downloaded copy](#opening-a-downloaded-copy));
+  the README in the zip says how, but a new user may not read it first.
 - The command-line runner is inside the bundle, not on `PATH`.
 - The per-user folder (`~/Library/Application Support/emu-xy`) holds the imported firmware, the
   board file and the code cache; nothing in the app says so or offers to open it.
 
 ### What a public release still needs from the owner
 
-- An Apple Developer Program membership and a "Developer ID Application" certificate, for
-  `EMU_XY_SIGN_IDENTITY`.
-- Notary credentials stored with `xcrun notarytool store-credentials` (an app-specific password
-  or an App Store Connect API key), for `EMU_XY_NOTARY_PROFILE`; then a first notarized build,
-  checked on a second Mac from a real download.
+- A first run of the release workflow, and its macOS zip downloaded on a second Mac and opened
+  as `README.txt` says.
 - The bundle identifier, chosen for good (it keys the user's privacy grants and preferences).
 - An app icon (`.icns`) if wanted; none is invented here.
-- Where releases are published (GitHub Releases or other), and whether to keep the dSYM zips.
-- For Windows: a run on a real machine, a code signing certificate if wanted, and the
-  translator fix for Cranelift's x86-64 backend.
+- Whether to keep the dSYM zips beyond the run's 90 days.
+- For Windows: a run on a real machine and the translator fix for Cranelift's x86-64 backend.
 - A look at the third-party notices (the crates that ship no licence file).
 - The first-run problems above.
 
@@ -238,6 +363,17 @@ or a capitalised author name in a licence text. Host names are matched without r
 as substrings when six characters or longer and as whole words when shorter. Paths are matched
 as plain substrings; they are long enough not to occur by chance.
 
+On a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`) the user
+is `runner` and the host names are the runner image's: they name nobody, and `runner` is an
+ordinary word. Searched for as on a developer's machine, with the user `runner` and a host name
+`Mac` (made up: the runner's real host names were not seen), they gave 894 hits on a macOS
+release: the README's "command-line runner", the notices, and "MAC" in the binaries' strings. There the gate searches for the user name only as a
+folder (`/runner/`, `\runner\`) or an account (`runner@`), and not for the host names; the
+paths (home folder, checkout, Cargo and Rustup homes) are searched as everywhere, and they are
+what a build that leaked its machine would show. A self-hosted runner, which may run under a
+person's account, is checked in full, as is every developer's machine.
+`tools/check-leaks-test.py` tests the patterns with made-up values for both kinds of machine.
+
 ### Reproducibility
 
 Checked by building one commit from two clones in different folders and comparing:
@@ -276,15 +412,23 @@ programs cannot run on the Mac.
 **Not for use yet.** No Windows binary has been run: there is no Windows machine here and no
 Wine. The translator currently panics in Cranelift's x86-64 backend in some tests, so a build
 from today's code checks the build and packaging route, not a usable emulator. The programs are
-not signed (Authenticode needs a certificate), so SmartScreen warns on first start.
+not signed (Authenticode needs a certificate), so SmartScreen warns on first start
+([Opening a downloaded copy](#opening-a-downloaded-copy)).
 
 Choices:
 
 - **GNU target, not MSVC.** The MSVC target needs Microsoft's linker and the Windows SDK's
   libraries, which only Visual Studio's build tools provide (or `cargo-xwin`, which downloads
-  them under Microsoft's licence); mingw-w64 is open source and one Homebrew package. CI builds
-  the MSVC target on a Windows runner ([building.md](building.md)); this script is the route
-  from a Mac.
+  them under Microsoft's licence); mingw-w64 is open source and one Homebrew package.
+- **The published build takes the same route.** The release workflow runs this script on a
+  GitHub macOS runner with Homebrew's mingw-w64, rather than building the MSVC target natively
+  on a Windows runner. So a local build and the published one are the same build (the same
+  script, path mapping, leak gate, import table check and notices, mingw-w64 licence included),
+  and the reproducibility above applies to them. A native MSVC build would need its own gate
+  and notices, and MSVC's linker writes the PDB's absolute path into the program unless told
+  otherwise. Since what is shipped is the GNU target, CI runs the tests for
+  `x86_64-pc-windows-gnu` on a Windows runner (`test-windows-gnu` in `ci.yml`, with the image's
+  mingw-w64 or MSYS2's), beside its MSVC check.
 - **The linker is set in the script** (`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER`), not in
   `.cargo/config.toml`, so developers' builds are untouched. The script also sets the `dist`
   profile's `split-debuginfo` to `off` for this target (GNU ld has no separate debug file to

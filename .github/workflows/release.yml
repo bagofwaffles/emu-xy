@@ -1,0 +1,292 @@
+# Build the binary release on GitHub's runners and put it in a DRAFT GitHub Release, which the
+# owner reviews and publishes by hand (docs/release.md, "Making a release"). Release binaries
+# are published only from here, never from a developer's machine.
+#
+# - Push of a tag vMAJOR.MINOR.N: builds that commit and makes the draft. The tag must be what
+#   the build's `emu-xy --version` prints (v + tools/version.sh at that commit) and its commit
+#   must be on main; otherwise the run fails before building.
+# - Run by hand (workflow_dispatch) with a branch, tag or commit: builds it and keeps the zips
+#   as run artifacts. Only a release tag given as the ref also makes a draft.
+#
+# Both builds run on macOS on Apple silicon: tools/release-macos.sh, and tools/release-windows.sh
+# cross-building for Windows with Homebrew's mingw-w64, the same scripts and route as a local
+# build. The macOS app is signed ad hoc only (no Developer ID, not notarized); the Windows
+# programs are not signed. No secrets beyond the workflow's own GITHUB_TOKEN.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build (a release tag vX.Y.Z also makes a draft release)
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      # The whole history and the tags: the version is counted in commits, and a shallow clone
+      # would build with the plain Cargo.toml version.
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Version and tag
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          version=$(tools/version.sh "$sha")
+          tag=
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            tag=$REF_NAME
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            name=${INPUT_REF#refs/tags/}
+            case "$name" in
+              v*) if git rev-parse --verify --quiet "refs/tags/$name" >/dev/null; then tag=$name; fi ;;
+            esac
+          fi
+          echo "commit $sha, version $version, release tag: ${tag:-none (build only)}"
+          if [ -n "$tag" ]; then
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::tag $tag does not match the version this commit builds as ($version); tag it v$version"
+              exit 1
+            fi
+            if [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$sha" ]; then
+              echo "::error::tag $tag does not point at the commit checked out ($sha)"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
+              echo "::error::$tag is not on main; releases are made from main"
+              exit 1
+            fi
+          fi
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            script: tools/release-macos.sh
+            target: aarch64-apple-darwin
+            out: target/release-macos
+          - name: windows-x86_64
+            script: tools/release-windows.sh
+            target: x86_64-pc-windows-gnu
+            out: target/release-windows
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+      NAME: ${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
+      SCRIPT: ${{ matrix.script }}
+      OUT: ${{ github.workspace }}/${{ matrix.out }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      # macos-latest has been Apple silicon since 2024; fail clearly if the label ever moves.
+      - name: Apple silicon runner
+        run: |
+          arch=$(uname -m)
+          echo "runner: $(sw_vers -productName) $(sw_vers -productVersion), $arch"
+          if [ "$arch" != arm64 ]; then
+            echo "::error::macos-latest is $arch, not arm64; the macOS release is built natively on Apple silicon"
+            exit 1
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+            echo "::error::shallow checkout; the version would not be derived"
+            exit 1
+          fi
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+          rustc -Vv
+
+      - name: mingw-w64
+        if: matrix.target == 'x86_64-pc-windows-gnu'
+        run: |
+          brew install mingw-w64
+          brew list --versions mingw-w64
+          x86_64-w64-mingw32-gcc --version | head -1
+
+      - name: Leak gate tests
+        run: python3 -I tools/check-leaks-test.py
+
+      - name: Build and package
+        run: '"$GITHUB_WORKSPACE/$SCRIPT"'
+
+      # The release must be the version and commit the version job found, derived, not the
+      # Cargo.toml fallback.
+      - name: Check version
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = aarch64-apple-darwin ]; then
+            line=$("$OUT/emu-xy-$VERSION-macos-arm64/emu-xy.app/Contents/MacOS/emu-xy" --version)
+            zip=emu-xy-$VERSION-macos-arm64.zip
+          else
+            out=$(ls -t target/"$TARGET"/dist/build/host-*/output | head -1)
+            line="emu-xy $(sed -n 's/^cargo:rustc-env=EMU_XY_VERSION=//p' "$out") ($(sed -n 's/^cargo:rustc-env=EMU_XY_COMMIT=//p' "$out"))"
+            zip=emu-xy-$VERSION-windows-x86_64.zip
+          fi
+          echo "built: $line"
+          want="emu-xy $VERSION (${SHA:0:10})"
+          if [ "$line" != "$want" ]; then
+            echo "::error::the build says '$line', expected '$want'"
+            exit 1
+          fi
+          test -f "$OUT/$zip"
+          (cd "$OUT" && shasum -a 256 "$zip")
+
+      - name: Upload release zip
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-${{ matrix.name }}
+          path: ${{ matrix.out }}/emu-xy-*-${{ matrix.name }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      # The line tables for symbolicating macOS crash reports: kept with the run, not released.
+      - name: Upload dSYM
+        if: matrix.target == 'aarch64-apple-darwin'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dsym-${{ matrix.name }}
+          path: ${{ matrix.out }}/emu-xy-*-macos-arm64-dSYM.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: draft release
+    needs: [version, build]
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the draft release and its files
+      id-token: write # the build provenance attestation (Sigstore)
+      attestations: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Download the zips
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          test -f "emu-xy-$VERSION-macos-arm64.zip"
+          test -f "emu-xy-$VERSION-windows-x86_64.zip"
+          sha256sum "emu-xy-$VERSION-macos-arm64.zip" "emu-xy-$VERSION-windows-x86_64.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+
+      # The notes say where the draft came from and list the commits since the previous release
+      # tag; what the release brings is for the owner to write before publishing.
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$SHA^" 2>/dev/null || true)
+          {
+            echo "Draft made by the release workflow ($RUN_URL) from commit $SHA."
+            echo
+            echo "- emu-xy-$VERSION-macos-arm64.zip: macOS 11 or later on Apple silicon. Signed ad hoc, not notarized: macOS asks you to allow it once (README.txt in the zip, docs/release.md)."
+            echo "- emu-xy-$VERSION-windows-x86_64.zip: 64-bit Windows 10 or later. Not signed: SmartScreen may warn (README.txt in the zip)."
+            echo "- SHA256SUMS.txt: the zips' SHA-256 checksums. \`gh attestation verify FILE --repo $GH_REPO\` checks that a zip was built by this workflow."
+            echo
+            if [ -n "$prev" ]; then
+              echo "Commits since $prev:"
+              range=$prev..$SHA
+            else
+              echo "Commits:"
+              range=$SHA
+            fi
+            echo
+            git log --no-merges --format='- %s (%h)' "$range"
+          } > notes.md
+          cat notes.md
+
+      - name: Create the draft
+        run: |
+          set -euo pipefail
+          if gh release list --limit 1000 --json tagName --jq '.[].tagName' | grep -qxF "$TAG"; then
+            echo "::error::a release (or draft) for $TAG exists already; delete it to make it again"
+            exit 1
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "emu-xy $VERSION" \
+            --notes-file notes.md \
+            "dist/emu-xy-$VERSION-macos-arm64.zip" "dist/emu-xy-$VERSION-windows-x86_64.zip" \
+            dist/SHA256SUMS.txt

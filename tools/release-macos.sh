@@ -9,10 +9,11 @@
 #   emu-xy-VERSION-macos-arm64-dSYM.zip    the binaries' line tables, for crash reports (kept, not shipped)
 # VERSION is the built `emu-xy --version` (0.3.N, CONTRIBUTING.md "Versions").
 #
-# Signing. By default the binaries are signed ad hoc (`codesign -s -`) with the hardened runtime
-# and tools/macos/emu-xy.entitlements (the translator's JIT). That runs on this Mac; on another,
-# a download is quarantined and Gatekeeper refuses it until it is signed with a Developer ID and
-# notarized. Environment:
+# Signing. The binaries are signed ad hoc (`codesign -s -`) with the hardened runtime and
+# tools/macos/emu-xy.entitlements (the translator's JIT); Apple silicon runs no unsigned code.
+# The published releases are signed so (.github/workflows/release.yml): a downloaded copy is
+# quarantined and the user allows it once (README.txt below says how). Optionally, for anyone
+# with a Developer ID (the published releases use neither):
 #   EMU_XY_SIGN_IDENTITY   a codesigning identity ("Developer ID Application: NAME (TEAMID)" or
 #                          its SHA-1, see `security find-identity -v -p codesigning`); default "-"
 #   EMU_XY_NOTARY_PROFILE  a notarytool keychain profile (`xcrun notarytool store-credentials`);
@@ -126,6 +127,34 @@ Settings, the key map, the imported firmware's board file and the translator's c
 kept in ~/Library/Application Support/emu-xy.
 
 THIRD-PARTY-NOTICES.txt lists the libraries and fonts built into the binaries and their licences.
+
+Opening it the first time
+
+The app is signed ad hoc, not with an Apple Developer ID, and Apple has not notarized it. A copy
+downloaded with a web browser carries the downloaded mark (quarantine), and macOS refuses to open
+it at first: it says Apple could not verify that the app is free of malware (the wording differs
+between macOS versions; some say the app is damaged). To open it anyway:
+
+  macOS 15 (Sequoia) and later
+    1. Move emu-xy.app to Applications and double-click it. When macOS refuses, click Done.
+    2. Open System Settings, Privacy & Security, and scroll down to Security, where a line says
+       emu-xy.app was blocked. Click Open Anyway and confirm with your password.
+    3. In the dialog that follows, click Open Anyway again.
+
+  macOS 11 to 14
+    Control-click (or right-click) emu-xy.app in Finder, choose Open, and click Open in the
+    dialog. If the dialog offers no Open button, use Open Anyway as above (in System Settings,
+    Privacy & Security; on macOS 12 and earlier System Preferences, Security & Privacy, General).
+
+  Any version, from Terminal
+    xattr -dr com.apple.quarantine /Applications/emu-xy.app
+    removes the downloaded mark from the app, which then opens like one built on this Mac.
+
+macOS asks once for each downloaded copy. By allowing it you run the app without Apple's check
+of who made it and its scan for known malware: you are trusting this project and the copy you
+downloaded. Download it only from https://github.com/bagofwaffles/emu-xy/releases and compare
+its checksum with SHA256SUMS.txt there (shasum -a 256 emu-xy-$VERSION-macos-arm64.zip). There is
+no need to turn Gatekeeper off as a whole; the steps above concern this app only.
 EOF
 
 # Extended attributes (provenance, quarantine) are not part of the release; codesign refuses some.
@@ -188,5 +217,5 @@ fi
 
 echo "release-macos.sh: $OUT/$NAME.zip ($(du -h "$OUT/$NAME.zip" | cut -f1 | tr -d ' '))"
 if [ "$IDENTITY" = - ]; then
-  echo "release-macos.sh: signed ad hoc; another Mac's Gatekeeper will refuse a downloaded copy"
+  echo "release-macos.sh: signed ad hoc; on another Mac a downloaded copy must be allowed once (README.txt)"
 fi

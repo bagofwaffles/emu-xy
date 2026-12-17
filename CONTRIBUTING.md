@@ -35,11 +35,14 @@ The workspace's `Cargo.toml` holds the version line, MAJOR.MINOR.0 (now 0.3.0); 
 - The line begins at the tag `vMAJOR.MINOR.0` when the checkout has it, otherwise at the last commit that changed the `version = ` line in `Cargo.toml`.
 - To start a new line (0.4.0, 1.0.0), change the `version = ` line, update `Cargo.lock` (`cargo build` does it) and commit; optionally tag that commit `v0.4.0`. The count starts again from 0.
 - Without git or its full history (a source archive, a shallow clone), the build shows the version in `Cargo.toml` as it is and no commit. Uncommitted changes are not marked.
+- Release tags (`v0.3.16`) do not move the count; only the line's own tag does. Put `vMAJOR.MINOR.0` only on the commit that changed the line, if at all: anywhere else it renumbers every later build. `tools/version.sh` prints the version of a commit from git alone.
 - A merge counts every commit it brings in, so the number is the same on every machine for the same commit, not a count of releases.
 
 ## Releases
 
-`tools/release-macos.sh` builds, packages and signs the macOS (Apple silicon) release with the `dist` profile, and `tools/release-windows.sh` cross-builds and packages the Windows (x86-64) one from a Mac with mingw-w64; both fail if anything in the release names the build machine. [`docs/release.md`](docs/release.md) has the choices behind them and what a public release still needs. Release archives go outside the repository; they never contain firmware or images.
+Published release binaries are built only by GitHub's runners, never on a developer's machine. Pushing a tag `v` + the version a commit on `main` builds as (`tools/version.sh` prints it; for example `v0.3.20`) runs `.github/workflows/release.yml`, which checks the tag against the derived version, builds both packages, and makes a draft GitHub Release with the zips and their SHA-256 checksums; the owner reviews the draft and publishes it by hand. A tag that does not match the version, or is not on `main`, fails the run.
+
+The workflow runs the same scripts a developer can run locally: `tools/release-macos.sh` builds, packages and signs ad hoc the macOS (Apple silicon) release with the `dist` profile, and `tools/release-windows.sh` cross-builds and packages the Windows (x86-64) one from a Mac with mingw-w64; both fail if anything in the release names the build machine. The macOS app is not signed with a Developer ID or notarized and the Windows programs are not signed, so users allow them once (each package's `README.txt`); the macOS script can sign with a Developer ID identity if someone has one. [`docs/release.md`](docs/release.md) has the steps, the choices behind them and what a public release still needs. Local release archives stay outside the repository and are not published; no release contains firmware or images.
 
 ## Code
 
