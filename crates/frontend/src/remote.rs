@@ -510,10 +510,14 @@ impl Spawned {
         self.child.id()
     }
 
-    /// Whether the emulator process has ended (exited, or its socket closed).
-    pub fn ended(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
-            || self.threads.as_ref().is_none_or(|t| t[1].is_finished())
+    /// Whether the emulator process has ended (its socket closed, which its exit does too).
+    ///
+    /// Only the snapshot reader decides: it publishes why (`status.stopped`) before it finishes,
+    /// so a window that sees the end also has the reason to show. The process's own exit status
+    /// used to count as well, and a window could see the process gone a moment before the
+    /// reader had read the closed socket and said why.
+    pub fn ended(&self) -> bool {
+        self.threads.as_ref().is_none_or(|t| t[1].is_finished())
     }
 
     /// Start the emulator again with the same arguments (a fast start applies as at the first
