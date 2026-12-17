@@ -22,11 +22,23 @@
 #   MACOSX_DEPLOYMENT_TARGET  the oldest macOS the binaries load on (default 11.0, the first for
 #                          Apple silicon)
 #   OUT                    the output folder (default target/release-macos)
+#   CARGO_TARGET_DIR       Cargo's build folder (default target/)
+#   CARGO_BUILD_JOBS       parallel jobs, as for Cargo
 # Firmware is never packaged: the app loads the user's images at run time.
+#
+# Path hygiene. The build maps this machine's folders (the repository, the Cargo and Rustup homes,
+# the build folder) to neutral names in everything rustc writes into the binaries and their
+# debug info (tools/release-common.sh), and the dSYM's relocation map is rewritten the same way.
+# Before it reports success the script scans the staging folder and both zips for this machine's
+# user name, host names and folders (tools/check-leaks.py) and fails, listing the hits, if any
+# is found (docs/release.md, "What the binaries do not contain").
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=tools/release-common.sh
+. "$ROOT/tools/release-common.sh"
 TARGET=aarch64-apple-darwin
 OUT=${OUT:-$ROOT/target/release-macos}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 IDENTITY=${EMU_XY_SIGN_IDENTITY:--}
 NOTARY=${EMU_XY_NOTARY_PROFILE:-}
 BUNDLE_ID=${EMU_XY_BUNDLE_ID:-io.github.bagofwaffles.emu-xy}
@@ -39,9 +51,10 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
   exit 1
 fi
 
+path_hygiene "$ROOT" "$CARGO_TARGET_DIR"
 cargo build --locked --profile dist --target "$TARGET" --manifest-path "$ROOT/Cargo.toml" \
   -p cli --bin emu-xy -p frontend --bin emu-xy-gui
-BIN=$ROOT/target/$TARGET/dist
+BIN=$CARGO_TARGET_DIR/$TARGET/dist
 
 VERSION=$("$BIN/emu-xy" --version | awk '{print $2}')
 NAME=emu-xy-$VERSION-macos-arm64
@@ -127,6 +140,34 @@ zip_stage() {
 }
 zip_stage
 
+# The line tables, for symbolicating crash reports of exactly these binaries. dsymutil records
+# where it found each binary in the dSYM's relocation map (binary-path); that names the build
+# folder, so it is rewritten to the same neutral name the debug info uses.
+DSYM=()
+if [ -d "$BIN/emu-xy.dSYM" ] && [ -d "$BIN/emu-xy-gui.dSYM" ]; then
+  find -L "$BIN/emu-xy.dSYM" "$BIN/emu-xy-gui.dSYM" -path '*/Relocations/*' -name '*.yml' -print0 |
+    while IFS= read -r -d '' y; do
+      python3 -I -c 'import os, sys; p, a = sys.argv[1:]; t = open(p).read()
+for d in {a, os.path.realpath(a)}: t = t.replace(d, "/target")
+open(p, "w").write(t)' "$y" "$CARGO_TARGET_DIR"
+    done
+  (cd "$BIN" && zip -qrX "$OUT/$NAME-dSYM.zip" emu-xy.dSYM emu-xy-gui.dSYM)
+  DSYM=("$OUT/$NAME-dSYM.zip")
+else
+  echo "release-macos.sh: no .dSYM beside the binaries; no $NAME-dSYM.zip" >&2
+fi
+
+# The gate, before anything leaves the machine (the notary service included). On a hit the
+# zip is deleted; the staging folder stays for a look.
+gate() {
+  if ! check_leaks "$STAGE" "$OUT/$NAME.zip" ${DSYM[@]+"${DSYM[@]}"}; then
+    rm -f "$OUT/$NAME.zip"
+    echo "release-macos.sh: the release names this machine (above); not releasable" >&2
+    exit 1
+  fi
+}
+gate
+
 if [ -n "$NOTARY" ]; then
   if [ "$IDENTITY" = - ]; then
     echo "release-macos.sh: EMU_XY_NOTARY_PROFILE needs a Developer ID EMU_XY_SIGN_IDENTITY" >&2
@@ -135,13 +176,7 @@ if [ -n "$NOTARY" ]; then
   xcrun notarytool submit "$OUT/$NAME.zip" --keychain-profile "$NOTARY" --wait
   xcrun stapler staple "$APP"
   zip_stage
-fi
-
-# The line tables, for symbolicating crash reports of exactly these binaries.
-if [ -d "$BIN/emu-xy.dSYM" ] && [ -d "$BIN/emu-xy-gui.dSYM" ]; then
-  (cd "$BIN" && zip -qr "$OUT/$NAME-dSYM.zip" emu-xy.dSYM emu-xy-gui.dSYM)
-else
-  echo "release-macos.sh: no .dSYM beside the binaries; no $NAME-dSYM.zip" >&2
+  gate
 fi
 
 echo "release-macos.sh: $OUT/$NAME.zip ($(du -h "$OUT/$NAME.zip" | cut -f1 | tr -d ' '))"

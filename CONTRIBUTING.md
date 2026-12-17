@@ -39,7 +39,7 @@ The workspace's `Cargo.toml` holds the version line, MAJOR.MINOR.0 (now 0.3.0); 
 
 ## Releases
 
-`tools/release-macos.sh` builds, packages and signs the macOS (Apple silicon) release with the `dist` profile; [`docs/release.md`](docs/release.md) has the choices behind it and what a public release still needs. Release archives go outside the repository; they never contain firmware or images.
+`tools/release-macos.sh` builds, packages and signs the macOS (Apple silicon) release with the `dist` profile, and `tools/release-windows.sh` cross-builds and packages the Windows (x86-64) one from a Mac with mingw-w64; both fail if anything in the release names the build machine. [`docs/release.md`](docs/release.md) has the choices behind them and what a public release still needs. Release archives go outside the repository; they never contain firmware or images.
 
 ## Code
 

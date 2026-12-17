@@ -78,4 +78,22 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D war
 No dependency compiles C, so the check needs no Windows SDK. Linking does: building a Windows
 binary on a Mac needs the MSVC CRT and Windows SDK libraries (for example through `cargo-xwin`,
 which downloads them under Microsoft's licence) or the `x86_64-pc-windows-gnu` target with a
-mingw-w64 toolchain. Neither is set up here.
+mingw-w64 toolchain. The second is what `tools/release-windows.sh` uses:
+
+```
+brew install mingw-w64
+rustup target add x86_64-pc-windows-gnu
+tools/release-windows.sh
+```
+
+The script sets the linker for its own build only; nothing in `.cargo/config.toml` changes how
+`cargo build` works. The result links and packages but has not been run (no Windows machine or
+Wine here); [release.md](release.md) has the details and limits.
+
+## Release builds
+
+`tools/release-macos.sh` and `tools/release-windows.sh` build with the `dist` profile and map the
+build machine's folders (the checkout, the Cargo and Rustup homes, the build folder) to fixed
+names in the binaries with `--remap-path-prefix`, then refuse to finish if any file of the
+release still names the machine's user, host or folders. Ordinary builds keep their real paths.
+[release.md](release.md), "What the binaries do not contain", explains both.
