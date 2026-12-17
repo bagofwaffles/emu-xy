@@ -3,6 +3,7 @@
 How emu-xy is built, one page per part. The crate rustdoc is the contract; these pages are the
 map.
 
+- `building.md`: building on macOS and Windows, and what differs on Windows.
 - `interfaces.md`: the `Cpu`, `Bus` and `Device` interfaces, what a device may do in a callback,
   and the determinism rules.
 - `decoder.md`, `interpreter.md`, `translator.md`: the Blackfin+ core: the instruction decoder,
