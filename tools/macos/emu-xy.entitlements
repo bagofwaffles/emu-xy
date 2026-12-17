@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The hardened runtime's exceptions emu-xy needs (tools/release-macos.sh signs both binaries with
+  it). allow-jit: the translator maps its code with MAP_JIT and switches it between writable and
+  executable per thread (crates/cpu-bf/src/translate/codemem.rs); nothing else is needed. The app
+  is not sandboxed, so audio output, CoreMIDI, the file dialogs, its per-user folder, the Unix
+  socket between the window and its emulator process and the HTTPS download of waffle-boot need
+  no entitlement. It records no audio input, so no microphone entitlement.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>

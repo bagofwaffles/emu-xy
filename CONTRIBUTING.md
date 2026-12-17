@@ -37,6 +37,10 @@ The workspace's `Cargo.toml` holds the version line, MAJOR.MINOR.0 (now 0.3.0); 
 - Without git or its full history (a source archive, a shallow clone), the build shows the version in `Cargo.toml` as it is and no commit. Uncommitted changes are not marked.
 - A merge counts every commit it brings in, so the number is the same on every machine for the same commit, not a count of releases.
 
+## Releases
+
+`tools/release-macos.sh` builds, packages and signs the macOS (Apple silicon) release with the `dist` profile; [`docs/release.md`](docs/release.md) has the choices behind it and what a public release still needs. Release archives go outside the repository; they never contain firmware or images.
+
 ## Code
 
 - Rust, with the toolchain pinned in `rust-toolchain.toml`. `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings` should be clean, and `cargo test --workspace` should pass.

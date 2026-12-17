@@ -1,0 +1,150 @@
+#!/bin/bash
+# release-macos.sh: build emu-xy for macOS on Apple silicon (aarch64-apple-darwin) with the `dist`
+# profile, package the window as emu-xy.app with the command-line runner beside it in the bundle,
+# sign both, and zip the result (docs/release.md).
+#
+# Writes into target/release-macos/ (or $OUT):
+#   emu-xy-VERSION-macos-arm64/            emu-xy.app, LICENSE, THIRD-PARTY-NOTICES.txt, README.txt
+#   emu-xy-VERSION-macos-arm64.zip         that folder, zipped with ditto (what is distributed)
+#   emu-xy-VERSION-macos-arm64-dSYM.zip    the binaries' line tables, for crash reports (kept, not shipped)
+# VERSION is the built `emu-xy --version` (0.3.N, CONTRIBUTING.md "Versions").
+#
+# Signing. By default the binaries are signed ad hoc (`codesign -s -`) with the hardened runtime
+# and tools/macos/emu-xy.entitlements (the translator's JIT). That runs on this Mac; on another,
+# a download is quarantined and Gatekeeper refuses it until it is signed with a Developer ID and
+# notarized. Environment:
+#   EMU_XY_SIGN_IDENTITY   a codesigning identity ("Developer ID Application: NAME (TEAMID)" or
+#                          its SHA-1, see `security find-identity -v -p codesigning`); default "-"
+#   EMU_XY_NOTARY_PROFILE  a notarytool keychain profile (`xcrun notarytool store-credentials`);
+#                          with a Developer ID identity the zip is submitted, the app stapled and
+#                          the zip made again. Unset: no notarization
+#   EMU_XY_BUNDLE_ID       the bundle identifier (default io.github.bagofwaffles.emu-xy)
+#   MACOSX_DEPLOYMENT_TARGET  the oldest macOS the binaries load on (default 11.0, the first for
+#                          Apple silicon)
+#   OUT                    the output folder (default target/release-macos)
+# Firmware is never packaged: the app loads the user's images at run time.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TARGET=aarch64-apple-darwin
+OUT=${OUT:-$ROOT/target/release-macos}
+IDENTITY=${EMU_XY_SIGN_IDENTITY:--}
+NOTARY=${EMU_XY_NOTARY_PROFILE:-}
+BUNDLE_ID=${EMU_XY_BUNDLE_ID:-io.github.bagofwaffles.emu-xy}
+ENTITLEMENTS=$ROOT/tools/macos/emu-xy.entitlements
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-11.0}
+
+if [ "$(uname -s)" != Darwin ]; then echo "release-macos.sh: needs macOS (codesign, ditto)" >&2; exit 1; fi
+if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
+  echo "release-macos.sh: rustup target add $TARGET (for the toolchain in rust-toolchain.toml)" >&2
+  exit 1
+fi
+
+cargo build --locked --profile dist --target "$TARGET" --manifest-path "$ROOT/Cargo.toml" \
+  -p cli --bin emu-xy -p frontend --bin emu-xy-gui
+BIN=$ROOT/target/$TARGET/dist
+
+VERSION=$("$BIN/emu-xy" --version | awk '{print $2}')
+NAME=emu-xy-$VERSION-macos-arm64
+STAGE=$OUT/$NAME
+APP=$STAGE/emu-xy.app
+rm -rf "$STAGE" "$OUT/$NAME.zip" "$OUT/$NAME-dSYM.zip"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+cp "$BIN/emu-xy-gui" "$BIN/emu-xy" "$APP/Contents/MacOS/"
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>emu-xy-gui</string>
+	<key>CFBundleIdentifier</key>
+	<string>$BUNDLE_ID</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>emu-xy</string>
+	<key>CFBundleDisplayName</key>
+	<string>emu-xy</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>$VERSION</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$MACOSX_DEPLOYMENT_TARGET</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$APP/Contents/Info.plist"
+
+cp "$ROOT/LICENSE" "$STAGE/LICENSE"
+python3 -I "$ROOT/tools/notices.py" "$TARGET" "$STAGE/THIRD-PARTY-NOTICES.txt"
+cp "$STAGE/LICENSE" "$STAGE/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
+cat > "$STAGE/README.txt" <<EOF
+emu-xy $VERSION for macOS on Apple silicon (macOS $MACOSX_DEPLOYMENT_TARGET or later)
+
+An emulator for the teenage engineering OP-XY. It is an independent project, not affiliated
+with, endorsed by or supported by teenage engineering.
+
+emu-xy.app is the window. Move it to Applications and open it. On a new install it opens on its
+Settings tab, which asks for a firmware folder (one that holds blackfin/bin/os.ldr and
+blackfin/content, as a firmware package unpacks) and a bootloader. No firmware is included: the
+emulator runs images you supply.
+
+The command-line runner is inside the app:
+
+  /Applications/emu-xy.app/Contents/MacOS/emu-xy --help
+
+Settings, the key map, the imported firmware's board file and the translator's code cache are
+kept in ~/Library/Application Support/emu-xy.
+
+THIRD-PARTY-NOTICES.txt lists the libraries and fonts built into the binaries and their licences.
+EOF
+
+# Extended attributes (provenance, quarantine) are not part of the release; codesign refuses some.
+xattr -cr "$STAGE" 2>/dev/null || true
+
+# Sign the runner, then the bundle (which seals the runner's signature in with its resources).
+SIGN=(codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY")
+if [ "$IDENTITY" = - ]; then SIGN+=(--timestamp=none); else SIGN+=(--timestamp); fi
+"${SIGN[@]}" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/emu-xy"
+"${SIGN[@]}" "$APP"
+codesign --verify --strict --deep --verbose=1 "$APP"
+
+zip_stage() {
+  rm -f "$OUT/$NAME.zip"
+  (cd "$OUT" && ditto -c -k --norsrc --noextattr --keepParent "$NAME" "$NAME.zip")
+}
+zip_stage
+
+if [ -n "$NOTARY" ]; then
+  if [ "$IDENTITY" = - ]; then
+    echo "release-macos.sh: EMU_XY_NOTARY_PROFILE needs a Developer ID EMU_XY_SIGN_IDENTITY" >&2
+    exit 1
+  fi
+  xcrun notarytool submit "$OUT/$NAME.zip" --keychain-profile "$NOTARY" --wait
+  xcrun stapler staple "$APP"
+  zip_stage
+fi
+
+# The line tables, for symbolicating crash reports of exactly these binaries.
+if [ -d "$BIN/emu-xy.dSYM" ] && [ -d "$BIN/emu-xy-gui.dSYM" ]; then
+  (cd "$BIN" && zip -qr "$OUT/$NAME-dSYM.zip" emu-xy.dSYM emu-xy-gui.dSYM)
+else
+  echo "release-macos.sh: no .dSYM beside the binaries; no $NAME-dSYM.zip" >&2
+fi
+
+echo "release-macos.sh: $OUT/$NAME.zip ($(du -h "$OUT/$NAME.zip" | cut -f1 | tr -d ' '))"
+if [ "$IDENTITY" = - ]; then
+  echo "release-macos.sh: signed ad hoc; another Mac's Gatekeeper will refuse a downloaded copy"
+fi
