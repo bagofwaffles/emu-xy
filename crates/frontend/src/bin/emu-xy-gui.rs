@@ -518,8 +518,8 @@ fn run(t0: Instant) -> Result<(), String> {
         return Err("--listen excludes --single-process (it is the emulator's process)".into());
     }
     #[cfg(not(unix))]
-    if args.listen.is_some() || args.attach.is_some() {
-        return Err("--listen and --attach need Unix sockets (macOS, Linux)".into());
+    if args.listen.is_some() || args.attach.is_some() || args.engine.is_some() {
+        return Err("--listen, --attach and --engine need Unix sockets (macOS, Linux)".into());
     }
     // Without --board (and not --fake, an emulator process or an attached window) the window
     // runs what its Settings tab set up (`frontend::setup`): the board file it writes from it,
@@ -535,6 +535,7 @@ fn run(t0: Instant) -> Result<(), String> {
         && args.engine.is_none()
         && args.attach.is_none()
         && args.listen.is_none();
+    // forwarded to the emulator process (Unix only: elsewhere there is none)
     let mut setup_extra: Vec<String> = Vec::new();
     let mut open_settings = args.start_settings;
     if setup_mode {
@@ -554,6 +555,8 @@ fn run(t0: Instant) -> Result<(), String> {
             None => open_settings = true,
         }
     }
+    #[cfg(not(unix))]
+    drop(setup_extra);
     // A bad board file fails here, before the window opens; the images are read on the
     // emulation thread.
     let board = match &args.board {
@@ -2059,7 +2062,7 @@ impl Gui {
                         }
                         Err(e) => format!("firmware: {e}"),
                     },
-                    (Some(_), None) => "firmware: no per-user folder (HOME unset)".into(),
+                    (Some(_), None) => format!("firmware: {}", board::boot::NO_CONFIG_DIR),
                     (None, _) => String::new(),
                 }
             }
@@ -2184,7 +2187,7 @@ impl Gui {
         match self.setup_dir.as_deref().map(|d| self.setup.save(d)) {
             Some(Ok(())) => ok.to_string(),
             Some(Err(e)) => format!("settings: not saved: {e}"),
-            None => "settings: no per-user folder (HOME unset)".into(),
+            None => format!("settings: {}", board::boot::NO_CONFIG_DIR),
         }
     }
 
@@ -2203,7 +2206,7 @@ impl Gui {
             emu.respawn(&self.link, &self.shared, Some(&src), None)
         } else {
             let Some(dir) = self.setup_dir.clone() else {
-                return "settings: no per-user folder (HOME unset)".into();
+                return format!("settings: {}", board::boot::NO_CONFIG_DIR);
             };
             match self.setup.write_board(&dir) {
                 Ok(board) => emu.respawn(&self.link, &self.shared, None, Some(&board)),
@@ -2988,6 +2991,13 @@ fn run_listen(
     r.map_err(|e| format!("--listen: {e}"))
 }
 
+/// Why the emulator is in the window's process, for messages: chosen with `--single-process` on
+/// Unix; elsewhere the only way (the two processes talk over a Unix socket, `frontend::remote`).
+#[cfg(unix)]
+const SINGLE_WHY: &str = "--single-process";
+#[cfg(not(unix))]
+const SINGLE_WHY: &str = "always on this host";
+
 /// Where the emulator runs.
 enum Emu {
     /// The emulation thread of this process.
@@ -3022,6 +3032,8 @@ impl Emu {
         src: Option<&BootSource>,
         board: Option<&Path>,
     ) -> String {
+        #[cfg(not(unix))]
+        let _ = (link, shared, src, board);
         match self {
             #[cfg(unix)]
             Emu::Process(p) => {
@@ -3036,11 +3048,10 @@ impl Emu {
                     Err(e) => format!("restart: {e}"),
                 }
             }
-            Emu::Thread(_) => {
-                "the emulator runs in this process (--single-process): start the window again \
-                 (with --bootloader FILE or --flash FILE for a file)"
-                    .into()
-            }
+            Emu::Thread(_) => format!(
+                "the emulator runs in this process ({SINGLE_WHY}): start the window again (with \
+                 --bootloader FILE or --flash FILE for a file)"
+            ),
             #[cfg(unix)]
             Emu::Attached(_) => "the emulator is the --listen one's: start it again there".into(),
         }
@@ -3069,9 +3080,11 @@ impl Emu {
     /// emulator boots again; a process that ended is started again, or attached again).
     fn restart_refused(&mut self) -> Option<&'static str> {
         match self {
-            Emu::Thread(h) if h.is_finished() => Some(
-                "restart: the emulator thread ended (--single-process); start the window again",
-            ),
+            Emu::Thread(h) if h.is_finished() => Some(if cfg!(unix) {
+                "restart: the emulator thread ended (--single-process); start the window again"
+            } else {
+                "restart: the emulator thread ended; start the window again"
+            }),
             _ => None,
         }
     }
@@ -3093,6 +3106,8 @@ impl Emu {
     /// Ctrl+Shift+R once the emulator has ended: start the emulator process again, or attach
     /// again; the outcome for the panel's message.
     fn restart(&mut self, link: &CommandLink, shared: &Arc<Mutex<Published>>) -> String {
+        #[cfg(not(unix))]
+        let _ = (link, shared);
         if !self.ended() {
             return "restart: the emulator is running".into();
         }
