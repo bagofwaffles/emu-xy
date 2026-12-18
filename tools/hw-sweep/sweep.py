@@ -1450,8 +1450,9 @@ class Session:
         """Refuse any request the read pass does not need: only PING, READ, LOAD, RUN and LAST;
         LOAD only into the routine's and the plan's place; READ only of the SEC's two fault
         registers and the results area; RUN only of the routine; LAST never clearing the note.
-        Nothing here writes a register, the flash, the OTP or the eMMC (the monitor's own RUN
-        note on the internal drive aside, README.md)."""
+        Nothing here writes a register, the flash or the OTP. The monitor's RUN itself writes
+        and deletes a note on the internal drive, the yaffs2 volume on the eMMC (README.md):
+        the one write the read pass cannot avoid with today's monitor."""
         op = p[0]
         if op not in MON_NAMES:
             raise Stop('refused to send monitor request %d: the read pass sends only %s'
@@ -1490,8 +1491,8 @@ class Session:
             raise
         except LinkError as e:
             raise Stop('the monitor did not answer %s (%s): the unit may have stopped. Switch it '
-                       'off with the power switch and on again (nothing was written to it), start '
-                       'the test OS again and run with --resume' % (what, e))
+                       'off with the power switch and on again (no register, flash or OTP was '
+                       'written), start the test OS again and run with --resume' % (what, e))
         if not r or r[0] != 0:
             raise Stop('the monitor answered %s with %s' % (
                 what, MON_STATUS.get(r[0], r[0]) if r else 'nothing'))
@@ -1663,7 +1664,8 @@ class Session:
             self.mark(i, 'hung', 'no answer to RUN (%s)' % e)
             raise Stop('BLOCK %d DID NOT ANSWER (%s): %s.\nThe unit is stuck, most likely on a '
                        'bus read that never completes. Switch it off with the power switch and '
-                       'on again: nothing was written to it, and its normal start comes back. '
+                       'on again: its normal start comes back (no register, flash or OTP was '
+                       'written; the monitor\'s run note on the drive names the block). '
                        'Block %d is marked hung in %s. To go on, start the test OS again and run '
                        'with --resume (carries on after it) or --skip-hung (the pass again '
                        'without it).' % (i, e, where, i, self.log_path), code=2)

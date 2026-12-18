@@ -169,10 +169,12 @@ code, not only here:
 
 - Only `PING`, `READ`, `LOAD`, `RUN` and `LAST` are ever sent: never `WRITE`, `CALL` or `BUS`.
   `LOAD` goes only to the routine's and the plan's place, `READ` only to the two SEC registers
-  and the results area, `RUN` only to the routine, and `LAST` never clears the note. Nothing
-  writes a register (other than what the routine itself does), the flash, the OTP or the eMMC.
-  The one write on the unit is the monitor's own: `RUN` leaves a note on the internal drive
-  (`/yaffs2/wb_run_note.bin`) while the routine runs and deletes it when the routine returns.
+  and the results area, `RUN` only to the routine, and `LAST` never clears the note. No request
+  writes a register (other than what the routine itself does), the flash or the OTP. **One write
+  remains, and it is on the eMMC**: the monitor's `RUN` itself writes a 12-byte note,
+  `/yaffs2/wb_run_note.bin`, on the internal drive (the yaffs2 volume on the eMMC) before it calls
+  the routine, and deletes it when the routine returns (waffle-boot's `src/testos/readouts.c`,
+  `mon_run`). The design accepted it; the monitor offers no `RUN` without it.
 - One block per `RUN`. A block that does not answer stops the session: it says which block and
   which addresses, that the power switch is the way back, and logs the block `hung`.
 - A damaged frame or a missing answer to any other request stops the session too; the block it
@@ -229,8 +231,8 @@ The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It
    2 (Settings), 1 (Developer mode on), 8 (back), 3 (Developer menu), 4 (Host link without hold):
    the keys the emulator's script presses (waffle-boot's wiki, "Developer Host Link").
 2. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py ram-boot waffle-test-mon.ldr`: the test OS
-   starts from RAM. Nothing is written to the unit; switching it off and on brings back its normal
-   start.
+   starts from RAM. The ram-boot writes nothing to the unit; switching it off and on brings back
+   its normal start. (Each `RUN` later writes and deletes the monitor's run note, above.)
 3. `python3 -I tools/hw-sweep/sweep.py unit --dry-run --first-block-only` (no device opened):
    check the frames look right.
 4. `python3 -I tools/hw-sweep/sweep.py unit --first-block-only --bootloader waffle-boot.ldr --testos
@@ -241,8 +243,9 @@ The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It
 6. `python3 -I tools/hw-sweep/sweep.py unit --resume ...` (the same options): the remaining 147
    blocks, one line each.
 7. If it says `BLOCK N DID NOT ANSWER`: the unit is stuck. Switch it off with the power switch and
-   on again, go back to step 1, and run step 6 again: `--resume` carries on after the hung block,
-   which stays `hung` (its rows `hang` in the record file) until the plan splits it.
+   on again, go back to step 1, and run step 6 again: `--resume` reads the run note the hang left
+   (without clearing it; the next `RUN` replaces it), carries on after the hung block, which stays
+   `hung` (its rows `hang` in the record file) until the plan splits it.
 8. When every block is done or hung it writes `build/unit-master-p2-read.tsv`; then
    `sweep.py compare build/unit-master-p2-read.tsv build/emu-master-p2-read.tsv --known
    tools/hw-sweep/known.tsv` and fill `known.tsv` from the report.
