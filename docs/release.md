@@ -231,34 +231,39 @@ expected.
 Not checked: a copy downloaded on another Mac, a Developer ID signature, notarization, macOS
 versions before 26, Intel Macs (not a target).
 
-### First run from Finder: problems for later
+### First run from Finder
 
-Observed:
+What a new user meets, and what the window does about it ([frontend.md](frontend.md),
+"Settings"):
 
-- **Images on an external disk.** Opened with `open` (so with its own privacy identity, not the
-  shell's), with a board file whose images are on another volume, the window stayed on the
-  start-up card at "Building the board" and the emulator process sat in `open()` on the first
-  image file. That is how macOS waits for the user's answer to its "access files on a removable
-  volume" prompt; the prompt was not seen (nobody was at the screen), so this is inferred from
-  the stack. The window gives no hint that it is waiting for the system. An ad hoc signature
-  changes with every build, so such a grant would not even carry over to the next build.
-- **`--quit-after` (and so presumably Ctrl+Q) does not end the app while the emulator process is
-  blocked that way**: the window logged its quit, but both processes stayed until killed.
-- **The translator's code cache stayed empty** in every run here, the `timed` tier with
-  `EMU_XY_CODE_CACHE` set (the monitor showed "0 hit, 0 missed"), for the `release` build as for
-  `dist`. Either the `timed` tier does not use the cache or something is wrong; each start then
-  compiles from nothing. Worth a look before a release.
-
-From reading the code, not observed:
-
-- Started from Finder the working directory is `/`. The machine snapshot (Ctrl+S, default
-  `emu-xy.snap`) and the input recording (Ctrl+R, default `emu-xy.rec`) are written relative to
-  it and will fail. They belong in the per-user folder or a save dialog.
-- A downloaded copy has to be allowed once ([Opening a downloaded copy](#opening-a-downloaded-copy));
+- **No firmware.** The window opens on the test pattern with the Settings tab open and a
+  **Set up emu-xy** card over the face: the firmware is the user's own, the folder to import
+  (with its layout) and the bootloader to get, each step marked done as it is. Once both are
+  done the emulator starts by itself. A wrong, partial or unreadable folder gets a message
+  that says what is wrong and what to pick.
+- **Images on an external disk.** Observed: an app opened with `open` (its own privacy
+  identity, not the shell's), with a board file whose images are on another volume, stayed on
+  "Building the board" while the emulator process sat in `open()` on the first image, which is
+  how macOS waits for the answer to its "access files on a removable volume" prompt (not seen:
+  nobody was at the screen). An ad hoc signature changes with every build, so such a grant does
+  not carry over to the next release. Now the start-up card says, after 8 s, that the
+  emulator may be waiting for such a prompt, and a quit kills an emulator process that has not
+  ended 10 s after it (before, both processes stayed until killed). Imported firmware is
+  copied into the per-user folder, so only a bootloader file or flash image chosen elsewhere,
+  or a `--board` file's images, can hit this.
+- **The code cache.** It looked empty in every run (the monitor showed "0 hit, 0 missed"). It
+  is not broken: the Settings tab's board turns it on (`code-cache/` in the per-user folder),
+  but on Apple silicon the pinned-register tier runs nearly every block and its code is not
+  cached, and on x86-64 the cache is refused. The monitor now says `not used`. Second launches
+  are fast through the fast-start snapshot kept in the same folder (measured with a `release`
+  build: restored in 0.7 s, the first frame 2.2 s after the start, at 10 s of guest time).
+- **Saves.** Ctrl+S and Ctrl+R wrote `emu-xy.snap` and `emu-xy.rec` into the working directory,
+  `/` from Finder. They now go to `saves/` in the per-user folder.
+- **Where things are.** The Settings tab's Files section names the per-user folder (with an
+  Open folder button), the screenshot and video folders, and the path of the command-line
+  runner inside the bundle, which is not on `PATH`.
+- A downloaded copy still has to be allowed once ([Opening a downloaded copy](#opening-a-downloaded-copy));
   the README in the zip says how, but a new user may not read it first.
-- The command-line runner is inside the bundle, not on `PATH`.
-- The per-user folder (`~/Library/Application Support/emu-xy`) holds the imported firmware, the
-  board file and the code cache; nothing in the app says so or offers to open it.
 
 ### What a public release still needs from the owner
 
@@ -269,7 +274,7 @@ From reading the code, not observed:
 - Whether to keep the dSYM zips beyond the run's 90 days.
 - For Windows: a run on a real machine and the translator fix for Cranelift's x86-64 backend.
 - A look at the third-party notices (the crates that ship no licence file).
-- The first-run problems above.
+- The first-run points above that are still open.
 
 ## What the binaries do not contain
 
