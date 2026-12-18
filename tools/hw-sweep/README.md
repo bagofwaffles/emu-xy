@@ -6,7 +6,8 @@ compares the two record files register by register. What the unit gives back is 
 for the emulator's device models: values at a known point of the boot, which addresses fault, which
 hold storage nobody models, which move by themselves.
 
-Only the emulator side exists. Nothing here has been run on a unit, and nothing here talks to one.
+The emulator side runs. The unit side (`sweep.py unit`) is written and tested against a stand-in
+monitor and against emu-xy, but **it has not been run on a unit yet**.
 
 - `hrm_registers.tsv`: the BF70x system registers (3000 addresses in 77 instances) with their
   widths, made from the hardware reference's Appendix A by `hrm_extract.py`. Facts only: the
@@ -20,8 +21,9 @@ Only the emulator side exists. Nothing here has been run on a unit, and nothing 
   the master's idle timers, CRC units and DMA channels.
 - `sweep.S`: the read routine, `uint32_t f(uint32_t arg)`, loaded and run by waffle-boot's test
   OS monitor at `0x89F00000`.
-- `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, writes the record
-  file, compares two record files and checks a write list against the table.
+- `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
+  a unit (or in emu-xy) request by request, writes the record file, compares two record files and
+  checks a write list against the table.
 - `known.tsv`: the differences between the unit and emu-xy that are understood. Empty.
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
@@ -145,24 +147,119 @@ python3 -I tools/hw-sweep/hrm_extract.py HRM.txt --out tools/hw-sweep/hrm_regist
 Widths come from each register's diagram in its chapter (`figure`); 3 have none and take the
 address's alignment (`align`).
 
+## The session driver
+
+`sweep.py unit` and `sweep.py emu-session` run the read pass with one driver that sends a monitor
+request and waits for its reply before the next:
+
+1. `PING`: the answer must be the monitor's `MON1`.
+2. `LAST`, read without clearing: the note of a routine that never returned, if there is one.
+3. The pre-flight reads: `SEC0_FCTL` (`0x20004010`) and `SEC0_SCTL7` (`0x20004838`). If a bus
+   error would reset the unit (`FCTL.EN` and `FCTL.SREN` with `SCTL7.FEN`) the session stops
+   before anything is loaded. `--allow-fault-reset` goes on past this check; the routine still
+   makes its own and refuses to run, so the session then stops at block 0 with that answer.
+4. `LOAD` of the routine and the plan.
+5. Per block: `RUN` (the block's index as its argument, under the monitor's 2 s watchdog), `READ`
+   of the results header, `READ`s of the block's records; the records are checked (they end with
+   the block's marker and cover its probes), appended to the session's `records.tsv` and the
+   block logged done in `session.json`, both written to disk, before the next block's `RUN`.
+
+Each wait has a time limit (3 s, `RUN` its watchdog's time and 3 s more). The rules are in the
+code, not only here:
+
+- Only `PING`, `READ`, `LOAD`, `RUN` and `LAST` are ever sent: never `WRITE`, `CALL` or `BUS`.
+  `LOAD` goes only to the routine's and the plan's place, `READ` only to the two SEC registers
+  and the results area, `RUN` only to the routine, and `LAST` never clears the note. Nothing
+  writes a register (other than what the routine itself does), the flash, the OTP or the eMMC.
+  The one write on the unit is the monitor's own: `RUN` leaves a note on the internal drive
+  (`/yaffs2/wb_run_note.bin`) while the routine runs and deletes it when the routine returns.
+- One block per `RUN`. A block that does not answer stops the session: it says which block and
+  which addresses, that the power switch is the way back, and logs the block `hung`.
+- A damaged frame or a missing answer to any other request stops the session too; the block it
+  happened in is logged `failed` (it is run again).
+- The record file is written when every block is `done` or `hung`; hung blocks' rows are
+  `hang`.
+
+The session's directory (`--session`, default `build/unit-session`) keeps `session.json` and
+`records.tsv`. Starting again where a session exists is refused unless one of:
+
+- `--resume`: carry on after the last block the session ran. Blocks logged `hung` are not run
+  again; `failed` ones are. A block an earlier session left running is `hung` if the monitor's
+  note names it, else `failed`.
+- `--skip-hung`: the pass again from the start, leaving out the blocks logged `hung`. The old log
+  and records are kept as `session-N.json` and `records-N.tsv`.
+
+`--first-block-only` runs block 0 alone, prints its rows that differ from the emulator's record
+file (`--emu-records`, default `build/emu-master-p2-read.tsv`), writes all of them side by side
+to `block-0.txt` in the session's directory and stops; `--resume` carries on from block 1.
+
+`--dry-run` prints every frame the session would send, in hex, and opens no device. The answers
+then come from a stand-in monitor, so the number of `READ`s after each `RUN` is its, not a unit's.
+
+### In emu-xy
+
+```bash
+python3 -I tools/hw-sweep/sweep.py emu-session --bootloader waffle-boot.ldr \
+    --testos waffle-test-mon.ldr
+```
+
+emu-xy has no live channel to its USB serial port (the CDC host bridge writes to an in-memory
+pipe; nothing outside the process can reach it), so the session is replayed. The driver is run
+against the stand-in monitor to get the requests it would send; emu-xy runs them open loop
+through the input script (the same ram-boot path as `emu`); then the driver is run again against
+that run's `cdc.log`, each request checked against the one the run sent at that place and each
+reply taken from the run. How many records are read after a `RUN` depends on its answer, so the
+first emulator run gives each block's count and a second run sends exactly the driver's requests.
+About two minutes. The record file (`build/emu-master-p2-session.tsv`) is byte for byte the one
+`emu` writes from the same images.
+
 ## On a unit: not yet run
 
-None of this has been done, and the unit side of `sweep.py` is not written. A first session would
-be, with the owner at the unit:
+`sweep.py unit` reaches the unit through waffle-boot's `tools/testos_mon.py` (its port handling
+and its frames): set `WAFFLE_BOOT_DIR` to a waffle-boot checkout, or `TESTOS_MON` to that file.
+The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It also needs
+`BFIN_GNU_BIN` (it builds the routine and plan as `emu` does).
 
-1. Start the test OS from RAM: `hostlink.py ram-boot waffle-test-mon.ldr` (waffle-boot's tools;
-   Developer mode on, Host link without hold). Nothing is written to the unit; switching it off and
-   on brings back its normal start.
-2. `PING` the monitor; `READ` `SEC0_FCTL` (`0x20004010`) and `SEC0_SCTL7` (`0x20004838`) and stop
-   if a bus error would reset the unit (the routine checks this too).
-3. `LOAD` `build/sweep.bin` and `build/plan-master.bin` (the same requests `sweep.py` sends in
-   emu-xy), then `RUN` block 0, a single core page, and `READ` its records. Compare them with the
-   emulator's by hand.
-4. `RUN` the remaining blocks one at a time, reading the results after each, so a block that
-   resets or hangs the unit is known. A hang is written `hang` in the record file and that block
-   is not run again until it is split.
-5. Write `unit-master-p2-read.tsv` in the format above and run `compare` against the emulator's
-   record file from the same images. Fill `known.tsv` from the report.
+**None of this has been run on a unit.** The first session, with the owner at the unit:
+
+0. Before the unit: `export WAFFLE_BOOT_DIR=... BFIN_GNU_BIN=...`, and `sweep.py emu` with the
+   same `waffle-boot.ldr` (the release on the unit) and `waffle-test-mon.ldr`, for the
+   emulator's record file.
+1. Connect the unit by USB. Hold a key while switching it on to open the boot menu; there press
+   2 (Settings), 1 (Developer mode on), 8 (back), 3 (Developer menu), 4 (Host link without hold):
+   the keys the emulator's script presses (waffle-boot's wiki, "Developer Host Link").
+2. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py ram-boot waffle-test-mon.ldr`: the test OS
+   starts from RAM. Nothing is written to the unit; switching it off and on brings back its normal
+   start.
+3. `python3 -I tools/hw-sweep/sweep.py unit --dry-run --first-block-only` (no device opened):
+   check the frames look right.
+4. `python3 -I tools/hw-sweep/sweep.py unit --first-block-only --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`. Expect `pre-flight: ... a bus error would not reset the unit`, then
+   `block 0 page 20000000 ... records`, then block 0's rows that differ from the emulator's and
+   `stopped after block 0`. If it stops at the pre-flight check, nothing was run: stop there.
+5. Look at `build/unit-session/block-0.txt` by hand against the emulator's values.
+6. `python3 -I tools/hw-sweep/sweep.py unit --resume ...` (the same options): the remaining 147
+   blocks, one line each.
+7. If it says `BLOCK N DID NOT ANSWER`: the unit is stuck. Switch it off with the power switch and
+   on again, go back to step 1, and run step 6 again: `--resume` carries on after the hung block,
+   which stays `hung` (its rows `hang` in the record file) until the plan splits it.
+8. When every block is done or hung it writes `build/unit-master-p2-read.tsv`; then
+   `sweep.py compare build/unit-master-p2-read.tsv build/emu-master-p2-read.tsv --known
+   tools/hw-sweep/known.tsv` and fill `known.tsv` from the report.
 
 The slave core, the second measurement point (before the OS starts), the labelled pass and the
 mask pass (`writes.tsv`) come after that, each its own session.
+
+## What was tested against what
+
+- `test_sweep.py` drives the real driver against `FakeMonitor`, an in-process stand-in that takes
+  and answers the monitor's frames (`PING`, `READ`, `LOAD`, `RUN`, `LAST`) with a model of the
+  routine: a whole master pass writes the same record file, byte for byte, as `decode` makes from
+  the same frames; a missing reply, a damaged frame, a hung block and an armed fault reset each
+  stop with their message and log; `--resume`, `--skip-hung`, `--first-block-only`, the request
+  guard and `--dry-run` (with the unit link made to fail if touched) are covered. With
+  `WAFFLE_BOOT_DIR` set, one test imports `testos_mon.py` and checks its frames are this file's.
+- `emu-session` runs the driver against emu-xy by replay, as above: two sessions give the same
+  file, the same as `emu`'s.
+- The unit link (`UnitLink`) itself, the closed loop over a real serial port, and every timing on
+  a unit have not run anywhere yet.
