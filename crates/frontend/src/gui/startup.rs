@@ -57,6 +57,29 @@ pub fn bar_text(s: &Startup) -> String {
     }
 }
 
+/// How long reading the images may take before the card says why it could be waiting.
+pub const SLOW_READ: Duration = Duration::from_secs(8);
+
+/// The card's note for a phase that reads the images (building the board, restoring a
+/// snapshot) and has taken `elapsed`: from [`SLOW_READ`] on, what the emulator may be waiting
+/// for. On macOS the usual cause is the system's prompt for access to a folder or volume, which
+/// blocks the read until the user answers it.
+pub fn slow_note(phase: &str, elapsed: Duration) -> Option<&'static str> {
+    let reads = phase == "Building the board" || phase.starts_with("Restoring");
+    if !reads || elapsed < SLOW_READ {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") {
+        "Still reading the images. If macOS asked whether emu-xy may access files in a folder \
+         or on a volume, answer that prompt (it may be behind this window): the emulator waits \
+         for it. Images on an external disk, or in Desktop, Documents or Downloads, ask for it. \
+         Quitting stops the emulator after 10 s."
+    } else {
+        "Still reading the images: a slow or network disk takes longer. Quitting stops the \
+         emulator after 10 s."
+    })
+}
+
 /// A bar without a measure: a segment sliding across, with the accessibility label `text`.
 fn sliding(ui: &mut egui::Ui, w: f32, text: &str, fill: Color32) {
     let h = ui.spacing().interact_size.y * 0.6;
@@ -126,6 +149,9 @@ pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Durat
                         ui.add(
                             egui::Label::new(RichText::new(&s.detail).color(rgb(pal::GREY))).wrap(),
                         );
+                    }
+                    if let Some(n) = slow_note(&s.phase, elapsed) {
+                        ui.add(egui::Label::new(RichText::new(n).color(rgb(pal::AMBER))).wrap());
                     }
                     let text = bar_text(s);
                     match s.progress {
@@ -197,6 +223,31 @@ mod tests {
         h.run_steps(3);
         assert!(h.query_by_label("Building the board").is_none());
         assert!(h.query_by_label("working").is_none());
+    }
+
+    #[test]
+    fn a_long_read_of_the_images_says_what_it_may_wait_for() {
+        assert_eq!(
+            slow_note("Building the board", Duration::from_secs(2)),
+            None
+        );
+        let n = slow_note("Building the board", SLOW_READ).unwrap();
+        assert!(n.contains("Still reading the images"), "{n}");
+        assert!(slow_note("Restoring the fast-start snapshot", SLOW_READ).is_some());
+        assert_eq!(
+            slow_note("Translating the firmware ahead of time", SLOW_READ * 10),
+            None,
+            "a phase that does not read the images"
+        );
+        // drawn on the card (the harness's card is 75 s into its phase)
+        let mut h = harness(Status {
+            startup: Some(Startup::new("Building the board", "reading the images")),
+            ..Status::default()
+        });
+        h.run_steps(3);
+        assert!(h
+            .query_by_label_contains("Still reading the images")
+            .is_some());
     }
 
     #[test]

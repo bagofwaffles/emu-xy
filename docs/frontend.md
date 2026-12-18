@@ -272,7 +272,12 @@ message in `frontend::wire`; host-side only, nothing reaches the guest):
   `runner::tests::a_quit_reaches_a_factory_still_building_the_platform`,
   `crates/cli/tests/precompile_cancel.rs`.
 - **Building the board** or **Restoring a snapshot** (`[os] restore`), then **Restoring the
-  fast-start snapshot** when there is one.
+  fast-start snapshot** when there is one. These read the images, which takes well under a
+  second; from 8 s on (`startup::SLOW_READ`) the card adds an amber note on what it may be
+  waiting for (`startup::slow_note`). On macOS that is usually the system's prompt asking
+  whether emu-xy may access files in a folder or on a volume (images on an external disk, or
+  in Desktop, Documents or Downloads, of an app started from Finder): the read waits until the
+  user answers, and the prompt can be behind the window.
 - **Booting to the fast-start mark** (a run from reset that will write the fast-start file):
   the bar is guest time towards the mark; within `fast_start::SAVE_LEAD_NS` (100 ms guest) of
   it the card says **Saving the fast-start snapshot** (the save runs inside the slice that
