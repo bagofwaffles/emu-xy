@@ -106,6 +106,26 @@ pub fn settings_path() -> Option<PathBuf> {
     crate::keymap::user_map_path().map(|p| p.with_file_name("settings.txt"))
 }
 
+/// The folder the window saves into when no path is given: `saves` in the per-user folder
+/// (`board::boot::config_dir`), so that a window started from Finder or Explorer, whose working
+/// directory is `/` or the program's folder, does not write there.
+pub const SAVES_DIR: &str = "saves";
+
+/// Where a file named `name` goes by default (the machine snapshot `emu-xy.snap`, the input
+/// recording `emu-xy.rec`): in [`SAVES_DIR`] of the per-user folder, else (no per-user folder) in
+/// the working directory.
+pub fn default_save(name: &str) -> PathBuf {
+    default_save_in(board::boot::config_dir().as_deref(), name)
+}
+
+/// [`default_save`] with the per-user folder `config` (tests).
+pub fn default_save_in(config: Option<&Path>, name: &str) -> PathBuf {
+    match config {
+        Some(d) => d.join(SAVES_DIR).join(name),
+        None => PathBuf::from(name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +154,15 @@ mod tests {
             Settings::parse("display_under = 2x\n").display_zoom,
             Some(DisplayZoom::X2)
         );
+    }
+
+    #[test]
+    fn saves_go_into_the_per_user_folder() {
+        assert_eq!(
+            default_save_in(Some(Path::new("/c")), "emu-xy.snap"),
+            Path::new("/c/saves/emu-xy.snap")
+        );
+        assert_eq!(default_save_in(None, "emu-xy.rec"), Path::new("emu-xy.rec"));
     }
 
     #[test]

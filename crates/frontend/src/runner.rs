@@ -7,7 +7,7 @@
 //! queued in the ring and sleeps only when the fill is at or above it; otherwise (no device, no
 //! guest audio yet, `audio_lead` 0) it keeps guest time from leading wall time, as before.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -378,6 +378,14 @@ pub fn watch_text(w: &WatchStop) -> String {
     )
 }
 
+/// Create the folder a file is about to be written in (the default saves folder,
+/// `settings::default_save`, does not exist on a new install); a failure shows as the write's.
+fn make_parent(path: &Path) {
+    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(d);
+    }
+}
+
 fn outcome(what: &str, r: Result<(), PlatformError>) -> String {
     match r {
         Ok(()) => format!("{what}: ok"),
@@ -677,6 +685,7 @@ impl<P: Platform> Engine<P> {
             }
             Command::SetThrottled(b) => self.status.throttled = b,
             Command::SaveSnapshot(path) => {
+                make_parent(&path);
                 let r = self.p.save_snapshot(&path);
                 self.status.message = outcome(&format!("save {}", path.display()), r);
             }
@@ -686,6 +695,7 @@ impl<P: Platform> Engine<P> {
                 self.status.message = outcome(&format!("load {}", path.display()), r);
             }
             Command::StartRecording(path) => {
+                make_parent(&path);
                 let r = self.p.start_recording(&path);
                 self.status.recording = r.is_ok();
                 self.status.message = outcome(&format!("record {}", path.display()), r);

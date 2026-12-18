@@ -130,8 +130,10 @@ usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
                          running when a window closes; the emulator options go here
   --attach SOCKET        open a window onto the emulator listening at SOCKET (one at a time);
                          Ctrl+Q detaches and leaves it running, Ctrl+Shift+Q stops it too
-  --snapshot PATH        snapshot file for Ctrl+S / Ctrl+L (default emu-xy.snap)
-  --record PATH          recording file for Ctrl+R / Ctrl+P; recording starts at once if given
+  --snapshot PATH        snapshot file for Ctrl+S / Ctrl+L (default emu-xy.snap in the saves
+                         folder of the per-user folder)
+  --record PATH          recording file for Ctrl+R / Ctrl+P (default emu-xy.rec beside the
+                         snapshot); recording starts at once if given
   --boot-from-reset      boot from reset even if there is a fast-start snapshot, and write it again
                          at the main screen (`[os] fast_start_ms`, default 10000)
   --no-fast-start        neither restore nor write the fast-start snapshot (docs/frontend.md)
@@ -246,7 +248,7 @@ fn parse_args() -> Result<Args, String> {
         fake: false,
         fake_speed: None,
         unthrottled: false,
-        snapshot: PathBuf::from("emu-xy.snap"),
+        snapshot: settings::default_save("emu-xy.snap"),
         record: None,
         boot_from_reset: false,
         no_fast_start: false,
@@ -711,7 +713,7 @@ fn run(t0: Instant) -> Result<(), String> {
     let record_path = args
         .record
         .clone()
-        .unwrap_or_else(|| PathBuf::from("emu-xy.rec"));
+        .unwrap_or_else(|| settings::default_save("emu-xy.rec"));
     if let Some(p) = &args.record {
         link.send(Command::StartRecording(p.clone()));
     }

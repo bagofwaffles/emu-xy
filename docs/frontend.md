@@ -1477,6 +1477,13 @@ order and COLMOD are handled by the panel model. Ctrl+B and Ctrl+I still swap an
 
 ## Recording, replay, snapshots
 
+Ctrl+S / Ctrl+L use `--snapshot PATH`, and Ctrl+R / Ctrl+P `--record PATH`; without them the
+files are `emu-xy.snap` and `emu-xy.rec` in `saves/` of the per-user folder
+(`settings::default_save`; `~/Library/Application Support/emu-xy/saves` on macOS,
+`%APPDATA%\emu-xy\saves` on Windows), made when first written, and the status bar names the
+full path. (They were in the working directory, which for an app started from Finder is `/`.)
+File > Save snapshot as… and the other dialogs write where the user picks.
+
 - **Recording** (Ctrl+R, or `--record PATH` from the start) writes the inputs the window applied,
   with their guest times, as an input script ([devices/input_script.md](devices/input_script.md)), one line per input
   as it is applied (so quitting while recording keeps it). A session recorded from power-on can
