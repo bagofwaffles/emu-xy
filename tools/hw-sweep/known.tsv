@@ -1,0 +1,7 @@
+# hw-sweep known differences between a unit's record file and the emulator's (sweep.py compare
+# --known). One row per difference that is understood: the address, the access width, the kind
+# (fault, reset value, chain value, value, live, coverage, missing), the differing bits it covers
+# (hex; `*` for any, and for kinds without a value), why it differs and what would remove it.
+# The check fails on a difference no row covers, and on a row that covers no difference, so the
+# list cannot hide a regression or go stale. Empty until the first unit read pass.
+addr	width	kind	mask	reason	removes
