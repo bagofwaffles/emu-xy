@@ -1195,9 +1195,15 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
                             t.compiled.to_string()
                         },
                     ),
+                    // nothing looked up: no cache, or every block in the pinned tier, whose
+                    // code is not cached (docs/translator.md)
                     kv(
                         "code cache",
-                        format!("{} hit, {} missed", t.cache_hits, t.cache_misses),
+                        if t.cache_hits + t.cache_misses == 0 {
+                            "not used".to_string()
+                        } else {
+                            format!("{} hit, {} missed", t.cache_hits, t.cache_misses)
+                        },
                     ),
                     kv("invalidated", t.invalidations.to_string()),
                 ],

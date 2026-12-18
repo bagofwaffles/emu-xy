@@ -83,7 +83,14 @@ helper threads, so the emulation thread never waits on the disk; a killed window
 30 s of compiles). `tools/run-gui.sh` has the window fill it ahead of time (`--precompile`: `emu-xy precompile`, [cli.md](cli.md)
 "Pre-translation"; "Start-up status" below) when it holds nothing of the build. The cache is host code compiled from your images, so it is derived
 from them: put it under `target/` or a user cache directory such as `~/Library/Caches/emu-xy`,
-never in the repository.
+never in the repository. The board the Settings tab writes sets it to `code-cache/` in the per-user folder, so a
+new user has it (and the fast-start snapshot kept there) without configuring anything. What it
+holds depends on the host: on Apple silicon the pinned-register tier runs nearly every block and
+its code is not cached ([translator.md](translator.md), "The pinned-register tier"; emitting it
+again costs about 5 us a block), so a normal window run writes no cache file there and the
+panel's Translator section says `code cache: not used`; the cache serves the Cranelift tier
+(`EMU_XY_PIN=0`, a debugger breakpoint or step). On x86-64 it is refused (it patches AArch64
+code). Either way the second launch is fast through the fast-start snapshot ("Fast start").
 `[io] audio_slots` picks the two DAC slots played as left and right. `[run] limit_ns` and
 `[os] stall_ms` are ignored: the window runs until it is closed. The window builds the board with
 no observers (`board::os::Observers::NONE`, [board.md](board.md), "Observers"): it reads the display,
@@ -525,7 +532,7 @@ as egui buttons.
 | | inputs | inputs queued for the guest, MIDI inputs open, inputs applied |
 | Translator, per core | blocks, host code | blocks held; host code emitted (`Translator::code_bytes`) |
 | | compiled | blocks compiled in the last second and in all; their compile time only under `EMU_XY_STATS` (the translator times compiles only then) |
-| | code cache, invalidated | blocks found in and missing from the persistent code cache; translations dropped by writes into code |
+| | code cache, invalidated | blocks found in and missing from the persistent code cache (`not used` when none was looked up: no cache, or the pinned tier ran every block); translations dropped by writes into code |
 | Watches | each watch | `[monitor] watch` in the board file: entries separated by `;`, each `NAME CORE ADDR [WIDTH]` (`master` or `slave`, hex `0x...` or decimal, 1, 2 or 4 bytes, default 4), for example `watch = "tick master 0x80001234 4; flags slave 0x08000010 1"`; shown live in hex and decimal, with those the debugger's `watch` command adds ("The debugger"), read from the bus's copy of RAM or ROM only (no device register is read). Generic: the repository knows nothing of any firmware's variables |
 
 The meter's cost on the emulation thread is one pass over each slice's samples (about 48 frames
