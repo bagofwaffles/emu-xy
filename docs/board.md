@@ -443,6 +443,7 @@ files): the board in `[io] chunk_ms` pieces, collecting after each.
 | `midi_log = true` | false | `midi.log`: the MIDI the device sent the USB host (below; needs `[usb] host`) |
 | `adc_wav = "in.wav"` | none | an input, not a file written: the codec's ADC delivers this PCM WAV (below) |
 | `adc_at = "8s"` | 0 | the guest time of the WAV's first frame (needs `adc_wav`) |
+| `mmr_audit = true` | false | `mmr_master.tsv` and `mmr_slave.tsv`: every MMR each core touched from the OS's start, its reads and writes, and what served it (`OsBoard::mmr_audit`; the format is in [devices/os_stubs.md](devices/os_stubs.md)) |
 
 **`profile.txt`** (`board::os_profile`). The run stops every `profile_every_us` of guest time
 inside the window (at the first quantum boundary at or after each point: stops between quanta

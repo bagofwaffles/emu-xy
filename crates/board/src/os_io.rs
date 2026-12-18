@@ -631,6 +631,9 @@ pub struct IoSection {
     pub adc_wav: Option<std::path::PathBuf>,
     /// `adc_at`: the guest time (`script::parse_time` syntax) of its first frame; 0 by default.
     pub adc_at_ns: u64,
+    /// `mmr_audit`: write `mmr_master.tsv` and `mmr_slave.tsv`, every MMR each core touched
+    /// and what served it ([`crate::os::OsBoard::mmr_audit`]).
+    pub mmr_audit: bool,
 }
 
 impl Default for IoSection {
@@ -648,6 +651,7 @@ impl Default for IoSection {
             perf: None,
             adc_wav: None,
             adc_at_ns: 0,
+            mmr_audit: false,
         }
     }
 }
@@ -670,11 +674,12 @@ pub const IO_KEYS: &[&str] = &[
     "perf_every_ms",
     "adc_wav",
     "adc_at",
+    "mmr_audit",
 ];
 
 impl IoSection {
     /// Whether it asks for a file besides the report (screenshots, `audio.wav`, `levels.txt`,
-    /// `leds.txt`, `profile.txt`, `midi.log`, `perf.txt`).
+    /// `leds.txt`, `profile.txt`, `midi.log`, `perf.txt`, `mmr_*.tsv`).
     pub fn writes_files(&self) -> bool {
         !self.screenshots.is_empty()
             || self.screenshot_every_ms.is_some()
@@ -684,6 +689,7 @@ impl IoSection {
             || self.profile.is_some()
             || self.midi_log
             || self.perf.is_some()
+            || self.mmr_audit
     }
 
     /// From the board file's `[io]` table.
@@ -774,6 +780,7 @@ impl IoSection {
             perf,
             adc_wav,
             adc_at_ns,
+            mmr_audit: t.bool("io", "mmr_audit").unwrap_or(false),
         })
     }
 }
@@ -1198,6 +1205,15 @@ pub fn run_file_with(
     let report = b.scrub_report(report);
     let p = out.join("os_report.txt");
     std::fs::write(&p, &report).map_err(io_err(&p))?;
+    if cfg.mmr_audit {
+        for (core, name) in [
+            (crate::os::MASTER, "mmr_master.tsv"),
+            (crate::os::SLAVE, "mmr_slave.tsv"),
+        ] {
+            let p = out.join(name);
+            std::fs::write(&p, b.mmr_audit(core)).map_err(io_err(&p))?;
+        }
+    }
     // A core with a timing model (`[cpu] tier = "model"`): its cycles by rule.
     let mut timing = String::new();
     for (name, id) in [("master", crate::os::MASTER), ("slave", crate::os::SLAVE)] {
@@ -1572,6 +1588,9 @@ mod tests {
             "needs perf = true"
         );
         assert!(p("[io]\nperf = true\nperf_every_ms = 0\n").is_err());
+        let io = p("[io]\nmmr_audit = true\n").unwrap();
+        assert!(io.mmr_audit && io.writes_files());
+        assert!(!p("[io]\nchunk_ms = 10\n").unwrap().mmr_audit);
         assert!(
             p("[io]\nprofile_from_ms = 5\n").is_err(),
             "a window needs profile = true"
