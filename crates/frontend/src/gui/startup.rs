@@ -101,14 +101,21 @@ fn sliding(ui: &mut egui::Ui, w: f32, text: &str, fill: Color32) {
     ui.ctx().request_repaint();
 }
 
-/// Draw the card for `s` over the middle of `column`, `elapsed` into its phase, at UI scale
-/// `scale`.
-pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Duration, scale: f32) {
+/// A card of width `w_pt` points (at UI scale 1) over the middle of `column`, its content drawn
+/// by `add`; it takes no input.
+fn card_frame(
+    ctx: &egui::Context,
+    column: egui::Rect,
+    id: &str,
+    w_pt: f32,
+    scale: f32,
+    add: impl FnOnce(&mut egui::Ui, f32),
+) {
     if !column.is_positive() {
         return;
     }
-    let w = (CARD_W * scale).min(column.width() - 24.0).max(160.0);
-    egui::Area::new(egui::Id::unique("startup card"))
+    let w = (w_pt * scale).min(column.width() - 24.0).max(160.0);
+    egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
         .interactable(false)
         .pivot(egui::Align2::CENTER_CENTER)
@@ -128,46 +135,78 @@ pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Durat
                 .show(ui, |ui| {
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 6.0 * scale;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&s.phase)
-                                .heading()
-                                .strong()
-                                .color(rgb(pal::WHITE)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let size = egui::TextStyle::Body.resolve(ui.style()).size;
-                            ui.label(
-                                RichText::new(clock(elapsed))
-                                    .font(values(size))
-                                    .color(rgb(pal::GREY)),
-                            )
-                            .on_hover_text("time in this phase");
-                        });
-                    });
-                    if !s.detail.is_empty() {
-                        ui.add(
-                            egui::Label::new(RichText::new(&s.detail).color(rgb(pal::GREY))).wrap(),
-                        );
-                    }
-                    if let Some(n) = slow_note(&s.phase, elapsed) {
-                        ui.add(egui::Label::new(RichText::new(n).color(rgb(pal::AMBER))).wrap());
-                    }
-                    let text = bar_text(s);
-                    match s.progress {
-                        Some(p) => {
-                            ui.add(
-                                egui::ProgressBar::new(p)
-                                    .desired_width(w)
-                                    .corner_radius(super::RADIUS)
-                                    .fill(rgb(pal::ACCENT))
-                                    .text(RichText::new(text).color(rgb(pal::WHITE))),
-                            );
-                        }
-                        None => sliding(ui, w, &text, rgb(pal::ACCENT)),
-                    }
+                    add(ui, w);
                 });
         });
+}
+
+/// Draw the card for `s` over the middle of `column`, `elapsed` into its phase, at UI scale
+/// `scale`.
+pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Duration, scale: f32) {
+    card_frame(ctx, column, "startup card", CARD_W, scale, |ui, w| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&s.phase)
+                    .heading()
+                    .strong()
+                    .color(rgb(pal::WHITE)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let size = egui::TextStyle::Body.resolve(ui.style()).size;
+                ui.label(
+                    RichText::new(clock(elapsed))
+                        .font(values(size))
+                        .color(rgb(pal::GREY)),
+                )
+                .on_hover_text("time in this phase");
+            });
+        });
+        if !s.detail.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&s.detail).color(rgb(pal::GREY))).wrap());
+        }
+        if let Some(n) = slow_note(&s.phase, elapsed) {
+            ui.add(egui::Label::new(RichText::new(n).color(rgb(pal::AMBER))).wrap());
+        }
+        let text = bar_text(s);
+        match s.progress {
+            Some(p) => {
+                ui.add(
+                    egui::ProgressBar::new(p)
+                        .desired_width(w)
+                        .corner_radius(super::RADIUS)
+                        .fill(rgb(pal::ACCENT))
+                        .text(RichText::new(text).color(rgb(pal::WHITE))),
+                );
+            }
+            None => sliding(ui, w, &text, rgb(pal::ACCENT)),
+        }
+    });
+}
+
+/// The welcome card's width at UI scale 1, points.
+const WELCOME_W: f32 = 520.0;
+
+/// The first-run card (`crate::bootsrc::SettingsView::welcome`): a title and its lines, each
+/// with whether it is done (grey) or still to do (white), over the middle of `column`.
+pub fn welcome(
+    ctx: &egui::Context,
+    column: egui::Rect,
+    title: &str,
+    lines: &[(String, bool)],
+    scale: f32,
+) {
+    card_frame(ctx, column, "welcome card", WELCOME_W, scale, |ui, _| {
+        ui.label(
+            RichText::new(title)
+                .heading()
+                .strong()
+                .color(rgb(pal::WHITE)),
+        );
+        for (l, done) in lines {
+            let c = if *done { pal::GREY } else { pal::WHITE };
+            ui.add(egui::Label::new(RichText::new(l).color(rgb(c))).wrap());
+        }
+    });
 }
 
 #[cfg(test)]

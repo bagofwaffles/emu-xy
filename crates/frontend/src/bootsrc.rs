@@ -160,6 +160,74 @@ impl SettingsView {
     }
 }
 
+/// The first-run card's title ([`SettingsView::welcome`]).
+pub const WELCOME_TITLE: &str = "Set up emu-xy";
+
+impl SettingsView {
+    /// Whether the chosen bootloader is there to boot.
+    pub fn bootloader_ready(&self) -> bool {
+        use crate::setup::BootChoice;
+        match &self.choice {
+            BootChoice::WaffleBoot => self.waffle_boot.is_some(),
+            BootChoice::Firmware => self.firmware.is_some() && self.firmware_bootloader,
+            BootChoice::Bootloader(_) => self.bootloader_file.is_some(),
+            BootChoice::Flash(_) => self.flash_file.is_some(),
+        }
+    }
+
+    /// The first-run card's lines, each with whether it is done: what emu-xy needs, the two
+    /// steps in the Settings tab, and what happens then. Shown over the test pattern while the
+    /// Settings tab's setup is not complete.
+    pub fn welcome(&self) -> Vec<(String, bool)> {
+        use crate::setup::BootChoice;
+        let mut v = vec![(
+            "emu-xy runs your own OP-XY firmware; none comes with it. Until it is set up, the \
+             face shows a test pattern."
+                .to_string(),
+            true,
+        )];
+        v.push(match &self.firmware {
+            Some(f) => (format!("1. Firmware: {f}"), true),
+            None => (
+                format!(
+                    "1. Firmware: in the Settings tab below, Import firmware folder… and pick the \
+                     folder an OP-XY firmware package unpacks to (it holds {}). It is copied into \
+                     emu-xy's own folder.",
+                    crate::setup::FIRMWARE_LAYOUT
+                ),
+                false,
+            ),
+        });
+        v.push(if self.bootloader_ready() {
+            let what = match &self.choice {
+                BootChoice::WaffleBoot => format!(
+                    "waffle-boot {}",
+                    self.waffle_boot.as_deref().unwrap_or_default()
+                ),
+                BootChoice::Firmware => "the firmware's own".into(),
+                BootChoice::Bootloader(p) => p.display().to_string(),
+                BootChoice::Flash(p) => format!("the flash image {}", p.display()),
+            };
+            (format!("2. Bootloader: {what}"), true)
+        } else {
+            (
+                "2. Bootloader: Download waffle-boot (an open-source bootloader, fetched from \
+                 GitHub when you click), or use the firmware's own, or a unit's flash dump."
+                    .into(),
+                false,
+            )
+        });
+        v.push((
+            "3. The emulator starts by itself once both are done.".into(),
+            false,
+        ));
+        if let Some((line, true)) = self.import.as_ref().or(self.download.as_ref()) {
+            v.push((line.clone(), false));
+        }
+        v
+    }
+}
+
 /// Whether the emulator stopped because the boot source is waffle-boot and none is downloaded:
 /// the window then shows the Settings tab.
 pub fn missing(source: &BootSource, stopped: Option<&str>) -> bool {
@@ -196,6 +264,39 @@ mod tests {
         assert!(!missing(&BootSource::WaffleBoot, None));
         assert!(!missing(&BootSource::WaffleBoot, Some("core 0: halt")));
         assert!(!missing(&BootSource::Flash("f".into()), Some(&stop)));
+    }
+
+    #[test]
+    fn the_welcome_says_what_is_left_to_do() {
+        use crate::setup::BootChoice;
+        let mut v = SettingsView::default();
+        let w = v.welcome();
+        assert!(
+            w[1].0.contains("Import firmware folder") && !w[1].1,
+            "{w:?}"
+        );
+        assert!(w[1].0.contains(crate::setup::FIRMWARE_LAYOUT));
+        assert!(w[2].0.contains("Download waffle-boot") && !w[2].1, "{w:?}");
+        v.firmware = Some("1.2.0, /fw".into());
+        v.firmware_bootloader = true;
+        v.choice = BootChoice::Firmware;
+        let w = v.welcome();
+        assert_eq!(w[1], ("1. Firmware: 1.2.0, /fw".to_string(), true));
+        assert_eq!(
+            w[2],
+            ("2. Bootloader: the firmware's own".to_string(), true)
+        );
+        // waffle-boot chosen but not downloaded; a failed import is said
+        v.choice = BootChoice::WaffleBoot;
+        v.import = Some(("/x: not a firmware folder".into(), true));
+        let w = v.welcome();
+        assert!(!w[2].1);
+        assert_eq!(w.last().unwrap().0, "/x: not a firmware folder");
+        v.waffle_boot = Some("v1.0".into());
+        assert_eq!(
+            v.welcome()[2],
+            ("2. Bootloader: waffle-boot v1.0".into(), true)
+        );
     }
 
     #[test]

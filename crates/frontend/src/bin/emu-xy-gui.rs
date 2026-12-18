@@ -786,6 +786,7 @@ fn run(t0: Instant) -> Result<(), String> {
         board_given,
         importer: Default::default(),
         settings_on: open_settings,
+        auto_applied: false,
         settings_sections: Vec::new(),
         stop_shown: false,
         audio,
@@ -1032,6 +1033,8 @@ struct Gui {
     board_given: Option<PathBuf>,
     importer: frontend::setup::Importer,
     settings_on: bool,
+    /// The first run's setup was applied by itself once (`Gui::poll_download`).
+    auto_applied: bool,
     settings_sections: Vec<ui::Section>,
     /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
     stop_shown: bool,
@@ -1175,6 +1178,7 @@ impl eframe::App for Gui {
         let startup_elapsed = self
             .phase_clock
             .elapsed(self.snap.status.startup.as_ref(), Instant::now());
+        let welcome = self.first_run().then(|| self.settings_view().welcome());
         if self.tab() == Tab::Settings {
             self.settings_sections = ui::settings_sections(&self.settings_view());
             if self.downloader.busy()
@@ -1210,6 +1214,7 @@ impl eframe::App for Gui {
             },
             debugger_to_top: std::mem::take(&mut self.dbg.to_top),
             startup_elapsed,
+            welcome: welcome.as_deref(),
             live: panel::Live {
                 meter: Some(&self.meter),
                 audio_view: self.settings.audio_view,
@@ -2059,7 +2064,7 @@ impl Gui {
             }
             PanelButton::ImportFirmware => {
                 let picked = rfd::FileDialog::new()
-                    .set_title("A firmware folder (it holds blackfin/bin/os.ldr)")
+                    .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)")
                     .pick_folder();
                 match (picked, self.setup_dir.clone()) {
                     (Some(p), Some(dir)) => match frontend::setup::firmware_root(&p) {
@@ -2120,7 +2125,10 @@ impl Gui {
                 Err(e) => format!("firmware: {e}"),
                 Ok(p) => {
                     self.setup.firmware = Some(p.clone());
-                    let ok = format!("firmware: imported to {}", p.display());
+                    let mut ok = format!("firmware: imported to {}", p.display());
+                    if let Some(w) = frontend::setup::firmware_warning(&p) {
+                        ok = format!("{ok}; {w}");
+                    }
                     self.save_setup(&ok)
                 }
             });
@@ -2134,10 +2142,35 @@ impl Gui {
                 Ok(f) => format!("{}; Apply and restart boots it", f.describe()),
             });
         }
+        // a first run whose setup has just become complete starts the emulator on it: the
+        // window only showed the test pattern, so there is nothing to lose
+        if self.first_run()
+            && !self.auto_applied
+            && self.setup.missing().is_none()
+            && !self.downloader.busy()
+            && !matches!(self.importer.state(), frontend::setup::Import::Busy(..))
+        {
+            self.auto_applied = true;
+            let m = self.apply_settings();
+            msg = Some(match msg {
+                Some(before) => format!("{before}; {m}"),
+                None => m,
+            });
+        }
         if let Some(m) = msg {
             eprintln!("emu-xy-gui: {m}");
             self.note = Some((m, Instant::now()));
         }
+    }
+
+    /// Whether the window shows the test pattern because the Settings tab's setup is not
+    /// complete (no `--board`, `--fake` or `--attach`, and nothing applied yet): the first-run
+    /// card is shown, and the setup applies by itself once complete.
+    fn first_run(&self) -> bool {
+        self.board_given.is_none()
+            && !self.args.fake
+            && self.args.attach.is_none()
+            && self.boot_source.is_none()
     }
 
     /// The Settings tab's view.
@@ -2216,7 +2249,16 @@ impl Gui {
                 return format!("settings: {}", board::boot::NO_CONFIG_DIR);
             };
             match self.setup.write_board(&dir) {
-                Ok(board) => emu.respawn(&self.link, &self.shared, None, Some(&board)),
+                Ok(board) => {
+                    // the volume waits for this board's fast-start mark, not the test
+                    // pattern's (0), so the boot that writes the fast-start file is untouched
+                    if let Ok(f) = load_board_file(&board) {
+                        let mark = FastStart::new(&f, PathBuf::new(), fast_start::Mode::On).mark_ns;
+                        self.volume_sync = VolumeSync::new(mark);
+                    }
+                    self.board_name = board.file_name().map(|n| n.to_string_lossy().into_owned());
+                    emu.respawn(&self.link, &self.shared, None, Some(&board))
+                }
                 Err(e) => return format!("settings: {e}"),
             }
         };

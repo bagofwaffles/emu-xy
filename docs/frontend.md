@@ -53,7 +53,22 @@ install needs, saved in `setup.txt` in the per-user folder (`board::boot::config
 
 Without `--board` (or `--fake`) the window runs that `board.toml`, written again from
 `setup.txt` at each start. Until the setup is complete it runs the test pattern with the Settings
-tab open. With `--board` the board file names the firmware, and Apply starts the emulator again
+tab open and a **Set up emu-xy** card over the face (`bootsrc::SettingsView::welcome`,
+`gui::startup::welcome`): that the firmware is the user's own and none is included, the two
+steps (import the firmware folder, with the layout it must have; a bootloader: download
+waffle-boot, or the firmware's own, or a flash dump), each shown done once it is, and a failed
+import or download's message. The moment both are done the window applies the setup by itself
+(no Apply needed; once per window), so a new user goes from the test pattern to the OS without
+another click.
+
+The firmware folder picked may be the folder a package unpacks to, its `blackfin` or
+`blackfin/bin` folder, or a folder holding exactly one such folder (`setup::firmware_root`).
+Anything else gets a message that says what is wrong and what to pick: not a firmware folder (no
+`blackfin/bin/os.ldr`), an incomplete one (a `blackfin` folder without the OS), several firmware
+folders in it (pick one), or one that cannot be read (`setup::unreadable`; for a permission
+error on macOS, where in System Settings to allow it, or to copy the folder into the home folder
+first). A firmware without `blackfin/content` is imported, and the message says the unit starts
+without its factory content. With `--board` the board file names the firmware, and Apply starts the emulator again
 on it with the chosen bootloader in place of its boot source (the firmware's bootloader is not
 offered then). An emulator that stops because waffle-boot is not downloaded opens the Settings
 tab; a download finished then applies at once. `--tab settings` opens the tab at the start. `[cpu] tier`

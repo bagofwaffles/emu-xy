@@ -97,6 +97,9 @@ pub struct Chrome<'a> {
     pub debugger_to_top: bool,
     /// How long the start-up phase in the status has been shown (`crate::gui::startup`).
     pub startup_elapsed: std::time::Duration,
+    /// The first-run card's lines (`crate::bootsrc::SettingsView::welcome`), while the window
+    /// shows the test pattern for want of a setup; under a start-up card if there is one.
+    pub welcome: Option<&'a [(String, bool)]>,
     /// The meter drawn live and the audio view.
     pub live: panel::Live<'a>,
     /// The menu bar drawn in the window (not on macOS: the menus are the system's,
@@ -433,9 +436,12 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
             rgb(crate::face::BACKDROP),
         );
     });
+    let scale = c.scale.max(1) as f32;
     if let Some(u) = &c.status.startup {
-        let scale = c.scale.max(1) as f32;
         super::startup::card(&ctx, d.column, u, c.startup_elapsed, scale);
+    } else if let Some(lines) = c.welcome {
+        let title = crate::bootsrc::WELCOME_TITLE;
+        super::startup::welcome(&ctx, d.column, title, lines, scale);
     }
     if let Some(lines) = c.help {
         help(&ctx, lines, &mut d.events);
@@ -578,6 +584,7 @@ mod tests {
                         switches: Switches::default(),
                         debugger_to_top: false,
                         startup_elapsed: std::time::Duration::ZERO,
+                        welcome: None,
                         live: panel::Live::default(),
                         menu_bar: s.menu_bar,
                     };

@@ -528,6 +528,7 @@ fn main() {
                     },
                     debugger_to_top: false,
                     startup_elapsed: std::time::Duration::ZERO,
+                    welcome: None,
                     live: gui::panel::Live {
                         meter: Some(&meter),
                         audio_view,

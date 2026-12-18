@@ -223,18 +223,90 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, p).map_err(err)
 }
 
-/// The firmware root `picked` names: the folder itself when it holds `blackfin/bin/os.ldr`, or
-/// its parent when `picked` is the `blackfin` folder.
+/// What a firmware folder holds: the OS image and the factory content.
+pub const FIRMWARE_LAYOUT: &str = "blackfin/bin/os.ldr and blackfin/content";
+
+/// The firmware root `picked` names: the folder itself when it holds `blackfin/bin/os.ldr`;
+/// its parent or grandparent when `picked` is the `blackfin` or `blackfin/bin` folder; or the
+/// one folder in it that is a firmware root (a package unpacked into a folder of its own).
+/// Otherwise a message that says what is wrong and what to pick.
 pub fn firmware_root(picked: &Path) -> Result<PathBuf, String> {
-    for r in [picked, picked.parent().unwrap_or(picked)] {
-        if os_ldr(r).is_file() {
-            return Ok(r.to_path_buf());
+    if let Err(e) = std::fs::read_dir(picked) {
+        return Err(unreadable(picked, &e));
+    }
+    let up = picked.ancestors().take(3);
+    if let Some(r) = up.into_iter().find(|r| os_ldr(r).is_file()) {
+        return Ok(r.to_path_buf());
+    }
+    let mut inside: Vec<PathBuf> = std::fs::read_dir(picked)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| os_ldr(p).is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    inside.sort();
+    match inside.len() {
+        1 => return Ok(inside.remove(0)),
+        0 => {}
+        _ => {
+            let names: Vec<String> = inside
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            return Err(format!(
+                "{} holds several firmware folders ({}): pick one of them",
+                picked.display(),
+                names.join(", ")
+            ));
         }
     }
+    if picked.join("blackfin").is_dir() {
+        return Err(format!(
+            "{}: the firmware is incomplete: it has a blackfin folder but no blackfin/bin/os.ldr; \
+             unpack the firmware package again and pick the folder it makes",
+            picked.display()
+        ));
+    }
     Err(format!(
-        "{}: not a firmware folder (no blackfin/bin/os.ldr in it)",
+        "{}: not a firmware folder: there is no blackfin/bin/os.ldr in it. Pick the folder an \
+         OP-XY firmware package unpacks to, the one that holds {FIRMWARE_LAYOUT}",
         picked.display()
     ))
+}
+
+/// What is missing from a firmware folder that still runs: `None` when nothing is.
+pub fn firmware_warning(root: &Path) -> Option<String> {
+    (!root.join("blackfin/content").is_dir()).then(|| {
+        "it has no blackfin/content, so the unit starts without its factory content (its \
+         sounds and projects)"
+            .to_string()
+    })
+}
+
+/// The message for a file or folder that could not be read: for a permission error, how to
+/// allow it (on macOS, the privacy settings that guard Desktop, Documents, Downloads and
+/// removable volumes).
+pub fn unreadable(p: &Path, e: &std::io::Error) -> String {
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return format!("{}: cannot be read: {e}", p.display());
+    }
+    if cfg!(target_os = "macos") {
+        format!(
+            "{}: macOS does not let emu-xy read it ({e}). Allow emu-xy in System Settings, \
+             Privacy & Security, Files and Folders, or copy the folder into your home folder \
+             and pick the copy",
+            p.display()
+        )
+    } else {
+        format!(
+            "{}: cannot be read ({e}). Check its permissions, or copy it to a folder of your \
+             own and pick the copy",
+            p.display()
+        )
+    }
 }
 
 /// Copy the firmware at `picked` ([`firmware_root`]) into `dest/firmware/<version>`: the
@@ -267,7 +339,16 @@ pub fn import_firmware(
         if let Some(d) = to.parent() {
             std::fs::create_dir_all(d).map_err(|e| err(d, e))?;
         }
-        std::fs::copy(root.join(rel), &to).map_err(|e| err(&to, e))?;
+        let from = root.join(rel);
+        // a file that cannot be read says so; one that cannot be written names the target
+        if let Err(e) = std::fs::File::open(&from) {
+            let _ = std::fs::remove_dir_all(&part);
+            return Err(unreadable(&from, &e));
+        }
+        std::fs::copy(&from, &to).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&part);
+            err(&to, e)
+        })?;
         progress(k + 1, files.len());
     }
     let _ = std::fs::remove_dir_all(&out);
@@ -277,14 +358,16 @@ pub fn import_firmware(
 
 /// Every file under `root/rel`, as paths relative to `root` (nothing when it is missing).
 fn list_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-        return Ok(());
+    let rd = match std::fs::read_dir(root.join(rel)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unreadable(&root.join(rel), &e)),
     };
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let r = rel.join(e.file_name());
-        let ty = e.file_type().map_err(|x| format!("{}: {x}", r.display()))?;
+        let ty = e.file_type().map_err(|x| unreadable(&root.join(&r), &x))?;
         if ty.is_dir() {
             list_files(root, &r, out)?;
         } else if ty.is_file() {
@@ -421,10 +504,62 @@ mod tests {
         import_firmware(&src, &dest, &mut |_, _| {}).unwrap();
         assert!(!dest.join("firmware/1.2.0.part").exists());
         assert!(
-            import_firmware(&d, &dest, &mut |_, _| {}).is_err(),
+            import_firmware(&dest, &d.join("other"), &mut |_, _| {}).is_err(),
             "not firmware"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_firmware_folder_is_found_from_near_it_and_a_wrong_one_says_what_to_pick() {
+        let d = tmp("root");
+        let fw = d.join("pkg/opxy-1.2.0");
+        firmware(&fw);
+        // the root, its blackfin and bin folders, and the folder it was unpacked into
+        for p in [
+            fw.clone(),
+            fw.join("blackfin"),
+            fw.join("blackfin/bin"),
+            d.join("pkg"),
+        ] {
+            assert_eq!(firmware_root(&p).unwrap(), fw, "{}", p.display());
+        }
+        // two packages side by side: pick one
+        firmware(&d.join("pkg/opxy-1.3.0"));
+        let e = firmware_root(&d.join("pkg")).unwrap_err();
+        assert!(e.contains("several") && e.contains("opxy-1.3.0"), "{e}");
+        // a folder with nothing of a firmware in it
+        std::fs::create_dir_all(d.join("photos")).unwrap();
+        let e = firmware_root(&d.join("photos")).unwrap_err();
+        assert!(
+            e.contains("not a firmware folder") && e.contains(FIRMWARE_LAYOUT),
+            "{e}"
+        );
+        // a partial one: blackfin without the OS
+        std::fs::create_dir_all(d.join("partial/blackfin/content")).unwrap();
+        let e = firmware_root(&d.join("partial")).unwrap_err();
+        assert!(e.contains("incomplete"), "{e}");
+        // one that is not there
+        let e = firmware_root(&d.join("gone")).unwrap_err();
+        assert!(e.contains("cannot be read"), "{e}");
+        // the OS without the content runs, with a warning
+        assert_eq!(firmware_warning(&fw), None);
+        std::fs::remove_dir_all(fw.join("blackfin/content")).unwrap();
+        assert!(firmware_warning(&fw).unwrap().contains("blackfin/content"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_folder_that_may_not_be_read_says_how_to_allow_it() {
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let m = unreadable(Path::new("/Volumes/x/fw"), &e);
+        assert!(m.starts_with("/Volumes/x/fw: "), "{m}");
+        assert!(m.contains("copy"), "{m}");
+        if cfg!(target_os = "macos") {
+            assert!(m.contains("Privacy & Security"), "{m}");
+        }
+        let nf = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(unreadable(Path::new("/x"), &nf).contains("cannot be read"));
     }
 
     #[test]
