@@ -3003,6 +3003,10 @@ const SINGLE_WHY: &str = "--single-process";
 #[cfg(not(unix))]
 const SINGLE_WHY: &str = "always on this host";
 
+/// How long a quitting window waits for its emulator (`frontend::remote::QUIT_WAIT` for a
+/// process).
+const QUIT_WAIT: Duration = Duration::from_secs(10);
+
 /// Where the emulator runs.
 enum Emu {
     /// The emulation thread of this process.
@@ -3134,8 +3138,22 @@ impl Emu {
     /// Wait for it to end (after `Command::Quit`, or `Command::Detach` when attached).
     fn join(self) {
         match self {
+            // a thread blocked in the system (an image's open waiting on an access prompt)
+            // never reads the Quit: past the wait it is left, and ends with the process
             Emu::Thread(h) => {
-                let _ = h.join();
+                let t0 = Instant::now();
+                while !h.is_finished() && t0.elapsed() < QUIT_WAIT {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    eprintln!(
+                        "emu-xy-gui: the emulation thread did not end within {} s of the quit; \
+                         leaving it",
+                        QUIT_WAIT.as_secs()
+                    );
+                }
             }
             #[cfg(unix)]
             Emu::Process(p) => p.join(),

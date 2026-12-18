@@ -139,8 +139,12 @@ other platforms that is the only way.
 - **Ending:** closing the window sends Quit and waits for the emulator process, which saves the
   code cache as the thread did (during `--precompile`'s pass it cancels the pass and ends at
   once: "Start-up status" below). A window that dies closes the socket, which the emulator takes
-  as Quit (it exits within about a second, saving). An emulator that dies leaves the window
-  open with `STOPPED: the emulator process ended`.
+  as Quit (it exits within about a second, saving). An emulator process that has not ended 10 s
+  after the quit (`remote::QUIT_WAIT`) is killed, and the log says so: one blocked in the system,
+  for example opening an image while macOS waits for an answer to a folder-access prompt, never
+  reads the Quit. (With `--single-process`, and on Windows, an emulation thread stuck that way
+  is left after the same wait and ends with the window's process.) An emulator that dies leaves the window open with `STOPPED: the emulator
+  process ended`.
 - **Logs:** both processes write to the same stderr; the emulator's lines are the platform's
   (fast start, platform ready), the window's the window's. `emulator process PID at N ms` names
   the child.

@@ -553,13 +553,43 @@ impl Spawned {
         Ok(())
     }
 
-    /// Wait for the socket threads and the process to end (after [`Command::Quit`]).
+    /// Wait for the process and the socket threads to end (after [`Command::Quit`]). A process
+    /// that has not ended within [`QUIT_WAIT`] is killed: one blocked in the system (opening an
+    /// image while macOS waits for the user's answer to a folder-access prompt) never reads the
+    /// Quit, and the window would otherwise never close.
     pub fn join(mut self) {
+        if !wait_or_kill(&mut self.child, QUIT_WAIT) {
+            eprintln!(
+                "emu-xy-gui: the emulator process {} did not end within {} s of the quit; \
+                 stopped it",
+                self.child.id(),
+                QUIT_WAIT.as_secs()
+            );
+        }
         for h in self.threads.take().into_iter().flatten() {
             let _ = h.join();
         }
-        let _ = self.child.wait();
     }
+}
+
+/// How long a quitting window waits for its emulator process before it kills it. A clean quit
+/// (the code cache written, the process ended) takes well under a second.
+pub const QUIT_WAIT: Duration = Duration::from_secs(10);
+
+/// Wait up to `limit` for `child` to end; past that, kill it and reap it. Whether it ended by
+/// itself.
+pub fn wait_or_kill(child: &mut Child, limit: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if t0.elapsed() >= limit => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// A window attached to a listening emulator (`--attach SOCKET`): the window's two socket
@@ -620,6 +650,18 @@ impl Attached {
 mod tests {
     use super::*;
     use crate::platform::Frame;
+
+    /// A process that ends is waited for; one that does not is killed at the limit.
+    #[test]
+    fn a_process_that_does_not_end_is_killed_at_the_limit() {
+        let mut done = Process::new("true").spawn().unwrap();
+        assert!(wait_or_kill(&mut done, Duration::from_secs(10)));
+        let mut stuck = Process::new("sleep").arg("60").spawn().unwrap();
+        let t0 = Instant::now();
+        assert!(!wait_or_kill(&mut stuck, Duration::from_millis(200)));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(stuck.try_wait().unwrap().is_some(), "killed and reaped");
+    }
 
     #[test]
     fn with_board_runs_the_settings_board() {
