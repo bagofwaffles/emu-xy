@@ -50,6 +50,12 @@ install needs, saved in `setup.txt` in the per-user folder (`board::boot::config
 - **Apply and restart** writes `board.toml` in the per-user folder from the choices and starts
   the emulator process again on it; greyed, with what is missing, until the setup is complete,
   and for an emulator that is not this window's own process (`--single-process`, `--attach`).
+- **Files.** Where things are: emu-xy's per-user folder (its home part written `~`) with an
+  **Open folder** button (Finder, Explorer or `xdg-open`; `settings::open_folder`) and what it
+  holds (settings, the imported firmware, waffle-boot, the code cache and fast-start snapshot,
+  `saves/`), where screenshots and videos go, and, when the command-line runner `emu-xy` is
+  beside the window's program (inside the macOS app at `Contents/MacOS/emu-xy`, or in the
+  Windows release's folder; `settings::cli_beside`), its path, since it is not on `PATH`.
 
 Without `--board` (or `--fake`) the window runs that `board.toml`, written again from
 `setup.txt` at each start. Until the setup is complete it runs the test pattern with the Settings

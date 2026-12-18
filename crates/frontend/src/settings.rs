@@ -126,6 +126,49 @@ pub fn default_save_in(config: Option<&Path>, name: &str) -> PathBuf {
     }
 }
 
+/// The command-line runner (`emu-xy`, `emu-xy.exe` on Windows) beside the window's program
+/// `exe`, when it is there: inside the macOS app bundle (`Contents/MacOS`) or in the Windows
+/// release's folder, neither of which is on `PATH`.
+pub fn cli_beside(exe: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "emu-xy.exe"
+    } else {
+        "emu-xy"
+    };
+    Some(exe.parent()?.join(name)).filter(|p| p.is_file())
+}
+
+/// `p` for display, with the home folder `home` written `~` (macOS and Linux), so that a
+/// path in the per-user folder fits a panel row.
+pub fn short_path(p: &Path, home: Option<&Path>) -> String {
+    match home
+        .filter(|_| !cfg!(windows))
+        .and_then(|h| p.strip_prefix(h).ok())
+    {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
+/// Open the folder `dir` in the system's file manager (Finder, Explorer, or `xdg-open`'s),
+/// making it first. The program runs on its own; its failure to start is the error.
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("{program} {}: {e}", dir.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +197,36 @@ mod tests {
             Settings::parse("display_under = 2x\n").display_zoom,
             Some(DisplayZoom::X2)
         );
+    }
+
+    #[test]
+    fn the_command_line_runner_is_found_beside_the_window() {
+        let dir = std::env::temp_dir().join(format!("emu-xy-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("emu-xy-gui");
+        assert_eq!(cli_beside(&exe), None);
+        let name = if cfg!(windows) {
+            "emu-xy.exe"
+        } else {
+            "emu-xy"
+        };
+        std::fs::write(dir.join(name), b"").unwrap();
+        assert_eq!(cli_beside(&exe), Some(dir.join(name)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_in_the_home_folder_is_shortened() {
+        let h = Path::new("/h");
+        let p = Path::new("/h/Library/Application Support/emu-xy");
+        let want = if cfg!(windows) {
+            p.display().to_string()
+        } else {
+            "~/Library/Application Support/emu-xy".into()
+        };
+        assert_eq!(short_path(p, Some(h)), want);
+        assert_eq!(short_path(Path::new("/opt/x"), Some(h)), "/opt/x");
+        assert_eq!(short_path(p, None), p.display().to_string());
     }
 
     #[test]

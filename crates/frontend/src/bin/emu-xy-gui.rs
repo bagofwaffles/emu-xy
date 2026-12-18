@@ -2089,6 +2089,13 @@ impl Gui {
                 None => String::new(),
             },
             PanelButton::ApplySettings => self.apply_settings(),
+            PanelButton::OpenFolder => match self.setup_dir.as_deref() {
+                Some(d) => match settings::open_folder(d) {
+                    Ok(()) => format!("opened {}", d.display()),
+                    Err(e) => format!("open folder: {e}"),
+                },
+                None => board::boot::NO_CONFIG_DIR.to_string(),
+            },
             PanelButton::ResetKeys => {
                 self.editor.reset(&mut self.mapper.map);
                 // the file goes, so a later built-in map applies
@@ -2178,6 +2185,8 @@ impl Gui {
         use frontend::setup;
         let fw = self.setup.firmware.as_deref();
         let disp = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let short = |p: &Path| settings::short_path(p, home.as_deref());
         let board_mode = self.board_given.is_some();
         let missing = if board_mode {
             // the board file names the firmware: only the bootloader choice applies
@@ -2210,6 +2219,13 @@ impl Gui {
             },
             missing,
             can_apply: self.emu.as_ref().is_some_and(Emu::spawned),
+            folder: self.setup_dir.as_deref().map(short),
+            pictures: short(&capture::pictures_dir(self.args.capture_dir.as_deref())),
+            movies: short(&capture::movies_dir(self.args.capture_dir.as_deref())),
+            cli: std::env::current_exe()
+                .ok()
+                .and_then(|e| settings::cli_beside(&e))
+                .map(|p| p.display().to_string()),
             ..Default::default()
         }
         .with_download(&self.downloader)

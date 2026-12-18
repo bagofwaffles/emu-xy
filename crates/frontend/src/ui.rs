@@ -496,6 +496,8 @@ pub enum PanelButton {
     BootFlash,
     /// Settings: write the board from the choices and start the emulator again on it.
     ApplySettings,
+    /// Settings: open emu-xy's per-user folder in the file manager.
+    OpenFolder,
 }
 
 /// A panel button.
@@ -834,10 +836,41 @@ pub fn settings_sections(v: &crate::bootsrc::SettingsView) -> Vec<Section> {
             GREY,
         ));
     }
+    let mut files = vec![
+        kv(
+            "emu-xy's folder",
+            v.folder
+                .clone()
+                .unwrap_or_else(|| board::boot::NO_CONFIG_DIR.into()),
+        ),
+        Row::Buttons(vec![Button::new(
+            PanelButton::OpenFolder,
+            "Open folder",
+            v.folder.is_some(),
+        )]),
+        Row::Text(
+            "settings, the imported firmware, waffle-boot, the code cache and the".into(),
+            GREY,
+        ),
+        Row::Text(
+            "fast-start snapshot, and saves/ (Ctrl+S snapshots, Ctrl+R recordings)".into(),
+            GREY,
+        ),
+        kv("screenshots", v.pictures.clone()),
+        kv("videos", v.movies.clone()),
+    ];
+    if let Some(c) = &v.cli {
+        files.push(kv("command line", c.clone()));
+        files.push(Row::Text(
+            "emu-xy, the command-line runner, is not on PATH: run it by this path".into(),
+            GREY,
+        ));
+    }
     vec![
         section("Firmware", fw),
         section("Bootloader", bl),
         section("Apply", apply),
+        section("Files", files),
     ]
 }
 
@@ -1431,7 +1464,11 @@ mod tests {
         };
         let secs = settings_sections(&v);
         let titles: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["Firmware", "Bootloader", "Apply"]);
+        assert_eq!(titles, ["Firmware", "Bootloader", "Apply", "Files"]);
+        assert!(
+            !button(&secs, "Open folder").enabled,
+            "no per-user folder in this view"
+        );
         assert!(button(&secs, "Import firmware folder…").enabled);
         assert!(button(&secs, "Download waffle-boot").enabled);
         assert!(button(&secs, "waffle-boot").lit, "the default choice");
@@ -1449,6 +1486,7 @@ mod tests {
         );
         // set up: firmware with its bootloader chosen, waffle-boot downloaded
         let v = SettingsView {
+            folder: Some("/c/emu-xy".into()),
             firmware: Some("1.2.0, /fw".into()),
             firmware_bootloader: true,
             choice: BootChoice::Firmware,
@@ -1461,6 +1499,7 @@ mod tests {
         assert!(!button(&secs, "waffle-boot").lit);
         assert!(button(&secs, "Update waffle-boot").enabled);
         assert!(button(&secs, "Apply and restart").enabled);
+        assert!(button(&secs, "Open folder").enabled);
         // a --board window: the firmware's bootloader is not offered
         let v = SettingsView {
             board: Some("b.toml".into()),

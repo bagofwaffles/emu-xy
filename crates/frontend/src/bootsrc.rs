@@ -130,6 +130,14 @@ pub struct SettingsView {
     pub missing: Option<String>,
     /// Apply can restart the emulator (it is this window's own process).
     pub can_apply: bool,
+    /// The per-user folder (`board::boot::config_dir`), if there is one.
+    pub folder: Option<String>,
+    /// Where screenshots and videos go.
+    pub pictures: String,
+    pub movies: String,
+    /// The command-line runner beside the window's program, when it is there
+    /// ([`crate::settings::cli_beside`]).
+    pub cli: Option<String>,
 }
 
 impl SettingsView {
