@@ -49,7 +49,10 @@ install needs, saved in `setup.txt` in the per-user folder (`board::boot::config
   picked). [board.md](board.md), "Boot source", has what each boots.
 - **Apply and restart** writes `board.toml` in the per-user folder from the choices and starts
   the emulator process again on it; greyed, with what is missing, until the setup is complete,
-  and for an emulator that is not this window's own process (`--single-process`, `--attach`).
+  and for a window attached to a `--listen` emulator. With the emulator on a thread of the
+  window's process (`--single-process`, and always on Windows) it stops that thread (waiting up
+  to 10 s) and starts a new one on the new board with the window's audio device
+  (`Gui::restart_thread`); `--scenario` is not applied again then.
 - **Files.** Where things are: emu-xy's per-user folder (its home part written `~`) with an
   **Open folder** button (Finder, Explorer or `xdg-open`; `settings::open_folder`) and what it
   holds (settings, the imported firmware, waffle-boot, the code cache and fast-start snapshot,

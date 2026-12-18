@@ -2218,7 +2218,10 @@ impl Gui {
                 None => "nothing yet (the test pattern)".into(),
             },
             missing,
-            can_apply: self.emu.as_ref().is_some_and(Emu::spawned),
+            can_apply: self
+                .emu
+                .as_ref()
+                .is_some_and(|e| e.spawned() || matches!(e, Emu::Thread(_))),
             folder: self.setup_dir.as_deref().map(short),
             pictures: short(&capture::pictures_dir(self.args.capture_dir.as_deref())),
             movies: short(&capture::movies_dir(self.args.capture_dir.as_deref())),
@@ -2255,11 +2258,12 @@ impl Gui {
             Some(s) => s,
             None => return "settings: choose a bootloader".into(),
         };
-        let Some(emu) = self.emu.as_mut() else {
+        if self.emu.is_none() {
             return String::new();
-        };
-        let msg = if self.board_given.is_some() {
-            emu.respawn(&self.link, &self.shared, Some(&src), None)
+        }
+        // without --board, the board file written from the choices
+        let board = if self.board_given.is_some() {
+            None
         } else {
             let Some(dir) = self.setup_dir.clone() else {
                 return format!("settings: {}", board::boot::NO_CONFIG_DIR);
@@ -2273,17 +2277,94 @@ impl Gui {
                         self.volume_sync = VolumeSync::new(mark);
                     }
                     self.board_name = board.file_name().map(|n| n.to_string_lossy().into_owned());
-                    emu.respawn(&self.link, &self.shared, None, Some(&board))
+                    Some(board)
                 }
                 Err(e) => return format!("settings: {e}"),
             }
         };
+        let (msg, started) = match self.emu.as_mut() {
+            Some(Emu::Thread(_)) => match self.restart_thread(&src, board) {
+                Ok(m) => (m, true),
+                Err(e) => (format!("settings: {e}"), false),
+            },
+            // a process this window started, or a listening one (unix only)
+            #[cfg(unix)]
+            Some(emu) => {
+                let m = match &board {
+                    Some(b) => emu.respawn(&self.link, &self.shared, None, Some(b)),
+                    None => emu.respawn(&self.link, &self.shared, Some(&src), None),
+                };
+                (m, emu.spawned())
+            }
+            None => return String::new(),
+        };
         self.dbg.names_asked = false;
-        if self.emu.as_ref().is_some_and(Emu::spawned) {
+        if started {
             eprintln!("emu-xy-gui: boot source: {}", src.describe());
             self.boot_source = Some(src);
         }
         msg
+    }
+
+    /// Apply for an emulator on a thread of this process (`--single-process`, and always on
+    /// Windows): stop the thread, then start a new one on `board` (the Settings tab's board
+    /// file) or on the `--board` file with `src` as its boot source, as a started-again
+    /// emulator process would. The window keeps its audio device; the commands go to the new
+    /// thread's channel.
+    fn restart_thread(
+        &mut self,
+        src: &BootSource,
+        board: Option<PathBuf>,
+    ) -> Result<String, String> {
+        let path = board
+            .or_else(|| self.board_given.clone())
+            .ok_or("no board file to run")?;
+        let boot = self.board_given.is_some().then(|| src.clone());
+        let file = reload_board_file(
+            &path,
+            boot.as_ref(),
+            self.args.usb_midi,
+            self.args.usb_audio,
+        )?;
+        let Some(Emu::Thread(h)) = self.emu.take() else {
+            return Err("the emulator is not a thread of this window".into());
+        };
+        self.send(Command::Quit);
+        let t0 = Instant::now();
+        while !h.is_finished() && t0.elapsed() < QUIT_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !h.is_finished() {
+            self.emu = Some(Emu::Thread(h));
+            return Err(format!(
+                "the emulator did not stop within {} s; start the window again",
+                QUIT_WAIT.as_secs()
+            ));
+        }
+        let _ = h.join();
+        let (tx, rx) = channel::<Command>();
+        self.link.replace(tx);
+        if let Ok(mut p) = self.shared.lock() {
+            *p = Published::default();
+            p.status.message = "restarting the emulator".into();
+        }
+        self.args.board = Some(path);
+        self.args.boot = boot;
+        let sink = audio_sink(self.audio.as_ref());
+        let h = spawn_emulation(
+            &self.args,
+            Some(&file),
+            None,
+            self.t0,
+            sink,
+            self.shared.clone(),
+            rx,
+        )?;
+        self.emu = Some(Emu::Thread(h));
+        for c in break_commands(&self.args) {
+            self.send(c);
+        }
+        Ok("the emulator started again on the new settings".into())
     }
 
     /// What the Storage tab or a storage menu item asked for (the file dialogs run here).
@@ -3056,13 +3137,6 @@ fn run_listen(
     r.map_err(|e| format!("--listen: {e}"))
 }
 
-/// Why the emulator is in the window's process, for messages: chosen with `--single-process` on
-/// Unix; elsewhere the only way (the two processes talk over a Unix socket, `frontend::remote`).
-#[cfg(unix)]
-const SINGLE_WHY: &str = "--single-process";
-#[cfg(not(unix))]
-const SINGLE_WHY: &str = "always on this host";
-
 /// How long a quitting window waits for its emulator (`frontend::remote::QUIT_WAIT` for a
 /// process).
 const QUIT_WAIT: Duration = Duration::from_secs(10);
@@ -3093,7 +3167,9 @@ impl Emu {
 
     /// Start the emulator process again, now, with `src` in place of its boot source and
     /// `board` in place of its board file if given (the Settings tab's Apply); the outcome for
-    /// the panel's message.
+    /// the panel's message. (An emulator thread of this process is started again by
+    /// `Gui::restart_thread`.)
+    #[cfg(unix)]
     fn respawn(
         &mut self,
         link: &CommandLink,
@@ -3101,10 +3177,7 @@ impl Emu {
         src: Option<&BootSource>,
         board: Option<&Path>,
     ) -> String {
-        #[cfg(not(unix))]
-        let _ = (link, shared, src, board);
         match self {
-            #[cfg(unix)]
             Emu::Process(p) => {
                 if let Some(s) = src {
                     p.set_boot(&s.to_options());
@@ -3117,11 +3190,7 @@ impl Emu {
                     Err(e) => format!("restart: {e}"),
                 }
             }
-            Emu::Thread(_) => format!(
-                "the emulator runs in this process ({SINGLE_WHY}): start the window again (with \
-                 --bootloader FILE or --flash FILE for a file)"
-            ),
-            #[cfg(unix)]
+            Emu::Thread(_) => "the emulator runs in this process: Apply starts it again".into(),
             Emu::Attached(_) => "the emulator is the --listen one's: start it again there".into(),
         }
     }
