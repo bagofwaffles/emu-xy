@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """test_sweep.py: tests of sweep.py with small made-up files: the write table's checker, the read
-classes, the plan's segments, the frames, the records' expansion and the comparison with its
-known list. Nothing here needs a toolchain, an emulator or a unit.
+classes, the plan's segments, the frames, the records' expansion, the comparison with its known
+list, and the session driver against a stand-in monitor (FakeMonitor). Nothing here needs a
+toolchain, an emulator or a unit; with WAFFLE_BOOT_DIR set, one test imports testos_mon.py.
 
     python3 -I tools/hw-sweep/test_sweep.py
 """
+import argparse
+import contextlib
+import io
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -211,6 +216,317 @@ class Compare(unittest.TestCase):
 
     def test_the_committed_known_list_parses(self):
         self.assertEqual(sweep.read_known(os.path.join(HERE, 'known.tsv')), [])
+
+
+ENTRY = sweep.BASE
+INFO = {'entry': ENTRY, 'sha': '0123456789abcdef'}
+IMAGE = bytes(range(256)) * 5          # a stand-in routine: only its bytes are loaded
+META = {'side': 'unit', 'core': 'master', 'point': 'p2-monitor', 'pass_': 'read'}
+
+
+def small_blocks():
+    """Four small blocks: plain words, one with a skipped word and halfwords, a single probe,
+    core words."""
+    return [('page 20001000', [(0x20001000 + 4 * k, 4, None, None) for k in range(16)]),
+            ('page 20002000', [(0x20002000, 4, None, None), (0x20002004, 4, 'skip', None),
+                               (0x20002008, 2, None, None), (0x2000200A, 2, None, None)]),
+            ('probe 20100000', [(0x20100000, 4, None, None)]),
+            ('core 1fc00000', [(0x1FC00000 + 4 * k, 4, None, None) for k in range(8)])]
+
+
+class SessionCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.said = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def session(self, fake, blocks=None, name='s', **kw):
+        blocks = blocks or small_blocks()
+        return sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, sweep.plan_bytes(blocks),
+                             blocks, os.path.join(self.d, name),
+                             os.path.join(self.d, name + '.tsv'), META,
+                             say=self.said.append, **kw)
+
+    def stop(self, s, **kw):
+        with self.assertRaises(sweep.Stop) as cm:
+            s.run(**kw)
+        return cm.exception
+
+    def states(self, s):
+        return {int(k): v for k, v in s.load_log()['state'].items()}
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+
+class SessionClean(SessionCase):
+    def test_a_whole_pass_matches_the_decode_path(self):
+        # the master's whole plan against the stand-in, then the existing decode path on the
+        # same frames as a cdc.log: the two record files are the same bytes
+        blocks = sweep.probes('master')
+        fake = sweep.FakeMonitor()
+        s = self.session(fake, blocks)
+        out = s.run()
+        self.assertEqual(out, os.path.join(self.d, 's.tsv'))
+        self.assertTrue(all(v == 'done' for v in self.states(s).values()))
+        self.assertEqual(len(self.states(s)), len(blocks))
+        run_dir = os.path.join(self.d, 'run')
+        os.makedirs(run_dir)
+        fake.cdc_log(os.path.join(run_dir, 'cdc.log'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            sweep.decode(run_dir, os.path.join(self.d, 'decoded.tsv'), blocks=blocks, meta=META)
+        self.assertEqual(self.read(out), self.read(os.path.join(self.d, 'decoded.tsv')))
+        # only PING, LAST, READ, LOAD and RUN went out: no WRITE, CALL or BUS
+        self.assertEqual(set(fake.ops), {sweep.MON_PING, sweep.MON_LAST, sweep.MON_READ,
+                                         sweep.MON_LOAD, sweep.MON_RUN})
+        # one RUN per block, and READs between each RUN and the next
+        kinds = [w.split()[0] for w, _ in s.sent]
+        self.assertEqual(kinds.count('run'), len(blocks))
+        runs = [k for k, w in enumerate(kinds) if w == 'run']
+        self.assertTrue(all(kinds[a + 1] == 'read' for a in runs))
+
+    def test_small_session_rows(self):
+        fake = sweep.FakeMonitor(regs={0x20001000: 5, 0x20001004: 5, 0x20002008: 0x1234})
+        s = self.session(fake)
+        _, rows = sweep.read_records(s.run())
+        self.assertEqual(rows[(0x20001000, 32, 'r')], ('ok', '00000005', []))
+        self.assertEqual(rows[(0x20002004, 32, 'r')], ('skipped', '-', ['reason=skip']))
+        self.assertEqual(rows[(0x20002008, 16, 'r')], ('ok', '1234', []))
+        self.assertEqual(len(rows), 16 + 4 + 1 + 8)
+
+    def test_the_results_area_is_emptied_before_it_would_overflow(self):
+        blocks = small_blocks()
+        regs = {0x20001000 + 4 * k: k + 1 for k in range(16)}      # 16 records
+        whole = self.session(sweep.FakeMonitor(regs), blocks, 'whole').run()
+        saved = sweep.RES_MAX
+        sweep.RES_MAX = 20
+        try:
+            fake = sweep.FakeMonitor(regs)
+            s = self.session(fake, blocks, 'small')
+            out = s.run()
+        finally:
+            sweep.RES_MAX = saved
+        self.assertEqual(self.read(out), self.read(whole))
+        empties = [w for w, p in s.sent if w.startswith('run')
+                   and struct.unpack('<I', p[5:9])[0] & sweep.ARG_EMPTY]
+        self.assertGreater(len(empties), 1)
+
+
+class SessionFailures(SessionCase):
+    def test_no_answer_to_ping(self):
+        e = self.stop(self.session(sweep.FakeMonitor(drop={1})))
+        self.assertIn('did not answer ping', str(e))
+        self.assertIn('power switch', str(e))
+
+    def test_no_answer_while_reading_a_block_back(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        # requests: PING, LAST, two pre-flight READs, LOADs, then block 0's RUN and its READs
+        loads = -(-len(IMAGE) // sweep.LOAD_CHUNK) - (-len(s.plan_data) // sweep.LOAD_CHUNK)
+        run0 = 4 + loads + 1
+        fake.drop = {run0 + 1}                  # the results header's READ
+        e = self.stop(s)
+        self.assertIn('did not answer read', str(e))
+        self.assertEqual(self.states(s), {0: 'failed'})
+        # --resume runs it again
+        s2 = self.session(sweep.FakeMonitor())
+        self.assertTrue(s2.run(resume=True))
+        self.assertEqual(set(self.states(s2).values()), {'done'})
+
+    def test_a_damaged_frame(self):
+        fake = sweep.FakeMonitor(corrupt={1})
+        e = self.stop(self.session(fake))
+        self.assertIn('fails its check', str(e))
+
+    def test_a_damaged_answer_to_run(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        loads = -(-len(IMAGE) // sweep.LOAD_CHUNK) - (-len(s.plan_data) // sweep.LOAD_CHUNK)
+        fake.corrupt = {4 + loads + 1}
+        e = self.stop(s)
+        self.assertIn('block 0: the answer to its RUN came back damaged', str(e))
+        self.assertEqual(self.states(s), {0: 'failed'})
+
+    def test_a_block_that_hangs(self):
+        s = self.session(sweep.FakeMonitor(hang=2))
+        e = self.stop(s)
+        self.assertEqual(e.code, 2)
+        self.assertIn('BLOCK 2 DID NOT ANSWER', str(e))
+        self.assertIn('probe 20100000, 20100000 to 20100003', str(e))
+        self.assertIn('power switch', str(e))
+        self.assertEqual(self.states(s), {0: 'done', 1: 'done', 2: 'hung'})
+        self.assertEqual(sorted(s.stored_records()), [0, 1])
+        self.assertFalse(os.path.exists(s.out), 'no record file until the pass is complete')
+
+    def test_resume_after_a_hang(self):
+        s = self.session(sweep.FakeMonitor(hang=2))
+        self.stop(s)
+        # the power switch: the DDR is gone, the note on the drive is not
+        note = (0x52554E31, ENTRY, 2)
+        fake = sweep.FakeMonitor(note=note)
+        s2 = self.session(fake)
+        out = s2.run(resume=True)
+        self.assertEqual(self.states(s2), {0: 'done', 1: 'done', 2: 'hung', 3: 'done'})
+        runs = [struct.unpack('<I', p[5:9])[0] & 0xFFFF for w, p in s2.sent if w.startswith('run')]
+        self.assertEqual(runs, [3])
+        self.assertIn([sweep.MON_LAST, 0], [list(p) for w, p in s2.sent if w == 'last'])
+        self.assertTrue(any('never returned' in x and 'block 2' in x for x in self.said))
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20100000, 32, 'r')][0], 'hang')
+        self.assertEqual(rows[(0x1FC00000, 32, 'r')][0], 'ok')
+
+    def test_a_block_left_running_is_hung_only_if_the_note_says_so(self):
+        s = self.session(sweep.FakeMonitor())
+        s.open_log()
+        s.mark(0, 'running', 'test')
+        s2 = self.session(sweep.FakeMonitor())                  # no note: it returned
+        s2.run(resume=True)
+        self.assertEqual(self.states(s2)[0], 'done')
+        s3 = self.session(sweep.FakeMonitor(), name='t')
+        s3.run(first_only=True)
+        s3.log['next'] = 1
+        s3.mark(1, 'running', 'test')
+        s4 = self.session(sweep.FakeMonitor(note=(0x52554E31, ENTRY, 1)), name='t')
+        self.assertTrue(s4.run(resume=True))
+        self.assertEqual(self.states(s4)[1], 'hung')
+
+    def test_skip_hung(self):
+        s = self.session(sweep.FakeMonitor(hang=1))
+        self.stop(s)
+        fake = sweep.FakeMonitor()
+        s2 = self.session(fake)
+        out = s2.run(skip_hung=True)
+        self.assertTrue(os.path.exists(os.path.join(s2.sdir, 'session-1.json')))
+        self.assertTrue(os.path.exists(os.path.join(s2.sdir, 'records-1.tsv')))
+        self.assertEqual(self.states(s2), {0: 'done', 1: 'hung', 2: 'done', 3: 'done'})
+        runs = [struct.unpack('<I', p[5:9])[0] & 0xFFFF for w, p in s2.sent if w.startswith('run')]
+        self.assertEqual(runs, [0, 2, 3])
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20002000, 32, 'r')][0], 'hang')
+
+    def test_an_existing_session_is_not_started_over(self):
+        s = self.session(sweep.FakeMonitor(hang=1))
+        self.stop(s)
+        fake = sweep.FakeMonitor()
+        e = self.stop(self.session(fake))
+        self.assertIn('--resume', str(e))
+        self.assertIn('hung: 1', str(e))
+        self.assertEqual(fake.ops, [], 'nothing sent')
+
+    def test_another_plan_is_refused(self):
+        s = self.session(sweep.FakeMonitor())
+        s.run()
+        other = small_blocks()[:3]
+        e = self.stop(self.session(sweep.FakeMonitor(), other), resume=True)
+        self.assertIn('another routine or plan', str(e))
+
+    def test_preflight_refuses_an_armed_fault_reset(self):
+        fake = sweep.FakeMonitor(fault_reset=True)
+        s = self.session(fake)
+        e = self.stop(s)
+        self.assertIn('the SEC would reset the unit', str(e))
+        self.assertNotIn(sweep.MON_LOAD, fake.ops)
+        self.assertNotIn(sweep.MON_RUN, fake.ops)
+
+    def test_the_override_goes_on_and_the_routine_refuses(self):
+        fake = sweep.FakeMonitor(fault_reset=True)
+        s = self.session(fake, allow_fault_reset=True)
+        e = self.stop(s)
+        self.assertIn('routine returned 80000003', str(e))
+        self.assertIn(sweep.MON_RUN, fake.ops)
+        self.assertEqual(self.states(s), {0: 'failed'})
+
+    def test_the_guard(self):
+        s = self.session(sweep.FakeMonitor())
+        bad = [bytes([2]) + struct.pack('<II', 0x20043068, 1),                 # WRITE
+               bytes([4]) + struct.pack('<II', ENTRY, 0),                       # CALL
+               bytes([6, 0]),                                                   # BUS
+               bytes([sweep.MON_LOAD]) + struct.pack('<I', sweep.RES_ADDR) + b'x',
+               bytes([sweep.MON_LOAD]) + struct.pack('<I', 0x89E00000) + b'x',
+               bytes([sweep.MON_READ]) + struct.pack('<IB', 0x20043068, 1),
+               bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY + 4, 0, sweep.RUN_MS),
+               bytes([sweep.MON_LAST, 1])]
+        for p in bad:
+            with self.assertRaises(sweep.Stop, msg=p.hex()):
+                s.guard(p)
+        s.guard(bytes([sweep.MON_READ]) + struct.pack('<IB', sweep.SEC_FCTL, 1))
+        s.guard(bytes([sweep.MON_LOAD]) + struct.pack('<I', sweep.PLAN_ADDR) + b'x')
+
+    def test_first_block_only(self):
+        whole = self.session(sweep.FakeMonitor(), name='whole').run()
+        s = self.session(sweep.FakeMonitor())
+        self.assertIsNone(s.run(first_only=True))
+        self.assertEqual(self.states(s), {0: 'done'})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sweep.first_block_report(s, s.blocks, whole)
+        self.assertIn('0 rows differ', out.getvalue())
+        self.assertIn('--resume', out.getvalue())
+        self.assertEqual(len(self.read(os.path.join(s.sdir, 'block-0.txt')).splitlines()), 17)
+        s2 = self.session(sweep.FakeMonitor())
+        self.assertEqual(self.read(s2.run(resume=True)), self.read(whole))
+
+
+class SessionLinks(unittest.TestCase):
+    def test_replay_checks_each_request(self):
+        a, b = bytes([0]), bytes([1, 0, 0, 0, 0x20, 1])
+        link = sweep.ReplayLink([(a, b'\0MON1'), (b, None)])
+        self.assertEqual(link.call(a, 1), b'\0MON1')
+        with self.assertRaises(sweep.NoReply):
+            link.call(b, 1)
+        with self.assertRaises(sweep.Mismatch):
+            sweep.ReplayLink([(a, b'\0')]).call(b, 1)
+        with self.assertRaises(sweep.Mismatch):
+            sweep.ReplayLink([]).call(a, 1)
+
+    def test_dry_run_opens_nothing(self):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.built
+        blocks = small_blocks()
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.built = lambda: (INFO, IMAGE, blocks, sweep.plan_bytes(blocks))
+        args = argparse.Namespace(session=None, out=None, bootloader=None, testos=None,
+                                  unit_label=None, dry_run=True, watch_hwerr=False,
+                                  allow_fault_reset=False, first_block_only=False, port=None,
+                                  resume=False, skip_hung=False, emu_records=None)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(sweep.unit(args), 0)
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.built = saved
+        lines = out.getvalue().splitlines()
+        self.assertIn('no device was opened', lines[-1])
+        frames = [x for x in lines if x[:5].strip().isdigit()]
+        self.assertEqual(len([x for x in frames if ' run ' in x]), len(blocks))
+        self.assertEqual(frames[0].split()[1], 'ping')
+
+    def test_the_unit_link_needs_waffle_boot(self):
+        saved = {k: os.environ.pop(k, None) for k in ('TESTOS_MON', 'WAFFLE_BOOT_DIR')}
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                sweep.testos_mon()
+            self.assertIn('WAFFLE_BOOT_DIR', str(cm.exception))
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    @unittest.skipUnless(os.environ.get('WAFFLE_BOOT_DIR') or os.environ.get('TESTOS_MON'),
+                         'WAFFLE_BOOT_DIR not set')
+    def test_the_frames_are_testos_mons(self):
+        # importing testos_mon.py opens nothing; its frames are this file's
+        tm = sweep.testos_mon()
+        for payload in (bytes([0]), bytes([1]) + struct.pack('<IB', sweep.RES_ADDR, 60),
+                        bytes([3]) + struct.pack('<I', sweep.BASE) + bytes(range(240))):
+            self.assertEqual(tm.frame(payload, 7), sweep.frame(payload, 7))
+        self.assertEqual((tm.ID, tm.ROUTE, tm.LAST, tm.RUN), (sweep.MON_ID, sweep.ROUTE,
+                                                              sweep.MON_LAST, sweep.MON_RUN))
 
 
 if __name__ == '__main__':

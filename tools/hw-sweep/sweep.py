@@ -10,14 +10,23 @@
                                             monitor, write the record file
     sweep.py decode DIR [--out FILE]        a finished emulator run's output directory into the
                                             record file (emu does this itself)
+    sweep.py unit [--port P] [--session DIR] [--out FILE] [--resume | --skip-hung]
+                  [--first-block-only [--emu-records FILE]] [--allow-fault-reset] [--dry-run]
+                  [--bootloader LDR] [--testos LDR] [--unit-label NAME]
+                                            the read pass on a unit through its test OS monitor,
+                                            each request waiting for its reply (not yet run on
+                                            a unit); --dry-run prints every frame, opens nothing
+    sweep.py emu-session --bootloader LDR --testos LDR [--out FILE] [--session DIR]
+                                            the same driver against emu-xy, replayed through
+                                            its input script (emu-xy has no live serial port)
     sweep.py compare UNIT EMU [--known F] [--out F]
                                             the differences per device, checked against the
                                             known list; exits 1 on an unlisted or stale entry
     sweep.py check-writes FILE [--core C]   refuse an address list any address of which the
                                             write table does not allow
 
-Nothing here talks to a unit: the unit side is described in the README and is not written yet.
-Python 3, standard library only.
+Only `unit` without --dry-run talks to a unit, through waffle-boot's tools/testos_mon.py
+(WAFFLE_BOOT_DIR or TESTOS_MON). Python 3, standard library only.
 """
 import argparse
 import hashlib
@@ -425,7 +434,8 @@ def requests(info, plan_data, blocks, watch=False, read_records=None):
 
 # --- The emulator side --------------------------------------------------------------------
 
-GAP_NS = {'ping': 50_000_000, 'load': 3_000_000, 'run': 60_000_000, 'read': 3_000_000}
+GAP_NS = {'ping': 50_000_000, 'load': 3_000_000, 'run': 60_000_000, 'read': 3_000_000,
+          'last': 50_000_000}
 
 
 # The ram-boot path, as at the unit (waffle-boot's wiki: Boot-Menu.md, Developer-Host-Link.md):
@@ -511,13 +521,9 @@ def git_commit():
         return 'unknown'
 
 
-def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, keep=None,
-        path='ram-boot'):
-    info = build()
-    blocks = plan('master')
-    with open(os.path.join(BUILD, 'plan-master.bin'), 'rb') as f:
-        plan_data = f.read()
-    run_dir = keep or os.path.join(BUILD, 'emu-run')
+def emu_prepare(bootloader, testos, run_dir, path='ram-boot', start_ms=None):
+    """A fresh run directory with the images, and (the input script's lines before the monitor's
+    requests, the guest time of the first request)."""
     if os.path.exists(run_dir):
         shutil.rmtree(run_dir)
     os.makedirs(run_dir)
@@ -532,38 +538,59 @@ def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, 
         start = EMU_START_MS * 1_000_000
     if start_ms is not None:
         start = int(start_ms * 1_000_000)
+    return pre, start
+
+
+def emu_run(run_dir, reqs, pre, start, interp=False, label=''):
+    """Run emu-xy on `reqs` sent open loop from `start`; the run's output directory."""
+    text, end = script(reqs, start, pre)
+    with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
+        f.write(text)
+    with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
+        f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, interp))
+    out_dir = os.path.join(run_dir, 'out')
+    cmd = emu_cmd() + ['run', os.path.join(run_dir, 'board.toml'), '--scenario',
+                       os.path.join(run_dir, 'script.txt'), '--out', out_dir]
+    print('emu-xy: %s, %d monitor requests from %.3f s to %.3f s guest time'
+          % (label, len(reqs), start / 1e9, end / 1e9), flush=True)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stdout.write(r.stdout[-3000:] + r.stderr[-3000:])
+        sys.exit('emu-xy failed')
+    return out_dir
+
+
+def emu_meta(info, bootloader, testos, path):
+    return dict(side='emu', core='master', point='p2-monitor', pass_='read',
+                probe='%s v%d' % (info['sha'], VERSION),
+                chain='first-stage=emu-xy waffle-boot=%s testos=%s start=%s'
+                      % (sha16(bootloader), sha16(testos), path),
+                emu_xy=git_commit())
+
+
+def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, keep=None,
+        path='ram-boot'):
+    info = build()
+    blocks = plan('master')
+    with open(os.path.join(BUILD, 'plan-master.bin'), 'rb') as f:
+        plan_data = f.read()
+    run_dir = keep or os.path.join(BUILD, 'emu-run')
+    pre, start = emu_prepare(bootloader, testos, run_dir, path, start_ms)
     # The script is sent open loop, so it reads a fixed number of records back. A run that
     # wrote more is run again reading them all: the run is deterministic, so the second one
     # writes the same records.
     bound = READ_RECORDS
     while True:
-        text, end = script(requests(info, plan_data, blocks, watch, bound), start, pre)
-        with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
-            f.write(text)
-        with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
-            f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, interp))
-        cmd = emu_cmd() + ['run', os.path.join(run_dir, 'board.toml'), '--scenario',
-                           os.path.join(run_dir, 'script.txt'), '--out',
-                           os.path.join(run_dir, 'out')]
-        print('emu-xy: %s, monitor requests from %.3f s to %.3f s guest time'
-              % (path, start / 1e9, end / 1e9), flush=True)
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.stdout.write(r.stdout[-3000:] + r.stderr[-3000:])
-            sys.exit('emu-xy failed')
-        words, _ = results_from(replies(os.path.join(run_dir, 'out', 'cdc.log')))
+        out_dir = emu_run(run_dir, requests(info, plan_data, blocks, watch, bound), pre, start,
+                          interp, path)
+        words, _ = results_from(replies(os.path.join(out_dir, 'cdc.log')))
         n = words.get(RES_ADDR + 8)
         if n is None or n <= bound:
             break
         print('%d records, more than the %d read: once more' % (n, bound))
         bound = n
-    meta = dict(side='emu', core='master', point='p2-monitor', pass_='read',
-                probe='%s v%d' % (info['sha'], VERSION),
-                chain='first-stage=emu-xy waffle-boot=%s testos=%s start=%s'
-                      % (sha16(bootloader), sha16(testos), path),
-                emu_xy=git_commit())
     out = out or os.path.join(BUILD, 'emu-master-p2-read.tsv')
-    decode(os.path.join(run_dir, 'out'), out, blocks=blocks, meta=meta)
+    decode(out_dir, out, blocks=blocks, meta=emu_meta(info, bootloader, testos, path))
     return out
 
 
@@ -750,13 +777,27 @@ def decode(out_dir, out, blocks=None, meta=None):
     bad = [(b, r) for b, r in runs if r is None or r >= ERR_BASE]
     recs = records(words)
     rows = rows_from(blocks, recs)
+    add_emu_classes(rows, out_dir)
+    write_records(out, meta or {'side': 'emu', 'core': 'master', 'point': 'p2-monitor',
+                                'pass_': 'read'}, rows)
+    print(summary(out, rows, len(unanswered), len(bad)))
+    if bad:
+        print('failed runs (block, return):', ', '.join('%d %s' % (b, r if r is None else hex(r))
+                                                         for b, r in bad[:20]))
+    return rows
+
+
+def add_emu_classes(rows, out_dir):
+    """Each row's `emu=` class from the run's MMR audit (none when it has no audit)."""
     by = served(out_dir)
     for a, n, step, res, val, cls in rows:
         e = emu_class(by.get(a))
         if e and res not in ('skipped', 'hang'):
             cls.append(e)
-    write_records(out, meta or {'side': 'emu', 'core': 'master', 'point': 'p2-monitor',
-                                'pass_': 'read'}, rows)
+
+
+def summary(out, rows, unanswered, bad):
+    """The one-line account of a record file."""
     counts = {}
     for _, _, _, res, _, cls in rows:
         counts[res] = counts.get(res, 0) + 1
@@ -766,13 +807,9 @@ def decode(out_dir, out, blocks=None, meta=None):
             if c.startswith('emu='):
                 k = c.split(':')[0]
                 kinds[k] = kinds.get(k, 0) + 1
-    print('%s: %d rows; %s; served by: %s; %d requests unanswered; %d runs failed'
-          % (out, len(rows), ', '.join('%s %d' % kv for kv in sorted(counts.items())),
-             ', '.join('%s %d' % kv for kv in sorted(kinds.items())), len(unanswered), len(bad)))
-    if bad:
-        print('failed runs (block, return):', ', '.join('%d %s' % (b, r if r is None else hex(r))
-                                                         for b, r in bad[:20]))
-    return rows
+    return ('%s: %d rows; %s; served by: %s; %d requests unanswered; %d runs failed'
+            % (out, len(rows), ', '.join('%s %d' % kv for kv in sorted(counts.items())),
+               ', '.join('%s %d' % kv for kv in sorted(kinds.items())), unanswered, bad))
 
 
 # --- The routine's own check -------------------------------------------------------------
@@ -998,12 +1035,913 @@ def report(unit_path, emu_path, known_path=None):
     return '\n'.join(lines) + '\n', not unlisted and not stale
 
 
+# --- The session: request and reply -------------------------------------------------------
+#
+# One driver (Session) does the whole read pass by sending a monitor request and waiting for its
+# reply, over any link with `call(payload, timeout) -> reply payload`:
+#   UnitLink    a unit's serial port, through waffle-boot's tools/testos_mon.py (WAFFLE_BOOT_DIR
+#               or TESTOS_MON); written, never run against a unit yet
+#   ReplayLink  a finished emu-xy run's cdc.log: each request must be the one the run sent at
+#               that place, and its reply is the run's (emu-xy has no live serial channel)
+#   ChannelLink frames over an in-process byte channel: FakeMonitor, for the tests and --dry-run
+
+MON_LAST = 9
+MON_MAGIC = 0x4D4F4E31          # PING's answer, "MON1"
+MON_NAMES = {MON_PING: 'PING', MON_READ: 'READ', MON_LOAD: 'LOAD', MON_RUN: 'RUN',
+             MON_LAST: 'LAST'}  # the only requests a session sends: no WRITE, CALL or BUS
+MON_STATUS = {0: 'ok', 1: 'refused', 2: 'bad request', 3: 'the slave is not answering'}
+LOAD_END = 0x8A000000           # the load region's end (OPXY_TESTOS_LOAD_END)
+SEC_FCTL, SEC_SCTL7 = 0x20004010, 0x20004800 + 8 * 7
+FCTL_EN, FCTL_SREN, SCTL_FEN = 1 << 0, 1 << 6, 1 << 1
+REPLY_S = 3.0                   # the wait for any reply but RUN's
+RUN_SLACK_S = 3.0               # RUN's: its watchdog's time and this (testos_mon.py's `run`)
+REPLY_ROUTE = 0x12              # the monitor's replies: the route swapped
+ROUTINE_ERRORS = {
+    1: "the plan's magic or version is wrong: the plan was not loaded",
+    2: 'the plan has no such block',
+    3: "the SEC's fault path would reset the chip on a bus error (FCTL.EN, FCTL.SREN and "
+       "SCTL7.FEN): the routine refuses to run",
+    4: 'the results area is full',
+    5: "the block's marker did not fit in the results area"}
+SESSION_FORMAT = 1
+
+
+class LinkError(Exception):
+    """A request got no usable reply."""
+
+
+class NoReply(LinkError):
+    pass
+
+
+class BadFrame(LinkError):
+    pass
+
+
+class Mismatch(LinkError):
+    """Replay: the driver sent what the emulator run did not send at that place."""
+
+
+class Stop(Exception):
+    """The session stops here; the text says why and what to do."""
+
+    def __init__(self, text, code=1):
+        super().__init__(text)
+        self.code = code
+
+
+def testos_mon():
+    """waffle-boot's tools/testos_mon.py as a module, found through TESTOS_MON or
+    WAFFLE_BOOT_DIR (as the timing suite finds it). Importing it opens nothing: it only defines
+    its framing and its Monitor class; no bytecode is written beside it."""
+    path = os.environ.get('TESTOS_MON')
+    if not path and os.environ.get('WAFFLE_BOOT_DIR'):
+        path = os.path.join(os.environ['WAFFLE_BOOT_DIR'], 'tools', 'testos_mon.py')
+    if not path:
+        sys.exit('set WAFFLE_BOOT_DIR (a waffle-boot checkout) or TESTOS_MON (its '
+                 'tools/testos_mon.py): the unit is reached through it')
+    if not os.path.isfile(path):
+        sys.exit('no testos_mon.py at %s' % path)
+    import importlib.util
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location('testos_mon', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class UnitLink:
+    """A unit's monitor over its serial port. The port is opened and set up by testos_mon.py's
+    own Monitor class and every frame is made and read by its frame() and unframe(); the wait
+    for the reply is its Monitor.call loop (testos_mon.py, `class Monitor`, `call`), except that
+    a frame that fails its check stops the session instead of being passed over, and the wait
+    ends with NoReply instead of leaving the program. NOT RUN AGAINST A UNIT YET."""
+
+    audit_dir = None
+    name = 'unit'
+
+    def __init__(self, port=None):
+        self.tm = testos_mon()
+        self.mon = self.tm.Monitor(port or self.tm.find_port())
+
+    def call(self, payload, timeout):
+        import select
+        import time
+        tm, mon = self.tm, self.mon
+        mon.seq += 1
+        os.write(mon.fd, tm.frame(payload, mon.seq))
+        end = time.monotonic() + timeout
+        while True:
+            while b'\0' in mon.rx:
+                wire, _, rest = bytes(mon.rx).partition(b'\0')
+                mon.rx = bytearray(rest)
+                if not wire:
+                    continue
+                got = tm.unframe(wire)
+                if got is None:
+                    raise BadFrame('a frame that fails its check came back')
+                if got[0] == tm.ID:         # the S-14 log shares the port
+                    return got[1]
+            left = end - time.monotonic()
+            if left <= 0:
+                raise NoReply('no reply within %.1f s' % timeout)
+            ready, _, _ = select.select([mon.fd], [], [], min(left, 0.05))
+            if ready:
+                try:
+                    data = os.read(mon.fd, 4096)
+                except OSError:
+                    raise NoReply('the serial port went away')
+                if not data:
+                    raise NoReply('the serial port went away')
+                mon.rx += data
+
+    def close(self):
+        os.close(self.mon.fd)
+
+
+class ReplayLink:
+    """A finished emu-xy run's requests and replies (`replies(cdc.log)`), in order."""
+
+    name = 'emu-xy replay'
+
+    def __init__(self, pairs, audit_dir=None):
+        self.pairs, self.pos, self.audit_dir = pairs, 0, audit_dir
+
+    def call(self, payload, timeout):
+        i = self.pos
+        self.pos += 1
+        if i >= len(self.pairs):
+            raise Mismatch('request %d: the emulator run sent only %d' % (i + 1, len(self.pairs)))
+        req, rep = self.pairs[i]
+        if req != payload:
+            raise Mismatch('request %d: the emulator run sent %s, the driver %s'
+                           % (i + 1, req[:16].hex(), payload[:16].hex()))
+        if rep is None:
+            raise NoReply('the emulator run has no reply to request %d' % (i + 1))
+        return rep
+
+    def close(self):
+        pass
+
+
+class ChannelLink:
+    """Frames over a byte channel with write(bytes) and read() -> bytes (b'' when nothing more
+    comes): the same framing as the unit's, from this file's copy of it."""
+
+    audit_dir = None
+
+    def __init__(self, chan, name='fake monitor'):
+        self.chan, self.name, self.seq, self.rx = chan, name, 0, bytearray()
+
+    def call(self, payload, timeout):
+        self.seq += 1
+        self.chan.write(frame(payload, self.seq))
+        while True:
+            while b'\0' in self.rx:
+                wire, _, rest = bytes(self.rx).partition(b'\0')
+                self.rx = bytearray(rest)
+                if not wire:
+                    continue
+                got = unframe(wire)
+                if got is None:
+                    raise BadFrame('a frame that fails its check came back')
+                if got[1] == MON_ID:
+                    return got[2]
+            data = self.chan.read()
+            if not data:
+                raise NoReply('no reply within %.1f s' % timeout)
+            self.rx += data
+
+    def close(self):
+        pass
+
+
+def deny_ranges(core='master'):
+    """The routine's own never-read list: the OTP controller's page, the flash window and
+    reads.tsv's skip rows."""
+    rows = [(0x20075000, 0x20075FFF), (0x40000000, 0x4FFFFFFF)]
+    return rows + [(s, e) for s, e, c, _ in ranges(os.path.join(HERE, 'reads.tsv'), core)
+                   if c == 'skip']
+
+
+class FakeMonitor:
+    """An in-process stand-in for the test OS's monitor (src/testos/readouts.c,
+    opxy_testos_monitor) with a model of the read routine: it takes frames and answers PING,
+    READ, LOAD, RUN and LAST as the monitor does, and refuses the rest. Registers read
+    `regs[addr]`, or a value made from the address. Switches:
+      drop      request numbers (from 1) whose reply never comes
+      corrupt   request numbers whose reply comes with a byte changed
+      hang      a block whose RUN never returns: nothing answers after it, and the run's note
+                stays (as after the power switch)
+      fault_reset  SEC0_FCTL and SEC0_SCTL7 read as a fault path that resets on a bus error
+      runs      {block: RUN's return value}: records made up to that number (the emulator
+                session's guess of a run it has seen); None for a block that hangs
+      note      the note a routine that never returned left (magic, addr, arg)
+    `ops` lists the opcodes received, `log` the frames as cdc.log lines."""
+
+    def __init__(self, regs=None, drop=(), corrupt=(), hang=None, fault_reset=False,
+                 runs=None, note=None, deny=None):
+        self.mem = bytearray(LOAD_END - BASE)
+        self.regs = dict(regs or {})
+        if fault_reset:
+            self.regs[SEC_FCTL] = FCTL_EN | FCTL_SREN
+            self.regs[SEC_SCTL7] = SCTL_FEN
+        self.drop, self.corrupt, self.hang = set(drop), set(corrupt), hang
+        self.runs, self.note = runs, note
+        self.deny = deny if deny is not None else deny_ranges()
+        self.rx, self.out = bytearray(), bytearray()
+        self.n, self.dead, self.ops, self.log, self.t = 0, False, [], [], 0
+
+    # the byte channel
+    def write(self, data):
+        self.t += 1000
+        self.log.append('%d tx cdc %s' % (self.t, data.hex()))
+        self.rx += data
+        while b'\0' in self.rx:
+            wire, _, rest = bytes(self.rx).partition(b'\0')
+            self.rx = bytearray(rest)
+            got = unframe(wire)
+            if got is None or got[1] != MON_ID:
+                continue
+            self.request(got[0], got[2])
+
+    def read(self):
+        data = bytes(self.out)
+        self.out.clear()
+        return data
+
+    def cdc_log(self, path):
+        with open(path, 'w') as f:
+            f.write('\n'.join(self.log) + '\n')
+
+    def request(self, seq, p):
+        self.n += 1
+        self.ops.append(p[0])
+        if self.dead:
+            return
+        reply = self.answer(p)
+        if reply is None or self.n in self.drop:
+            return
+        wire = frame(reply, seq, route=REPLY_ROUTE)
+        if self.n in self.corrupt:
+            k = len(wire) // 2
+            wire = wire[:k] + bytes([wire[k] ^ 0x40 or 1]) + wire[k + 1:]
+        self.t += 1000
+        self.log.append('%d rx cdc %s' % (self.t, wire.hex()))
+        self.out += wire
+
+    def word(self, addr):
+        if BASE <= addr < LOAD_END:
+            return struct.unpack_from('<I', self.mem, addr - BASE)[0]
+        return self.regs.get(addr, self.value(addr, 4))
+
+    def value(self, addr, n):
+        v = self.regs.get(addr)
+        if v is None:
+            v = (addr >> 4) * 0x01010101 if (addr >> 12) % 5 == 0 else 0
+        return v & ((1 << (8 * n)) - 1)
+
+    def answer(self, p):
+        op = p[0]
+        if op == MON_PING:
+            return b'\0' + struct.pack('<I', MON_MAGIC)
+        if op == MON_READ:
+            if len(p) < 6:
+                return b'\2'
+            addr, k = struct.unpack('<IB', p[1:6])
+            if addr & 3 or not 1 <= k <= 60:
+                return b'\2'
+            end = addr + 4 * k
+            if addr < 0x20076000 and end > 0x20075000:
+                return b'\1'
+            if not (0x1FC00000 <= addr and end <= 0x30000000 or BASE <= addr and end <= LOAD_END):
+                return b'\1'
+            return b'\0' + b''.join(struct.pack('<I', self.word(addr + 4 * i)) for i in range(k))
+        if op == MON_LOAD:
+            addr = struct.unpack('<I', p[1:5])[0] if len(p) >= 6 else 0
+            data = p[5:]
+            if not data or addr < BASE or addr + len(data) > LOAD_END:
+                return b'\1'
+            self.mem[addr - BASE:addr - BASE + len(data)] = data
+            return b'\0'
+        if op == MON_RUN:
+            if len(p) < 13:
+                return b'\1'
+            addr, arg, ms = struct.unpack('<III', p[1:13])
+            if addr < BASE or addr >= LOAD_END - 0x100 or not 10 <= ms <= 30000:
+                return b'\1'
+            self.note = (0x52554E31, addr, arg)
+            ret = self.routine(arg)
+            if ret is None:
+                self.dead = True
+                return None
+            self.note = None
+            return b'\0' + struct.pack('<I', ret)
+        if op == MON_LAST:
+            if self.note is None:
+                return b'\0'
+            r = b'\0' + struct.pack('<3I', *self.note)
+            if len(p) >= 2 and p[1]:
+                self.note = None
+            return r
+        return b'\2'
+
+    # the read routine (sweep.S), on the plan in this memory
+    def put(self, addr, *words):
+        struct.pack_into('<%dI' % len(words), self.mem, addr - BASE, *words)
+
+    def get(self, addr):
+        return struct.unpack_from('<I', self.mem, addr - BASE)[0]
+
+    def routine(self, arg):
+        block = arg & 0xFFFF
+        if block == self.hang:
+            return None
+        if arg & ARG_EMPTY:
+            self.put(RES_ADDR + 8, 0)
+        self.put(RES_ADDR, RES_MAGIC, VERSION)
+        self.put(RES_ADDR + 12, block, self.get(RES_ADDR + 16) + 1)
+        magic, version, nblocks, _ = struct.unpack_from('<4I', self.mem, PLAN_ADDR - BASE)
+        if magic != PLAN_MAGIC or version != VERSION:
+            return ERR_BASE + 1
+        if block >= nblocks:
+            return ERR_BASE + 2
+        fctl, sctl = self.word(SEC_FCTL), self.word(SEC_SCTL7)
+        self.put(RES_ADDR + 24, fctl, sctl)
+        if fctl & FCTL_EN and fctl & FCTL_SREN and sctl & SCTL_FEN:
+            return ERR_BASE + 3
+        first, nseg = struct.unpack_from('<2I', self.mem, PLAN_ADDR + 16 + 8 * block - BASE)
+        segs = []
+        for s in range(first, first + nseg):
+            segs.append(struct.unpack_from('<3I', self.mem,
+                                           PLAN_ADDR + 16 + 8 * nblocks + 12 * s - BASE))
+        probes_n = sum(c for _, c, _ in segs)
+        recs = []
+        if self.runs is not None:
+            n = self.runs.get(block, 1)
+            if n is None:
+                return None
+            if n >= ERR_BASE:
+                return n
+            # made-up records: n - 1 of them over the block's probes, then the marker
+            for i in range(n - 1):
+                c = 1 if i < n - 2 else probes_n - (n - 2)
+                recs.append([0, c, 0, ST_OK, 0, 0])
+        else:
+            for a, cnt, wst in segs:
+                n, st = wst & 0xFF, wst >> 8
+                last = None
+                for k in range(cnt):
+                    ad = a + k * st
+                    if any(ad <= e and ad + n - 1 >= s for s, e in self.deny):
+                        r = (ST_REFUSED, 0, 0, 0)
+                    else:
+                        v = self.value(ad, n)
+                        r = (ST_OK, 0, v, v)
+                    if last == r:
+                        recs[-1][1] += 1
+                    else:
+                        recs.append([ad, 1, r[1], r[0], r[2], r[3]])
+                        last = r
+        recs.append([block, probes_n, 0, ST_BLOCK, 0, 0])
+        count = self.get(RES_ADDR + 8)
+        if count + len(recs) > RES_MAX:
+            return ERR_BASE + 4
+        for i, (a, c, aux, st, v1, v2) in enumerate(recs):
+            self.put(RES_ADDR + RES_HDR + 16 * (count + i), a, c << 16 | aux << 8 | st, v1, v2)
+        self.put(RES_ADDR + 8, count + len(recs))
+        return len(recs)
+
+
+def block_span(lst):
+    """The lowest and highest address a block's routine reads, or None."""
+    read = [(a, n) for a, n, c, _ in lst if c not in ('skip', 'labelled')]
+    if not read:
+        return None
+    return min(a for a, _ in read), max(a + n - 1 for a, n in read)
+
+
+class Session:
+    """The read pass over a link, request by request: PING, LAST (the note of a routine that
+    never returned, read without clearing it), the pre-flight reads of SEC0_FCTL and SEC0_SCTL7,
+    LOAD of the routine and the plan, then per block RUN under the monitor's watchdog, READ of
+    the results header and of the block's records, the records and the session log written to
+    disk, the next block. A block that does not answer stops the session and is logged as hung.
+
+    The session's directory holds session.json (each block's state: done, hung or failed, and
+    what happened) and records.tsv (each finished block's raw records); the record file is
+    written once every block is done or hung."""
+
+    def __init__(self, link, image, info, plan_data, blocks, sdir, out, meta, watch=False,
+                 allow_fault_reset=False, echo=None, say=print, core='master'):
+        self.link, self.image, self.info, self.plan_data = link, image, info, plan_data
+        self.blocks, self.sdir, self.out, self.meta = blocks, sdir, out, meta
+        self.watch, self.allow_fault_reset = watch, allow_fault_reset
+        self.echo, self.say = echo, say
+        self.core = core
+        self.sent = []
+        self.count = None           # records in the unit's results area, once known
+        self.log_path = os.path.join(sdir, 'session.json')
+        self.rec_path = os.path.join(sdir, 'records.tsv')
+        self.log = None
+
+    # --- requests
+    def guard(self, p):
+        """Refuse any request the read pass does not need: only PING, READ, LOAD, RUN and LAST;
+        LOAD only into the routine's and the plan's place; READ only of the SEC's two fault
+        registers and the results area; RUN only of the routine; LAST never clearing the note.
+        Nothing here writes a register, the flash, the OTP or the eMMC (the monitor's own RUN
+        note on the internal drive aside, README.md)."""
+        op = p[0]
+        if op not in MON_NAMES:
+            raise Stop('refused to send monitor request %d: the read pass sends only %s'
+                       % (op, ', '.join(MON_NAMES.values())))
+        if op == MON_LOAD:
+            a = struct.unpack('<I', p[1:5])[0]
+            if not (BASE <= a and a + len(p) - 5 <= RES_ADDR):
+                raise Stop('refused to LOAD %d bytes at %08x: only the routine and the plan '
+                           '(%08x to %08x)' % (len(p) - 5, a, BASE, RES_ADDR))
+        elif op == MON_READ:
+            a, k = struct.unpack('<IB', p[1:6])
+            if not ((a in (SEC_FCTL, SEC_SCTL7) and k == 1)
+                    or (RES_ADDR <= a and a + 4 * k <= LOAD_END)):
+                raise Stop('refused to READ %d words at %08x: the read pass reads only the SEC '
+                           'fault registers and the results area' % (k, a))
+        elif op == MON_RUN:
+            a, _, ms = struct.unpack('<III', p[1:13])
+            if a != self.info['entry'] or ms != RUN_MS:
+                raise Stop('refused to RUN %08x for %d ms: only the routine at %08x'
+                           % (a, ms, self.info['entry']))
+        elif op == MON_LAST:
+            if p != bytes([MON_LAST, 0]):
+                raise Stop('refused to clear the run note: that is a write to the drive')
+
+    def req(self, what, payload, timeout=REPLY_S):
+        self.guard(payload)
+        self.sent.append((what, payload))
+        if self.echo:
+            self.echo(what, payload)
+        return self.link.call(payload, timeout)
+
+    def checked(self, what, payload, timeout=REPLY_S):
+        try:
+            r = self.req(what, payload, timeout)
+        except Mismatch:
+            raise
+        except LinkError as e:
+            raise Stop('the monitor did not answer %s (%s): the unit may have stopped. Switch it '
+                       'off with the power switch and on again (nothing was written to it), start '
+                       'the test OS again and run with --resume' % (what, e))
+        if not r or r[0] != 0:
+            raise Stop('the monitor answered %s with %s' % (
+                what, MON_STATUS.get(r[0], r[0]) if r else 'nothing'))
+        return r[1:]
+
+    def read(self, addr, k):
+        r = self.checked('read', bytes([MON_READ]) + struct.pack('<IB', addr, k))
+        if len(r) != 4 * k:
+            raise Stop('READ %08x answered %d bytes for %d words' % (addr, len(r), k))
+        return list(struct.unpack('<%dI' % k, r))
+
+    # --- the session log
+    def ident(self):
+        return {'format': SESSION_FORMAT, 'core': self.core,
+                'probe': '%s v%d' % (self.info['sha'], VERSION),
+                'plan': hashlib.sha256(self.plan_data).hexdigest()[:16],
+                'blocks': len(self.blocks)}
+
+    def load_log(self):
+        if not os.path.exists(self.log_path):
+            return None
+        with open(self.log_path) as f:
+            return json.load(f)
+
+    def save_log(self):
+        os.makedirs(self.sdir, exist_ok=True)
+        tmp = self.log_path + '.new'
+        with open(tmp, 'w') as f:
+            json.dump(self.log, f, indent=1, sort_keys=True)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.log_path)
+
+    def mark(self, i, state, note):
+        self.log['state'][str(i)] = state
+        self.log['events'].append([i, state, note])
+        self.save_log()
+
+    def states(self):
+        return {int(k): v for k, v in self.log['state'].items()}
+
+    def open_log(self, resume=False, skip_hung=False):
+        """The session's log, new or carried on, and the blocks this run is to do, in order."""
+        old = self.load_log()
+        ident = self.ident()
+        if old is not None and not (resume or skip_hung):
+            st = {int(k): v for k, v in old['state'].items()}
+            raise Stop('a session is under way in %s (%d blocks done, hung: %s): --resume to carry '
+                       'on after the last block it ran, --skip-hung to start the pass again '
+                       'leaving out the hung blocks, or another --session'
+                       % (self.sdir, sum(1 for v in st.values() if v == 'done'),
+                          ', '.join(str(b) for b in sorted(st) if st[b] == 'hung') or 'none'))
+        if old is not None:
+            have = {k: old.get(k) for k in ident}
+            if have != ident:
+                raise Stop('the session in %s was made with another routine or plan (%s), not '
+                           'this one (%s): use another --session' % (self.sdir, have, ident))
+        n = len(self.blocks)
+        if old is None and resume:
+            raise Stop('--resume: no session in %s' % self.sdir)
+        if old is None or resume:
+            self.log = old or dict(ident, state={}, events=[], next=0)
+            st = self.states()
+            start = self.log['next'] if resume else 0
+            todo = [i for i in range(n) if st.get(i) == 'failed' and i < start]
+            todo += [i for i in range(start, n) if st.get(i) not in ('done', 'hung')]
+        else:
+            # --skip-hung: the pass again from the start, the hung blocks left out; the old log
+            # and records are kept beside the new ones
+            k = 1
+            while os.path.exists(os.path.join(self.sdir, 'session-%d.json' % k)):
+                k += 1
+            os.replace(self.log_path, os.path.join(self.sdir, 'session-%d.json' % k))
+            if os.path.exists(self.rec_path):
+                os.replace(self.rec_path, os.path.join(self.sdir, 'records-%d.tsv' % k))
+            # a block left running counts as hung here: no note was read to clear it
+            hung = sorted(int(b) for b, v in old['state'].items() if v in ('hung', 'running'))
+            self.log = dict(ident, state={}, events=[], next=0)
+            for b in hung:
+                self.log['state'][str(b)] = 'hung'
+                self.log['events'].append([b, 'hung', 'hung in session-%d.json: left out' % k])
+            todo = [i for i in range(n) if i not in hung]
+        self.save_log()
+        return todo
+
+    def append_records(self, i, recs):
+        with open(self.rec_path, 'a') as f:
+            f.write('# block %d\n' % i)
+            for a, c, aux, st, v1, v2 in recs:
+                f.write('%d\t%08x\t%d\t%02x\t%02x\t%08x\t%08x\n' % (i, a, c, aux, st, v1, v2))
+            f.flush()
+            os.fsync(f.fileno())
+
+    def stored_records(self):
+        """{block: [records]} of records.tsv; a block written twice keeps its last records."""
+        out, cur = {}, None
+        if not os.path.exists(self.rec_path):
+            return out
+        with open(self.rec_path) as f:
+            for line in f:
+                if line.startswith('# block '):
+                    cur = int(line.split()[2])
+                    out[cur] = []
+                    continue
+                p = line.split()
+                out[cur].append((int(p[1], 16), int(p[2]), int(p[3], 16), int(p[4], 16),
+                                 int(p[5], 16), int(p[6], 16)))
+        return out
+
+    # --- the steps
+    def ping(self):
+        r = self.checked('ping', bytes([MON_PING]))
+        if r != struct.pack('<I', MON_MAGIC):
+            raise Stop("PING's answer is %s, not the monitor's MON1: is the test OS with its "
+                       "monitor (waffle-test-mon.ldr) running?" % r.hex())
+
+    def last(self):
+        """The note of a routine that never returned, (addr, arg), or None."""
+        r = self.checked('last', bytes([MON_LAST, 0]))
+        if len(r) < 12:
+            return None
+        magic, addr, arg = struct.unpack('<3I', r[:12])
+        return addr, arg
+
+    def preflight(self):
+        fctl = self.read(SEC_FCTL, 1)[0]
+        sctl = self.read(SEC_SCTL7, 1)[0]
+        armed = fctl & FCTL_EN and fctl & FCTL_SREN and sctl & SCTL_FEN
+        self.say('pre-flight: SEC0_FCTL %08x, SEC0_SCTL7 %08x: a bus error %s reset the unit'
+                 % (fctl, sctl, 'WOULD' if armed else 'would not'))
+        if armed and not self.allow_fault_reset:
+            raise Stop('stopped before loading anything: the SEC would reset the unit on a bus '
+                       'error (SEC0_FCTL.EN and .SREN with SEC0_SCTL7.FEN set). Nothing was run. '
+                       '--allow-fault-reset goes on past this check; the routine still makes its '
+                       'own and refuses to run')
+        return fctl, sctl
+
+    def load(self):
+        for base, data in ((BASE, self.image), (PLAN_ADDR, self.plan_data)):
+            for off in range(0, len(data), LOAD_CHUNK):
+                self.checked('load', bytes([MON_LOAD]) + struct.pack('<I', base + off)
+                             + data[off:off + LOAD_CHUNK])
+
+    def run_block(self, i):
+        name, lst = self.blocks[i]
+        span = block_span(lst)
+        where = '%s, %08x to %08x' % (name, span[0], span[1]) if span else name
+        probes_n = sum(1 for _, _, c, _ in lst if c not in ('skip', 'labelled'))
+        # the results area emptied by the first run of a session, and before a block whose
+        # records might not fit (every earlier block's are on disk already)
+        first = self.count is None or self.count + probes_n + 1 > RES_MAX
+        arg = i | (ARG_WATCH if self.watch else 0) | (ARG_EMPTY if first else 0)
+        self.log['next'] = i
+        self.mark(i, 'running', 'RUN %08x(%08x)' % (self.info['entry'], arg))
+        try:
+            r = self.req('run %d' % i, bytes([MON_RUN])
+                         + struct.pack('<III', self.info['entry'], arg, RUN_MS),
+                         RUN_MS / 1000 + RUN_SLACK_S)
+        except Mismatch:
+            raise
+        except BadFrame as e:
+            self.mark(i, 'failed', 'the answer to RUN was damaged (%s)' % e)
+            raise Stop('block %d: the answer to its RUN came back damaged (%s): the block ran, '
+                       'but what it returned is not known. The session stops; --resume runs it '
+                       'again' % (i, e))
+        except LinkError as e:
+            self.log['next'] = i + 1
+            self.mark(i, 'hung', 'no answer to RUN (%s)' % e)
+            raise Stop('BLOCK %d DID NOT ANSWER (%s): %s.\nThe unit is stuck, most likely on a '
+                       'bus read that never completes. Switch it off with the power switch and '
+                       'on again: nothing was written to it, and its normal start comes back. '
+                       'Block %d is marked hung in %s. To go on, start the test OS again and run '
+                       'with --resume (carries on after it) or --skip-hung (the pass again '
+                       'without it).' % (i, e, where, i, self.log_path), code=2)
+        if not r or r[0] != 0 or len(r) != 5:
+            self.mark(i, 'failed', 'RUN answered %s' % (r.hex() if r else 'nothing'))
+            raise Stop('the monitor refused RUN of block %d: %s'
+                       % (i, MON_STATUS.get(r[0], r[0]) if r else 'nothing'))
+        ret = struct.unpack('<I', r[1:5])[0]
+        if ret >= ERR_BASE:
+            why = ROUTINE_ERRORS.get(ret - ERR_BASE, 'error %#x' % ret)
+            self.mark(i, 'failed', 'the routine returned %08x: %s' % (ret, why))
+            raise Stop('block %d: the routine returned %08x: %s' % (i, ret, why))
+        try:
+            return self.read_block(i, 0 if first else self.count, ret, probes_n)
+        except Stop as e:
+            if self.states().get(i) == 'running':
+                self.mark(i, 'failed', 'its records were not read back: %s' % e)
+            raise
+
+    def read_block(self, i, base, ret, probes_n):
+        """The results header and block i's `ret` records from record `base`; checked, written
+        to records.tsv and the block logged done."""
+        hdr = self.read(RES_ADDR, RES_HDR // 4)
+        if hdr[0] != RES_MAGIC or hdr[1] != VERSION or hdr[2] != base + ret or hdr[3] != i:
+            raise Stop('block %d: the results header (%s) is not that of this run: %d records '
+                       'expected' % (i, ' '.join('%08x' % w for w in hdr[:4]), base + ret))
+        words = []
+        addr = RES_ADDR + RES_HDR + 16 * base
+        total = 4 * ret
+        for off in range(0, total, READ_WORDS):
+            words += self.read(addr + 4 * off, min(READ_WORDS, total - off))
+        recs = []
+        for k in range(ret):
+            a, inf, v1, v2 = words[4 * k:4 * k + 4]
+            recs.append((a, inf >> 16, (inf >> 8) & 0xFF, inf & 0xFF, v1, v2))
+        body = recs[:-1]
+        ok = (recs and recs[-1][3] == ST_BLOCK and recs[-1][0] == i
+              and recs[-1][1] == probes_n and all(r[3] != ST_BLOCK for r in body)
+              and sum(r[1] for r in body) == probes_n)
+        if not ok:
+            raise Stop('block %d: its %d records do not end with its marker or do not cover its '
+                       '%d probes' % (i, ret, probes_n))
+        self.count = base + ret
+        self.append_records(i, recs)
+        self.log['next'] = i + 1
+        self.mark(i, 'done', '%d records' % ret)
+        return recs
+
+    def start(self):
+        """PING, the note, the pre-flight reads, the routine and the plan."""
+        self.ping()
+        note = self.last()
+        if note:
+            addr, arg = note
+            b = arg & 0xFFFF
+            self.say('the monitor holds a note: a routine never returned, %08x(%08x)%s'
+                     % (addr, arg, ', block %d of this pass' % b
+                        if addr == self.info['entry'] and b < len(self.blocks) else ''))
+        # a block an earlier session left running: hung if the note names it, else it returned
+        # and its results were lost with the session (run it again)
+        for b, v in sorted(self.states().items()):
+            if v == 'running':
+                if note and note[0] == self.info['entry'] and note[1] & 0xFFFF == b:
+                    self.mark(b, 'hung', 'the monitor\'s note: it never returned')
+                else:
+                    self.mark(b, 'failed', 'left running by an earlier session; no note')
+        self.preflight()
+        self.load()
+
+    def run(self, resume=False, skip_hung=False, first_only=False):
+        """The whole session; the record file when the pass is complete, else None."""
+        todo = self.open_log(resume, skip_hung)
+        if first_only:
+            if self.states().get(0) == 'done' or 0 not in todo:
+                raise Stop('--first-block-only: block 0 is done already in %s' % self.sdir)
+            todo = [0]
+        if not todo:
+            return self.finish()
+        self.start()
+        for i in todo:
+            if self.states().get(i) == 'hung':
+                continue
+            name = self.blocks[i][0]
+            recs = self.run_block(i)
+            self.say('block %3d %-24s %5d records' % (i, name, len(recs)))
+        if first_only:
+            return None
+        return self.finish()
+
+    def finish(self):
+        st = self.states()
+        left = [i for i in range(len(self.blocks)) if st.get(i) not in ('done', 'hung')]
+        if left:
+            self.say('%d blocks not done yet (first: %d): run again with --resume'
+                     % (len(left), left[0]))
+            return None
+        stored = self.stored_records()
+        recs = []
+        for i in range(len(self.blocks)):
+            if st.get(i) == 'done':
+                recs += stored[i]
+        rows = rows_from(self.blocks, recs)
+        if self.link.audit_dir:
+            add_emu_classes(rows, self.link.audit_dir)
+        write_records(self.out, self.meta, rows)
+        self.say(summary(self.out, rows, 0, sum(1 for v in st.values() if v == 'hung')))
+        return self.out
+
+
+def block_rows(blocks, i, recs):
+    """The record file's rows of block i alone, from its records."""
+    keys = {(a, n) for a, n, _, _ in blocks[i][1]}
+    return [r for r in rows_from(blocks, recs) if (r[0], r[1]) in keys]
+
+
+def side_by_side(rows, emu_path):
+    """Lines of block rows beside the emulator record file's, and how many differ."""
+    emu_rows = read_records(emu_path)[1] if emu_path and os.path.exists(emu_path) else None
+    lines, diff = [], 0
+    lines.append('%-8s %-5s %-10s %-10s   %-10s %-10s' % ('addr', 'width', 'unit', 'value',
+                                                         'emu-xy', 'value'))
+    for a, n, step, res, val, cls in rows:
+        e = emu_rows.get((a, 8 * n, step)) if emu_rows is not None else None
+        er, ev = (e[0], e[1]) if e else ('-', '-')
+        same = e is not None and (er, ev) == (res, val)
+        if emu_rows is not None and not same:
+            diff += 1
+        lines.append('%08x %-5d %-10s %-10s   %-10s %-10s%s' % (
+            a, 8 * n, res, val, er, ev, '' if same or emu_rows is None else '  DIFFERS'))
+    return lines, diff, emu_rows is not None
+
+
+def unit_meta(info, bootloader=None, testos=None, label=None):
+    return dict(side='unit', core='master', point='p2-monitor', pass_='read',
+                probe='%s v%d' % (info['sha'], VERSION),
+                chain='first-stage=factory waffle-boot=%s testos=%s start=ram-boot'
+                      % (sha16(bootloader) if bootloader else 'unknown',
+                         sha16(testos) if testos else 'unknown'),
+                unit=label)
+
+
+def built():
+    """The routine (built now), its bytes, the plan's blocks and bytes."""
+    info = build()
+    blocks = plan('master')
+    with open(os.path.join(BUILD, 'plan-master.bin'), 'rb') as f:
+        plan_data = f.read()
+    with open(os.path.join(BUILD, 'sweep.bin'), 'rb') as f:
+        image = f.read()
+    return info, image, blocks, plan_data
+
+
+def unit(a):
+    """`sweep.py unit`: the read pass on a unit, closed loop, or --dry-run."""
+    info, image, blocks, plan_data = built()
+    sdir = a.session or os.path.join(BUILD, 'unit-session')
+    out = a.out or os.path.join(BUILD, 'unit-master-p2-read.tsv')
+    meta = unit_meta(info, a.bootloader, a.testos, a.unit_label)
+    if a.dry_run:
+        # Nothing is opened: the replies come from the fake monitor, so the reads after each
+        # RUN are sized by its made-up records, not by what a unit would return.
+        import tempfile
+        n = [0]
+
+        def echo(what, payload):
+            n[0] += 1
+            print('%5d %-8s %s' % (n[0], what, frame(payload, n[0]).hex()))
+        with tempfile.TemporaryDirectory() as d:
+            s = Session(ChannelLink(FakeMonitor(), 'dry run'), image, info, plan_data, blocks,
+                        os.path.join(d, 's'), os.path.join(d, 'out.tsv'), meta, a.watch_hwerr,
+                        a.allow_fault_reset, echo=echo, say=lambda *x: None)
+            try:
+                s.run(first_only=a.first_block_only)
+            except Stop as e:
+                print('dry run stopped: %s' % e)
+        print('dry run: %d frames; no device was opened. The READs after each RUN are sized by '
+              'a stand-in monitor\'s records; on a unit they follow its answers.' % n[0])
+        return 0
+    link = UnitLink(a.port or os.environ.get('TESTOS_PORT'))
+    try:
+        s = Session(link, image, info, plan_data, blocks, sdir, out, meta, a.watch_hwerr,
+                    a.allow_fault_reset)
+        try:
+            res = s.run(a.resume, a.skip_hung, a.first_block_only)
+        except Stop as e:
+            print(str(e), file=sys.stderr)
+            return e.code
+        if a.first_block_only:
+            first_block_report(s, blocks, a.emu_records)
+        elif res:
+            print('wrote', res)
+        return 0
+    finally:
+        link.close()
+
+
+def first_block_report(s, blocks, emu_path):
+    recs = s.stored_records().get(0, [])
+    rows = block_rows(blocks, 0, recs)
+    emu_path = emu_path or os.path.join(BUILD, 'emu-master-p2-read.tsv')
+    lines, diff, have = side_by_side(rows, emu_path)
+    path = os.path.join(s.sdir, 'block-0.txt')
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    print('block 0 (%s): %d rows, written beside the emulator\'s to %s' % (blocks[0][0], len(rows),
+                                                                         path))
+    if have:
+        print('%d rows differ from %s:' % (diff, emu_path))
+        print(lines[0])
+        for line in lines[1:]:
+            if line.endswith('DIFFERS'):
+                print(line)
+    else:
+        print('no emulator record file at %s: run `sweep.py emu` for one' % emu_path)
+    print('stopped after block 0. Check the rows by hand; run with --resume to carry on.')
+
+
+def emu_session(a):
+    """`sweep.py emu-session`: the same driver against emu-xy. emu-xy has no live serial
+    channel, so the session is replayed: a stand-in monitor answers the driver to give the
+    requests it would send, emu-xy runs them open loop, and the driver is run again against
+    that run's cdc.log, each request checked against what the run sent and each reply taken
+    from it. A RUN's return value decides how many records are read after it, so the first
+    emulator run teaches the stand-in each block's count and a second run sends exactly the
+    driver's requests."""
+    info, image, blocks, plan_data = built()
+    run_dir = a.run_dir or os.path.join(BUILD, 'emu-session-run')
+    sdir = a.session or os.path.join(BUILD, 'emu-session')
+    out = a.out or os.path.join(BUILD, 'emu-master-p2-session.tsv')
+    meta = emu_meta(info, a.bootloader, a.testos, a.start)
+    runs = None
+    for attempt in range(1, 5):
+        guess_dir = os.path.join(BUILD, 'emu-session-guess')
+        if os.path.exists(guess_dir):
+            shutil.rmtree(guess_dir)
+        g = Session(ChannelLink(FakeMonitor(runs=runs)), image, info, plan_data, blocks,
+                    guess_dir, os.path.join(guess_dir, 'out.tsv'), meta, a.watch_hwerr,
+                    say=lambda *x: None)
+        try:
+            g.run()
+        except Stop:
+            pass
+        pre, start = emu_prepare(a.bootloader, a.testos, run_dir, a.start, a.start_ms)
+        out_dir = emu_run(run_dir, g.sent, pre, start, a.interp,
+                          '%s, session pass %d' % (a.start, attempt))
+        pairs = replies(os.path.join(out_dir, 'cdc.log'))
+        if os.path.exists(sdir):
+            shutil.rmtree(sdir)
+        s = Session(ReplayLink(pairs, out_dir), image, info, plan_data, blocks, sdir, out, meta,
+                    a.watch_hwerr, a.allow_fault_reset, say=lambda *x: None)
+        try:
+            res = s.run()
+        except Mismatch as e:
+            print('pass %d: %s; again with the run\'s counts' % (attempt, e))
+        except Stop as e:
+            print(str(e), file=sys.stderr)
+            return e.code
+        else:
+            used = s.link.pos
+            if used != len(pairs):
+                sys.exit('the emulator run sent %d requests, the driver %d' % (len(pairs), used))
+            print('pass %d: the driver\'s %d requests matched the emulator run\'s, every reply '
+                  'checked' % (attempt, used))
+            return 0 if res else 1
+        runs = {}
+        for req, rep in pairs:
+            if req[0] == MON_RUN:
+                blk = struct.unpack('<I', req[5:9])[0] & 0xFFFF
+                runs[blk] = struct.unpack('<I', rep[1:5])[0] if rep and len(rep) == 5 else None
+    sys.exit('the driver and the emulator run did not agree after 4 passes')
+
+
 # --- Command line -------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument('cmd', choices=['plan', 'build', 'selftest', 'emu', 'decode', 'compare',
-                                    'check-writes'])
+                                    'check-writes', 'unit', 'emu-session'])
     ap.add_argument('files', nargs='*')
     ap.add_argument('--core', choices=['master', 'slave'], default='master')
     ap.add_argument('--bootloader', help='emu: the bootloader LDR (waffle-boot.ldr)')
@@ -1019,6 +1957,24 @@ def main():
     ap.add_argument('--start', choices=['ram-boot', 'os'], default='ram-boot',
                     help='emu: start the test OS from RAM through the boot menu, as at the unit '
                          '(default), or as the card\'s OS')
+    ap.add_argument('--port', help='unit: the serial port (else TESTOS_PORT, else the first '
+                                   '/dev/cu.usbmodem*, as testos_mon.py finds it)')
+    ap.add_argument('--session', help='unit, emu-session: the session\'s directory (its log and '
+                                      'raw records; default build/unit-session)')
+    ap.add_argument('--resume', action='store_true',
+                    help='unit: carry on the session after the last block it ran')
+    ap.add_argument('--skip-hung', action='store_true',
+                    help='unit: the pass again from the start, leaving out the blocks the '
+                         'session\'s log has as hung')
+    ap.add_argument('--first-block-only', action='store_true',
+                    help='unit: block 0 only, printed beside the emulator\'s record file')
+    ap.add_argument('--emu-records', help='unit --first-block-only: the emulator\'s record file '
+                                          '(default build/emu-master-p2-read.tsv)')
+    ap.add_argument('--allow-fault-reset', action='store_true',
+                    help='unit: go on when the SEC would reset the unit on a bus error')
+    ap.add_argument('--dry-run', action='store_true',
+                    help='unit: print every frame it would send; open no device')
+    ap.add_argument('--unit-label', help='unit: a name for the unit in the record file')
     a = ap.parse_args()
     if a.cmd == 'plan':
         plan(a.core)
@@ -1031,6 +1987,14 @@ def main():
             sys.exit('emu needs --bootloader and --testos')
         emu(a.bootloader, a.testos, a.out, a.watch_hwerr, a.start_ms, a.interp, a.run_dir,
             a.start)
+    elif a.cmd == 'unit':
+        if a.resume and a.skip_hung:
+            sys.exit('--resume or --skip-hung, not both')
+        sys.exit(unit(a))
+    elif a.cmd == 'emu-session':
+        if not a.bootloader or not a.testos:
+            sys.exit('emu-session needs --bootloader and --testos')
+        sys.exit(emu_session(a))
     elif a.cmd == 'decode':
         decode(a.files[0], a.out or os.path.join(BUILD, 'emu-master-p2-read.tsv'))
     elif a.cmd == 'compare':
