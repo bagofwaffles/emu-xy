@@ -1,0 +1,75 @@
+# hw-sweep read classes: addresses the read pass does not read plainly.
+# Byte ranges, both ends included (hex). A read that touches any byte of a range takes the range's
+# class; with several, the first in this list wins: skip, labelled, masked, live.
+#   skip      never read by any pass (a read pops, consumes, or could expose a secret)
+#   labelled  not read by the read pass; a later pass reads it on its own, last, and labels it
+#             (a read changes state the sweep does not depend on)
+#   masked    read; the value is not committed (it identifies the unit or may be a secret)
+#   live      read; the value moves by itself, so it is compared by class (moves or not)
+# core: master, slave or both. Sources: the emulator's models (crates/devices/src) and the
+# device notes (docs/devices/*.md); [inference] where neither shows it.
+start	end	core	class	reason
+# Never: OTP and the flash path
+20075000	20075fff	both	skip	OTPC0 page: OTP is never read; the test OS monitor refuses it too
+40000000	4fffffff	both	skip	SPI2 memory window: reads are flash transactions on the master (spi2.rs window_read)
+# Pops and read-to-clear
+200d0002	200d0005	master	skip	USB0 INTRTX, INTRRX: read-to-clear; they carry the transport's own interrupts (usb/state.rs clear_on_read)
+200d000a	200d000a	master	skip	USB0 IRQ: read-to-clear, also clears POWER.SUSPEND (usb/state.rs clear_on_read)
+200d0020	200d004f	both	skip	USB0 FIFO0-11: a read pops a received byte (usb/state.rs fifo_pop)
+200d0200	200d0203	master	skip	USB0 DMA_IRQ: read-to-clear (usb/state.rs clear_on_read)
+2005f020	2005f023	both	skip	UART0 RBR: a read pops the receive buffer (uart.rs RBR); master: the PSoC link, slave: MIDI in
+2005f420	2005f423	both	skip	UART1 RBR: a read pops the receive buffer (uart.rs RBR); master: the Nordic link
+20055050	20055053	both	skip	SPI0 RFIFO: a read pops (spi0.rs RFIFO, spi.rs RFIFO); master SPI0 is the bridge
+20057050	20057053	both	skip	SPI2 RFIFO: a read pops (spi2.rs RFIFO); master SPI2 is the flash, slave SPI2 the bridge
+2004a088	2004a08f	both	skip	TWI0 RXDATA8, RXDATA16: a read pops (twi.rs)
+2004d044	2004d04f	both	skip	SPORT0 RXPRI_A, RXSEC_A: receive data, a read pops [inference, HRM SPORT chapter]
+2004d0c4	2004d0cf	both	skip	SPORT0 RXPRI_B, RXSEC_B: receive data, a read pops [inference]
+2004e044	2004e04f	both	skip	SPORT1 RXPRI_A, RXSEC_A: receive data, a read pops [inference]; master SPORT1 is the inter-core link
+2004e0c4	2004e0cf	both	skip	SPORT1 RXPRI_B, RXSEC_B: receive data, a read pops [inference]
+20063050	20063fff	both	skip	EPPI0 page past its listed registers: the data FIFO is not in the register list, so the reserved words are left alone [inference]
+20058000	20058fff	both	skip	SPIHP0: the host port's data and FIFO registers pop [inference]; no model
+20076200	20076fff	both	skip	MSI0 data FIFO window above the register list: a read pops [inference]
+# Secrets and crypto engines: not read in the first sweeps
+200e0000	200e0fff	both	skip	PKTE0: key, IV and state registers may hold key material left by a bootloader
+200f0000	200f0fff	both	skip	TRNG0: output registers consume entropy; key registers
+200f4000	200f7fff	both	skip	PKA0 and its RAM window: may hold key material
+200f8000	200f8fff	both	skip	PKIC0: the crypto engines' interrupt controller, left with them
+20048010	2004801f	both	skip	TAPC0 SDBGKEY0-3: secure-debug key registers
+# A read changes state the sweep does not depend on: a labelled pass later
+200b001c	200b001f	both	labelled	CRC0 DFIFO: a read pops an output or fill word (crc.rs DFIFO)
+200b101c	200b101f	both	labelled	CRC1 DFIFO: a read pops an output or fill word (crc.rs DFIFO)
+20056050	20056053	both	labelled	SPI1 RFIFO: a read pops (spi.rs RFIFO); SPI1 is unused on the board
+200d128c	200d128f	both	labelled	RTC0 STAT: a read clears the event bits (rtc.rs, HRM RTC chapter)
+2000441c	2000441f	both	labelled	SEC0 CSID0: the current interrupt's id; whether a read acknowledges is not known
+1fc02118	1fc0211b	both	labelled	CEC_SID: the core's view of the same id
+1fc06000	1fc06fff	both	skip	core debug and trace page: the trace buffer TBUF pops on a read [inference, PRM debug chapter]
+# Identifying values: read, not committed
+200d1280	200d128b	both	masked	RTC0 CLK, ALM: the unit's time and alarm
+200d1290	200d129f	both	masked	RTC0 STPWTCH, INIT, INITSTAT: the unit's clock state
+20076030	2007603f	slave	masked	MSI0 RESP0-3: may hold the eMMC's CID, with its serial number
+20048000	2004800f	both	masked	TAPC0 IDCODE, USERCODE, SDBGKEY_CTL, SDBGKEY_STAT: debug identity
+20048020	20048fff	both	masked	TAPC0 DBGCTL and the rest of its page
+20012000	20012fff	both	masked	CSPFT0: secure debug and part features
+# Moves by itself
+20002024	2000202b	both	live	CGU0 TSCOUNT0/1: the time stamp counter
+20046008	2004600b	both	live	WDOG0 STAT: the watchdog's count
+200d0000	200d0fff	master	live	USB0 (master): the transport's link state (frame number, address, endpoint status)
+1fc03000	1fc03fff	both	live	core timer: TCOUNT moves
+20043064	20043067	both	live	TIMER0 TMR0_CNT: counts while the timer runs
+20043084	20043087	both	live	TIMER0 TMR1_CNT: counts while the timer runs
+200430a4	200430a7	both	live	TIMER0 TMR2_CNT: counts while the timer runs
+200430c4	200430c7	both	live	TIMER0 TMR3_CNT: counts while the timer runs
+200430e4	200430e7	both	live	TIMER0 TMR4_CNT: counts while the timer runs
+20043104	20043107	both	live	TIMER0 TMR5_CNT: counts while the timer runs
+20043124	20043127	both	live	TIMER0 TMR6_CNT: counts while the timer runs
+20043144	20043147	both	live	TIMER0 TMR7_CNT: counts while the timer runs
+20080024	2008003b	both	live	DMA4 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (SPI0 TX (bridge); waffle-boot dma.h)
+20081024	2008103b	both	live	DMA5 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (SPI0 RX (bridge); waffle-boot dma.h)
+20084024	2008403b	both	live	DMA8 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (SPI2 TX; waffle-boot dma.h)
+20085024	2008503b	both	live	DMA9 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (SPI2 RX; waffle-boot dma.h)
+20086024	2008603b	both	live	DMA10 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (UART0 TX; waffle-boot dma.h)
+20087024	2008703b	both	live	DMA11 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (UART0 RX; waffle-boot dma.h)
+20088024	2008803b	both	live	DMA12 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (UART1 TX; waffle-boot dma.h)
+20089024	2008903b	both	live	DMA13 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (UART1 RX; waffle-boot dma.h)
+200a2024	200a203b	both	live	DMA20 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (display; waffle-boot dma.h)
+200a3024	200a303b	both	live	DMA21 DSCPTR_CUR to YCNT_CUR: current state of a channel the boot chain runs (display; waffle-boot dma.h)
