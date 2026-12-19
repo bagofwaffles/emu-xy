@@ -128,6 +128,38 @@ class Frames(unittest.TestCase):
             self.assertEqual([p[1] for p in pairs], [b'\x00ONE', b'\x00TWO'])
 
 
+class RamBoot(unittest.TestCase):
+    def frames(self, approve_state, ram_status=0, hello=True):
+        hl = sweep.HOSTLINK_ID
+        out = [(1, 'tx', 1, hl, bytes([0x00, 1, 3])), (2, 'tx', 2, hl, bytes([0x02, 2]))]
+        if hello:
+            out.append((3, 'rx', 0, hl, bytes([0x00, 1, 0]) + b'WBHL'))
+        out += [(4, 'rx', 1, hl, bytes([0x02, 2, 0, approve_state])),
+                (5, 'tx', 3, hl, bytes([0x21, 3]) + bytes(36)),
+                (6, 'rx', 2, hl, bytes([0x21, 3, ram_status])),
+                (7, 'rx', 3, hl, bytes([0x7F, 0, 0, 1])),            # an event: not a reply
+                (8, 'tx', 4, hl, bytes([0x20, 6, 7]))]                # RUN 07, no reply
+        return out
+
+    def test_the_menu_keys_are_the_number_keys(self):
+        # 0.9.60's view takes M1 to M4 (0x06 to 0x09) as tabs: the digits are sound keys 1 to 8
+        self.assertEqual([k for _, k in sweep.MENU_KEYS], [0x0f, 0x0e, 0x15, 0x10, 0x11])
+
+    def test_a_good_ram_boot(self):
+        self.assertIsNone(sweep.ram_boot_problem(self.frames(sweep.HL_NO_HOLD)))
+
+    def test_approve_pending_names_the_menu(self):
+        why = sweep.ram_boot_problem(self.frames(1))
+        self.assertIn('"pending"', why)
+        self.assertIn('Host link without hold', why)
+
+    def test_a_refused_call_and_no_hello(self):
+        self.assertIn('RAM_OPEN answered status 2',
+                      sweep.ram_boot_problem(self.frames(sweep.HL_NO_HOLD, ram_status=2)))
+        self.assertIn('HELLO had no reply',
+                      sweep.ram_boot_problem(self.frames(sweep.HL_NO_HOLD, hello=False)))
+
+
 class Records(unittest.TestCase):
     def test_runs_expand_over_the_blocks_probes(self):
         blocks = [('b0', [(0x100, 4, None, None), (0x104, 4, 'skip', {'reason': 'x'}),

@@ -442,10 +442,31 @@ GAP_NS = {'ping': 50_000_000, 'load': 3_000_000, 'run': 60_000_000, 'read': 3_00
 # a key held at power-on opens the boot menu; 2 Settings, 1 Developer mode on, 8 back, 3 Developer
 # menu, 4 Host link without hold; then the host link's HELLO, APPROVE, RAM_OPEN, RAM_DATA,
 # RAM_END and RUN 07, which hands over to the image from RAM with no restart and nothing written.
-# Keys: the PSoC's numbers (docs/board.md, "Key map"): M1-M4 0x06-0x09, sound key 8 0x15.
+# The digits are the number keys, sound keys 1 to 8 (the PSoC's 0x0e to 0x15, docs/board.md, "Key
+# map"), which choose an item by its digit in every release. M1 to M4 were digits 1 to 4 too up to
+# 0.9.59; from 0.9.60 the boot menu's view takes them as its tabs and soft keys (M2 opens Install, M4
+# System), so they are not used here. The menu shows by 7 s in 0.9.59 and 0.9.66 alike.
 HOLD_AT_POWER_ON = '0000000100000000'      # the PSoC's key status: a key held (bench `menus`)
-MENU_KEYS = [(8000, 0x07), (8500, 0x06), (9000, 0x15), (9500, 0x08), (10000, 0x09)]
+MENU_DIGITS = [(8000, 2), (8500, 1), (9000, 8), (9500, 3), (10000, 4)]
+
+
+def digit_key(d):
+    """The PSoC's key number of the number key `d` (1 to 8)."""
+    return 0x0e + d - 1
+
+
+MENU_KEYS = [(ms, digit_key(d)) for ms, d in MENU_DIGITS]
 HOSTLINK_ID = 0x7C
+# hostlink.py's names (waffle-boot's tools/hostlink.py) for the replies' status and session bytes
+HL_CALLS = {0x00: 'HELLO', 0x02: 'APPROVE', 0x20: 'RUN', 0x21: 'RAM_OPEN', 0x22: 'RAM_DATA',
+            0x23: 'RAM_END'}
+HL_STATUS = ['ok', 'host link off', 'not approved: hold 1 on the unit', 'never from a host',
+             'malformed', 'not in this build', 'path refused', 'not found', 'exists', 'I/O error',
+             'busy', 'checksum mismatch', 'offset', 'volume not answering', 'read only',
+             'refused by the unit']
+HL_SESSIONS = ['none', 'pending', 'approved', 'refused', 'timed out', 'approved, no hold',
+               'trusted']
+HL_NO_HOLD = 5
 HOSTLINK_START_NS = 12_000_000_000
 RAM_CHUNK = 224
 MONITOR_AFTER_RUN_NS = 10_000_000_000      # from RUN 07 to the first monitor request
@@ -473,6 +494,39 @@ def ram_boot(image):
     lines.append('%dns usb cdc send %s' % (t, frame(bytes([0x20, 6, 0x07]), seq,
                                                     ident=HOSTLINK_ID).hex()))     # RUN 07
     return lines, t
+
+
+def ram_boot_problem(frames):
+    """What went wrong on the host link's ram-boot in a run's cdc frames (`cdc_frames`), or None.
+    The script sends it open loop, so this reads the bootloader's replies afterwards."""
+    sent, got = [], {}
+    for _, way, _, ident, p in frames:
+        if ident != HOSTLINK_ID or len(p) < 2:
+            continue
+        if way == 'tx':
+            sent.append((p[0], p[1]))
+        elif len(p) >= 3:
+            got.setdefault((p[0], p[1]), p[2:])
+    for call, tag in sent:
+        name = HL_CALLS.get(call, '0x%02x' % call)
+        r = got.get((call, tag))
+        if r is None:
+            if call == 0x20:
+                continue        # RUN 07 hands over; its reply may go with the port
+            if call == 0x00:
+                return ('HELLO had no reply: the boot menu\'s USB serial port was not open (is the '
+                        'menu shown by then?)')
+            return '%s had no reply' % name
+        if r[0] != 0:
+            return '%s answered status %d (%s)' % (
+                name, r[0], HL_STATUS[r[0]] if r[0] < len(HL_STATUS) else 'unknown')
+        if call == 0x02 and (len(r) < 2 or r[1] != HL_NO_HOLD):
+            s = r[1] if len(r) > 1 else None
+            return ('APPROVE answered session %s, not "approved, no hold": the boot menu\'s keys did '
+                    'not turn on Developer menu, Host link without hold (ask the run for screenshots, '
+                    '[io] screenshots, to see where they went)'
+                    % ('"%s"' % HL_SESSIONS[s] if s is not None and s < len(HL_SESSIONS) else s))
+    return None
 
 
 def script(reqs, start_ns, pre=()):
@@ -557,6 +611,10 @@ def emu_run(run_dir, reqs, pre, start, interp=False, label=''):
     if r.returncode != 0:
         sys.stdout.write(r.stdout[-3000:] + r.stderr[-3000:])
         sys.exit('emu-xy failed')
+    if pre:
+        problem = ram_boot_problem(cdc_frames(os.path.join(out_dir, 'cdc.log')))
+        if problem:
+            sys.exit('the ram-boot did not start the test OS: %s' % problem)
     return out_dir
 
 
