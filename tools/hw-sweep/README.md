@@ -18,11 +18,13 @@ takes its faulting reads and its reset values from it (`docs/devices/measured.md
   (a read changes something: FIFOs, read-to-clear registers, the OTP and the flash), `labelled`
   (for a later pass of its own), `masked` (read, but the value is not written to the record file)
   and `live` (a counter: compared by class, not value).
-- `writes.tsv`: the write table, deny by default, for the mask pass that has not been written.
-  Each block the boot chain or the unit's links depend on is denied with its reason; tier 1 allows
-  the master's idle timers, CRC units and DMA channels.
+- `writes.tsv`: the write table, deny by default, for the mask pass. Each block the boot chain or
+  the unit's links depend on is denied with its reason; tier 1 allows the master's idle general
+  purpose timers and DMA channels.
 - `sweep.S`: the read routine, `uint32_t f(uint32_t arg)`, loaded and run by waffle-boot's test
-  OS monitor at `0x89F00000`.
+  OS monitor at `0x89F00000`. The read pass and the dense pass run it.
+- `passes.S`: the second routine, built once for the fault-status probe and once for the mask
+  pass (below). The read routine's binary is left as it was.
 - `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
   a unit (or in emu-xy) request by request, writes the record file, compares two record files and
   checks a write list against the table.
@@ -320,8 +322,105 @@ The first session, with the owner at the unit (run on 2026-12-18 with waffle-boo
    first), then `sweep.py compare FIXTURE build/emu-master-p2-read.tsv --known
    tools/hw-sweep/known.tsv` and fill `known.tsv` from the report.
 
-The slave core, the second measurement point (before the OS starts), the labelled pass and the
-mask pass (`writes.tsv`) come after that, each its own session.
+The slave core, the second measurement point (before the OS starts) and the labelled pass come
+after that, each its own session. The dense pass, the fault-status probe and the mask pass are
+below.
+
+## The other passes (not yet run on a unit)
+
+None of the three below has run on a unit. Each has run in emu-xy, and against the stand-in
+monitor in `test_sweep.py`. `--pass` picks one for `plan`, `build`, `emu`, `unit` and
+`emu-session`; each has its own plan (its name and hash on the record file's `# plan` line), its
+own session directory (`build/unit-session-PASS`) and its own record file
+(`build/emu-master-p2-PASS.tsv`, `build/unit-master-p2-PASS.tsv`). `compare` refuses two files
+of different passes and says when their plans differ. `plan --pass P` prints what the pass will
+read and write without running anything.
+
+### Dense (`--pass dense`)
+
+Where the read pass read one word of a page and the unit answered with a value, every aligned
+32-bit word of that page. The pages come from a record file's single probes (`--records`,
+default the fixture): 250 on the master, among them the system control block's 224 pages from
+`0x20200000`. It is the read routine, unchanged, with a plan of one page a `RUN`, so a page that
+hangs the unit costs one page. The pages go nearest a page the read pass read whole first, and
+pages next to a `skip` range or in the two pages beside the crypto engines (`0x200F1000` to
+`0x200F3FFF`, `0x200F9000` to `0x200FFFFF`, values masked) last. `reads.tsv` applies as in the
+read pass. Its record file can hold values that identify the unit: `sweep.py mask` it as the read
+pass's.
+
+### Fault status (`--pass fault-status`)
+
+What a refused read leaves behind. For each of ten cases (`STATUS_CASES` in `sweep.py`: a
+register that reads, for comparison, then holes in the core, L1DM, TIMER0, CGU0, SEC0, SMPU0 and
+TRU0 pages, an empty page and `DMC0_CPHY_CTL`, all of which faulted in the fixture) one `RUN`
+reads the status set, makes the one read, records what its exception handler saw (`SEQSTAT`,
+`L1DM_DSTAT`, `L1DM_DCPLB_FAULT_ADDR`), and reads the status set again. The status set
+(`STATUS_SET`) is `SEQSTAT` and the core's DSTAT, ISTAT, fault addresses and ILAT, the SEC's
+global, fault and source 7 status, TRU0's error address and status, and the RCU, CGU, DPM, SPU
+and both SMPUs' status words, each with the hardware or programming reference table that
+describes it. Rows are named `cN-before`, `cN-read`, `cN-handler`, `cN-after`.
+
+It writes nothing unless `--clear-status` is given. Then, before each case, it writes the clear
+list (`STATUS_CLEAR`, printed by `plan` and `unit` before anything else): `TRU0_STAT` (`0x200017EC`)
+<- `0x00000003` and `SEC0_GSTAT` (`0x20004004`) <- `0x40000000`, both write-1-to-clear address
+error bits. Both addresses are denied in `writes.tsv`; the clear is its own opt-in, compiled
+into the routine, which writes no other address. Without the option the session's guard refuses
+to send the clear bit.
+
+In emu-xy the nine reads raise exception `0x2E`, and DSTAT and the fault address stay 0; the
+unit's read pass left DSTAT `0x00020000`. The probe measures which status a refused read sets.
+
+### Write mask (`--pass mask`)
+
+For each register of tier 1 in `writes.tsv` (147 on the master: TIMER0, DMA0 to DMA3, DMA6,
+DMA7, DMA14 and DMA15; 32-bit registers only), with interrupts off: read and save it, write all
+ones but its kept-clear bits (the `clear` column: a DMA channel's `CFG` enable bit), read, write
+0, read, write the saved value back, read. All five values are recorded; `sweep.py mask-facts
+FILE` prints each register's writable mask, the bits the read-backs differ in, write-1-to-clear
+and write-1-to-set candidates and whether the restore held. `compare` adds the same table for
+both files.
+
+The routine is built with the register list compiled in, and refuses (writes nothing to) any
+address not on it, any pattern that sets a kept-clear bit, and any address of the read routine's
+own deny list, whatever the plan says. It does nothing at all unless the `RUN` carries the
+armed bit, which only a mask session sends. If an exception happens during a write or read, it
+still writes the saved value back. If the read-back after the restore differs (or the restore
+write faults), it stops the block there, and the session stops with `A RESTORE FAILED`, keeps the
+records and will not go on, even with `--resume`.
+
+CRC0 and CRC1 left tier 1: the test OS uses CRC0 with MDMA1 for its flash and eMMC checks and
+the installer, and CRC1 sits in the display's MDMA2 stream (waffle-boot's sources).
+
+`sweep.py unit --pass mask` prints every register it will write first, and then opens the unit
+only with `--i-have-the-owners-go-for-tier 1`, given when the owner has said go for tier 1 in
+that session. `--dry-run` prints the list and every frame and opens nothing.
+
+### At the unit
+
+After steps 1 to 3 above, on a unit switched on fresh (so the status words hold only what the
+boot left):
+
+1. `sweep.py unit --pass fault-status --dry-run`, then `sweep.py unit --pass fault-status
+   --bootloader waffle-boot.ldr --testos waffle-test-mon.ldr`: 10 blocks. First, so its first case
+   sees the status the boot left, not the other passes'. Expect `pre-flight: ...`, then one line
+   a case.
+2. Optional, only if wanted: the same with `--clear-status --session
+   build/unit-session-fault-status-clear --out build/unit-master-p2-fault-status-clear.tsv`. It
+   prints the two writes first.
+3. `sweep.py unit --pass dense --first-block-only ...`, look at `block-0.txt`, then `--resume`:
+   250 blocks, one page each.
+4. Only with the owner's go for tier 1: `sweep.py unit --pass mask --dry-run`, read the list,
+   then `sweep.py unit --pass mask --i-have-the-owners-go-for-tier 1 ...`: 9 blocks, one an
+   instance.
+
+Watch for:
+
+- `BLOCK N DID NOT ANSWER`: as in the read pass, the power switch, steps 1 to 3, `--resume`.
+- `A RESTORE FAILED` (mask pass): a register may not hold the value it had. Switch the unit off
+  with the power switch and on again; every register returns to its reset value. Do not run the
+  mask pass again until the failure is understood.
+- The pre-flight check stopping: nothing was run.
+- Then `compare` each unit file against its emulator file.
 
 ## What was tested against what
 
@@ -332,6 +431,16 @@ mask pass (`writes.tsv`) come after that, each its own session.
   stop with their message and log; `--resume`, `--skip-hung`, `--first-block-only`, the request
   guard and `--dry-run` (with the unit link made to fail if touched) are covered. With
   `WAFFLE_BOOT_DIR` set, one test imports `testos_mon.py` and checks its frames are this file's.
+- The other passes: the stand-in also models the second routine, with registers that store,
+  have read-only bits, clear on a write of 1, or raise an exception on a write. Covered: the
+  dense pages and their order, the status rows, the clear list only when asked, the mask
+  sequence and facts, a restore after an exception, a failed restore stopping the block and the
+  session, an unarmed run writing nothing, the guard, and `unit --pass mask` refusing without the
+  owner's go and opening nothing on `--dry-run`. With `BFIN_GNU_BIN` and `EMU_XY` set, `selftest
+  --pass fault-status` and `selftest --pass mask` run the real routines under `emu-xy cost call`:
+  a refused read and its handler's cause, the clear list, the mask routine refusing a RAM word,
+  `SEC0_FCTL` and a pattern with `CFG`'s enable bit, an unarmed run writing nothing, and two DMA0
+  registers restored.
 - `emu-session` runs the driver against emu-xy by replay, as above: two sessions give the same
   file, the same as `emu`'s.
 - The unit link (`UnitLink`) ran the first master pass on a unit, the fixture.

@@ -66,6 +66,12 @@ ERR_BASE = 0x80000000
 ARG_WATCH, ARG_EMPTY = 1 << 16, 1 << 17
 ST_OK, ST_HWERR, ST_EXC, ST_REFUSED, ST_IVHW, ST_BLOCK = 0, 1, 2, 3, 4, 0xFF
 RESULT_NAMES = {ST_OK: 'ok', ST_HWERR: 'hwerr', ST_REFUSED: 'refused', ST_IVHW: 'ivhw'}
+# The second routine (passes.S): the fault-status probe and the mask pass.
+PLAN2_MAGIC = 0x32535748        # "HWS2"
+ST_NOEXC, ST_BUSY, ST_RFAIL, ST_CLEAR, ST_MDATA = 5, 6, 7, 8, 9
+ARG_CLEAR, ARG_ARMED = 1 << 18, 1 << 19
+MODES = {'fault-status': 1, 'mask': 2}
+PASSES = ['read', 'dense', 'fault-status', 'mask']
 
 # The core MMR pages read word by word (L1 data and instruction control with the CPLBs, the
 # event controller, the core timer, the branch predictor), and the core area whose first words
@@ -297,12 +303,14 @@ def deny_table(core='master'):
     return ['\t.long %d' % len(rows)] + ['\t.long %#x, %#x' % r for r in rows]
 
 
-def preprocess(text, core='master'):
+def preprocess(text, core='master', consts=None, tables=None):
     """What this assembler lacks: named constants become numbers, `LDA reg, sym` and `LDI reg,
     value` the two half-register loads, `DENY` the never-read table (as the timing suite's
-    suite.py does)."""
-    c = constants()
+    suite.py does), and any other table of `tables` ({name: lines}) in place of its name."""
+    c = consts or constants()
     text = text.replace('\tDENY\n', '\n'.join(deny_table(core)) + '\n')
+    for name, lines in (tables or {}).items():
+        text = text.replace('\t%s\n' % name, '\n'.join(lines) + '\n')
     names = sorted(c, key=len, reverse=True)
     pat = re.compile(r'\b(' + '|'.join(names) + r')\b')
     text = pat.sub(lambda m: str(c[m.group(1)]), text)
@@ -332,19 +340,25 @@ def run(cmd, **kw):
 
 
 def build(core='master'):
-    tc = toolchain()
-    os.makedirs(BUILD, exist_ok=True)
+    """The read pass's routine, build/sweep.bin."""
     with open(os.path.join(HERE, 'sweep.S')) as f:
         src = preprocess(f.read(), core)
-    s = os.path.join(BUILD, 'sweep.s')
+    return assemble(src, 'sweep', '_sweep_entry', core)
+
+
+def assemble(src, stem, entry, core):
+    """Assemble and link `src` at BASE into build/<stem>.bin; its build/<stem>.json."""
+    tc = toolchain()
+    os.makedirs(BUILD, exist_ok=True)
+    s = os.path.join(BUILD, stem + '.s')
     with open(s, 'w') as f:
         f.write(src)
-    ld = os.path.join(BUILD, 'sweep.ld')
+    ld = os.path.join(BUILD, stem + '.ld')
     with open(ld, 'w') as f:
-        f.write('OUTPUT_FORMAT("elf32-bfin")\nOUTPUT_ARCH(bfin)\nENTRY(_sweep_entry)\n'
+        f.write('OUTPUT_FORMAT("elf32-bfin")\nOUTPUT_ARCH(bfin)\nENTRY(%s)\n'
                 'SECTIONS\n{\n\t. = %#x;\n\t.text : { *(.text.entry) *(.text) }\n'
-                '\t.data : { *(.data) }\n\t_image_end = .;\n}\n' % BASE)
-    o, elf, b = (os.path.join(BUILD, 'sweep.' + x) for x in ('o', 'elf', 'bin'))
+                '\t.data : { *(.data) }\n\t_image_end = .;\n}\n' % (entry, BASE))
+    o, elf, b = (os.path.join(BUILD, stem + '.' + x) for x in ('o', 'elf', 'bin'))
     run([os.path.join(tc, 'bfin-elf-as'), '-mcpu=bf706', '-o', o, s])
     run([os.path.join(tc, 'bfin-elf-ld'), '-T', ld, '-o', elf, o])
     run([os.path.join(tc, 'bfin-elf-objcopy'), '-O', 'binary', elf, b])
@@ -356,14 +370,14 @@ def build(core='master'):
             syms[p[2]] = int(p[0], 16)
     with open(b, 'rb') as f:
         data = f.read()
-    info = dict(base=BASE, entry=syms['_sweep_entry'], size=len(data),
+    info = dict(base=BASE, entry=syms[entry], size=len(data),
                 sha=hashlib.sha256(data).hexdigest()[:16], core=core)
     if BASE + len(data) > PLAN_ADDR:
         sys.exit('the routine runs into the plan at %#x' % PLAN_ADDR)
-    with open(os.path.join(BUILD, 'sweep.json'), 'w') as f:
+    with open(os.path.join(BUILD, stem + '.json'), 'w') as f:
         json.dump(info, f, indent=1)
-    print('build/sweep.bin: %d bytes, entry %#x, sha256 %s'
-          % (len(data), info['entry'], info['sha']))
+    print('build/%s.bin: %d bytes, entry %#x, sha256 %s'
+          % (stem, len(data), info['entry'], info['sha']))
     return info
 
 
@@ -422,16 +436,18 @@ def unframe(wire):
     return raw[1], raw[2], raw[4:-1]
 
 
-def requests(info, plan_data, blocks, watch=False, read_records=None):
-    """The read pass's monitor requests in order: [(what, payload)]."""
+def requests(info, plan_data, blocks, watch=False, read_records=None, image=None, flags=0):
+    """A pass's monitor requests in order, open loop: [(what, payload)]. `image` is the routine
+    (build/sweep.bin when None); `flags` go into every RUN's argument."""
     reqs = [('ping', bytes([MON_PING]))]
-    image = open(os.path.join(BUILD, 'sweep.bin'), 'rb').read()
+    if image is None:
+        image = open(os.path.join(BUILD, 'sweep.bin'), 'rb').read()
     for base, data in ((BASE, image), (PLAN_ADDR, plan_data)):
         for off in range(0, len(data), LOAD_CHUNK):
             reqs.append(('load', bytes([MON_LOAD]) + struct.pack('<I', base + off)
                          + data[off:off + LOAD_CHUNK]))
     for i in range(len(blocks)):
-        arg = i | (ARG_WATCH if watch else 0) | (ARG_EMPTY if i == 0 else 0)
+        arg = i | (ARG_WATCH if watch else 0) | (ARG_EMPTY if i == 0 else 0) | flags
         reqs.append(('run %d' % i, bytes([MON_RUN])
                      + struct.pack('<III', info['entry'], arg, RUN_MS)))
     n = read_records if read_records is not None else RES_MAX
@@ -632,37 +648,54 @@ def emu_run(run_dir, reqs, pre, start, interp=False, label=''):
     return out_dir
 
 
-def emu_meta(info, bootloader, testos, path):
-    return dict(side='emu', core='master', point='p2-monitor', pass_='read',
+def emu_meta(info, bootloader, testos, path, spec=None):
+    meta = dict(side='emu', core='master', point='p2-monitor', pass_='read',
                 probe='%s v%d' % (info['sha'], VERSION),
                 chain='first-stage=emu-xy waffle-boot=%s testos=%s start=%s'
                       % (sha16(bootloader), sha16(testos), path),
                 emu_xy=git_commit())
+    return with_pass(meta, spec)
+
+
+def with_pass(meta, spec):
+    """A pass other than the read pass names itself and its plan in the header."""
+    if spec and spec['name'] != 'read':
+        meta['pass_'] = spec['name']
+        meta['plan'] = '%s %s%s' % (spec['name'], spec['plan_hash'],
+                                    ' clear' if spec.get('clear') else '')
+    return meta
 
 
 def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, keep=None,
-        path='ram-boot'):
-    info = build()
-    blocks = plan('master')
-    with open(os.path.join(BUILD, 'plan-master.bin'), 'rb') as f:
-        plan_data = f.read()
-    run_dir = keep or os.path.join(BUILD, 'emu-run')
+        path='ram-boot', spec=None):
+    """A pass in emu-xy, open loop; the read pass when `spec` is None."""
+    if spec is None:
+        info = build()
+        blocks = plan('master')
+        with open(os.path.join(BUILD, 'plan-master.bin'), 'rb') as f:
+            plan_data = f.read()
+        image, flags, rows, name = None, 0, rows_from, 'read'
+    else:
+        info, blocks, plan_data = spec['info'], spec['blocks'], spec['plan']
+        image, flags, rows, name = spec['image'], spec['flags'], spec['rows'], spec['name']
+    run_dir = keep or os.path.join(BUILD, 'emu-run' if name == 'read' else 'emu-run-' + name)
     pre, start = emu_prepare(bootloader, testos, run_dir, path, start_ms)
     # The script is sent open loop, so it reads a fixed number of records back. A run that
     # wrote more is run again reading them all: the run is deterministic, so the second one
     # writes the same records.
     bound = READ_RECORDS
     while True:
-        out_dir = emu_run(run_dir, requests(info, plan_data, blocks, watch, bound), pre, start,
-                          interp, path)
+        out_dir = emu_run(run_dir, requests(info, plan_data, blocks, watch, bound, image, flags),
+                          pre, start, interp, path)
         words, _ = results_from(replies(os.path.join(out_dir, 'cdc.log')))
         n = words.get(RES_ADDR + 8)
         if n is None or n <= bound:
             break
         print('%d records, more than the %d read: once more' % (n, bound))
         bound = n
-    out = out or os.path.join(BUILD, 'emu-master-p2-read.tsv')
-    decode(out_dir, out, blocks=blocks, meta=emu_meta(info, bootloader, testos, path))
+    out = out or os.path.join(BUILD, 'emu-master-p2-%s.tsv' % name)
+    decode(out_dir, out, blocks=blocks, meta=emu_meta(info, bootloader, testos, path, spec),
+           rows=rows)
     return out
 
 
@@ -826,7 +859,8 @@ def rows_from(blocks, recs):
 
 
 HEADER_KEYS = [('side', 'side'), ('core', 'core'), ('point', 'point'), ('pass', 'pass_'),
-               ('probe', 'probe'), ('chain', 'chain'), ('unit', 'unit'), ('emu-xy', 'emu_xy')]
+               ('probe', 'probe'), ('plan', 'plan'), ('chain', 'chain'), ('unit', 'unit'),
+               ('emu-xy', 'emu_xy')]
 
 
 def write_records(path, meta, rows):
@@ -841,14 +875,14 @@ def write_records(path, meta, rows):
         f.write('\n'.join(lines) + '\n')
 
 
-def decode(out_dir, out, blocks=None, meta=None):
+def decode(out_dir, out, blocks=None, meta=None, rows=None):
     blocks = blocks or probes('master')
     pairs = replies(os.path.join(out_dir, 'cdc.log'))
     unanswered = [p for p in pairs if p[1] is None]
     words, runs = results_from(pairs)
     bad = [(b, r) for b, r in runs if r is None or r >= ERR_BASE]
     recs = records(words)
-    rows = rows_from(blocks, recs)
+    rows = (rows or rows_from)(blocks, recs)
     add_emu_classes(rows, out_dir)
     write_records(out, meta or {'side': 'emu', 'core': 'master', 'point': 'p2-monitor',
                                 'pass_': 'read'}, rows)
@@ -945,6 +979,600 @@ def selftest():
         print('%s %s' % ('ok  ' if g == w else 'DIFF', g if g == w else '%s, want %s' % (g, w)))
     print('selftest: %s' % ('passed' if ok else 'FAILED'))
     sys.exit(0 if ok else 1)
+
+
+# --- The dense pass -----------------------------------------------------------------------
+#
+# The read pass probed every page no register is on with one word. Where that word read a value
+# on the unit, the dense pass reads every word of the page, one page a block, with the read
+# routine (sweep.S, unchanged) and its own plan.
+
+FIXTURE = os.path.join(ROOT, 'crates', 'cli', 'tests', 'hw_sweep', 'unit-master-p2-read.tsv')
+# Pages the dense pass reads but whose values it does not write down: beside the crypto engines
+# (reads.tsv skips TRNG0, PKA0 and PKIC0 themselves), in no register list. [inference]
+DENSE_MASKED = [
+    (0x200F1000, 0x200F3FFF, 'dense: between TRNG0 and PKA0, in no register list; beside the '
+                             'crypto engines it may hold key material [inference]'),
+    (0x200F9000, 0x200FFFFF, 'dense: above PKIC0, in no register list; beside the crypto '
+                             'engines it may hold key material [inference]')]
+
+
+def page_set(lo, hi):
+    return set(range(lo & ~0xFFF, (hi & ~0xFFF) + 1, 0x1000))
+
+
+def dense_pages(core='master', records_path=None, regs=None, reads_path=None):
+    """The pages the read pass read at one word only (no register is on them) where a record
+    file (the fixture by default) says that word read a value, in the order the dense pass
+    reads them: first the pages nearest a page the read pass read whole without a skipped or
+    labelled word (known harmless), last those next to a page reads.tsv skips (a read there
+    changes something or may expose a secret) or in DENSE_MASKED; by address within each."""
+    regs = regs if regs is not None else registers()
+    reads_path = reads_path or os.path.join(HERE, 'reads.tsv')
+    blocks = probes(core, regs, reads_path)
+    _, rows = read_records(records_path or FIXTURE)
+    count, word = {}, {}
+    for _, lst in blocks:
+        for a, n, c, _ in lst:
+            p = a & ~0xFFF
+            count[p] = count.get(p, 0) + 1
+            word[p] = (a, n, c)
+    pages = []
+    for p, k in count.items():
+        a, n, c = word[p]
+        if k != 1 or c in ('skip', 'labelled'):
+            continue
+        r = rows.get((a, 8 * n, 'r'))
+        if r and r[0] == 'ok':
+            pages.append(p)
+    cls = ranges(reads_path, core)
+    touched = set()
+    for s, e, c, _ in cls:
+        if c in ('skip', 'labelled') and s < SYS_END:
+            touched |= page_set(s, min(e, SYS_END - 1))
+    skipped = set()
+    for s, e, c, _ in cls:
+        if c == 'skip' and s < SYS_END:
+            skipped |= page_set(s, min(e, SYS_END - 1))
+    harmless = sorted((set(instance_pages(regs)) | set(CORE_PAGES)) - touched)
+    risky = set()
+    for p in skipped:
+        risky |= {p - 0x1000, p, p + 0x1000}
+    for s, e, _ in DENSE_MASKED:
+        risky |= page_set(s, e)
+
+    def key(p):
+        d = min(abs(p - h) for h in harmless) // 0x1000
+        return (p in risky, d, p)
+    return sorted(pages, key=key)
+
+
+def dense_probes(core='master', records_path=None, regs=None, reads_path=None):
+    """The dense pass's blocks: one page each, every aligned word, reads.tsv's classes applied
+    as in the read pass and DENSE_MASKED's pages masked."""
+    reads_path = reads_path or os.path.join(HERE, 'reads.tsv')
+    cls = ranges(reads_path, core)
+    extra = [(s, e, 'masked', {'reason': why}) for s, e, why in DENSE_MASKED]
+    blocks = []
+    for p in dense_pages(core, records_path, regs, reads_path):
+        lst = []
+        for w in range(p, p + 0x1000, 4):
+            c, r = read_class(cls, w, 4)
+            if c is None or c in ('live',):
+                c2, r2 = read_class(extra, w, 4)
+                if c2:
+                    c, r = c2, r2
+            lst.append((w, 4, c, r))
+        blocks.append(('dense %08x' % p, lst))
+    return blocks
+
+
+# --- The fault-status probe ----------------------------------------------------------------
+#
+# What one refused read leaves behind: the status set, one read the unit refuses, the status
+# set again, one case a RUN (passes.S, MODE 1). Sources are cited by chapter and table: the
+# Blackfin+ Programming Reference (PRM) and the ADSP-BF70x Hardware Reference (HRM).
+
+DSTAT_ADDR, FADDR_ADDR = 0x1FC00008, 0x1FC0000C
+STATUS_SET = [
+    (0, 'SEQSTAT', 'PRM ch. 4, Table 4-15: EXCAUSE and HWERRCAUSE; a system register, read as '
+                   'R = SEQSTAT (address 0 here)'),
+    (0x1FC00008, 'L1DM_DSTAT', 'PRM ch. 7, Table 7-26: the data CPLB fault status'),
+    (0x1FC0000C, 'L1DM_DCPLB_FAULT_ADDR', 'PRM ch. 7, Table 7-23'),
+    (0x1FC01008, 'L1IM_ISTAT', 'PRM ch. 7, Table 7-11 (the L1IM register list)'),
+    (0x1FC0100C, 'L1IM_ICPLB_FAULT_ADDR', 'PRM ch. 7, Table 7-15'),
+    (0x1FC0210C, 'ILAT', 'PRM ch. 4: bit 5 is IVHW, the hardware error interrupt latched'),
+    (0x20004004, 'SEC0_GSTAT', 'HRM ch. 8, Table 8-24: ADRERR (bit 30), ERR, ERRC'),
+    (0x20004014, 'SEC0_FSTAT', 'HRM ch. 8, Table 8-22: the fault status'),
+    (0x20004018, 'SEC0_FSID', 'HRM ch. 8: the source of the last fault'),
+    (0x2000483C, 'SEC0_SSTAT7', 'HRM ch. 8, Table 8-27: source 7, the core\'s hardware error'),
+    (0x200017E8, 'TRU0_ERRADDR', 'HRM ch. 9, Table 9-6: the address of the first error'),
+    (0x200017EC, 'TRU0_STAT', 'HRM ch. 9, Table 9-10: ADDRERR (bit 1), LWERR (bit 0)'),
+    (0x20000004, 'RCU0_STAT', 'HRM ch. 35, Table 35-16: ADDRERR (bit 16)'),
+    (0x20002008, 'CGU0_STAT', 'HRM ch. 3, Table 3-16: ADDRERR (bit 16)'),
+    (0x20003004, 'DPM0_STAT', 'HRM ch. 7, Table 7-12: ADDRERR (bit 16)'),
+    (0x20005004, 'SPU0_STAT', 'HRM ch. 4, Table 4-9: ADDRERR (bit 30)'),
+    (0x20006004, 'SMPU0_STAT', 'HRM ch. 5, Table 5-19: ADRERR (bit 16), BERR'),
+    (0x20006010, 'SMPU0_BADDR', 'HRM ch. 5, Table 5-5: the bus error\'s address'),
+    (0x20006014, 'SMPU0_BDTLS', 'HRM ch. 5, Table 5-6: the bus error\'s details'),
+    (0x200C8004, 'SMPU1_STAT', 'HRM ch. 5, Table 5-19'),
+    (0x200C8010, 'SMPU1_BADDR', 'HRM ch. 5, Table 5-5'),
+    (0x200C8014, 'SMPU1_BDTLS', 'HRM ch. 5, Table 5-6')]
+# One case a RUN: (name, the address read, why). Each address but the control's read exception
+# 0x2E on the unit in the read pass (the fixture). The order puts the blocks whose own address
+# error status the HRM names last, so their status is seen before and after their own case.
+STATUS_CASES = [
+    ('control', 0x20043068, 'TIMER0_TMR0_PER: a register that reads, for comparison'),
+    ('core-hole', 0x1FC02040, 'a hole in the core event controller\'s page'),
+    ('l1dm-hole', 0x1FC00018, 'a hole in the L1DM page, beside DSTAT'),
+    ('empty-page', 0x20009000, 'a page with no register on it'),
+    ('dmc0-cphy-ctl', 0x200C01C0, 'DMC0_CPHY_CTL, the one listed register that faulted'),
+    ('timer0-hole', 0x20043044, 'a hole in TIMER0, a block with no address error status'),
+    ('cgu0-hole', 0x20002044, 'a hole in CGU0 (CGU0_STAT.ADDRERR)'),
+    ('sec0-hole', 0x20004038, 'a hole in SEC0 (SEC0_GSTAT.ADRERR)'),
+    ('smpu0-hole', 0x20006224, 'a hole in SMPU0 (SMPU0_STAT.ADRERR)'),
+    ('tru0-hole', 0x200011A0, 'a hole in TRU0 (TRU0_STAT.ADDRERR, TRU0_ERRADDR)')]
+# Written before each case's first status read only with --clear-status (off by default): the
+# address error bits the HRM documents as write-1-to-clear, in blocks whose other bits a 0
+# leaves alone. Nothing else is ever written by this pass.
+STATUS_CLEAR = [
+    (0x200017EC, 0x00000003, 'TRU0_STAT', 'ADDRERR (bit 1) and LWERR (bit 0), write-1-to-clear '
+                                          '(HRM Table 9-10); both clear re-arm TRU0_ERRADDR '
+                                          '(Table 9-6)'),
+    (0x20004004, 0x40000000, 'SEC0_GSTAT', 'ADRERR (bit 30), write-1-to-clear (HRM Table 8-24)')]
+
+
+def status_plan(clear=False, cases=None, items=None, clears=None):
+    """The fault-status probe's blocks (one a case, each entry a record the case writes, in
+    order) and its plan image."""
+    cases = cases if cases is not None else STATUS_CASES
+    items = items if items is not None else [(a, n) for a, n, _ in STATUS_SET]
+    clears = clears if clears is not None else STATUS_CLEAR
+    data = struct.pack('<5I', PLAN2_MAGIC, VERSION, MODES['fault-status'], len(cases), len(items))
+    data += b''.join(struct.pack('<I', a) for a, _ in items)
+    data += b''.join(struct.pack('<2I', a, 4) for _, a, _ in cases)
+    blocks = []
+    for k, (name, a, _) in enumerate(cases):
+        lst = []
+        if clear:
+            lst += [(ca, 4, None, {'step': 'clear', 'name': cn}) for ca, _, cn, _ in clears]
+        lst += [(sa, 4, None, {'step': 'before', 'name': sn}) for sa, sn in items]
+        lst.append((a, 4, None, {'step': 'read', 'name': name}))
+        lst += [(DSTAT_ADDR, 4, None, {'step': 'handler', 'name': 'L1DM_DSTAT'}),
+                (FADDR_ADDR, 4, None, {'step': 'handler', 'name': 'L1DM_DCPLB_FAULT_ADDR'})]
+        lst += [(sa, 4, None, {'step': 'after', 'name': sn}) for sa, sn in items]
+        blocks.append(('case %d %s' % (k, name), lst))
+    return blocks, data
+
+
+def block_records(recs):
+    """{block: [its records before its marker]} of a run of records."""
+    out, pending = {}, []
+    for r in recs:
+        if r[3] == ST_BLOCK:
+            out[r[0]] = pending
+            pending = []
+        else:
+            pending.append(r)
+    return out
+
+
+def status_rows(blocks, recs):
+    """The fault-status record file's rows, in the plan's order. Step `c<case>-<phase>`: clear,
+    before, read, handler, after. Results: ok, excNN, noexc (the handler's view when the read did
+    not fault), cleared (a write of the clear list), refused, hang."""
+    per = block_records(recs)
+    rows = []
+    for bi, (_, lst) in enumerate(blocks):
+        got = per.get(bi)
+        for k, (a, n, _, row) in enumerate(lst):
+            step = 'c%d-%s' % (bi, row['step'])
+            cls = ['name=' + row['name']]
+            if got is None or k >= len(got):
+                rows.append((a, n, step, 'hang', '-', cls))
+                continue
+            ra, _, aux, st, v1, v2 = got[k]
+            if ra != a:
+                cls.append('addr=%08x' % ra)
+            if st == ST_EXC:
+                res, val = 'exc%02x' % aux, '-'
+                if row['step'] == 'read':
+                    cls.append('seqstat=%08x' % v2)
+            elif st == ST_NOEXC:
+                res, val = 'noexc', '-'
+            elif st == ST_CLEAR:
+                res, val = 'cleared', hexw(v1, n)
+            elif st == ST_REFUSED:
+                res, val = 'refused', '-'
+            else:
+                res, val = RESULT_NAMES.get(st, 'st%02x' % st), hexw(v1, n)
+            rows.append((a, n, step, res, val, cls))
+    return rows
+
+
+# --- The write-mask pass -------------------------------------------------------------------
+#
+# For each register of writes.tsv's tier 1 (passes.S, MODE 2): save, all ones, read, zeros,
+# read, the saved value, read. Not run on a unit without the owner's go for the tier.
+
+MASK_TIER = '1'
+MASK_STEPS = {1: 'save', 2: 'ones write', 3: 'ones read', 4: 'zeros write', 5: 'zeros read',
+              6: 'restore write', 7: 'restore read', 8: 'restore read back another value'}
+MASK_REFUSED = {1: 'not on the routine\'s allow list', 2: 'the pattern sets a kept-clear bit',
+                3: 'on the routine\'s never-read list', 4: 'not 32 bits'}
+
+
+def mask_registers(core='master', regs=None, writes_path=None, tier=MASK_TIER):
+    """[(addr, name, instance, pattern, keep_clear)]: the HRM's 32-bit registers that
+    writes.tsv allows in `tier` (deny by default: any deny row wins). The "ones" pattern leaves
+    the row's `clear` bits clear (an enable)."""
+    regs = regs if regs is not None else registers()
+    w = ranges(writes_path or os.path.join(HERE, 'writes.tsv'), core)
+    out, seen = [], set()
+    for a, width, inst, name in sorted(regs):
+        if width != 32 or a in seen:
+            continue
+        seen.add(a)
+        rule, row = write_rule(w, a, 4)
+        if rule == 'deny' or row.get('tier') != tier:
+            continue
+        keep = row.get('clear', '-')
+        keep = 0 if keep in ('-', '', None) else int(keep, 16)
+        out.append((a, name, inst, 0xFFFFFFFF & ~keep, keep))
+    return out
+
+
+def mask_plan(regs):
+    """The mask pass's blocks (one an instance) and plan image from mask_registers' list."""
+    groups = []
+    for a, name, inst, pat, keep in regs:
+        if not groups or groups[-1][0] != inst:
+            groups.append((inst, []))
+        groups[-1][1].append((a, 4, None, {'name': name, 'pattern': pat, 'keep': keep}))
+    data = struct.pack('<5I', PLAN2_MAGIC, VERSION, MODES['mask'], len(groups), len(regs))
+    first = 0
+    for _, lst in groups:
+        data += struct.pack('<2I', first, len(lst))
+        first += len(lst)
+    for _, lst in groups:
+        data += b''.join(struct.pack('<3I', a, 4, r['pattern']) for a, _, _, r in lst)
+    if len(data) > PLAN_MAX:
+        sys.exit('the plan is %d bytes, over its %d' % (len(data), PLAN_MAX))
+    return [('mask %s' % inst, lst) for inst, lst in groups], data
+
+
+def mask_rows(blocks, recs):
+    """The mask pass's record file rows: per register `save`, `ones`, `zeros` and `restore`, the
+    value each read back (`pattern=` on the save row is what the ones write wrote). A refused
+    register has its save row only (`refused`), as has one whose save faulted; `busy` (a
+    kept-clear bit was set) is not written. An exception at a later step is that step's result
+    (`at=write` or `at=read`); the steps after it are `skipped` up to the restore, which always
+    runs. The restore row says `restore=held` or `restore=FAILED`; `ivhw` on it when ILAT's
+    hardware error bit was set after the sequence."""
+    per = block_records(recs)
+    rows = []
+    for bi, (_, lst) in enumerate(blocks):
+        got = per.get(bi, [])
+        pairs = list(zip(got[0::2], got[1::2]))
+        for k, (a, n, _, r) in enumerate(lst):
+            pat = 'pattern=%08x' % r['pattern']
+            if bi not in per or k >= len(pairs):
+                rows.append((a, n, 'save', 'hang', '-', [pat]))
+                continue
+            (ra, _, aux, st, saved, _), (ones, _, baux, _, zeros, rest) = pairs[k]
+            fstep, rstep, ivhw = baux & 7, (baux >> 3) & 0xF, baux >> 7
+            if st == ST_REFUSED:
+                rows.append((a, n, 'save', 'refused', '-', [pat, 'reason=%s' % MASK_REFUSED.get(
+                    aux, aux)]))
+                continue
+            if fstep == 1:
+                rows.append((a, n, 'save', 'exc%02x' % aux, '-', [pat]))
+                continue
+            rows.append((a, n, 'save', 'ok', hexw(saved, n), [pat] + (['busy'] if st == ST_BUSY
+                                                                       else [])))
+            if st == ST_BUSY:
+                continue
+            for step, w_, r_, v in (('ones', 2, 3, ones), ('zeros', 4, 5, zeros)):
+                if fstep in (w_, r_):
+                    rows.append((a, n, step, 'exc%02x' % aux, '-',
+                                 ['at=write' if fstep == w_ else 'at=read']))
+                elif fstep and fstep < w_:
+                    rows.append((a, n, step, 'skipped', '-', ['reason=after-exception']))
+                else:
+                    rows.append((a, n, step, 'ok', hexw(v, n), []))
+            cls = ['ivhw'] if ivhw else []
+            if st == ST_RFAIL and rstep in (6, 7):
+                res = 'exc%02x' % aux if not fstep else 'fault'
+                rows.append((a, n, 'restore', res, '-', ['restore=FAILED', 'at=%s' % (
+                    'write' if rstep == 6 else 'read')] + cls))
+            elif st == ST_RFAIL:
+                rows.append((a, n, 'restore', 'ok', hexw(rest, n), ['restore=FAILED'] + cls))
+            else:
+                rows.append((a, n, 'restore', 'ok', hexw(rest, n), ['restore=held'] + cls))
+    return rows
+
+
+def mask_facts(rows):
+    """{addr: facts} from a mask pass's rows ({(addr, width, step): (result, value, classes)}):
+    the written pattern, the four values and what follows from them. `writable`: bits that read
+    back what was written both times; `ones_differ`/`zeros_differ`: bits that read back other
+    than written; `stuck1`: read 1 after both writes; `w1c`: set before, 0 after writing 1
+    (write-1-to-clear candidates); `w1s`: clear before, 1 after writing 1 and still 1 after
+    writing 0 (write-1-to-set candidates); `restored`: the restore read back the saved value."""
+    by = {}
+    for (a, w, step), v in rows.items():
+        by.setdefault((a, w), {})[step] = v
+    out = {}
+    for (a, w), st in sorted(by.items()):
+        save = st.get('save')
+        if not save:
+            continue
+        pat = next((int(c[8:], 16) for c in save[2] if c.startswith('pattern=')), None)
+        vals = {}
+        for k in ('save', 'ones', 'zeros', 'restore'):
+            r = st.get(k)
+            vals[k] = int(r[1], 16) if r and r[0] == 'ok' else None
+        f = dict(width=w, pattern=pat, result=save[0], **vals)
+        rs = st.get('restore')
+        f['restored'] = bool(rs and 'restore=held' in rs[2])
+        s, o, z = vals['save'], vals['ones'], vals['zeros']
+        if None not in (s, o, z, pat):
+            m = (1 << w) - 1
+            f.update(writable=o & ~z & pat & m, ones_differ=(o ^ pat) & m, zeros_differ=z & m,
+                     stuck1=o & z & m, w1c=s & ~o & pat & m, w1s=~s & o & z & pat & m)
+        out[a] = f
+    return out
+
+
+def mask_facts_text(path):
+    """A table of a mask record file's derived facts."""
+    _, rows = read_records(path)
+    facts = mask_facts(rows)
+    lines = ['%-8s %-8s %-8s %-8s %-8s %-8s %-8s %-8s %-8s %s' % (
+        'addr', 'saved', 'pattern', 'ones', 'zeros', 'restore', 'writable', 'w1c?', 'w1s?',
+        'restore held')]
+    h = lambda v: '-' if v is None else '%08x' % v  # noqa: E731
+    for a, f in facts.items():
+        lines.append('%08x %-8s %-8s %-8s %-8s %-8s %-8s %-8s %-8s %s' % (
+            a, h(f['save']), h(f['pattern']), h(f['ones']), h(f['zeros']), h(f['restore']),
+            h(f.get('writable')), h(f.get('w1c')), h(f.get('w1s')),
+            'yes' if f['restored'] else 'NO (%s)' % f['result']))
+    return '\n'.join(lines) + '\n'
+
+
+# --- The second routine, and the passes as one description ----------------------------------
+
+V2_FIELDS = ['ADDED', 'EVT3', 'STOP', 'NSTAT', 'STAT', 'TARGET', 'EXC', 'CAUSE', 'HSEQ', 'HDSTAT',
+             'HFADDR', 'PROBES', 'SEG', 'SEGS', 'SAVED', 'ONES', 'ZEROS', 'REST', 'FSTEP',
+             'RSTEP', 'FCAUSE', 'IVHW', 'FORBID', 'IMASK', 'STATUS']
+Q_FIELDS = ['MAGIC', 'VERSION', 'MODE', 'COUNT', 'ITEMS']
+
+
+def constants2(mode):
+    """passes.S's constants: the read routine's results header and codes, its own variables and
+    plan header."""
+    c = {k: v for k, v in constants().items() if not k.startswith('V_')}
+    c.update(('V_%s' % k, 4 * i) for i, k in enumerate(V2_FIELDS))
+    c.update(('Q_%s' % k, 4 * i) for i, k in enumerate(Q_FIELDS))
+    c.update(VAR2_BYTES=4 * len(V2_FIELDS), Q_TABLE=4 * len(Q_FIELDS), MODE=mode,
+             PLAN2_MAGIC=PLAN2_MAGIC, ST_NOEXC=ST_NOEXC, ST_BUSY=ST_BUSY, ST_RFAIL=ST_RFAIL,
+             ST_CLEAR=ST_CLEAR, ST_MDATA=ST_MDATA, DSTAT_ADDR=DSTAT_ADDR, FADDR_ADDR=FADDR_ADDR)
+    return c
+
+
+def pass_tables(name, allow=None, clears=None):
+    """The tables compiled into the second routine: the clear list (fault-status only) and the
+    allow list (mask only); the other is empty."""
+    clear = ['\t.long 0']
+    allow_t = ['\t.long 0']
+    if name == 'fault-status':
+        clears = clears if clears is not None else STATUS_CLEAR
+        clear = ['\t.long %d' % len(clears)] + ['\t.long %#x, %#x' % (a, v)
+                                                 for a, v, _, _ in clears]
+    if name == 'mask':
+        allow_t = ['\t.long %d' % len(allow)] + ['\t.long %#x, 4, %#x' % (a, keep)
+                                                  for a, _, _, _, keep in allow]
+    return {'CLEAR': clear, 'ALLOW': allow_t}
+
+
+def build_pass(name, core='master', allow=None, clears=None):
+    """The second routine for `name` (fault-status or mask), build/pass-<name>.bin. The mask
+    pass's binary holds `allow` (mask_registers' list), the only addresses it will write."""
+    with open(os.path.join(HERE, 'passes.S')) as f:
+        src = preprocess(f.read(), core, constants2(MODES[name]),
+                         pass_tables(name, allow, clears))
+    return assemble(src, 'pass-' + name, '_pass_entry', core)
+
+
+def pass_spec(name, core='master', records=None, clear=False):
+    """Everything a pass needs, built now: {name, info, image, blocks, plan, rows, flags,
+    plan_hash, allow}. `read` is the read pass as `built()` makes it; `dense` the read routine
+    with the dense plan (`records`: the record file whose single probes choose the pages, the
+    fixture by default); `fault-status` and `mask` the second routine with their plans."""
+    allow = None
+    if name == 'read':
+        info, image, blocks, plan_data = built()
+        rows = rows_from
+    else:
+        if name == 'dense':
+            info = build(core)
+            blocks = dense_probes(core, records)
+            plan_data = plan_bytes(blocks)
+            rows = rows_from
+        elif name == 'fault-status':
+            info = build_pass(name, core)
+            blocks, plan_data = status_plan(clear)
+            rows = status_rows
+        elif name == 'mask':
+            allow = mask_registers(core)
+            info = build_pass(name, core, allow=allow)
+            blocks, plan_data = mask_plan(allow)
+            rows = mask_rows
+        else:
+            sys.exit('no pass %s' % name)
+        with open(os.path.join(BUILD, info_stem(name) + '.bin'), 'rb') as f:
+            image = f.read()
+        stem = os.path.join(BUILD, 'plan-%s-%s' % (core, name))
+        with open(stem + '.bin', 'wb') as f:
+            f.write(plan_data)
+        with open(stem + '.json', 'w') as f:
+            json.dump([[n, [[a, k, c, (r or {}).get('reason') or (r or {}).get('name')]
+                            for a, k, c, r in lst]] for n, lst in blocks], f)
+        print('build/plan-%s-%s.bin: %d blocks, %d entries, %d bytes'
+              % (core, name, len(blocks), sum(len(lst) for _, lst in blocks), len(plan_data)))
+    flags = (ARG_CLEAR if name == 'fault-status' and clear else 0) | \
+            (ARG_ARMED if name == 'mask' else 0)
+    return dict(name=name, info=info, image=image, blocks=blocks, plan=plan_data, rows=rows,
+                flags=flags, plan_hash=hashlib.sha256(plan_data).hexdigest()[:16], allow=allow,
+                clear=clear)
+
+
+def info_stem(name):
+    return 'sweep' if name in ('read', 'dense') else 'pass-' + name
+
+
+def cost_run(stem, info, arg, plan_data, pokes, nrec, dumps=()):
+    """Run build/<stem>.bin under `emu-xy cost call` with the plan at PLAN_ADDR and `pokes`;
+    {addr: word} of the results area's header and `nrec` records, and of `dumps` ((addr,
+    words))."""
+    pokes = list(pokes)
+    for off in range(0, len(plan_data), 4):
+        pokes.append((PLAN_ADDR + off, struct.unpack('<I', plan_data[off:off + 4])[0]))
+    words = (RES_HDR + 16 * nrec) // 4
+    cmd = emu_cmd() + ['cost', 'call', os.path.join(BUILD, stem + '.bin'), '--base', hex(BASE),
+                       '--entry', hex(info['entry']), '--arg', hex(arg),
+                       '--sp', '0x89ff0000', '--dump', '%#x:%d' % (RES_ADDR, words)]
+    for a, n in dumps:
+        cmd += ['--dump', '%#x:%d' % (a, n)]
+    for a, v in pokes:
+        cmd += ['--poke', '%#x=%#x' % (a, v)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    text = r.stdout + r.stderr
+    if r.returncode != 0:
+        print(text[:3000])
+        sys.exit('emu-xy: the routine did not return')
+    got = {}
+    for line in text.splitlines():
+        m = re.match(r'\s*([0-9a-fA-F]{8}):\s*([0-9a-fA-F]{8})\s*$', line)
+        if m:
+            got[int(m.group(1), 16)] = int(m.group(2), 16)
+    return got
+
+
+def check_records(label, recs, want):
+    """Print each record against what it must be (None in `want` matches any word); True when
+    all match."""
+    ok = len(recs) == len(want)
+    for i in range(max(len(recs), len(want))):
+        g = recs[i] if i < len(recs) else None
+        w = want[i] if i < len(want) else None
+        same = g is not None and w is not None and all(
+            b is None or a == b for a, b in zip(g, w))
+        ok = ok and same
+        print('%s %s %s' % (label, 'ok  ' if same else 'DIFF', g if same else
+                            '%s, want %s' % (g, w)))
+    return ok
+
+
+def selftest_status():
+    """The fault-status routine under `emu-xy cost call`: a case whose read raises (a misaligned
+    MMR word, exception 0x24) and a case whose read does not, the second with the clear list;
+    every record checked."""
+    info = build_pass('fault-status')
+    t = SELF_T
+    items = [(0, 'SEQSTAT'), (t, 'T0'), (t + 4, 'T1')]
+    cases = [('misaligned', 0x20004002, ''), ('plain', t + 8, '')]
+    _, data = status_plan(False, cases, items)
+    pokes = [(t, 0x11111111), (t + 4, 0x22222222), (t + 8, 0x33333333)]
+    stat = [(0, 1, 0, ST_OK, None, 0), (t, 1, 0, ST_OK, 0x11111111, 0),
+            (t + 4, 1, 0, ST_OK, 0x22222222, 0)]
+    ok = True
+    got = cost_run('pass-fault-status', info, ARG_EMPTY, data, pokes, 12)
+    recs = records(got)
+    want = stat + [(0x20004002, 1, 0x24, ST_EXC, 0, None), (DSTAT_ADDR, 1, 0, ST_OK, None, 0),
+                   (FADDR_ADDR, 1, 0, ST_OK, None, 0)] + stat + [(0, 9, 0, ST_BLOCK, 0, 0)]
+    ok &= check_records('case 0', recs, want)
+    seq = recs[3][5] if len(recs) > 3 else 0
+    print('case 0: the handler\'s SEQSTAT %08x, EXCAUSE %02x' % (seq, seq & 0x3F))
+    ok &= seq & 0x3F == 0x24
+    got = cost_run('pass-fault-status', info, ARG_EMPTY | ARG_CLEAR | 1, data, pokes, 14)
+    recs = records(got)
+    want = [(a, 1, 0, ST_CLEAR, v, 0) for a, v, _, _ in STATUS_CLEAR] + stat + [
+        (t + 8, 1, 0, ST_OK, 0x33333333, 0), (DSTAT_ADDR, 1, 0, ST_NOEXC, 0, 0),
+        (FADDR_ADDR, 1, 0, ST_NOEXC, 0, 0)] + stat + [(1, 11, 0, ST_BLOCK, 0, 0)]
+    ok &= check_records('case 1', recs, want)
+    return ok
+
+
+def selftest_mask():
+    """The mask routine under `emu-xy cost call`, built with the real allow list: unarmed it
+    writes nothing; armed it refuses a RAM word and SEC0_FCTL (not on its list) and a pattern
+    that sets DMA0_CFG's enable bit, and does the sequence on DMA0_ADDRSTART and DMA0_CFG,
+    restored and checked. The RAM word is read after both runs: unchanged."""
+    allow = mask_registers()
+    info = build_pass('mask', allow=allow)
+    t = SELF_T
+    regs = [(t, 'RAM', 'T', 0xFFFFFFFF, 0), (0x20004010, 'SEC0_FCTL', 'T', 0xFFFFFFFF, 0),
+            (0x2007C004, 'DMA0_ADDRSTART', 'T', 0xFFFFFFFF, 0),
+            (0x2007C008, 'DMA0_CFG', 'T', 0xFFFFFFFF, 0),
+            (0x2007C008, 'DMA0_CFG', 'T', 0xFFFFFFFE, 1)]
+    _, data = mask_plan(regs)
+    pokes = [(t, 0x5A5A5A5A)]
+    ok = True
+    got = cost_run('pass-mask', info, ARG_EMPTY, data, pokes, 2, [(t, 1)])
+    print('unarmed: returned %08x, %d records, the RAM word %08x' % (
+        got.get(RES_ADDR + 20, 0), got.get(RES_ADDR + 8, -1), got.get(t, 0)))
+    ok &= got.get(RES_ADDR + 20) == ERR_BASE + 7 and got.get(RES_ADDR + 8) == 0
+    ok &= got.get(t) == 0x5A5A5A5A
+    got = cost_run('pass-mask', info, ARG_EMPTY | ARG_ARMED, data, pokes, 12, [(t, 1)])
+    recs = records(got)
+    nil = (None, 0, 0, ST_MDATA, None, None)
+    want = [(t, 1, 1, ST_REFUSED, 0, 0xFFFFFFFF), (0, 0, 0, ST_MDATA, 0, 0),
+            (0x20004010, 1, 1, ST_REFUSED, 0, 0xFFFFFFFF), (0, 0, 0, ST_MDATA, 0, 0),
+            (0x2007C004, 1, 0, ST_OK, None, 0xFFFFFFFF), nil,
+            (0x2007C008, 1, 2, ST_REFUSED, 0, 0xFFFFFFFF), (0, 0, 0, ST_MDATA, 0, 0),
+            (0x2007C008, 1, 0, ST_OK, None, 0xFFFFFFFE), nil,
+            (0, 5, 0, ST_BLOCK, 0, 0)]
+    ok &= check_records('armed', recs, want)
+    for k in (4, 8):
+        if len(recs) > k + 1:
+            ok &= recs[k + 1][5] == recs[k][4]          # the restore read back the saved value
+            print('%08x: saved %08x ones %08x zeros %08x restore %08x' % (
+                recs[k][0], recs[k][4], recs[k + 1][0], recs[k + 1][4], recs[k + 1][5]))
+    print('armed: the RAM word %08x' % got.get(t, 0))
+    ok &= got.get(t) == 0x5A5A5A5A
+    return ok
+
+
+def pass_lines(spec):
+    """What a pass will do, in words, printed before a session opens anything."""
+    name = spec['name']
+    out = ['pass %s: routine %s (sha256 %s), plan %s, %d RUNs' % (
+        name, info_stem(name) + '.bin', spec['info']['sha'], spec['plan_hash'],
+        len(spec['blocks']))]
+    if name == 'dense':
+        out.append('pages, in the order read: ' + ' '.join(
+            b[0].split()[1] for b in spec['blocks']))
+    elif name == 'fault-status':
+        out.append('status set (read before and after each case): ' + ', '.join(
+            '%s %08x' % (n, a) if a else n for a, n, _ in STATUS_SET))
+        for k, (n, a, why) in enumerate(STATUS_CASES):
+            out.append('case %d %-14s %08x  %s' % (k, n, a, why))
+        if spec['clear']:
+            out.append('--clear-status: before each case the routine WRITES:')
+            out += ['  %08x <- %08x  %s: %s' % (a, v, n, why) for a, v, n, why in STATUS_CLEAR]
+        else:
+            out.append('no register is written (the status clear is off; --clear-status would '
+                       'write: %s)' % ', '.join('%s %08x <- %08x' % (n, a, v)
+                                                for a, v, n, _ in STATUS_CLEAR))
+    elif name == 'mask':
+        out.append('the routine WRITES each of these %d registers (all ones but the kept-clear '
+                   'bits, then 0, then the saved value), and refuses any other address:'
+                   % len(spec['allow']))
+        out += ['  %08x %-24s %-7s ones %08x%s' % (a, n, i, p, ' (keeps %08x clear)' % k if k
+                                                    else '')
+                for a, n, i, p, k in spec['allow']]
+    return out
 
 
 # --- The comparison -----------------------------------------------------------------------
@@ -1096,6 +1724,9 @@ def report(unit_path, emu_path, known_path=None):
     """The Markdown report and whether the check passes."""
     uh, ur = read_records(unit_path)
     eh, er = read_records(emu_path)
+    up, ep = uh.get('pass', 'read'), eh.get('pass', 'read')
+    if up != ep:
+        sys.exit('compare: %s is a %s pass, %s a %s pass' % (unit_path, up, emu_path, ep))
     diffs = differences(ur, er)
     known = read_known(known_path)
     unlisted, stale = check_known(diffs, known)
@@ -1108,6 +1739,9 @@ def report(unit_path, emu_path, known_path=None):
              '- %d rows compared, %d differences: %d listed in the known list, %d not; %d known '
              'entries no longer differ' % (len(set(ur) | set(er)), len(diffs), len(listed),
                                            len(unlisted), len(stale)), '']
+    if uh.get('plan') != eh.get('plan'):
+        lines[-1:-1] = ['- the plans differ: unit %s, emu %s' % (uh.get('plan', '(read)'),
+                                                                  eh.get('plan', '(read)'))]
     by_dev = {}
     for d in diffs:
         by_dev.setdefault(instance_of(d[0]), []).append(d)
@@ -1131,6 +1765,10 @@ def report(unit_path, emu_path, known_path=None):
         lines += ['- %s %d %s: %s' % (known_name(a), w, k, reason)
                   for a, w, k, _, reason, _ in stale]
         lines.append('')
+    if up == 'mask':
+        for side, path in (('unit', unit_path), ('emu', emu_path)):
+            lines += ['## Mask facts, %s' % side, '', '```'] + \
+                mask_facts_text(path).rstrip('\n').split('\n') + ['```', '']
     return '\n'.join(lines) + '\n', not unlisted and not stale
 
 
@@ -1299,7 +1937,10 @@ ROUTINE_ERRORS = {
     3: "the SEC's fault path would reset the chip on a bus error (FCTL.EN, FCTL.SREN and "
        "SCTL7.FEN): the routine refuses to run",
     4: 'the results area is full',
-    5: "the block's marker did not fit in the results area"}
+    5: "the block's marker did not fit in the results area",
+    6: 'a restore failed (the mask pass)',
+    7: 'the mask pass\'s run was not armed: the routine wrote nothing',
+    8: 'the plan is for the other routine'}
 SESSION_FORMAT = 1
 ATTEMPTS = 3                    # tries of a request that is safe to send again (Session.req)
 DRAIN_QUIET_S = 0.3             # before a retry: the port quiet this long, at most DRAIN_LIMIT_S
@@ -1525,12 +2166,29 @@ class FakeMonitor:
       runs      {block: RUN's return value}: records made up to that number (the emulator
                 session's guess of a run it has seen); None for a block that hangs
       note      the note a routine that never returned left (magic, addr, arg)
-    `ops` lists the opcodes received, `log` the frames as cdc.log lines."""
+    The second routine (passes.S) is modelled too, with registers that behave:
+      faults    {addr: cause}: a read raises the exception (SEQSTAT's EXCAUSE takes the cause)
+      on_fault  called as on_fault(fake, addr) after each such read: what it leaves behind
+      wfaults   {addr: cause}: every write raises the exception and is not done
+      wfault_once  {addr: cause}: the first write raises the exception and is not done
+      ro        {addr: mask}: bits a write does not change
+      w1c       {addr: mask}: bits a write of 1 clears and a write of 0 leaves
+      allow     the mask routine's compiled-in list (mask_registers' form); default writes.tsv's
+      clears    the fault-status routine's compiled-in clear list; default STATUS_CLEAR
+    `ops` lists the opcodes received, `log` the frames as cdc.log lines, `writes` the register
+    writes the modelled routines made."""
 
     def __init__(self, regs=None, drop=(), corrupt=(), hang=None, fault_reset=False,
-                 runs=None, note=None, deny=None, late=()):
+                 runs=None, note=None, deny=None, late=(), faults=None, on_fault=None,
+                 wfaults=None, wfault_once=None, ro=None, w1c=None, allow=None, clears=None):
         self.mem = bytearray(LOAD_END - BASE)
         self.regs = dict(regs or {})
+        self.faults, self.on_fault = dict(faults or {}), on_fault
+        self.wfaults, self.wfault_once = dict(wfaults or {}), dict(wfault_once or {})
+        self.ro, self.w1c = dict(ro or {}), dict(w1c or {})
+        self.allow = allow
+        self.clears = clears if clears is not None else STATUS_CLEAR
+        self.seqstat, self.writes = 0, []
         if fault_reset:
             self.regs[SEC_FCTL] = FCTL_EN | FCTL_SREN
             self.regs[SEC_SCTL7] = SCTL_FEN
@@ -1657,6 +2315,8 @@ class FakeMonitor:
         self.put(RES_ADDR, RES_MAGIC, VERSION)
         self.put(RES_ADDR + 12, block, self.get(RES_ADDR + 16) + 1)
         magic, version, nblocks, _ = struct.unpack_from('<4I', self.mem, PLAN_ADDR - BASE)
+        if magic == PLAN2_MAGIC and version == VERSION:
+            return self.routine2(arg)
         if magic != PLAN_MAGIC or version != VERSION:
             return ERR_BASE + 1
         if block >= nblocks:
@@ -1699,13 +2359,167 @@ class FakeMonitor:
                         recs.append([ad, 1, r[1], r[0], r[2], r[3]])
                         last = r
         recs.append([block, probes_n, 0, ST_BLOCK, 0, 0])
+        return self.store(recs)
+
+    def store(self, recs, ret=None):
         count = self.get(RES_ADDR + 8)
         if count + len(recs) > RES_MAX:
             return ERR_BASE + 4
         for i, (a, c, aux, st, v1, v2) in enumerate(recs):
             self.put(RES_ADDR + RES_HDR + 16 * (count + i), a, c << 16 | aux << 8 | st, v1, v2)
         self.put(RES_ADDR + 8, count + len(recs))
-        return len(recs)
+        return len(recs) if ret is None else ret
+
+    # the second routine's registers
+    class Fault(Exception):
+        def __init__(self, cause):
+            super().__init__(cause)
+            self.cause = cause
+
+    def rd(self, addr):
+        if addr in self.faults:
+            self.seqstat = (self.seqstat & ~0x3F) | self.faults[addr]
+            if self.on_fault:
+                self.on_fault(self, addr)
+            raise FakeMonitor.Fault(self.faults[addr])
+        return self.value(addr, 4)
+
+    def wr(self, addr, v):
+        once = self.wfault_once.pop(addr, None)
+        cause = self.wfaults.get(addr, once)
+        if cause is not None:
+            self.seqstat = (self.seqstat & ~0x3F) | cause
+            raise FakeMonitor.Fault(cause)
+        self.writes.append((addr, v))
+        old = self.value(addr, 4)
+        ro, w1c = self.ro.get(addr, 0), self.w1c.get(addr, 0)
+        new = (old & ro) | (v & ~ro & ~w1c) | (old & w1c & ~v)
+        self.regs[addr] = new & 0xFFFFFFFF
+
+    def routine2(self, arg):
+        """passes.S on the plan in this memory (its MODE is the plan's)."""
+        block = arg & 0xFFFF
+        q = PLAN_ADDR - BASE
+        _, _, mode, count, items = struct.unpack_from('<5I', self.mem, q)
+        if block >= count:
+            return ERR_BASE + 2
+        fctl, sctl = self.word(SEC_FCTL), self.word(SEC_SCTL7)
+        self.put(RES_ADDR + 24, fctl, sctl)
+        if fctl & FCTL_EN and fctl & FCTL_SREN and sctl & SCTL_FEN:
+            return ERR_BASE + 3
+        if mode == 2 and not arg & ARG_ARMED:
+            return ERR_BASE + 7
+        recs = []
+        if self.runs is not None:
+            # made-up records (the emulator session's guess): the first counts every entry
+            n = self.runs.get(block, 2)
+            if n is None or n >= ERR_BASE:
+                return n
+            if mode == 1:
+                clear = len(self.clears) if arg & ARG_CLEAR else 0
+                total = clear + 2 * items + 3
+            else:
+                total = struct.unpack_from('<I', self.mem, q + 24 + 8 * block)[0]
+            recs = [[0, total if i == 0 else 0, 0, ST_MDATA, 0, 0] for i in range(n - 1)]
+            recs.append([block, total, 0, ST_BLOCK, 0, 0])
+            return self.store(recs)
+
+        def read(a):
+            try:
+                return ST_OK, 0, self.rd(a)
+            except FakeMonitor.Fault as e:
+                return ST_EXC, e.cause, 0
+        if mode == 1:
+            stat = struct.unpack_from('<%dI' % items, self.mem, q + 20)
+            target = struct.unpack_from('<I', self.mem, q + 20 + 4 * items + 8 * block)[0]
+
+            def status():
+                for a in stat:
+                    if a == 0:
+                        recs.append([0, 1, 0, ST_OK, self.seqstat, 0])
+                    else:
+                        st, aux, v = read(a)
+                        recs.append([a, 1, aux, st, v, 0])
+            if arg & ARG_CLEAR:
+                for a, v, _, _ in self.clears:
+                    try:
+                        self.wr(a, v)
+                        recs.append([a, 1, 0, ST_CLEAR, v, 0])
+                    except FakeMonitor.Fault as e:
+                        recs.append([a, 1, e.cause, ST_EXC, v, 0])
+            status()
+            if any(s <= target <= e for s, e in self.deny):
+                recs.append([target, 1, 0, ST_REFUSED, 0, 0])
+                hst = ST_NOEXC
+            else:
+                st, aux, v = read(target)
+                recs.append([target, 1, aux, st, v, self.seqstat if st == ST_EXC else 0])
+                hst = ST_OK if st == ST_EXC else ST_NOEXC
+            for a in (DSTAT_ADDR, FADDR_ADDR):
+                recs.append([a, 1, 0, hst, self.value(a, 4) if hst == ST_OK else 0, 0])
+            status()
+            recs.append([block, len(recs), 0, ST_BLOCK, 0, 0])
+            return self.store(recs)
+        # mode 2: the mask pass
+        allow = {a: keep for a, _, _, _, keep in (self.allow if self.allow is not None
+                                                   else mask_registers())}
+        first, n = struct.unpack_from('<2I', self.mem, q + 20 + 8 * block)
+        regs = [struct.unpack_from('<3I', self.mem, q + 20 + 8 * count + 12 * k)
+                for k in range(first, first + n)]
+        done, ret = 0, None
+        for a, width, pat in regs:
+            done += 1
+            saved = ones = zeros = rest = 0
+            fstep = rstep = cause = 0
+            keep = allow.get(a)
+            if keep is None:
+                st, cause = ST_REFUSED, 1
+            elif pat & keep:
+                st, cause = ST_REFUSED, 2
+            elif any(s <= a <= e for s, e in self.deny):
+                st, cause = ST_REFUSED, 3
+            elif width != 4:
+                st, cause = ST_REFUSED, 4
+            else:
+                try:
+                    saved = self.rd(a)
+                except FakeMonitor.Fault as e:
+                    st, fstep, cause = ST_EXC, 1, e.cause
+                else:
+                    if saved & keep:
+                        st = ST_BUSY
+                    else:
+                        try:
+                            step = 2
+                            self.wr(a, pat)
+                            step = 3
+                            ones = self.rd(a)
+                            step = 4
+                            self.wr(a, 0)
+                            step = 5
+                            zeros = self.rd(a)
+                        except FakeMonitor.Fault as e:
+                            fstep, cause = step, e.cause
+                        try:
+                            step = 6
+                            self.wr(a, saved)
+                            step = 7
+                            rest = self.rd(a)
+                            step = 8
+                            if rest != saved:
+                                raise FakeMonitor.Fault(None)
+                            st = ST_EXC if fstep else ST_OK
+                        except FakeMonitor.Fault as e:
+                            st, rstep = ST_RFAIL, step
+                            if not fstep and e.cause is not None:
+                                cause = e.cause
+            recs.append([a, 1, cause, st, saved, pat])
+            recs.append([ones, 0, fstep | rstep << 3, ST_MDATA, zeros, rest])
+            if st == ST_RFAIL:
+                ret = ERR_BASE + 6
+                break
+        recs.append([block, done, 0, ST_BLOCK, 0, 0])
+        return self.store(recs, ret)
 
 
 def describe(p):
@@ -1736,12 +2550,15 @@ class Session:
     written once every block is done or hung."""
 
     def __init__(self, link, image, info, plan_data, blocks, sdir, out, meta, watch=False,
-                 allow_fault_reset=False, echo=None, say=print, core='master'):
+                 allow_fault_reset=False, echo=None, say=print, core='master', pass_='read',
+                 rows=None, flags=0):
         self.link, self.image, self.info, self.plan_data = link, image, info, plan_data
         self.blocks, self.sdir, self.out, self.meta = blocks, sdir, out, meta
         self.watch, self.allow_fault_reset = watch, allow_fault_reset
         self.echo, self.say = echo, say
         self.core = core
+        # the pass: its rows, and the RUN argument's bits it sets (and the guard allows)
+        self.pass_, self.rows, self.flags = pass_, rows or rows_from, flags
         self.sent = []
         self.count = None           # records in the unit's results area, once known
         self.cur = None             # the block under way, for the log's retry events
@@ -1758,7 +2575,12 @@ class Session:
         registers and the results area; RUN only of the routine; LAST never clearing the note.
         Nothing here writes a register, the flash or the OTP. The monitor's RUN itself writes
         and deletes a note on the internal drive, the yaffs2 volume on the eMMC (README.md):
-        the one write the read pass cannot avoid with today's monitor."""
+        the one write the read pass cannot avoid with today's monitor.
+
+        The other passes send the same requests. A RUN's argument may carry only the block, the
+        watch and empty bits and the bits this session's pass sets: the fault-status probe's
+        clear bit only when it was asked for, the mask pass's armed bit only in a mask session
+        (which `sweep.py unit` starts only with the owner's go for its tier)."""
         op = p[0]
         if op not in MON_NAMES:
             raise Stop('refused to send monitor request %d: the read pass sends only %s'
@@ -1775,10 +2597,14 @@ class Session:
                 raise Stop('refused to READ %d words at %08x: the read pass reads only the SEC '
                            'fault registers and the results area' % (k, a))
         elif op == MON_RUN:
-            a, _, ms = struct.unpack('<III', p[1:13])
+            a, arg, ms = struct.unpack('<III', p[1:13])
             if a != self.info['entry'] or ms != RUN_MS:
                 raise Stop('refused to RUN %08x for %d ms: only the routine at %08x'
                            % (a, ms, self.info['entry']))
+            allowed = 0xFFFF | ARG_WATCH | ARG_EMPTY | self.flags
+            if arg & ~allowed:
+                raise Stop('refused to RUN with argument %08x: the %s pass sets no bit %08x'
+                           % (arg, self.pass_, arg & ~allowed))
         elif op == MON_LAST:
             if p != bytes([MON_LAST, 0]):
                 raise Stop('refused to clear the run note: that is a write to the drive')
@@ -1887,10 +2713,14 @@ class Session:
 
     # --- the session log
     def ident(self):
-        return {'format': SESSION_FORMAT, 'core': self.core,
-                'probe': '%s v%d' % (self.info['sha'], VERSION),
-                'plan': hashlib.sha256(self.plan_data).hexdigest()[:16],
-                'blocks': len(self.blocks)}
+        ident = {'format': SESSION_FORMAT, 'core': self.core,
+                 'probe': '%s v%d' % (self.info['sha'], VERSION),
+                 'plan': hashlib.sha256(self.plan_data).hexdigest()[:16],
+                 'blocks': len(self.blocks)}
+        if self.pass_ != 'read':
+            ident['pass'] = self.pass_
+            ident['flags'] = self.flags
+        return ident
 
     def load_log(self):
         if not os.path.exists(self.log_path):
@@ -2024,9 +2854,11 @@ class Session:
         where = '%s, %08x to %08x' % (name, span[0], span[1]) if span else name
         probes_n = sum(1 for _, _, c, _ in lst if c not in ('skip', 'labelled'))
         # the results area emptied by the first run of a session, and before a block whose
-        # records might not fit (every earlier block's are on disk already)
-        first = self.count is None or self.count + probes_n + 1 > RES_MAX
-        arg = i | (ARG_WATCH if self.watch else 0) | (ARG_EMPTY if first else 0)
+        # records might not fit (every earlier block's are on disk already); the mask pass
+        # writes two records a register
+        most = 2 * probes_n + 1 if self.pass_ == 'mask' else probes_n + 1
+        first = self.count is None or self.count + most > RES_MAX
+        arg = i | (ARG_WATCH if self.watch else 0) | (ARG_EMPTY if first else 0) | self.flags
         self.log['next'] = i
         self.mark(i, 'running', 'RUN %08x(%08x)' % (self.info['entry'], arg))
         try:
@@ -2055,6 +2887,8 @@ class Session:
             raise Stop('the monitor refused RUN of block %d: %s'
                        % (i, MON_STATUS.get(r[0], r[0]) if r else 'nothing'))
         ret = struct.unpack('<I', r[1:5])[0]
+        if ret == ERR_BASE + 6:
+            self.restore_failed(i, 0 if first else self.count)
         if ret >= ERR_BASE:
             why = ROUTINE_ERRORS.get(ret - ERR_BASE, 'error %#x' % ret)
             self.mark(i, 'failed', 'the routine returned %08x: %s' % (ret, why))
@@ -2065,6 +2899,39 @@ class Session:
             if self.states().get(i) == 'running':
                 self.mark(i, 'failed', '%s (RUN returned %d): %s' % (NOT_READ_BACK, ret, e))
             raise
+
+    def restore_failed(self, i, base):
+        """The mask pass's routine returned a failed restore for block i: its records so far are
+        read back and kept, the block logged `restore-failed`, and the session stops loudly."""
+        detail = 'its records could not be read back'
+        try:
+            hdr = self.read(RES_ADDR, RES_HDR // 4)
+            n = hdr[2] - base if hdr[0] == RES_MAGIC and hdr[2] >= base else 0
+            words = []
+            addr = RES_ADDR + RES_HDR + 16 * base
+            for off in range(0, 4 * n, READ_WORDS):
+                words += self.read(addr + 4 * off, min(READ_WORDS, 4 * n - off))
+            recs = [(words[k], words[k + 1] >> 16, (words[k + 1] >> 8) & 0xFF,
+                     words[k + 1] & 0xFF, words[k + 2], words[k + 3])
+                    for k in range(0, len(words), 4)]
+            self.append_records(i, recs)
+            body = [r for r in recs if r[3] != ST_BLOCK]
+            for k in range(0, len(body) - 1, 2):
+                (a, _, aux, st, saved, pat), (ones, _, baux, _, zeros, rest) = body[k:k + 2]
+                if st == ST_RFAIL:
+                    rstep = (baux >> 3) & 0xF
+                    detail = ('%08x: saved %08x, wrote %08x (read %08x) and 0 (read %08x), then '
+                              'the saved value: %s (read back %08x)'
+                              % (a, saved, pat, ones, zeros, MASK_STEPS.get(rstep, rstep), rest))
+        except Stop as e:
+            detail += ' (%s)' % e
+        self.mark(i, 'restore-failed', 'RESTORE FAILED: %s' % detail)
+        raise Stop('BLOCK %d (%s): A RESTORE FAILED.\n  %s\nThat register may no longer hold '
+                   'the value it had. The routine ran nothing after it. Switch the unit off with '
+                   'the power switch and on again: every register returns to its reset value. '
+                   'The session will not go on (not even with --resume) until the failure is '
+                   'understood; its records are in %s.' % (i, self.blocks[i][0], detail,
+                                                          self.rec_path), code=3)
 
     def read_block(self, i, base, ret, probes_n, readback=False):
         """The results header and block i's `ret` records from record `base`; checked, written
@@ -2164,6 +3031,11 @@ class Session:
     def run(self, resume=False, skip_hung=False, first_only=False):
         """The whole session; the record file when the pass is complete, else None."""
         todo = self.open_log(resume, skip_hung)
+        failed = [b for b, v in sorted(self.states().items()) if v == 'restore-failed']
+        if failed:
+            raise Stop('a restore failed in block %d of the session in %s: it does not go on. '
+                       'Understand the failure first; a new session needs another --session'
+                       % (failed[0], self.sdir), code=3)
         if first_only:
             if self.states().get(0) == 'done' or 0 not in todo:
                 raise Stop('--first-block-only: block 0 is done already in %s' % self.sdir)
@@ -2210,7 +3082,7 @@ class Session:
         for i in range(len(self.blocks)):
             if st.get(i) == 'done':
                 recs += stored[i]
-        rows = rows_from(self.blocks, recs)
+        rows = self.rows(self.blocks, recs)
         if self.link.audit_dir:
             add_emu_classes(rows, self.link.audit_dir)
         write_records(self.out, self.meta, rows)
@@ -2261,12 +3133,35 @@ def built():
     return info, image, blocks, plan_data
 
 
+OWNERS_GO = '--i-have-the-owners-go-for-tier'
+
+
 def unit(a):
-    """`sweep.py unit`: the read pass on a unit, closed loop, or --dry-run."""
-    info, image, blocks, plan_data = built()
-    sdir = a.session or os.path.join(BUILD, 'unit-session')
-    out = a.out or os.path.join(BUILD, 'unit-master-p2-read.tsv')
-    meta = unit_meta(info, a.bootloader, a.testos, a.unit_label)
+    """`sweep.py unit`: a pass on a unit, closed loop, or --dry-run. The mask pass prints every
+    register it will write before anything else, and opens the device only with the owner's go
+    for its tier (OWNERS_GO)."""
+    p = getattr(a, 'pass_', None) or 'read'
+    if p == 'read':
+        info, image, blocks, plan_data = built()
+        spec = dict(name='read', rows=rows_from, flags=0, allow=None)
+    else:
+        spec = pass_spec(p, records=getattr(a, 'records', None),
+                         clear=getattr(a, 'clear_status', False))
+        info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
+        for line in pass_lines(spec):
+            print(line)
+    if p == 'mask' and not a.dry_run and getattr(a, 'owners_go', None) != MASK_TIER:
+        print('the mask pass WRITES the registers above. It opens the unit only with %s %s, '
+              'given when the owner has said go for tier %s in this session; nothing was opened'
+              % (OWNERS_GO, MASK_TIER, MASK_TIER), file=sys.stderr)
+        return 2
+    sdir = a.session or os.path.join(BUILD, 'unit-session' + ('' if p == 'read' else '-' + p))
+    out = a.out or os.path.join(BUILD, 'unit-master-p2-%s.tsv' % p)
+    meta = with_pass(unit_meta(info, a.bootloader, a.testos, a.unit_label),
+                     spec if p != 'read' else None)
+    kw = dict(pass_=p, rows=spec['rows'], flags=spec['flags'])
+    if a.first_block_only and p not in ('read', 'dense'):
+        sys.exit('--first-block-only is for the read and dense passes')
     if a.dry_run:
         # Nothing is opened: the replies come from the fake monitor, so the reads after each
         # RUN are sized by its made-up records, not by what a unit would return.
@@ -2277,9 +3172,10 @@ def unit(a):
             n[0] += 1
             print('%5d %-8s %s' % (n[0], what, frame(payload, n[0]).hex()))
         with tempfile.TemporaryDirectory() as d:
-            s = Session(ChannelLink(FakeMonitor(), 'dry run'), image, info, plan_data, blocks,
-                        os.path.join(d, 's'), os.path.join(d, 'out.tsv'), meta, a.watch_hwerr,
-                        a.allow_fault_reset, echo=echo, say=lambda *x: None)
+            s = Session(ChannelLink(FakeMonitor(allow=spec['allow']), 'dry run'), image, info,
+                        plan_data, blocks, os.path.join(d, 's'), os.path.join(d, 'out.tsv'),
+                        meta, a.watch_hwerr, a.allow_fault_reset, echo=echo,
+                        say=lambda *x: None, **kw)
             try:
                 s.run(first_only=a.first_block_only)
             except Stop as e:
@@ -2290,14 +3186,15 @@ def unit(a):
     link = UnitLink(a.port or os.environ.get('TESTOS_PORT'))
     try:
         s = Session(link, image, info, plan_data, blocks, sdir, out, meta, a.watch_hwerr,
-                    a.allow_fault_reset)
+                    a.allow_fault_reset, **kw)
         try:
             res = s.run(a.resume, a.skip_hung, a.first_block_only)
         except Stop as e:
             print(str(e), file=sys.stderr)
             return e.code
         if a.first_block_only:
-            first_block_report(s, blocks, a.emu_records)
+            first_block_report(s, blocks, a.emu_records or os.path.join(
+                BUILD, 'emu-master-p2-%s.tsv' % p))
         elif res:
             print('wrote', res)
         return 0
@@ -2334,19 +3231,27 @@ def emu_session(a):
     from it. A RUN's return value decides how many records are read after it, so the first
     emulator run teaches the stand-in each block's count and a second run sends exactly the
     driver's requests."""
-    info, image, blocks, plan_data = built()
-    run_dir = a.run_dir or os.path.join(BUILD, 'emu-session-run')
-    sdir = a.session or os.path.join(BUILD, 'emu-session')
-    out = a.out or os.path.join(BUILD, 'emu-master-p2-session.tsv')
-    meta = emu_meta(info, a.bootloader, a.testos, a.start)
+    p = getattr(a, 'pass_', None) or 'read'
+    if p == 'read':
+        info, image, blocks, plan_data = built()
+        spec, kw, sfx = None, {}, ''
+    else:
+        spec = pass_spec(p, records=getattr(a, 'records', None),
+                         clear=getattr(a, 'clear_status', False))
+        info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
+        kw, sfx = dict(pass_=p, rows=spec['rows'], flags=spec['flags']), '-' + p
+    run_dir = a.run_dir or os.path.join(BUILD, 'emu-session-run' + sfx)
+    sdir = a.session or os.path.join(BUILD, 'emu-session' + sfx)
+    out = a.out or os.path.join(BUILD, 'emu-master-p2-session%s.tsv' % sfx)
+    meta = emu_meta(info, a.bootloader, a.testos, a.start, spec)
     runs = None
     for attempt in range(1, 5):
         guess_dir = os.path.join(BUILD, 'emu-session-guess')
         if os.path.exists(guess_dir):
             shutil.rmtree(guess_dir)
-        g = Session(ChannelLink(FakeMonitor(runs=runs)), image, info, plan_data, blocks,
-                    guess_dir, os.path.join(guess_dir, 'out.tsv'), meta, a.watch_hwerr,
-                    say=lambda *x: None)
+        g = Session(ChannelLink(FakeMonitor(runs=runs, allow=spec and spec['allow'])), image,
+                    info, plan_data, blocks, guess_dir, os.path.join(guess_dir, 'out.tsv'), meta,
+                    a.watch_hwerr, say=lambda *x: None, **kw)
         try:
             g.run()
         except Stop:
@@ -2358,7 +3263,7 @@ def emu_session(a):
         if os.path.exists(sdir):
             shutil.rmtree(sdir)
         s = Session(ReplayLink(pairs, out_dir), image, info, plan_data, blocks, sdir, out, meta,
-                    a.watch_hwerr, a.allow_fault_reset, say=lambda *x: None)
+                    a.watch_hwerr, a.allow_fault_reset, say=lambda *x: None, **kw)
         try:
             res = s.run()
         except Mismatch as e:
@@ -2387,7 +3292,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument('cmd', choices=['plan', 'build', 'selftest', 'emu', 'decode', 'compare',
                                     'check-writes', 'unit', 'emu-session', 'mask',
-                                    'read-faults', 'reset-values'])
+                                    'read-faults', 'reset-values', 'mask-facts'])
     ap.add_argument('files', nargs='*')
     ap.add_argument('--core', choices=['master', 'slave'], default='master')
     ap.add_argument('--bootloader', help='emu: the bootloader LDR (waffle-boot.ldr)')
@@ -2424,20 +3329,46 @@ def main():
     ap.add_argument('--dry-run', action='store_true',
                     help='unit: print every frame it would send; open no device')
     ap.add_argument('--unit-label', help='unit: a name for the unit in the record file')
+    ap.add_argument('--pass', dest='pass_', choices=PASSES, default='read',
+                    help='plan, build, selftest, emu, unit, emu-session: the pass (default read)')
+    ap.add_argument('--records', help='--pass dense: the record file whose one-word pages that '
+                                      'read a value are read whole (default the fixture)')
+    ap.add_argument('--clear-status', action='store_true',
+                    help='--pass fault-status: before each case WRITE the clear list '
+                         '(STATUS_CLEAR, printed first); off by default')
+    ap.add_argument(OWNERS_GO, dest='owners_go', metavar='TIER',
+                    help='unit --pass mask: the owner has said go for this tier (1) in this '
+                         'session; without it the mask pass opens nothing')
     a = ap.parse_args()
+    if a.clear_status and a.pass_ != 'fault-status':
+        sys.exit('--clear-status is for --pass fault-status')
+    if a.watch_hwerr and a.pass_ not in ('read', 'dense'):
+        sys.exit('--watch-hwerr is for the read routine (--pass read or dense)')
     if a.no_presets:
         OS_KEYS.append('reset_values = false')
-    if a.cmd == 'plan':
+    if a.cmd in ('plan', 'build') and a.pass_ != 'read':
+        for line in pass_lines(pass_spec(a.pass_, a.core, a.records, a.clear_status)):
+            print(line)
+    elif a.cmd == 'plan':
         plan(a.core)
     elif a.cmd == 'build':
         build(a.core)
     elif a.cmd == 'selftest':
-        selftest()
+        if a.pass_ == 'fault-status':
+            ok = selftest_status()
+        elif a.pass_ == 'mask':
+            ok = selftest_mask()
+        else:
+            selftest()
+        print('selftest: %s' % ('passed' if ok else 'FAILED'))
+        sys.exit(0 if ok else 1)
     elif a.cmd == 'emu':
         if not a.bootloader or not a.testos:
             sys.exit('emu needs --bootloader and --testos')
+        spec = None if a.pass_ == 'read' else pass_spec(a.pass_, a.core, a.records,
+                                                         a.clear_status)
         emu(a.bootloader, a.testos, a.out, a.watch_hwerr, a.start_ms, a.interp, a.run_dir,
-            a.start)
+            a.start, spec)
     elif a.cmd == 'unit':
         if a.resume and a.skip_hung:
             sys.exit('--resume or --skip-hung, not both')
@@ -2471,6 +3402,10 @@ def main():
             sys.exit('reset-values needs the unit\'s and the emulator\'s record files and --out')
         vals = write_reset_values(a.files[0], a.files[1], a.out)
         print('%s: %d registers' % (a.out, len(vals)))
+    elif a.cmd == 'mask-facts':
+        if len(a.files) != 1:
+            sys.exit('mask-facts needs a mask pass record file')
+        sys.stdout.write(mask_facts_text(a.files[0]))
     elif a.cmd == 'check-writes':
         addrs = []
         with open(a.files[0]) as f:

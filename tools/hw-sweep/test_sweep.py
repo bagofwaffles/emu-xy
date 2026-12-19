@@ -706,6 +706,342 @@ class SessionRetries(SessionCase):
         self.assertIsNone(s.read_back_candidate())
 
 
+class ReadPassUnchanged(unittest.TestCase):
+    def test_the_read_plan_is_the_fixtures(self):
+        # the fixture's header names this plan; the other passes must not change it
+        data = sweep.plan_bytes(sweep.probes('master'))
+        self.assertEqual(sweep.hashlib.sha256(data).hexdigest()[:16], 'bca0d108668b0df8')
+
+    def test_a_read_session_refuses_the_other_passes_bits(self):
+        s = sweep.Session(sweep.ChannelLink(sweep.FakeMonitor()), IMAGE, INFO,
+                          sweep.plan_bytes(small_blocks()), small_blocks(), '/nonexistent',
+                          '/nonexistent.tsv', META)
+        for bit in (sweep.ARG_CLEAR, sweep.ARG_ARMED):
+            with self.assertRaises(sweep.Stop):
+                s.guard(bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, 1 | bit,
+                                                             sweep.RUN_MS))
+        s.guard(bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, 1 | sweep.ARG_EMPTY,
+                                                     sweep.RUN_MS))
+
+
+class Dense(unittest.TestCase):
+    REGS = [(0x20004000, 32, 'SEC0', 'SEC0_GCTL'), (0x20010000, 32, 'X', 'X_A')]
+    READS = ('start\tend\tcore\tclass\treason\n'
+             '20030000\t20030fff\tboth\tskip\ta FIFO\n')
+
+    def test_pages_whose_one_word_read_a_value_nearest_first(self):
+        rows = ''.join('%08x\t32\tr\t%s\t%s\t-\n' % (p, r, v) for p, r, v in (
+            (0x20005000, 'ok', '00000001'), (0x20020000, 'ok', '00000000'),
+            (0x20031000, 'ok', '00000000'), (0x20006000, 'exc2e', '-'),
+            (0x20011000, 'ok', '00000000')))
+        with tempfile.TemporaryDirectory() as d:
+            rec = write(d, 'unit.tsv', HEAD % 'unit' + rows)
+            reads = write(d, 'reads.tsv', self.READS)
+            pages = sweep.dense_pages('master', rec, self.REGS, reads)
+            # 20005000 and 20011000 are next to a page read whole; 20020000 is 16 pages from
+            # one; 20031000 is next to a skipped page: last. 20006000 faulted: not read.
+            self.assertEqual(pages, [0x20005000, 0x20011000, 0x20020000, 0x20031000])
+            blocks = sweep.dense_probes('master', rec, self.REGS, reads)
+        self.assertEqual([b[0] for b in blocks][0], 'dense 20005000')
+        self.assertEqual([(a, n) for a, n, _, _ in blocks[0][1][:2]],
+                         [(0x20005000, 4), (0x20005004, 4)])
+        self.assertTrue(all(len(lst) == 1024 for _, lst in blocks))
+
+    def test_the_fixtures_dense_plan(self):
+        blocks = sweep.dense_probes('master')
+        self.assertEqual(len(blocks), 250)
+        names = [b[0] for b in blocks]
+        for p in (0x20007000, 0x2001B000, 0x200F1000, 0x200FF000, 0x20200000, 0x1FC05000,
+                  0x1FC09000):
+            self.assertIn('dense %08x' % p, names)
+        # the pages beside the crypto engines and the core trace page come last; their values
+        # are masked
+        tail = names[-12:]
+        self.assertIn('dense 200f1000', tail)
+        self.assertIn('dense 1fc05000', tail)
+        by = dict(blocks)
+        self.assertEqual({c for _, _, c, _ in by['dense 200f2000']}, {'masked'})
+        self.assertEqual({c for _, _, c, _ in by['dense 20007000']}, {None})
+        data = sweep.plan_bytes(blocks)
+        self.assertNotEqual(sweep.hashlib.sha256(data).hexdigest()[:16], 'bca0d108668b0df8')
+
+    def test_a_dense_session(self):
+        blocks = [('dense 20010000', [(0x20010000 + 4 * k, 4, None, None) for k in range(1024)]),
+                  ('dense 200f1000', [(0x200F1000 + 4 * k, 4, 'masked', {'reason': 'x'})
+                                      for k in range(1024)])]
+        with tempfile.TemporaryDirectory() as d:
+            meta = dict(META, pass_='dense', plan='dense 0123456789abcdef')
+            s = sweep.Session(sweep.ChannelLink(sweep.FakeMonitor()), IMAGE, INFO,
+                              sweep.plan_bytes(blocks), blocks, os.path.join(d, 's'),
+                              os.path.join(d, 's.tsv'), meta, say=lambda *x: None,
+                              pass_='dense')
+            hdr, rows = sweep.read_records(s.run())
+            self.assertEqual(s.load_log()['pass'], 'dense')
+        self.assertEqual((hdr['pass'], hdr['plan']), ('dense', 'dense 0123456789abcdef'))
+        self.assertEqual(len(rows), 2048)
+        self.assertEqual(rows[(0x200F1004, 32, 'r')], ('masked', '-', ['reason=masked']))
+        runs = [w for w, _ in s.sent if w.startswith('run')]
+        self.assertEqual(len(runs), 2, 'one page a RUN')
+
+
+def status_fake(**kw):
+    """A stand-in whose refused reads set what the unit showed after the read pass: the core's
+    DSTAT and fault address, and TRU0's address error for a TRU hole."""
+    def left(fake, addr):
+        fake.regs[sweep.DSTAT_ADDR] = 0x00020000
+        fake.regs[sweep.FADDR_ADDR] = addr
+        if addr & ~0xFFF == 0x20001000 and not fake.regs.get(0x200017EC, 0) & 2:
+            fake.regs[0x200017E8] = addr & 0xFFF
+            fake.regs[0x200017EC] = fake.regs.get(0x200017EC, 0) | 2
+    faults = {a: 0x2E for _, a, _ in sweep.STATUS_CASES if a != 0x20043068}
+    regs = {a: 0 for a, _, _ in sweep.STATUS_SET if a}
+    return sweep.FakeMonitor(regs=regs, faults=faults, on_fault=left, w1c={0x200017EC: 3},
+                             **kw)
+
+
+class FaultStatus(SessionCase):
+    def run_status(self, fake, clear=False, flags=None):
+        blocks, data = sweep.status_plan(clear)
+        flags = (sweep.ARG_CLEAR if clear else 0) if flags is None else flags
+        s = sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, data, blocks,
+                          os.path.join(self.d, 's'), os.path.join(self.d, 's.tsv'),
+                          dict(META, pass_='fault-status'), say=self.said.append,
+                          pass_='fault-status', rows=sweep.status_rows, flags=flags)
+        return s, sweep.read_records(s.run())[1]
+
+    def test_before_and_after_each_refused_read(self):
+        fake = status_fake()
+        s, rows = self.run_status(fake)
+        self.assertEqual(fake.writes, [], 'nothing written')
+        n = len(sweep.STATUS_CASES)
+        self.assertEqual(len(rows), n * (2 * len(sweep.STATUS_SET) + 3))
+        # the control reads, and its handler saw nothing
+        self.assertEqual(rows[(0x20043068, 32, 'c0-read')][0], 'ok')
+        self.assertEqual(rows[(sweep.DSTAT_ADDR, 32, 'c0-handler')][0], 'noexc')
+        # the first refused read: DSTAT 0 before, the fault after (it stays: the next case's
+        # before holds it)
+        self.assertEqual(rows[(sweep.DSTAT_ADDR, 32, 'c1-before')][1], '00000000')
+        self.assertEqual(rows[(sweep.DSTAT_ADDR, 32, 'c1-after')][1], '00020000')
+        self.assertEqual(rows[(sweep.DSTAT_ADDR, 32, 'c2-before')][1], '00020000')
+        # the empty page: the handler saw its address
+        self.assertEqual(rows[(0x20009000, 32, 'c3-read')],
+                         ('exc2e', '-', ['name=empty-page', 'seqstat=0000002e']))
+        self.assertEqual(rows[(sweep.DSTAT_ADDR, 32, 'c3-after')][1], '00020000')
+        self.assertEqual(rows[(sweep.FADDR_ADDR, 32, 'c3-handler')][1], '20009000')
+        self.assertEqual(rows[(0, 32, 'c3-after')][1], '0000002e')         # SEQSTAT
+        # TRU0: clean before its own case, its address error after
+        last = 'c%d' % (n - 1)
+        self.assertEqual(rows[(0x200017EC, 32, last + '-before')][1], '00000000')
+        self.assertEqual(rows[(0x200017EC, 32, last + '-after')][1], '00000002')
+        self.assertEqual(rows[(0x200017E8, 32, last + '-after')][1], '000001a0')
+
+    def test_the_clear_writes_only_its_list_and_only_when_asked(self):
+        fake = status_fake()
+        s, rows = self.run_status(fake, clear=True)
+        want = [(a, v) for a, v, _, _ in sweep.STATUS_CLEAR] * len(sweep.STATUS_CASES)
+        self.assertEqual(fake.writes, want)
+        self.assertEqual(rows[(0x200017EC, 32, 'c0-clear')],
+                         ('cleared', '00000003', ['name=TRU0_STAT']))
+        # without --clear-status the session refuses to send the clear bit
+        s = sweep.Session(sweep.ChannelLink(status_fake()), IMAGE, INFO, b'', [], self.d,
+                          self.d + '.tsv', META, pass_='fault-status', flags=0)
+        with self.assertRaises(sweep.Stop):
+            s.guard(bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, sweep.ARG_CLEAR,
+                                                         sweep.RUN_MS))
+
+    def test_the_cases_and_the_set_are_what_the_unit_showed(self):
+        _, unit = sweep.read_records(sweep.FIXTURE)
+        for name, a, _ in sweep.STATUS_CASES:
+            self.assertEqual(unit[(a, 32, 'r')][0], 'ok' if name == 'control' else 'exc2e', name)
+        for a, name, _ in sweep.STATUS_SET:
+            if a:
+                self.assertEqual(unit[(a, 32, 'r')][0], 'ok', name)
+        for a, _, name, _ in sweep.STATUS_CLEAR:
+            self.assertTrue(sweep.check_writes([(a, 4)], 'master'), '%s is denied in '
+                            'writes.tsv: the clear is its own opt-in' % name)
+
+
+def mask_blocks(regs):
+    return sweep.mask_plan([(a, 'R%x' % a, inst, pat, keep) for a, inst, pat, keep in regs])
+
+
+class MaskPass(SessionCase):
+    A, B, C, D = 0x2007C004, 0x2007C00C, 0x2007C008, 0x2007D004
+
+    def session(self, fake, regs, flags=sweep.ARG_ARMED, name='m'):
+        blocks, data = mask_blocks(regs)
+        return sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, data, blocks,
+                             os.path.join(self.d, name), os.path.join(self.d, name + '.tsv'),
+                             dict(META, pass_='mask'), say=self.said.append, pass_='mask',
+                             rows=sweep.mask_rows, flags=flags)
+
+    def allow(self, *addrs):
+        return [(a, 'R', 'X', 0xFFFFFFFF & ~k, k) for a, k in addrs]
+
+    def test_the_tier_1_list(self):
+        regs = sweep.mask_registers()
+        insts = {i for _, _, i, _, _ in regs}
+        self.assertEqual(insts, {'TIMER0', 'DMA0', 'DMA1', 'DMA2', 'DMA3', 'DMA6', 'DMA7',
+                                 'DMA14', 'DMA15'})
+        self.assertFalse([a for a, _, _, _, _ in regs if 0x200B0000 <= a < 0x200B2000],
+                         'CRC0 and CRC1 are out of tier 1')
+        self.assertEqual(sweep.check_writes([(a, 4) for a, _, _, _, _ in regs], 'master'), [])
+        cfg = {a: (p, k) for a, n, _, p, k in regs if n.endswith('_CFG') and n.startswith('DMA')}
+        self.assertEqual(len(cfg), 8)
+        self.assertTrue(all(v == (0xFFFFFFFE, 1) for v in cfg.values()))
+
+    def test_storage_read_only_bits_and_the_facts(self):
+        regs = [(self.A, 'DMA0', 0xFFFFFFFF, 0), (self.B, 'DMA0', 0xFFFFFFFF, 0),
+                (self.C, 'DMA0', 0xFFFFFFFE, 1)]
+        fake = sweep.FakeMonitor(regs={self.A: 0x1234, self.B: 0x10, self.C: 0},
+                                 ro={self.B: 0xFFFF0000},
+                                 allow=self.allow((self.A, 0), (self.B, 0), (self.C, 1)))
+        out = self.session(fake, regs).run()
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(self.A, 32, 'save')], ('ok', '00001234', ['pattern=ffffffff']))
+        self.assertEqual(rows[(self.A, 32, 'ones')][1], 'ffffffff')
+        self.assertEqual(rows[(self.A, 32, 'restore')], ('ok', '00001234', ['restore=held']))
+        self.assertEqual(fake.regs[self.A], 0x1234, 'restored')
+        facts = sweep.mask_facts(rows)
+        self.assertEqual(facts[self.A]['writable'], 0xFFFFFFFF)
+        self.assertEqual(facts[self.B]['writable'], 0x0000FFFF)
+        self.assertEqual(facts[self.B]['ones_differ'], 0xFFFF0000)
+        self.assertEqual(facts[self.C]['pattern'], 0xFFFFFFFE)
+        self.assertTrue(all(f['restored'] for f in facts.values()))
+        self.assertIn('restore held', sweep.mask_facts_text(out))
+        # the writes: ones, zeros, the saved value; the enable bit never written as 1
+        self.assertEqual([v for a, v in fake.writes if a == self.C], [0xFFFFFFFE, 0, 0])
+
+    def test_restore_on_an_exception_during_the_write(self):
+        regs = [(self.A, 'DMA0', 0xFFFFFFFF, 0)]
+        fake = sweep.FakeMonitor(regs={self.A: 0x55}, wfault_once={self.A: 0x2E},
+                                 allow=self.allow((self.A, 0)))
+        _, rows = sweep.read_records(self.session(fake, regs).run())
+        self.assertEqual(rows[(self.A, 32, 'ones')], ('exc2e', '-', ['at=write']))
+        self.assertEqual(rows[(self.A, 32, 'zeros')][0], 'skipped')
+        self.assertEqual(rows[(self.A, 32, 'restore')], ('ok', '00000055', ['restore=held']))
+        self.assertEqual(fake.writes, [(self.A, 0x55)], 'only the restore went through')
+
+    def test_a_failed_restore_stops_the_block_and_the_session(self):
+        # a write-1-to-clear bit set before: the restore cannot set it again
+        regs = [(self.A, 'DMA0', 0xFFFFFFFF, 0), (self.B, 'DMA0', 0xFFFFFFFF, 0),
+                (self.C, 'DMA0', 0xFFFFFFFE, 1), (self.D, 'DMA1', 0xFFFFFFFF, 0)]
+        fake = sweep.FakeMonitor(regs={self.A: 0, self.B: 0x1}, w1c={self.B: 0x1},
+                                 allow=self.allow((self.A, 0), (self.B, 0), (self.C, 1),
+                                                  (self.D, 0)))
+        s = self.session(fake, regs)
+        e = self.stop(s)
+        self.assertEqual(e.code, 3)
+        self.assertIn('A RESTORE FAILED', str(e))
+        self.assertIn('2007c00c: saved 00000001', str(e))
+        self.assertIn('power switch', str(e))
+        self.assertEqual(self.states(s), {0: 'restore-failed'})
+        self.assertNotIn(self.C, [a for a, _ in fake.writes], 'nothing after it in the block')
+        self.assertEqual(fake.ops.count(sweep.MON_RUN), 1, 'no further block')
+        self.assertIn(0, s.stored_records(), 'its records are kept')
+        e = self.stop(self.session(fake, regs), resume=True)
+        self.assertIn('restore failed in block 0', str(e))
+
+    def test_a_write_that_always_faults_fails_its_restore(self):
+        regs = [(self.A, 'DMA0', 0xFFFFFFFF, 0)]
+        fake = sweep.FakeMonitor(regs={self.A: 7}, wfaults={self.A: 0x2E},
+                                 allow=self.allow((self.A, 0)))
+        e = self.stop(self.session(fake, regs))
+        self.assertIn('restore write', str(e))
+
+    def test_the_routine_refuses_what_is_not_on_its_list(self):
+        # the plan asks for an address the routine's own list lacks, and a pattern that sets a
+        # kept-clear bit: the routine writes neither (the stand-in models passes.S; the real
+        # routine is checked by test_the_mask_routine_in_emu_xy)
+        regs = [(0x20004010, 'SEC0', 0xFFFFFFFF, 0), (self.C, 'DMA0', 0xFFFFFFFF, 0)]
+        fake = sweep.FakeMonitor(allow=self.allow((self.C, 1)))
+        _, rows = sweep.read_records(self.session(fake, regs).run())
+        self.assertEqual(rows[(0x20004010, 32, 'save')][0], 'refused')
+        self.assertIn('reason=not on the routine\'s allow list', rows[(0x20004010, 32, 'save')][2])
+        self.assertIn('reason=the pattern sets a kept-clear bit', rows[(self.C, 32, 'save')][2])
+        self.assertEqual(fake.writes, [])
+
+    def test_unarmed_the_routine_writes_nothing(self):
+        regs = [(self.A, 'DMA0', 0xFFFFFFFF, 0)]
+        fake = sweep.FakeMonitor(allow=self.allow((self.A, 0)))
+        s = self.session(fake, regs, flags=0)
+        e = self.stop(s)
+        self.assertIn('not armed', str(e))
+        self.assertEqual(fake.writes, [])
+
+    def test_the_guard_allows_only_the_armed_bit(self):
+        s = self.session(sweep.FakeMonitor(), [(self.A, 'DMA0', 0xFFFFFFFF, 0)])
+        s.guard(bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, sweep.ARG_ARMED,
+                                                     sweep.RUN_MS))
+        for bad in (bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, sweep.ARG_CLEAR,
+                                                         sweep.RUN_MS),
+                    bytes([2]) + struct.pack('<II', self.A, 1)):              # WRITE
+            with self.assertRaises(sweep.Stop):
+                s.guard(bad)
+
+    def unit_args(self, **kw):
+        a = dict(session=os.path.join(self.d, 'u'), out=None, bootloader=None, testos=None,
+                 unit_label=None, dry_run=False, watch_hwerr=False, allow_fault_reset=False,
+                 first_block_only=False, port=None, resume=False, skip_hung=False,
+                 emu_records=None, pass_='mask', records=None, clear_status=False,
+                 owners_go=None)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def with_fake_build(self, fn):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        allow = sweep.mask_registers()
+        blocks, data = sweep.mask_plan(allow)
+        spec = dict(name='mask', info=INFO, image=IMAGE, blocks=blocks, plan=data,
+                    rows=sweep.mask_rows, flags=sweep.ARG_ARMED, plan_hash='0' * 16,
+                    allow=allow, clear=False)
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.pass_spec
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.pass_spec = lambda *a, **k: spec
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fn()
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.pass_spec = saved
+        return code, out.getvalue(), err.getvalue(), allow
+
+    def test_the_mask_pass_will_not_start_without_the_owners_go(self):
+        for go in (None, '2'):
+            code, out, err, allow = self.with_fake_build(
+                lambda: sweep.unit(self.unit_args(owners_go=go)))
+            self.assertEqual(code, 2)
+            self.assertIn(sweep.OWNERS_GO, err)
+            self.assertIn('nothing was opened', err)
+            # every register it would write is listed first
+            for a, _, _, _, _ in allow:
+                self.assertIn('%08x' % a, out)
+
+    def test_the_mask_dry_run_lists_and_frames_and_opens_nothing(self):
+        code, out, _, allow = self.with_fake_build(
+            lambda: sweep.unit(self.unit_args(dry_run=True)))
+        self.assertEqual(code, 0)
+        self.assertIn('WRITES each of these %d registers' % len(allow), out)
+        self.assertIn('no device was opened', out)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 9)
+
+    @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
+                         'needs BFIN_GNU_BIN and EMU_XY')
+    def test_the_mask_routine_in_emu_xy(self):
+        # the real routine, built with the real list, under `emu-xy cost call`: unarmed it
+        # writes nothing; armed it refuses a RAM word and SEC0_FCTL itself
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(sweep.selftest_mask(), out.getvalue())
+
+    @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
+                         'needs BFIN_GNU_BIN and EMU_XY')
+    def test_the_status_routine_in_emu_xy(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(sweep.selftest_status(), out.getvalue())
+
+
 class SessionLinks(unittest.TestCase):
     def test_replay_checks_each_request(self):
         a, b = bytes([0]), bytes([1, 0, 0, 0, 0x20, 1])
