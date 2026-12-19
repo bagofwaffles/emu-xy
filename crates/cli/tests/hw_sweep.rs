@@ -1,0 +1,119 @@
+//! The hardware read pass (`tools/hw-sweep/`) against its fixture, a unit's master MMR reads at
+//! the test OS's monitor (`hw_sweep/unit-master-p2-read.tsv`, masked by `tools/hw-sweep/
+//! reads.tsv`).
+//!
+//! - **The fixture** is whole and masked: its header names the chain and the images' SHA-256
+//!   prefixes, every row is a record, and no row a masked or skipped range of reads.tsv touches
+//!   holds a value.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixture() -> PathBuf {
+    root().join("crates/cli/tests/hw_sweep/unit-master-p2-read.tsv")
+}
+
+/// A record file: its `# key value` header lines and its rows by (address, width, step), as
+/// (result, value, class).
+struct Records {
+    head: BTreeMap<String, String>,
+    rows: BTreeMap<(u32, u32, String), (String, String, String)>,
+}
+
+fn records(path: &Path) -> Records {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut head = BTreeMap::new();
+    let mut rows = BTreeMap::new();
+    let mut columns = false;
+    for (n, line) in text.lines().enumerate() {
+        if let Some(h) = line.strip_prefix("# ") {
+            let (k, v) = h.split_once(' ').unwrap_or((h, ""));
+            head.insert(k.to_string(), v.to_string());
+            continue;
+        }
+        if !columns {
+            assert_eq!(
+                line,
+                "addr\twidth\tstep\tresult\tvalue\tclass",
+                "line {}",
+                n + 1
+            );
+            columns = true;
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        assert_eq!(f.len(), 6, "line {}: {line}", n + 1);
+        let addr = u32::from_str_radix(f[0], 16).unwrap();
+        let width: u32 = f[1].parse().unwrap();
+        assert!(matches!(width, 8 | 16 | 32), "line {}", n + 1);
+        let key = (addr, width, f[2].to_string());
+        let old = rows.insert(key, (f[3].to_string(), f[4].to_string(), f[5].to_string()));
+        assert!(old.is_none(), "line {}: a second row", n + 1);
+    }
+    Records { head, rows }
+}
+
+/// The 16-hex-digit prefix `name=` gives in a `chain` header.
+fn chain_sha<'a>(chain: &'a str, name: &str) -> Option<&'a str> {
+    chain
+        .split(' ')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+        .filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[test]
+fn the_fixture_is_whole_and_masked() {
+    let f = records(&fixture());
+    for (k, v) in [("side", "unit"), ("core", "master"), ("pass", "read")] {
+        assert_eq!(f.head.get(k).map(String::as_str), Some(v), "header {k}");
+    }
+    let chain = f.head.get("chain").expect("a chain header");
+    for image in ["waffle-boot", "testos"] {
+        assert!(
+            chain_sha(chain, image).is_some(),
+            "the chain names {image}'s SHA-256"
+        );
+    }
+    assert!(f.head.contains_key("masked"), "masked by reads.tsv");
+    let mut ok = 0;
+    for ((a, _, _), (res, val, _)) in &f.rows {
+        match res.as_str() {
+            "ok" => {
+                assert!(
+                    val.len() <= 8 && u32::from_str_radix(val, 16).is_ok(),
+                    "{a:08x}: {val}"
+                );
+                ok += 1;
+            }
+            "exc2e" | "masked" | "skipped" => assert_eq!(val, "-", "{a:08x}"),
+            other => panic!("{a:08x}: result {other}"),
+        }
+    }
+    assert!(ok > 30_000, "{ok} values");
+    // no value inside a range reads.tsv masks or skips for the master
+    let reads = std::fs::read_to_string(root().join("tools/hw-sweep/reads.tsv")).unwrap();
+    let mut hidden = Vec::new();
+    for line in reads.lines().filter(|l| !l.starts_with('#')).skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if !matches!(f[2], "master" | "both") || !matches!(f[3], "masked" | "skip" | "labelled") {
+            continue;
+        }
+        let s = u32::from_str_radix(f[0], 16).unwrap();
+        let e = u32::from_str_radix(f[1], 16).unwrap();
+        hidden.push((s, e));
+    }
+    assert!(!hidden.is_empty());
+    for ((a, w, _), (res, _, _)) in &f.rows {
+        let end = a + w / 8 - 1;
+        if hidden.iter().any(|&(s, e)| *a <= e && end >= s) {
+            assert!(
+                res == "masked" || res == "skipped" || res == "exc2e",
+                "{a:08x} holds a value reads.tsv hides"
+            );
+        }
+    }
+}
