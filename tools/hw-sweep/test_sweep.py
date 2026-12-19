@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -1214,6 +1215,339 @@ class MaskTier2(SessionCase):
             self.assertTrue(v & k == 0 or v == 0, 'no kept-clear bit written as 1')
 
 
+FRAME_LINE = re.compile(r'^ *\d+ (ping|last|peek|poke|srun) ')
+
+
+def slave_fake(**kw):
+    """The master's stand-in monitor with a stand-in slave behind its MON_BUS."""
+    return sweep.FakeMonitor(slave=sweep.FakeMonitor(deny=sweep.deny_ranges('slave'), **kw))
+
+
+class SlavePass(SessionCase):
+    def slave_session(self, fake, blocks=None, name='s', **kw):
+        blocks = blocks or small_blocks()
+        return sweep.SlaveSession(sweep.ChannelLink(fake), IMAGE, INFO, sweep.plan_bytes(blocks),
+                                  blocks, os.path.join(self.d, name),
+                                  os.path.join(self.d, name + '.tsv'), dict(META, core='slave'),
+                                  say=self.said.append, core='slave', **kw)
+
+    def test_a_program_is_testos_mons_session(self):
+        # Monitor.session's program (waffle-boot tools/testos_mon.py), for one session
+        hdr = struct.pack('<BBHII', 0x0E, 0, 0, 0x89F10000, 0)
+        theirs = (b's\x01' + b't' + bytes([len(hdr)]) + hdr + b'w\x00'
+                  + struct.pack('<I', 500000) + b's\x00' + b'w\x01' + struct.pack('<I', 500000)
+                  + b's\x01' + b'r\x08' + b'w\x00' + struct.pack('<I', 500000) + b's\x00'
+                  + b'c\x00')
+        self.assertEqual(sweep.bus_program([(sweep.S_PEEK, 0x89F10000, 0, 500000)]), theirs)
+        most = [(sweep.S_POKE, sweep.BASE + 4 * k, k, sweep.RISE_US)
+                for k in range(sweep.BUS_SESSIONS)]
+        prog = sweep.bus_program(most)
+        self.assertLessEqual(len(prog), 248)
+        self.assertEqual(sweep.bus_sessions(prog), most)
+        self.assertLessEqual(sweep.SESSION_OUT * sweep.BUS_SESSIONS + 1, 248)
+        for bad in (theirs[:-2] + b'd' + struct.pack('<I', 5) + b'c\x00',      # a delay
+                    b'T' + theirs,                                            # raw SPI0 set-up
+                    theirs.replace(b'\x0e\x00', b'\x0a\x00', 1),              # another request
+                    theirs[:-2]):                                             # no c0
+            with self.assertRaises(ValueError):
+                sweep.bus_sessions(bad)
+        with self.assertRaises(ValueError):
+            sweep.bus_program(most + most[:1])
+
+    def test_the_slave_plan(self):
+        blocks = sweep.slave_probes()
+        _, rows = sweep.read_records(sweep.FIXTURE)
+        ok = {(a, w // 8) for (a, w, _), (r, _, _) in rows.items() if r == 'ok'}
+        out = [(0x20004000, 0x20004FFF), (0x20040000, 0x200400FF), (0x20055000, 0x20058FFF),
+               (0x20076000, 0x20076FFF), (0x20080000, 0x20085FFF), (0x40000000, 0x4FFFFFFF),
+               (0x20075000, 0x20075FFF)]
+        n = 0
+        for name, lst in blocks:
+            self.assertLessEqual(len(lst), sweep.SLAVE_BLOCK)
+            self.assertEqual(len({name.split()[0] for name in [name]}), 1)
+            for a, k, c, _ in lst:
+                n += 1
+                self.assertIn((a, k), ok, '%08x read ok on the master' % a)
+                self.assertNotIn(c, ('skip', 'labelled'))
+                for s_, e in out:
+                    self.assertFalse(a <= e and a + k - 1 >= s_, '%08x is left out' % a)
+        self.assertGreater(n, 1500)
+        words = sweep.slave_probes(words_only=True)
+        self.assertTrue(all(k == 4 and a % 4 == 0 for _, lst in words for a, k, _, _ in lst))
+        self.assertGreater(sum(len(lst) for _, lst in words), 1400)
+        self.assertTrue(blocks[-1][0].startswith('USB0'))
+        self.assertTrue(blocks[0][0].startswith('RCU0'))
+        # the master's read pass is untouched by the slave's
+        data = sweep.plan_bytes(sweep.probes('master'))
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:16], 'bca0d108668b0df8')
+
+    def test_a_whole_slave_session_matches_the_masters_routine(self):
+        regs = {0x20001000: 5, 0x20001004: 5, 0x20002008: 0x1234}
+        fake = slave_fake(regs=regs)
+        s = self.slave_session(fake)
+        out = s.run()
+        ref = self.session(sweep.FakeMonitor(regs=regs), name='m').run()
+        strip = lambda t: [x for x in t.splitlines() if not x.startswith('# ')]  # noqa: E731
+        self.assertEqual(strip(self.read(out)), strip(self.read(ref)))
+        self.assertIn('# core slave', self.read(out))
+        # to the master: PING, LAST and BUS only; to the slave: PEEK, POKE, SRUN
+        self.assertEqual(set(fake.ops), {sweep.MON_PING, sweep.MON_LAST, sweep.MON_BUS})
+        self.assertEqual(set(fake.slave.ops), {sweep.S_PEEK, sweep.S_POKE, sweep.S_SRUN})
+        self.assertEqual(fake.slave.ops.count(sweep.S_SRUN), len(small_blocks()))
+        self.assertIsNone(fake.note, 'no RUN, so no run note')
+        for _, p in s.sent:
+            if p[0] == sweep.MON_BUS:
+                for cmd, a0, _, _ in sweep.bus_sessions(p[1:]):
+                    if cmd == sweep.S_POKE:
+                        self.assertTrue(sweep.BASE <= a0 < sweep.RES_ADDR)
+
+    def test_the_guard(self):
+        s = self.slave_session(slave_fake())
+        def prog(*ss):
+            # sessions joined by hand: bus_program itself makes no more than BUS_SESSIONS
+            return bytes([sweep.MON_BUS]) + b''.join(
+                sweep.bus_program([x])[:-2] for x in ss) + b'c\x00'
+        R = sweep.RISE_US
+        for p in (prog((sweep.S_PEEK, 0x20057000, 0, R)),                 # an MMR of the slave
+                  prog((sweep.S_POKE, sweep.RES_ADDR, 0, R)),             # past the plan
+                  prog((sweep.S_POKE, 0x20004010, 0, R)),                 # a register
+                  prog((sweep.S_SRUN, ENTRY, sweep.ARG_WATCH, sweep.SRUN_US)),
+                  prog((sweep.S_SRUN, ENTRY + 4, 0, sweep.SRUN_US)),
+                  prog((sweep.S_SRUN, ENTRY, 0, sweep.SRUN_US), (sweep.S_PEEK, sweep.RES_ADDR, 0, R)),
+                  prog((sweep.S_PEEK, sweep.SEC_FCTL, 0, R), (sweep.S_PEEK, sweep.SEC_SCTL7, 0, R)),
+                  bytes([sweep.MON_BUS]) + b'T' + bytes(9) + b'c\x00',
+                  bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, 0, sweep.RUN_MS),
+                  bytes([sweep.MON_LOAD]) + struct.pack('<I', sweep.BASE) + b'\0' * 4,
+                  bytes([sweep.MON_READ]) + struct.pack('<IB', sweep.RES_ADDR, 1),
+                  bytes([2]) + bytes(8),
+                  bytes([sweep.MON_LAST, 1])):
+            with self.assertRaises(sweep.Stop, msg=p[:8].hex()):
+                s.guard(p)
+        for p in (prog((sweep.S_PEEK, sweep.SEC_FCTL, 0, R)),
+                  prog((sweep.S_PEEK, sweep.SEC_SCTL7, 0, R)),
+                  prog((sweep.S_PEEK, sweep.RES_ADDR, 0, R)),
+                  prog((sweep.S_POKE, sweep.BASE, 1, R)),
+                  prog((sweep.S_SRUN, ENTRY, 3 | sweep.ARG_EMPTY, sweep.SRUN_US)),
+                  bytes([sweep.MON_PING]), bytes([sweep.MON_LAST, 0])):
+            s.guard(p)
+
+    def test_a_block_that_hangs_the_slave_then_resume(self):
+        fake = slave_fake(hang=1)
+        e = self.stop(self.slave_session(fake))
+        self.assertEqual(e.code, 2)
+        for words in ('THE SLAVE DID NOT ANSWER BLOCK 1', 'power switch', '--resume',
+                      'no RUN'):
+            self.assertIn(words, str(e))
+        s = self.slave_session(fake)
+        self.assertEqual(self.states(s), {0: 'done', 1: 'hung'})
+        # still stuck (no power switch): the PEEKs of the pre-flight find no slave; nothing loaded
+        n = len(fake.slave.ops)
+        e = self.stop(s, resume=True)
+        self.assertEqual(e.code, 2)
+        self.assertIn('PEEK of 20004010', str(e))
+        self.assertEqual(len(fake.slave.ops), n)
+        # after the power switch: loaded again, block 1 left out, the rest done
+        s = self.slave_session(slave_fake())
+        out = s.run(resume=True)
+        st = self.states(s)
+        self.assertEqual(st[1], 'hung')
+        self.assertTrue(all(v == 'done' for b, v in st.items() if b != 1))
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20002000, 32, 'r')][0], 'hang')
+        self.assertEqual(rows[(0x20001000, 32, 'r')][0], 'ok')
+
+    def test_a_block_left_running_by_a_lost_host(self):
+        fake = slave_fake()
+        s = self.slave_session(fake)
+        s.run(first_only=True)
+        log = s.load_log()
+        log['state']['1'] = 'running'
+        log['next'] = 1
+        s.log = log
+        s.save_log()
+        fake.slave.dead = True
+        e = self.stop(self.slave_session(fake), resume=True)
+        self.assertEqual(e.code, 2)
+        self.assertEqual(self.states(self.slave_session(fake))[1], 'hung')
+
+    def test_the_slaves_sec_would_reset(self):
+        e = self.stop(self.slave_session(slave_fake(fault_reset=True)))
+        self.assertIn('slave\'s SEC would reset', str(e))
+
+    def unit_args(self, **kw):
+        a = dict(session=os.path.join(self.d, 'u'), out=None, bootloader=None, testos=None,
+                 unit_label=None, dry_run=False, watch_hwerr=False, allow_fault_reset=False,
+                 first_block_only=False, port=None, resume=False, skip_hung=False,
+                 emu_records=None, pass_='read', records=None, core='slave', slave_srun=False)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def with_fake_build(self, fn):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+
+        def spec_of(records=None, way='peek'):
+            blocks = sweep.slave_probes(words_only=way == 'peek')
+            return dict(name='read', core='slave', way=way, info=INFO, image=IMAGE,
+                        blocks=blocks, plan=sweep.plan_bytes(blocks), plan_hash='0' * 16,
+                        rows=sweep.rows_from, flags=0)
+        blocks = spec_of()['blocks']
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.slave_spec
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.slave_spec = spec_of
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fn()
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.slave_spec = saved
+        return code, out.getvalue(), err.getvalue(), blocks
+
+    def test_the_dry_run_opens_nothing(self):
+        code, out, _, blocks = self.with_fake_build(
+            lambda: sweep.slave_unit(self.unit_args(dry_run=True)))
+        self.assertEqual(code, 0)
+        self.assertIn('no device was opened', out)
+        self.assertIn('left out on the slave', out)
+        frames = [x.split() for x in out.splitlines() if FRAME_LINE.match(x)]
+        n = sum(len(lst) for _, lst in blocks)
+        self.assertEqual([f[1] for f in frames[:2]], ['ping', 'last'])
+        self.assertEqual(len(frames), 2 + 3 + 2 * n)
+        self.assertTrue(all(f[1] == 'peek' and f[3] == 'PEEK' for f in frames[2:]))
+        code, out, _, _ = self.with_fake_build(
+            lambda: sweep.slave_unit(self.unit_args(dry_run=True, first_block_only=True)))
+        frames = [x for x in out.splitlines() if FRAME_LINE.match(x)]
+        self.assertEqual(len(frames), 2 + 3 + 2 * len(blocks[0][1]))
+        # the srun way: not with the test OS the unit has, and nothing opened
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'not the test OS')
+            f.flush()
+            saved = sweep.TESTOS_WITHOUT_SRUN
+            sweep.TESTOS_WITHOUT_SRUN = {sweep.sha16(f.name)}
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    self.with_fake_build(lambda: sweep.slave_unit(self.unit_args(
+                        dry_run=True, slave_srun=True, testos=f.name)))
+            finally:
+                sweep.TESTOS_WITHOUT_SRUN = saved
+            self.assertIn('predates', str(cm.exception))
+            code, out, _, _ = self.with_fake_build(lambda: sweep.slave_unit(self.unit_args(
+                dry_run=True, slave_srun=True, testos=f.name, first_block_only=True)))
+            self.assertEqual(code, 0)
+            frames = [FRAME_LINE.match(x) for x in out.splitlines()]
+            self.assertEqual([m.group(1) for m in frames if m].count('srun'), 1)
+        with self.assertRaises(SystemExit):
+            self.with_fake_build(lambda: sweep.slave_unit(self.unit_args(slave_srun=True)))
+
+    def test_only_the_read_pass_and_no_watch(self):
+        for kw in (dict(pass_='mask'), dict(watch_hwerr=True)):
+            with self.assertRaises(SystemExit):
+                self.with_fake_build(lambda: sweep.slave_unit(self.unit_args(**kw)))
+
+
+def word_blocks():
+    return [(name, [x for x in lst if x[1] == 4 and x[2] is None]) for name, lst in small_blocks()]
+
+
+class SlavePeek(SessionCase):
+    def peek_session(self, fake, blocks=None, name='p', **kw):
+        blocks = blocks or word_blocks()
+        return sweep.PeekSession(sweep.ChannelLink(fake), b'', dict(entry=0, sha='peek-test'),
+                                 sweep.plan_bytes(blocks), blocks, os.path.join(self.d, name),
+                                 os.path.join(self.d, name + '.tsv'), dict(META, core='slave'),
+                                 say=self.said.append, core='slave', **kw)
+
+    def test_a_whole_session_reads_what_the_routine_would(self):
+        regs = {0x20001000: 5, 0x20001004: 5, 0x20002000: 0x1234}
+        fake = slave_fake(regs=regs)
+        s = self.peek_session(fake)
+        out = s.run()
+        ref = self.session(sweep.FakeMonitor(regs=regs), word_blocks(), name='m').run()
+        strip = lambda t: [x for x in t.splitlines() if not x.startswith('# ')]  # noqa: E731
+        self.assertEqual(strip(self.read(out)), strip(self.read(ref)))
+        self.assertEqual(set(fake.ops), {sweep.MON_PING, sweep.MON_LAST, sweep.MON_BUS})
+        self.assertEqual(set(fake.slave.ops), {sweep.S_PEEK})
+        n = sum(len(lst) for _, lst in word_blocks())
+        self.assertEqual(len(fake.slave.ops), 3 + 2 * n)
+        self.assertIsNone(fake.note)
+
+    def test_the_guard(self):
+        s = self.peek_session(slave_fake())
+        R = sweep.RISE_US
+        prog = lambda *x: bytes([sweep.MON_BUS]) + sweep.bus_program([x])  # noqa: E731
+        for p in (prog(sweep.S_PEEK, 0x20001040, 0, R),          # not in the plan
+                  prog(sweep.S_PEEK, 0x20057000, 0, R),
+                  prog(sweep.S_PEEK, 0x20001000, 0, R + 1),
+                  prog(sweep.S_POKE, sweep.BASE, 0, R),
+                  prog(sweep.S_SRUN, sweep.BASE, 0, sweep.SRUN_US),
+                  bytes([sweep.MON_RUN]) + struct.pack('<III', sweep.BASE, 0, sweep.RUN_MS),
+                  bytes([sweep.MON_READ]) + struct.pack('<IB', 0x20001000, 1),
+                  bytes([sweep.MON_LAST, 1])):
+            with self.assertRaises(sweep.Stop, msg=p[:8].hex()):
+                s.guard(p)
+        for a in (0x20001000, 0x1FC00000, sweep.SEC_FCTL, sweep.SEC_SCTL7, sweep.LIVE_ADDR):
+            s.guard(prog(sweep.S_PEEK, a, 0, R))
+
+    def test_a_register_that_stops_the_slave_then_resume(self):
+        bad = 0x20002000
+        fake = slave_fake(faults={bad: 0x2E})
+        e = self.stop(self.peek_session(fake))
+        self.assertEqual(e.code, 2)
+        for words in ('THE SLAVE DID NOT ANSWER BLOCK 1 (page 20002000) AT 20002000',
+                      'power switch', '--resume', 'no RUN'):
+            self.assertIn(words, str(e))
+        s = self.peek_session(fake)
+        log = s.load_log()
+        self.assertEqual(log['bad'], [bad])
+        self.assertEqual(self.states(s), {0: 'done', 1: 'failed'})
+        # not switched off yet: the first PEEK finds no slave, and nothing else is sent
+        n = len(fake.slave.ops)
+        e = self.stop(s, resume=True)
+        self.assertEqual(e.code, 2)
+        self.assertIn('before anything else', str(e))
+        self.assertEqual(len(fake.slave.ops), n)
+        # switched off and on: block 1 again without the register, then the rest
+        fake = slave_fake(faults={bad: 0x2E})
+        s = self.peek_session(fake)
+        out = s.run(resume=True)
+        self.assertTrue(all(v == 'done' for v in self.states(s).values()))
+        self.assertNotIn(bad, [a for a in fake.slave.ops])
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(bad, 32, 'r')], ('hang', '-', ['reason=slave stopped']))
+        self.assertEqual(rows[(0x20001000, 32, 'r')][0], 'ok')
+        self.assertEqual(len(rows), sum(len(lst) for _, lst in word_blocks()))
+
+    def test_a_session_the_host_lost_leaves_its_register_out(self):
+        fake = slave_fake()
+        s = self.peek_session(fake)
+        s.run(first_only=True)
+        log = s.load_log()
+        log['state']['1'] = 'running'
+        log['next'], log['at'] = 1, 0x20002000
+        s.log = log
+        s.save_log()
+        s = self.peek_session(slave_fake())
+        out = s.run(resume=True)
+        self.assertEqual(s.load_log()['bad'], [0x20002000])
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20002000, 32, 'r')][0], 'hang')
+
+    def test_a_lost_reply_of_the_master_is_asked_again(self):
+        # request 6 is the first register's PEEK (PING, LAST, three checks before it)
+        fake = slave_fake()
+        fake.drop = {6}
+        out = self.peek_session(fake).run()
+        self.assertTrue(os.path.exists(out))
+
+    def test_the_slaves_sec_would_reset(self):
+        e = self.stop(self.peek_session(slave_fake(fault_reset=True)))
+        self.assertIn('slave\'s SEC would reset', str(e))
+
+    def test_no_skip_hung(self):
+        e = self.stop(self.peek_session(slave_fake()), skip_hung=True)
+        self.assertIn('--resume leaves out', str(e))
+
+
 CASE_HEAD = 'tier case-timer\ntimer 7\n'
 SAVES = ''.join('  save %s\n' % r for r in ('TMR_CFG', 'TMR_PER', 'TMR_WID', 'TMR_DLY',
                                             'DATA_IMSK', 'STAT_IMSK', 'STOP_CFG'))
@@ -1604,6 +1938,16 @@ class SessionLinks(unittest.TestCase):
             self.assertEqual(tm.frame(payload, 7), sweep.frame(payload, 7))
         self.assertEqual((tm.ID, tm.ROUTE, tm.LAST, tm.RUN), (sweep.MON_ID, sweep.ROUTE,
                                                               sweep.MON_LAST, sweep.MON_RUN))
+        # the slave's requests and the bridge session's waits
+        self.assertEqual((tm.BUS, tm.PEEK, tm.POKE, tm.SRUN, tm.RISE_US, tm.BUS_MAX),
+                         (sweep.MON_BUS, sweep.S_PEEK, sweep.S_POKE, sweep.S_SRUN,
+                          sweep.RISE_US, 248))
+        self.assertEqual((tm.LOAD_START, tm.LOAD_END), (sweep.BASE, sweep.LOAD_END))
+        p = tm.Prog()
+        tm.immediate(p, tm.hdr(tm.PEEK, sweep.RES_ADDR))
+        p.conf(0)
+        self.assertEqual(bytes(p.code), sweep.bus_program([(sweep.S_PEEK, sweep.RES_ADDR, 0,
+                                                            sweep.RISE_US)]))
 
 
 if __name__ == '__main__':

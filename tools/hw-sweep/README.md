@@ -712,3 +712,72 @@ At the unit, after steps 1 to 3 of "On a unit", and only with the owner's go for
 
 Watch for the same messages as tier 1: `A RESTORE FAILED` (power switch; do not run again until
 understood), `BLOCK N DID NOT ANSWER` (power switch, steps 1 to 3, `--resume`).
+
+## The slave's read pass (`unit --core slave`), not yet run on a unit
+
+The first look at the second processor's registers. It reaches the slave through the master's
+monitor only: each step is one `BUS` request whose program is one bridge session of the shape
+`testos_mon.py`'s `srd` sends (select, the 12-byte request, the ready line's rise, the reply's
+fall, eight bytes back, the last rise, then SPI0's reset), and the slave's own server answers
+it. The pass sends no `RUN`, so the master writes no run note; it writes no register, flash, OTP
+or drive on either processor.
+
+What the monitor offers, from waffle-boot's sources: `PEEK` (0x0e) reads a word of the slave that
+its `opxy_testos_mem_ok` allows (its image and heap, the MMRs, the core MMRs; not the OTP), and
+`POKE` (0x0d) writes one. `SRUN` (0x10, the slave runs a routine from its load region) came
+with waffle-boot 1f7387d, after the test OS on the unit was built: that test OS (testos
+`b11e9a21`) has no 0x10, and its slave takes one for a request of another kind (in emu-xy the
+reply is eight zero bytes and the session's last rise never comes). So the read routine cannot
+run on the slave today. The pass reads with `PEEK` instead (the peek way, the default); the
+routine way is built (`--slave-srun`) for a later test OS, and refuses the one on the unit.
+
+A `PEEK` that raises an exception is not caught: the slave's fault handler idles until the
+power switch, and the slave has no watchdog. The master keeps answering; its own requests that
+do not reach the slave still work, but a `RUN` writes its note through the slave and would fail.
+
+The plan (`sweep.py plan --core slave` prints it): the 32-bit registers of
+`hrm_registers.tsv` that read `ok` on the master in the committed fixture, and the core MMR
+words that did, 1530 in all, in 130 blocks of at most 16 (one instance a block, USB0 last, as it
+may not be clocked on the slave). Each is read twice (as the routine does, for `live`). Left
+out besides everything that did not read `ok` on the master and what `reads.tsv` skips or
+labels for the slave:
+
+- every SPI block (SPI0, SPI1, SPI2, SPIHP0) and the SPI2 memory window; the slave's SPI2 is
+  the bridge;
+- DMA4 to DMA9, the SPIs' channels (DMA8 and DMA9 serve the bridge on the slave);
+- MSI0, the eMMC host the slave's test OS drives, with its FIFO;
+- PORTA and PORTB (the bridge's ready, attention and select lines);
+- SEC0, which the slave's test OS sets up (the pass reads `SEC0_FCTL` and `SEC0_SCTL7` first and
+  stops if a bus error would reset the slave);
+- 8- and 16-bit registers (a `PEEK` is a 32-bit load), and so most of USB0.
+
+The session (`build/unit-session-slave-peek`) PINGs the master, reads its note without clearing
+it, PEEKs one word of the slave's RAM (does the slave answer), then `SEC0_FCTL` and
+`SEC0_SCTL7`, then the blocks. If a register's PEEK gets no answer, a PEEK of RAM follows: if
+the slave answers it, the register is read again (three tries); if not, the slave stopped on
+that register. The log keeps that register (`bad` in `session.json`), and `--resume` runs its
+block again without it (its row `hang`). Before each register the log names it, so a session
+the host lost in the middle of a block leaves that register out too. `--skip-hung` is not used
+here. Its record file is `build/unit-slave-p2-read.tsv`, header `core slave`.
+
+In emu-xy: `sweep.py emu-session --core slave --bootloader waffle-boot.ldr --testos
+waffle-test-mon.ldr` (about 50 s; `--first-block-only` prints block 0, about 30 s) writes
+`build/emu-slave-p2-session.tsv`: every register `ok`, the driver's 3065 requests matched the
+run's. `--slave-srun` there shows the missing 0x10.
+
+At the unit, after steps 1 to 3 of "On a unit" (the ram-boot of the test OS):
+
+1. `sweep.py unit --core slave --dry-run --first-block-only`: the plan and block 0's frames
+   (PING, LAST, three checks, 28 PEEKs); opens nothing.
+2. `sweep.py unit --core slave --first-block-only --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`. Expect `pre-flight (slave): SEC0_FCTL ..., SEC0_SCTL7 ...: a bus error
+   would not reset the slave`, `block 0 RCU0 15 records`, then block 0's rows beside the
+   emulator's (`build/emu-slave-p2-session.tsv`; `RCU0_STAT` there is `00000201`) and `stopped
+   after block 0`. If it stops at the pre-flight check, nothing was read past the SEC: stop.
+3. `sweep.py unit --core slave --resume` (the same options): the other 129 blocks, one line each,
+   about 3100 sessions.
+4. If it prints `THE SLAVE DID NOT ANSWER ... AT <address>`: send the unit nothing else; switch
+   it off with the power switch and on again; do steps 1 to 3 of "On a unit" again; run step 3
+   again. The register stays out (`hang`).
+5. When every block is done it writes `build/unit-slave-p2-read.tsv`. `sweep.py mask` it before
+   it is kept, then compare it with the emulator's file and the master's fixture.

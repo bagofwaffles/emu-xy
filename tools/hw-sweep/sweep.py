@@ -89,6 +89,20 @@ ROUTE, MON_ID = 0x21, 0x7D
 MON_PING, MON_READ, MON_LOAD, MON_RUN = 0, 1, 3, 8
 LOAD_CHUNK, READ_WORDS = 240, 60
 RUN_MS = 2000                   # the monitor's watchdog for one block's run
+# The slave through the master's monitor: MON_BUS programs of bridge sessions, the shape of
+# testos_mon.py's Monitor.session (s1, t header, w0, s0, w1, s1, r8, w0, s0) closed by c0; the
+# slave's server answers PEEK, POKE and SRUN (waffle-boot's src/board/boot/slave.c, testos_row).
+MON_BUS = 6
+S_POKE, S_PEEK, S_SRUN = 0x0D, 0x0E, 0x10
+S_NAMES = {S_POKE: 'POKE', S_PEEK: 'PEEK', S_SRUN: 'SRUN'}
+RISE_US = 500000                # testos_mon.py's RISE_US: each wait for the ready line
+SRUN_US = RUN_MS * 1000 + RISE_US   # an SRUN's wait for its reply (testos_mon.py slave_run)
+# One session to a program, closed by c0: exactly the program of testos_mon.py's srd, swr, sload
+# and srun, which have run against the slave of a unit (the timing suite's slave runs). Two
+# sessions in one program with no c0 between them fail in emu-xy (the second sees no reply);
+# testos_mon.py's peek_words batches five that way, but no record says it ran on a unit.
+BUS_SESSIONS = 1
+SESSION_OUT = 29                # mon_bus()'s output bytes for one session
 
 
 # --- Tables -------------------------------------------------------------------------------
@@ -342,10 +356,11 @@ def run(cmd, **kw):
 
 
 def build(core='master'):
-    """The read pass's routine, build/sweep.bin."""
+    """The read pass's routine, build/sweep.bin (build/sweep-slave.bin for the slave: its
+    never-read table from reads.tsv's rows for the slave)."""
     with open(os.path.join(HERE, 'sweep.S')) as f:
         src = preprocess(f.read(), core)
-    return assemble(src, 'sweep', '_sweep_entry', core)
+    return assemble(src, 'sweep' if core == 'master' else 'sweep-' + core, '_sweep_entry', core)
 
 
 def assemble(src, stem, entry, core):
@@ -381,6 +396,61 @@ def assemble(src, stem, entry, core):
     print('build/%s.bin: %d bytes, entry %#x, sha256 %s'
           % (stem, len(data), info['entry'], info['sha']))
     return info
+
+
+# --- Slave bridge sessions ---------------------------------------------------------------
+
+def bus_program(sessions):
+    """A MON_BUS program (without its opcode) of slave sessions [(cmd, arg0, arg1, reply_us)]:
+    each one testos_mon.py's Monitor.session without its closing c0, then one c0."""
+    if not 1 <= len(sessions) <= BUS_SESSIONS:
+        raise ValueError('1 to %d sessions to a program' % BUS_SESSIONS)
+    out = bytearray()
+    for cmd, a0, a1, reply_us in sessions:
+        hdr = struct.pack('<BBHII', cmd, 0, 0, a0, a1)
+        out += (b's\x01' + b't' + bytes([len(hdr)]) + hdr + b'w\x00' + struct.pack('<I', RISE_US)
+                + b's\x00' + b'w\x01' + struct.pack('<I', reply_us) + b's\x01' + b'r\x08'
+                + b'w\x00' + struct.pack('<I', RISE_US) + b's\x00')
+    return bytes(out + b'c\x00')
+
+
+def bus_sessions(program):
+    """The sessions of a program bus_program made, [(cmd, arg0, arg1, reply_us)]; ValueError for
+    anything else (another step, another order, a raw SPI0 set-up by T or R, another wait)."""
+    out, i, n = [], 0, len(program)
+    while i < n - 2:
+        if program[i:i + 4] != b's\x01t\x0c':
+            raise ValueError('not a session at byte %d' % i)
+        cmd, slot, length, a0, a1 = struct.unpack_from('<BBHII', program, i + 4)
+        tail = (b'w\x00' + struct.pack('<I', RISE_US) + b's\x00w\x01')
+        if slot or length or cmd not in S_NAMES or program[i + 16:i + 26] != tail:
+            raise ValueError('not a session at byte %d' % i)
+        reply_us = struct.unpack_from('<I', program, i + 26)[0]
+        if program[i + 30:i + 42] != (b's\x01r\x08w\x00' + struct.pack('<I', RISE_US)
+                                      + b's\x00'):
+            raise ValueError('not a session at byte %d' % i)
+        out.append((cmd, a0, a1, reply_us))
+        i += 42
+    if i != n - 2 or program[i:] != b'c\x00' or not 1 <= len(out) <= BUS_SESSIONS:
+        raise ValueError('not a program of slave sessions')
+    return out
+
+
+def bus_replies(out, n):
+    """[(answered, word 0, word 1)] of mon_bus()'s output for a program of n sessions:
+    answered when every step of the session went through (the request's rise, the reply's fall
+    and the last rise of the ready line) and the c0 at the end ran."""
+    res = []
+    whole = len(out) == SESSION_OUT * n + 1 and out[-1] == 1
+    for k in range(n):
+        r = out[SESSION_OUT * k:SESSION_OUT * (k + 1)]
+        if len(r) < SESSION_OUT:
+            res.append((False, None, None))
+            continue
+        ok = whole and all(r[j] == 1 for j in (0, 1, 2, 7, 8, 13, 14, 23, 28))
+        w0, w1 = struct.unpack_from('<II', r, 15)
+        res.append((ok, w0, w1))
+    return res
 
 
 # --- Frames -------------------------------------------------------------------------------
@@ -463,7 +533,7 @@ def requests(info, plan_data, blocks, watch=False, read_records=None, image=None
 # --- The emulator side --------------------------------------------------------------------
 
 GAP_NS = {'ping': 50_000_000, 'load': 3_000_000, 'run': 60_000_000, 'read': 3_000_000,
-          'last': 50_000_000}
+          'last': 50_000_000, 'peek': 5_000_000, 'poke': 5_000_000, 'srun': 50_000_000}
 
 
 # The ram-boot path, as at the unit (waffle-boot's wiki: Boot-Menu.md, Developer-Host-Link.md):
@@ -3343,7 +3413,9 @@ class FakeMonitor:
     def __init__(self, regs=None, drop=(), corrupt=(), hang=None, fault_reset=False,
                  runs=None, note=None, deny=None, late=(), faults=None, on_fault=None,
                  wfaults=None, wfault_once=None, ro=None, w1c=None, allow=None, clears=None,
-                 case_tier='case-timer', case_allow=None, case_pins=None, case_reads=None):
+                 case_tier='case-timer', case_allow=None, case_pins=None, case_reads=None,
+                 slave=None):
+        self.slave = slave          # a FakeMonitor standing for the slave (MON_BUS), or None
         self.mem = bytearray(LOAD_END - BASE)
         self.regs = dict(regs or {})
         self.faults, self.on_fault = dict(faults or {}), on_fault
@@ -3456,6 +3528,8 @@ class FakeMonitor:
             self.put(RES_ADDR + 20, ret)        # R_RESULT, as the routine's way out writes it
             self.note = None
             return b'\0' + struct.pack('<I', ret)
+        if op == MON_BUS and self.slave is not None:
+            return b'\0' + self.slave.bus(p[1:])
         if op == MON_LAST:
             if self.note is None:
                 return b'\0'
@@ -3464,6 +3538,54 @@ class FakeMonitor:
                 self.note = None
             return r
         return b'\2'
+
+    # the slave's side of the bridge (src/board/boot/slave.c, testos_row), when this stands
+    # for the slave: each session of a MON_BUS program answers as the slave's server does
+    def bus(self, program):
+        """mon_bus()'s output for a program of slave sessions (bus_sessions' form), as the
+        slave's server (src/board/boot/slave.c, testos_row) would answer each. PEEK reads what
+        opxy_testos_mem_ok allows, else 0xDEADBEEF; POKE writes only the load region here; SRUN
+        runs the modelled read routine. A routine that never returns (`hang`, `runs`) leaves
+        the slave dead: no session is answered after it (the ready line never falls for a
+        reply), as on a unit until the power switch; so does a PEEK of an address in `faults`
+        (the server's load raises an exception, and the slave's fault handler idles)."""
+        out = bytearray()
+        for cmd, a0, a1, reply_us in bus_sessions(program):
+            w1 = None
+            if not self.dead:
+                self.ops.append(cmd)
+                if cmd == S_PEEK and a0 in self.faults:
+                    self.dead = True        # no handler of its own: the slave's fault handler
+                elif cmd == S_PEEK:
+                    ok = (BASE <= a0 < LOAD_END or 0x1FC00000 <= a0 < 0x30000000) \
+                        and not 0x20075000 <= a0 < 0x20076000
+                    w1 = self.word(a0) if ok else 0xDEADBEEF
+                elif cmd == S_POKE:
+                    if BASE <= a0 < LOAD_END:
+                        self.put(a0, a1)
+                        w1 = 0
+                    else:
+                        w1 = 0xDEADBEEF
+                elif cmd == S_SRUN:
+                    if a0 & 1 or not BASE <= a0 < LOAD_END - 0x100:
+                        w1 = 0xDEADBEEF
+                    else:
+                        w1 = self.routine(a1)
+                        if w1 is None:
+                            self.dead = True
+                        else:
+                            self.put(RES_ADDR + 20, w1)
+            if w1 is None:
+                # select, send, no rise after the request, select, no fall for the reply,
+                # select, eight bytes of nothing, no rise, select
+                out += bytes([1, 1, 0]) + struct.pack('<I', RISE_US) + bytes([1, 0]) \
+                    + struct.pack('<I', reply_us) + bytes([1, 1]) + b'\xff' * 8 \
+                    + bytes([0]) + struct.pack('<I', RISE_US) + bytes([1])
+            else:
+                out += bytes([1, 1, 1]) + struct.pack('<I', 20) + bytes([1, 1]) \
+                    + struct.pack('<I', 40) + bytes([1, 1]) + struct.pack('<II', cmd, w1) \
+                    + bytes([1]) + struct.pack('<I', 3) + bytes([1])
+        return bytes(out + b'\x01')            # c0: SPI0's reset after the receive
 
     # the read routine (sweep.S), on the plan in this memory
     def put(self, addr, *words):
@@ -4080,6 +4202,9 @@ def case_regs():
 
 def fake_for(spec, **kw):
     """The stand-in monitor for a pass's dry run or the emulator session's guess."""
+    if spec and spec.get('core') == 'slave':
+        runs = kw.pop('runs', None)
+        return FakeMonitor(slave=FakeMonitor(runs=runs, deny=deny_ranges('slave')), **kw)
     if spec and spec['name'] in CASE_TIERS:
         return FakeMonitor(regs=case_regs(), case_tier=spec['name'], case_allow=spec['allow'],
                            **kw)
@@ -4091,6 +4216,12 @@ def describe(p):
     if p[0] == MON_READ:
         a, k = struct.unpack('<IB', p[1:6])
         return 'READ %08x x%d' % (a, k)
+    if p[0] == MON_BUS:
+        try:
+            ss = bus_sessions(p[1:])
+        except ValueError:
+            return 'BUS (not a slave session program)'
+        return 'BUS %s %08x x%d' % (S_NAMES.get(ss[0][0], ss[0][0]), ss[0][1], len(ss))
     return MON_NAMES.get(p[0], 'request %d' % p[0])
 
 
@@ -4196,9 +4327,7 @@ class Session:
         equal that answer is sent (PING; LAST if the answer is PING's own MON1): replies equal to
         the answer are surplus copies and are thrown away (at most one per failed try), and the
         probe's reply is the last thing the monitor sent. Anything else stops the session."""
-        retry = (getattr(self.link, 'retry', False)
-                 and (payload[0] in (MON_PING, MON_READ)
-                      or payload == bytes([MON_LAST, 0])))
+        retry = getattr(self.link, 'retry', False) and self.retryable(payload)
         tries = ATTEMPTS if retry else 1
         for n in range(1, tries + 1):
             self.send(what, payload)
@@ -4219,6 +4348,10 @@ class Session:
             if n > 1:
                 self.resync(r, n - 1)
             return r
+
+    def retryable(self, payload):
+        """Whether a request changes nothing in the unit, so it may be sent again."""
+        return payload[0] in (MON_PING, MON_READ) or payload == bytes([MON_LAST, 0])
 
     def resync(self, answer, failed):
         """After a retried request answered `answer`: the stream back in step (see req)."""
@@ -4882,7 +5015,16 @@ def emu_session(a):
     emulator run teaches the stand-in each block's count and a second run sends exactly the
     driver's requests."""
     p = getattr(a, 'pass_', None) or 'read'
-    if p == 'read':
+    slave = getattr(a, 'core', 'master') == 'slave'
+    way = 'srun' if getattr(a, 'slave_srun', False) else 'peek'
+    cls = (PeekSession if way == 'peek' else SlaveSession) if slave else Session
+    if slave:
+        if p != 'read':
+            sys.exit('--core slave: only the read pass runs on the slave')
+        spec = slave_spec(getattr(a, 'records', None), way)
+        info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
+        kw, sfx = dict(core='slave'), '-slave-' + way
+    elif p == 'read':
         info, image, blocks, plan_data = built()
         spec, kw, sfx = None, {}, ''
     else:
@@ -4894,8 +5036,14 @@ def emu_session(a):
         kw, sfx = dict(pass_=p, rows=spec['rows'], flags=spec['flags']), '-' + p
     run_dir = a.run_dir or os.path.join(BUILD, 'emu-session-run' + sfx)
     sdir = a.session or os.path.join(BUILD, 'emu-session' + sfx)
-    out = a.out or os.path.join(BUILD, 'emu-master-p2-session%s.tsv' % sfx)
-    meta = emu_meta(info, a.bootloader, a.testos, a.start, spec)
+    out = a.out or (os.path.join(BUILD, 'emu-slave-p2-session%s.tsv' % (
+        '' if way == 'peek' else '-srun')) if slave else
+                    os.path.join(BUILD, 'emu-master-p2-session%s.tsv' % sfx))
+    if slave:
+        meta = slave_meta(spec, a.bootloader, a.testos, side='emu', path=a.start)
+    else:
+        meta = emu_meta(info, a.bootloader, a.testos, a.start, spec)
+    first_only = slave and a.first_block_only
     if p in CASE_TIERS:
         meta['cpu'] = 'interp' if a.interp else getattr(a, 'cpu', None) or 'translator'
         meta['run'] = ' '.join(k.replace(' ', '') for k in CASE_RUN_KEYS)
@@ -4904,11 +5052,11 @@ def emu_session(a):
         guess_dir = os.path.join(BUILD, 'emu-session-guess')
         if os.path.exists(guess_dir):
             shutil.rmtree(guess_dir)
-        g = Session(ChannelLink(fake_for(spec, runs=runs)), image,
-                    info, plan_data, blocks, guess_dir, os.path.join(guess_dir, 'out.tsv'), meta,
-                    a.watch_hwerr, say=lambda *x: None, **kw)
+        g = cls(ChannelLink(fake_for(spec, runs=runs)), image,
+                info, plan_data, blocks, guess_dir, os.path.join(guess_dir, 'out.tsv'), meta,
+                a.watch_hwerr, say=lambda *x: None, **kw)
         try:
-            g.run()
+            g.run(first_only=first_only)
         except Stop:
             pass
         pre, start = emu_prepare(a.bootloader, a.testos, run_dir, a.start, a.start_ms)
@@ -4918,10 +5066,10 @@ def emu_session(a):
         pairs = replies(os.path.join(out_dir, 'cdc.log'))
         if os.path.exists(sdir):
             shutil.rmtree(sdir)
-        s = Session(ReplayLink(pairs, out_dir), image, info, plan_data, blocks, sdir, out, meta,
-                    a.watch_hwerr, a.allow_fault_reset, say=lambda *x: None, **kw)
+        s = cls(ReplayLink(pairs, out_dir), image, info, plan_data, blocks, sdir, out, meta,
+                a.watch_hwerr, a.allow_fault_reset, say=lambda *x: None, **kw)
         try:
-            res = s.run()
+            res = s.run(first_only=first_only)
         except Mismatch as e:
             print('pass %d: %s; again with the run\'s counts' % (attempt, e))
         except Stop as e:
@@ -4933,13 +5081,540 @@ def emu_session(a):
                 sys.exit('the emulator run sent %d requests, the driver %d' % (len(pairs), used))
             print('pass %d: the driver\'s %d requests matched the emulator run\'s, every reply '
                   'checked' % (attempt, used))
+            if first_only:
+                rows = block_rows(blocks, 0, s.stored_records().get(0, []))
+                for r in rows:
+                    print('  %08x/%-2d %-8s %s' % (r[0], 8 * r[1], r[3], r[4]))
+                return 0
             return 0 if res else 1
         runs = {}
         for req, rep in pairs:
+            if req[0] == MON_BUS and slave:
+                ss = bus_sessions(req[1:])
+                if ss[0][0] == S_SRUN:
+                    got = bus_replies(rep[1:], 1)[0] if rep and rep[0] == 0 else (False,) * 3
+                    runs[ss[0][2] & 0xFFFF] = got[2] if got[0] and got[1] == S_SRUN else None
             if req[0] == MON_RUN:
                 blk = struct.unpack('<I', req[5:9])[0] & 0xFFFF
                 runs[blk] = struct.unpack('<I', rep[1:5])[0] if rep and len(rep) == 5 else None
     sys.exit('the driver and the emulator run did not agree after 4 passes')
+
+
+# --- The slave's read pass ----------------------------------------------------------------
+#
+# Two ways to read the slave, both through the master's monitor with MON_BUS programs of bridge
+# sessions only (no MON_RUN, so the master's run note is not written, and nothing is written to
+# a register, the flash, the OTP or the drive on either core). NEITHER HAS RUN AGAINST A UNIT.
+#
+# peek (the default): each register PEEKed twice by the slave's own server, one session a
+#   program. It needs only requests 0x0E, which the test OS on the unit (testos b11e9a21) has.
+#   Nothing catches a read that raises an exception: the slave's fault handler idles until the
+#   power switch. So the plan holds only what the master read `ok`, 32-bit registers only (a
+#   PEEK is a 32-bit load), and a hang leaves out the one register it stopped on.
+# srun: the read routine (sweep.S built for the slave, its never-read table from reads.tsv's
+#   rows for the slave) POKEd into the slave's load region (the master's addresses), SRUN a block
+#   at a time, its results PEEKed back; its own exception handler catches a faulting read. It
+#   needs request 0x10, which came with waffle-boot 1f7387d: the test OS on the unit predates it
+#   (its slave takes 0x10 for a request of another kind and the session's reply is garbage, as
+#   emu-xy shows), so this way waits for a test OS built from 1f7387d or later.
+#
+# The plan: the registers of hrm_registers.tsv that read `ok` on the master (the committed
+# fixture), at their own width, and the core MMR words that did, less SLAVE_LEAVE_OUT and
+# whatever reads.tsv skips or labels for the slave; SLAVE_BLOCK registers a block at most, one
+# instance a block, USB0 last.
+
+SLAVE_BLOCK = 16
+SLAVE_LAST = ['USB0']           # unused on the slave and may not be clocked there: last
+SLAVE_LEAVE_OUT = [
+    (0x20004000, 0x20004FFF, 'SEC0: the slave test OS sets it up (wb_sec_init); the routine '
+                             'reads SEC0_FCTL and SEC0_SCTL7 itself before it runs'),
+    (0x20040000, 0x200400FF, 'PORTA, PORTB: the bridge\'s lines (PA4 ready, PB2 attention, '
+                             'PB15 the master\'s select) and the test OS\'s pins'),
+    (0x20055000, 0x20058FFF, 'SPI0, SPI1, SPI2, SPIHP0: every SPI block; the slave\'s SPI2 is '
+                             'the bridge'),
+    (0x20076000, 0x20076FFF, 'MSI0: the eMMC host, which the slave test OS drives (its drive, '
+                             'the run note\'s volume), and its FIFO'),
+    (0x20080000, 0x20085FFF, 'DMA4 to DMA9: the SPIs\' channels; DMA8 and DMA9 serve the '
+                             'bridge on the slave'),
+    (0x40000000, 0x4FFFFFFF, 'the SPI2 memory window')]
+SLAVE_RES_HDR = 8               # results header words read back after each SRUN
+
+
+def slave_left_out(a, n):
+    for s_, e, why in SLAVE_LEAVE_OUT:
+        if a <= e and a + n - 1 >= s_:
+            return why
+    return None
+
+
+def slave_probes(records=None, regs=None, reads_path=None, words_only=False):
+    """The slave read pass's blocks, [(name, [(addr, bytes, class, row)])]; 32-bit registers
+    only with `words_only` (the peek way)."""
+    regs = regs if regs is not None else registers()
+    _, rows = read_records(records or FIXTURE)
+    ok = {(a, w // 8) for (a, w, _), (res, _, _) in rows.items() if res == 'ok'}
+    cls = ranges(reads_path or os.path.join(HERE, 'reads.tsv'), 'slave')
+    by = {}
+    seen = set()
+    for a, w, inst, _ in sorted(regs):
+        n = w // 8
+        if (a, n) not in ok or (a, n) in seen or slave_left_out(a, n) or \
+                (words_only and (n != 4 or a & 3)):
+            continue
+        c, r = read_class(cls, a, n)
+        if c in ('skip', 'labelled'):
+            continue
+        seen.add((a, n))
+        by.setdefault(inst, []).append((a, n, c, r))
+    core = sorted(a for a, n in ok if a < SYS_START and n == 4)
+    for a in core:
+        c, r = read_class(cls, a, 4)
+        if c not in ('skip', 'labelled') and not slave_left_out(a, 4):
+            by.setdefault('core %08x' % (a & ~0xFFF), []).append((a, 4, c, r))
+    names = sorted(by, key=lambda k: (k in SLAVE_LAST, by[k][0][0] < SYS_START, by[k][0][0]))
+    blocks = []
+    for name in names:
+        lst = by[name]
+        parts = (len(lst) + SLAVE_BLOCK - 1) // SLAVE_BLOCK
+        for k in range(parts):
+            blocks.append(('%s%s' % (name, ' %d/%d' % (k + 1, parts) if parts > 1 else ''),
+                           lst[k * SLAVE_BLOCK:(k + 1) * SLAVE_BLOCK]))
+    return blocks
+
+
+def slave_spec(records=None, way='peek'):
+    """The slave read pass the `way` (peek or srun): its plan and blocks, and for srun its
+    routine (build/sweep-slave.bin)."""
+    blocks = slave_probes(records, words_only=way == 'peek')
+    data = plan_bytes(blocks)
+    h = hashlib.sha256(data).hexdigest()[:16]
+    if way == 'peek':
+        # no routine: the probe is the peek way itself, named by its plan
+        info, image = dict(entry=0, sha='peek-' + h[:11]), b''
+    else:
+        info = build('slave')
+        with open(os.path.join(BUILD, 'sweep-slave.bin'), 'rb') as f:
+            image = f.read()
+    with open(os.path.join(BUILD, 'plan-slave-%s.bin' % way), 'wb') as f:
+        f.write(data)
+    return dict(name='read', core='slave', way=way, info=info, image=image, blocks=blocks,
+                plan=data, plan_hash=h, rows=rows_from, flags=0)
+
+
+def slave_lines(spec):
+    """What the slave pass reads, block by block, and what it leaves out."""
+    n = sum(len(lst) for _, lst in spec['blocks'])
+    if spec['way'] == 'peek':
+        out = ['slave read pass, the peek way: plan %s: %d blocks, %d registers, each PEEKed '
+               'twice (%d bridge sessions and the checks)' % (spec['plan_hash'],
+                                                              len(spec['blocks']), n, 2 * n)]
+    else:
+        out = ['slave read pass, the srun way: routine sweep-slave.bin (sha256 %s), plan %s: %d '
+               'blocks, %d registers, %d bytes to POKE'
+               % (spec['info']['sha'], spec['plan_hash'], len(spec['blocks']), n,
+                  len(spec['image']) + len(spec['plan']))]
+    for i, (name, lst) in enumerate(spec['blocks']):
+        out.append('  block %3d %-16s %s' % (i, name, ' '.join(
+            '%08x/%d%s' % (a, 8 * k, '' if c is None else '(%s)' % c) for a, k, c, _ in lst)))
+    out.append('left out on the slave:')
+    for s_, e, why in SLAVE_LEAVE_OUT:
+        out.append('  %08x-%08x %s' % (s_, e, why))
+    out.append('  every register that did not read ok on the master, and what reads.tsv skips '
+               'or labels for the slave')
+    return out
+
+
+SLAVE_STUCK = (
+    'THE SLAVE DID NOT ANSWER %s.\nIt is most likely stuck on a bus read that never completes: '
+    'it has no watchdog and stays stuck until the unit is switched off. The master still '
+    'answers, but leave it alone: its RUN writes its note through the slave.\n'
+    '  1. Send the unit nothing else (no RUN, no other pass).\n'
+    '  2. Switch the unit off with the power switch and on again; its normal start comes back. '
+    'This pass wrote no register, no flash, no OTP and nothing to the drive.\n'
+    '  3. Start the test OS again as before (the ram-boot), then run the same command with '
+    '--resume: %s')
+
+
+class SlaveSession(Session):
+    """The read pass on the slave over the master's monitor: PING and LAST (never cleared) of
+    the master, then only MON_BUS programs of slave sessions: PEEK of the results area and of
+    the slave's SEC0_FCTL and SEC0_SCTL7, POKE of the routine and the plan into their place,
+    SRUN of the routine. The session log and records are the read pass's."""
+
+    def guard(self, p):
+        op = p[0]
+        if op in (MON_PING, MON_LAST):
+            return Session.guard(self, p)
+        if op != MON_BUS:
+            raise Stop('refused to send monitor request %d: the slave pass sends only PING, LAST '
+                       'and slave sessions (BUS)' % op)
+        try:
+            sessions = bus_sessions(p[1:])
+        except ValueError as e:
+            raise Stop('refused a BUS program that is not slave sessions: %s' % e)
+        for cmd, a0, a1, us in sessions:
+            if cmd == S_PEEK:
+                if us != RISE_US or not (a0 in (SEC_FCTL, SEC_SCTL7)
+                                         or RES_ADDR <= a0 and a0 + 4 <= LOAD_END):
+                    raise Stop('refused to PEEK %08x on the slave: only its SEC fault registers '
+                               'and the results area' % a0)
+            elif cmd == S_POKE:
+                if us != RISE_US or not (BASE <= a0 and a0 + 4 <= RES_ADDR) or a0 & 3:
+                    raise Stop('refused to POKE %08x on the slave: only the routine and the plan '
+                               '(%08x to %08x)' % (a0, BASE, RES_ADDR))
+            elif cmd == S_SRUN:
+                if len(sessions) != 1 or a0 != self.info['entry'] or us != SRUN_US:
+                    raise Stop('refused to SRUN %08x: only the routine at %08x, alone in its '
+                               'program' % (a0, self.info['entry']))
+                if a1 & ~(0xFFFF | ARG_EMPTY):
+                    raise Stop('refused to SRUN with argument %08x: the slave pass sets only the '
+                               'block and the empty bit (no watch: it writes SCTL7)' % a1)
+            else:
+                raise Stop('refused slave request %02x' % cmd)
+
+    def retryable(self, payload):
+        if payload[0] == MON_BUS:
+            try:
+                return all(c == S_PEEK for c, _, _, _ in bus_sessions(payload[1:]))
+            except ValueError:
+                return False
+        return Session.retryable(self, payload)
+
+    def sessions(self, what, sessions, timeout=REPLY_S):
+        """A program of slave sessions through the monitor; [(answered, w0, w1)]."""
+        r = self.checked(what, bytes([MON_BUS]) + bus_program(sessions), timeout)
+        return bus_replies(r, len(sessions))
+
+    def stuck(self, what, after):
+        return Stop(SLAVE_STUCK % (what, after), code=2)
+
+    def peek(self, addrs):
+        """Words of the slave; a PEEK program whose sessions do not all answer is sent again
+        (a read of RAM or of the two SEC words), then the session stops."""
+        out = []
+        for k in range(0, len(addrs), BUS_SESSIONS):
+            part = addrs[k:k + BUS_SESSIONS]
+            for attempt in range(1, ATTEMPTS + 1):
+                got = self.sessions('peek', [(S_PEEK, a, 0, RISE_US) for a in part])
+                if all(ok and w0 == S_PEEK for ok, w0, _ in got):
+                    break
+                self.repeats += 1
+                self.log_retry('PEEK %08x x%d: a session did not answer (try %d of %d)'
+                               % (part[0], len(part), attempt, ATTEMPTS))
+            else:
+                raise self.stuck('a PEEK of %08x' % part[0], 'the session goes on where it '
+                                 'stopped (a PEEK changes nothing)')
+            out += [w1 for _, _, w1 in got]
+        return out
+
+    def read(self, addr, k):
+        return self.peek([addr + 4 * i for i in range(k)])
+
+    def preflight(self):
+        fctl, sctl = self.peek([SEC_FCTL, SEC_SCTL7])
+        if fctl == 0xDEADBEEF or sctl == 0xDEADBEEF:
+            raise Stop('the slave refused to PEEK its SEC registers: is the test OS with the '
+                       'slave run (waffle-test-mon.ldr) running?')
+        armed = fctl & FCTL_EN and fctl & FCTL_SREN and sctl & SCTL_FEN
+        self.say('pre-flight (slave): SEC0_FCTL %08x, SEC0_SCTL7 %08x: a bus error %s reset the '
+                 'slave' % (fctl, sctl, 'WOULD' if armed else 'would not'))
+        if armed and not self.allow_fault_reset:
+            raise Stop('stopped before loading anything: the slave\'s SEC would reset it on a bus '
+                       'error. Nothing was run. --allow-fault-reset goes on past this check; the '
+                       'routine still makes its own and refuses to run')
+        return fctl, sctl
+
+    def load(self):
+        words = []
+        for base, data in ((BASE, self.image), (PLAN_ADDR, self.plan_data)):
+            data += bytes(-len(data) % 4)
+            words += [(base + o, struct.unpack_from('<I', data, o)[0])
+                      for o in range(0, len(data), 4)]
+        for k in range(0, len(words), BUS_SESSIONS):
+            part = words[k:k + BUS_SESSIONS]
+            got = self.sessions('poke', [(S_POKE, a, v, RISE_US) for a, v in part])
+            for (a, _), (ok, w0, w1) in zip(part, got):
+                if not ok or w0 != S_POKE:
+                    raise self.stuck('a POKE of %08x (loading the routine and the plan)' % a,
+                                     'it loads them again and goes on')
+                if w1 != 0:
+                    raise Stop('the slave refused to POKE %08x (%08x): nothing was run' % (a, w1))
+
+    def start(self):
+        self.ping()
+        note = self.note = Session.last(self)
+        if note:
+            self.say('the master\'s monitor holds a note: a routine never returned on the master, '
+                     '%08x(%08x); the slave pass does not use RUN' % note)
+        try:
+            self.preflight()
+        except Stop as e:
+            # a block an earlier session left running hung the slave if it answers nothing now
+            for b, v in sorted(self.states().items()):
+                if v == 'running':
+                    self.mark(b, 'hung' if e.code == 2 else 'failed',
+                              'left running by an earlier session; the slave %s'
+                              % ('did not answer' if e.code == 2 else 'answered'))
+            raise
+        for b, v in sorted(self.states().items()):
+            if v == 'running':
+                self.mark(b, 'failed', 'left running by an earlier session; the slave answers')
+        self.load()
+
+    def run_block(self, i):
+        name, lst = self.blocks[i]
+        span = block_span(lst)
+        where = '%s, %08x to %08x' % (name, span[0], span[1]) if span else name
+        probes_n = sum(1 for _, _, c, _ in lst if c not in ('skip', 'labelled'))
+        first = self.count is None or self.count + probes_n + 1 > RES_MAX
+        arg = i | (ARG_EMPTY if first else 0)
+        self.log['next'] = i
+        self.mark(i, 'running', 'RUN %08x(%08x)' % (self.info['entry'], arg))
+        try:
+            (ok, w0, ret), = self.sessions('srun %d' % i, [(S_SRUN, self.info['entry'], arg,
+                                                             SRUN_US)],
+                                           SRUN_US / 1e6 + RUN_SLACK_S + 2)
+        except Stop:
+            self.mark(i, 'failed', 'the monitor did not take the SRUN program')
+            raise
+        if not ok or w0 != S_SRUN:
+            self.log['next'] = i + 1
+            self.mark(i, 'hung', 'no answer to SRUN (reply %s %s)'
+                      % ('-' if w0 is None else '%08x' % w0, '-' if ret is None else '%08x' % ret))
+            raise self.stuck('BLOCK %d (%s)' % (i, where),
+                             'block %d is marked hung in %s and left out; the session goes on '
+                             'after it' % (i, self.log_path))
+        if ret == 0xDEADBEEF:
+            self.mark(i, 'failed', 'the slave refused SRUN')
+            raise Stop('the slave refused SRUN of %08x: is its test OS the one with SRUN '
+                       '(waffle-test-mon.ldr)?' % self.info['entry'])
+        if ret >= ERR_BASE:
+            why = ROUTINE_ERRORS.get(ret - ERR_BASE, 'error %#x' % ret)
+            self.mark(i, 'failed', 'the routine returned %08x: %s' % (ret, why))
+            raise Stop('block %d: the routine returned %08x: %s' % (i, ret, why))
+        try:
+            return self.read_block(i, 0 if first else self.count, ret, probes_n)
+        except Stop as e:
+            if self.states().get(i) == 'running':
+                self.mark(i, 'failed', '%s (RUN returned %d): %s' % (NOT_READ_BACK, ret, e))
+            raise
+
+
+LIVE_ADDR = RES_ADDR             # the word the peek way reads to see whether the slave answers
+TESTOS_WITHOUT_SRUN = {'b11e9a21b2a5a599'}  # test OS images (sha256, 16) whose slave has no 0x10
+
+
+class PeekSession(SlaveSession):
+    """The peek way: each register of the plan PEEKed twice by the slave's own server, one
+    session a program, after the master's PING and LAST (never cleared), a PEEK of a RAM word
+    of the slave (LIVE_ADDR: does it answer) and of its SEC0_FCTL and SEC0_SCTL7. Nothing is
+    loaded or run.
+
+    A register whose PEEK gets no answer is followed by a PEEK of LIVE_ADDR. If that answers,
+    the bridge lost a session: the register is read again (ATTEMPTS in all). If it does not,
+    the slave is stuck on that register: the session log keeps it in `bad`, the block is marked
+    failed, and the session stops with the power-switch steps; --resume runs the block again
+    without it (its row `hang`). Before each register the log names it (`at`), so a session the
+    host lost in the middle of a block leaves that register out too when it resumes."""
+
+    def guard(self, p):
+        op = p[0]
+        if op in (MON_PING, MON_LAST):
+            return Session.guard(self, p)
+        if op != MON_BUS:
+            raise Stop('refused to send monitor request %d: the peek way sends only PING, LAST '
+                       'and PEEK sessions (BUS)' % op)
+        try:
+            sessions = bus_sessions(p[1:])
+        except ValueError as e:
+            raise Stop('refused a BUS program that is not slave sessions: %s' % e)
+        for cmd, a0, _, us in sessions:
+            if cmd != S_PEEK or us != RISE_US:
+                raise Stop('refused slave request %02x: the peek way only PEEKs' % cmd)
+            if a0 not in self.allowed:
+                raise Stop('refused to PEEK %08x on the slave: not in the plan, not the SEC '
+                           'fault registers and not %08x' % (a0, LIVE_ADDR))
+
+    @property
+    def allowed(self):
+        if getattr(self, '_allowed', None) is None:
+            self._allowed = {a for _, lst in self.blocks for a, n, c, _ in lst
+                             if c not in ('skip', 'labelled')} | {SEC_FCTL, SEC_SCTL7, LIVE_ADDR}
+        return self._allowed
+
+    def retryable(self, payload):
+        # a PEEK of a register of the plan (nothing read-sensitive is in it), of the SEC's two
+        # words or of RAM changes nothing; the driver reads each register twice anyway
+        return Session.retryable(self, payload) or payload[0] == MON_BUS
+
+    def one(self, addr):
+        """(answered, value) of one PEEK."""
+        (ok, w0, w1), = self.sessions('peek', [(S_PEEK, addr, 0, RISE_US)])
+        return ok and w0 == S_PEEK, w1
+
+    def alive(self):
+        return self.one(LIVE_ADDR)[0]
+
+    def bad(self):
+        return set(self.log.get('bad', []))
+
+    def start(self):
+        self.ping()
+        note = self.note = Session.last(self)
+        if note:
+            self.say('the master\'s monitor holds a note: a routine never returned on the master, '
+                     '%08x(%08x); the peek way does not use RUN' % note)
+        for b, v in sorted(self.states().items()):
+            if v == 'running':
+                at = self.log.get('at')
+                if at is not None and at not in self.bad():
+                    self.log.setdefault('bad', []).append(at)
+                self.mark(b, 'failed', 'left running by an earlier session%s' % (
+                    '; %08x, the register it was on, is left out' % at if at is not None else ''))
+        if not self.alive():
+            raise self.stuck('a PEEK of %08x (RAM, before anything else)' % LIVE_ADDR,
+                             'the session goes on where it stopped')
+        self.preflight()
+
+    def run_block(self, i):
+        name, lst = self.blocks[i]
+        bad = self.bad()
+        probes = [(a, n) for a, n, c, _ in lst if c not in ('skip', 'labelled') and a not in bad]
+        self.log['next'] = i
+        self.mark(i, 'running', 'PEEK %d registers' % len(probes))
+        recs = []
+        for a, n in probes:
+            self.log['at'] = a
+            self.save_log()
+            vals = []
+            for _ in range(2):
+                for attempt in range(1, ATTEMPTS + 1):
+                    ok, v = self.one(a)
+                    if ok:
+                        break
+                    if not self.alive():
+                        self.log.setdefault('bad', []).append(a)
+                        self.log['at'] = None
+                        self.mark(i, 'failed', 'the slave stopped answering at %08x: left out '
+                                  'from here on' % a)
+                        raise self.stuck(
+                            'BLOCK %d (%s) AT %08x' % (i, name, a),
+                            '%08x is kept in %s as the one that stopped it; the block runs '
+                            'again without it, its row `hang`' % (a, self.log_path))
+                    self.repeats += 1
+                    self.log_retry('PEEK %08x: no answer, the slave answers RAM (try %d of %d)'
+                                   % (a, attempt, ATTEMPTS))
+                else:
+                    self.mark(i, 'failed', 'PEEK %08x: no answer in %d tries' % (a, ATTEMPTS))
+                    raise Stop('the slave answers a PEEK of RAM but not of %08x (%d tries): the '
+                               'session stops; --resume runs block %d again' % (a, ATTEMPTS, i))
+                vals.append(v)
+            recs.append((a, 1, 0, ST_OK, vals[0], vals[1]))
+        recs.append((i, len(probes), 0, ST_BLOCK, 0, 0))
+        self.log['at'] = None
+        self.append_records(i, recs)
+        self.log['next'] = i + 1
+        self.mark(i, 'done', '%d records' % len(recs))
+        return recs
+
+    def run(self, resume=False, skip_hung=False, first_only=False):
+        if skip_hung:
+            raise Stop('--skip-hung is not for the peek way: --resume leaves out the register '
+                       'that stopped the slave')
+        return Session.run(self, resume, False, first_only)
+
+    def finish(self):
+        st = self.states()
+        left = [i for i in range(len(self.blocks)) if st.get(i) != 'done']
+        if left:
+            self.say('%d blocks not done yet (first: %d): run again with --resume'
+                     % (len(left), left[0]))
+            return None
+        bad = self.bad()
+        stored = self.stored_records()
+        recs = []
+        for i in range(len(self.blocks)):
+            recs += stored[i]
+        blocks = [(name, [x for x in lst if x[0] not in bad]) for name, lst in self.blocks]
+        rows = self.rows(blocks, recs)
+        rows += [(a, n, 'r', 'hang', '-', ['reason=slave stopped'])
+                 for _, lst in self.blocks for a, n, _, _ in lst if a in bad]
+        rows.sort(key=lambda r: (r[0], r[1]))
+        if self.link.audit_dir:
+            add_emu_classes(rows, self.link.audit_dir)
+        write_records(self.out, self.meta, rows)
+        self.say(summary(self.out, rows, 0, len(bad)))
+        return self.out
+
+
+def slave_meta(spec, bootloader=None, testos=None, label=None, side='unit', path='ram-boot'):
+    meta = unit_meta(spec['info'], bootloader, testos, label)
+    meta.update(side=side, core='slave', plan='slave-%s %s' % (spec['way'], spec['plan_hash']))
+    if side == 'emu':
+        meta['chain'] = meta['chain'].replace('first-stage=factory', 'first-stage=emu-xy') \
+            .replace('start=ram-boot', 'start=%s' % path)
+        meta['emu_xy'] = git_commit()
+    return meta
+
+
+def slave_unit(a):
+    """`sweep.py unit --core slave`: the read pass on the slave (the read pass only)."""
+    if (getattr(a, 'pass_', None) or 'read') != 'read':
+        sys.exit('--core slave: only the read pass runs on the slave')
+    if a.watch_hwerr:
+        sys.exit('--core slave: no --watch-hwerr (the routine would write the slave\'s SCTL7)')
+    way = 'srun' if getattr(a, 'slave_srun', False) else 'peek'
+    if way == 'srun' and (not a.testos or sha16(a.testos) in TESTOS_WITHOUT_SRUN):
+        sys.exit('--slave-srun needs --testos, a test OS whose slave takes request 0x10 (built '
+                 'from waffle-boot 1f7387d or later); %s. Nothing was opened'
+                 % ('none was named' if not a.testos else
+                    'this one (%s) predates it' % sha16(a.testos)))
+    spec = slave_spec(getattr(a, 'records', None), way)
+    cls = PeekSession if way == 'peek' else SlaveSession
+    for line in slave_lines(spec):
+        print(line)
+    info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
+    sdir = a.session or os.path.join(BUILD, 'unit-session-slave-' + way)
+    out = a.out or os.path.join(BUILD, 'unit-slave-p2-read.tsv')
+    meta = slave_meta(spec, a.bootloader, a.testos, a.unit_label)
+    if a.dry_run:
+        import tempfile
+        n = [0]
+
+        def echo(what, payload):
+            n[0] += 1
+            print('%5d %-8s %-24s %s' % (n[0], what.split()[0], describe(payload),
+                                         frame(payload, n[0]).hex()))
+        with tempfile.TemporaryDirectory() as d:
+            s = cls(ChannelLink(fake_for(spec), 'dry run'), image, info, plan_data,
+                    blocks, os.path.join(d, 's'), os.path.join(d, 'out.tsv'), meta,
+                    allow_fault_reset=a.allow_fault_reset, echo=echo,
+                    say=lambda *x: None, core='slave')
+            try:
+                s.run(first_only=a.first_block_only)
+            except Stop as e:
+                print('dry run stopped: %s' % e)
+        print('dry run: %d frames; no device was opened.%s' % (n[0], ' The PEEKs after each SRUN '
+              'are sized by a stand-in monitor\'s records; on a unit they follow its answers.'
+              if way == 'srun' else ''))
+        return 0
+    link = UnitLink(a.port or os.environ.get('TESTOS_PORT'))
+    try:
+        s = cls(link, image, info, plan_data, blocks, sdir, out, meta,
+                allow_fault_reset=a.allow_fault_reset, core='slave')
+        try:
+            res = s.run(a.resume, a.skip_hung, a.first_block_only)
+        except Stop as e:
+            print(str(e), file=sys.stderr)
+            return e.code
+        if a.first_block_only:
+            first_block_report(s, blocks, a.emu_records or os.path.join(
+                BUILD, 'emu-slave-p2-session.tsv'))
+        elif res:
+            print('wrote', res)
+        return 0
+    finally:
+        link.close()
 
 
 # --- Command line -------------------------------------------------------------------------
@@ -5002,6 +5677,9 @@ def main():
     ap.add_argument('--tier', choices=sorted(MASK_PASSES.values()),
                     help='--pass mask: the tier of writes.tsv (default 1, or the tier the owner\'s '
                          'go names); tier 2 is its own plan, session and record file (mask-2)')
+    ap.add_argument('--slave-srun', action='store_true',
+                    help='--core slave: the srun way (the read routine on the slave), for a test '
+                         'OS whose slave takes request 0x10; default the peek way')
     ap.add_argument('--cases', help='--pass case-*: only these cases (comma-separated names)')
     ap.add_argument('--first-case-only', action='store_true',
                     help='unit --pass case-*: the first case only, its rows printed')
@@ -5023,6 +5701,9 @@ def main():
             print(line)
     elif a.cmd in ('plan', 'build') and a.pass_ != 'read':
         for line in pass_lines(pass_spec(a.pass_, a.core, a.records, a.clear_status)):
+            print(line)
+    elif a.cmd == 'plan' and a.core == 'slave':
+        for line in slave_lines(slave_spec(a.records, 'srun' if a.slave_srun else 'peek')):
             print(line)
     elif a.cmd == 'plan':
         plan(a.core)
@@ -5052,7 +5733,7 @@ def main():
     elif a.cmd == 'unit':
         if a.resume and a.skip_hung:
             sys.exit('--resume or --skip-hung, not both')
-        sys.exit(unit(a))
+        sys.exit(slave_unit(a) if a.core == 'slave' else unit(a))
     elif a.cmd == 'emu-session':
         if not a.bootloader or not a.testos:
             sys.exit('emu-session needs --bootloader and --testos')
