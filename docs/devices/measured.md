@@ -3,7 +3,8 @@
 **Source:** a unit, not the manual. The hardware sweep (`tools/hw-sweep/`) read every system
 MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after the
 chain the fixtures' headers name (the factory first stage, waffle-boot 0.9.66, the test OS
-started from RAM). These passes ran on the same unit; their record files (masked where a read could hold a unit value) are the
+started from RAM), and the slave core's registers through the master's monitor. These passes ran
+on the same unit; their record files (masked where a read could hold a unit value) are the
 fixtures in `crates/cli/tests/hw_sweep/`:
 
 | Pass | Fixture | What it read |
@@ -15,10 +16,13 @@ fixtures in `crates/cli/tests/hw_sweep/`:
 | case-timer | `unit-master-p2-case-timer.tsv` | timer 7 driven through the cases of `tools/hw-sweep/cases/timer.case` (T0 to T11), with the core cycle of each access; run on 2026-12-19 with waffle-boot 0.9.66 |
 | fault-status, clearing | `unit-master-p2-fault-status-clear.tsv`, `-clear2.tsv` | the fault-status pass writing the clear list before each case, twice on one boot (2026-12-19) |
 | mask tier 2 | `unit-master-p2-mask-2.tsv` | the bits 119 registers of SPORT0, EPPI0, CAN0/1, CNT0, HADC0 and TIMER0 keep (2026-12-19) |
+| slave read | `unit-slave-p2-read.tsv` | 1530 32-bit registers of the slave core, by the master monitor's `PEEK` (2026-12-19) |
 
 The tables below are made from them and compiled into the bus crate (`crates/bus/src/
-measured/`). They apply on the OS board and are on by default, on the master only but the
-write masks, which apply to both cores (the OP-XY has two BF703 chips). A second read pass on the
+measured/`). They apply on the OS board and are on by default. The read faults and what a
+refused read leaves are the master's only (the slave's pass read nothing that faults); the
+constants, the reset values (each core its own) and the write masks apply to both cores: the OP-XY
+has two BF703 chips, and the slave read the same `DSPID`. A second read pass on the
 same unit differed from the first in five words only (the watchdog's counter and its alias, a
 CRC result and two USB link words), so the values are repeatable.
 
@@ -171,7 +175,12 @@ but are read/write, the integration registers read input levels, and some words 
 documentation at all (the core debug component's, a word of core page `0x1FC09000`, a word in
 three SCB pages).
 
-`[os] id_registers = false` turns them off: those reads return the backing store again.
+The slave read pass read one of them, `DSPID`, and got the same value (each core is a BF703 of
+its own, COREID 0 in each). The board gives the slave the same constants. On 2026-12-19 the
+real firmware chains read none of them on either core in their first 30 s.
+
+`[os] id_registers = false` turns them off on both cores: those reads return the backing store
+again.
 
 ## Reset values (`reset_values.tsv`, `[os] reset_values`)
 
@@ -199,7 +208,18 @@ The two real firmware chains above ran byte-identical with the presets on and of
 the state hashes in `os_report.txt` (the master's backing store now holds the presets): neither
 reads these registers in its first 30 s.
 
-`[os] reset_values = false` leaves them at 0 from power-on, as before.
+The slave has its own table, `reset_values_slave.tsv`, made the same way from the slave read
+pass and a slave session with the presets off: 106 registers, the same kinds as the master's
+(the CAN, CGU, DPM, L2 controller, SMPU and SPU words, the SCB's 52 quality-of-service and
+synchronisation defaults, EPPI0's clip registers, HADC0, TIMER0's mask registers), plus SMC0's
+bank 0 control and timing words and the UARTs' `CLK`, which the master's chain changes and the
+slave's does not. The board presets the slave's backing store with them. The real firmware
+chains ran with them the same (screens, audio, MMR accesses, logs) and only the slave's state
+hash in `os_report.txt` changed: the slave's chain writes `UART0_CLK` and the SCB words it
+touches before reading them, and its reads of `TIMER0_STAT_IMSK` and `TRG_MSK` come after its own
+writes, as on the master.
+
+`[os] reset_values = false` leaves them at 0 from power-on on both cores, as before.
 
 ## What a write keeps (the mask pass)
 
@@ -279,6 +299,33 @@ written, and no chain writes `ERR`, `MSTAT`, EPPI0, CNT0, HADC0 or `TIMER0_STOP_
 with the masks on and off.
 
 `[os] write_masks = false` keeps every bit again.
+
+## The slave read pass (2026-12-19)
+
+1530 registers of the slave, all read. The slave's MMRs are its own chip's: the same reset
+values as the master's, after its own boot (the ROM booting it from the master over SPI, then
+the test OS's slave image). emu-xy's slave differed in 226 registers before; now in 119, each
+in `known-slave.tsv` with why:
+
+- 106 were reset values the HRM gives and the unit read where emu-xy's slave read 0 from
+  storage: the slave's presets above. SCB0's 52 are the bus fabric's per-master read and write
+  quality-of-service registers (`MSTnn_RQOS`/`WQOS`, reset 1) and the synchronisation registers
+  of its bridges (`IBn_SYNC`, `MST30_SYNC`, `MST31_SYNC`, reset 4). SPU0's 3 are `CTL` and the
+  secure-check words.
+- 1 was `DSPID`: the constants above.
+- 119 are run or chain values, as on the master (each also in `known.tsv`): SPU0's 78
+  `SECUREPn` read 2 where the HRM's reset value is 1 (something before the monitor writes them),
+  eight DMA `STAT` bus-width fields (kept for the reference replay, [dma.md](dma.md)), the pin
+  levels of port C, PADS0 and the PINTs, CAN `INT.CANTX`, the DDR controller's status, the L2
+  controller's status, RCU0's `STAT` bit 13, `SVECT1` and `MSG` bit 22, CRC1's last result,
+  DMA18's last address, SMC0's bank 1 to 3 control words (01000000 where the HRM gives 0), the
+  SMPUs' `SECURECTL` (500), and seven core words (the first word of the core block, a read fault
+  recorded at address 0xC, `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the
+  counter beside `BP_CFG`).
+
+None is a model bug the pass could show cheaply: the core words and SMC0's are not yet
+explained, and reading them at the unit after each boot stage would say which come from the
+chain.
 
 ## Status and set/clear registers the models now read as the manual says
 

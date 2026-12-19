@@ -354,6 +354,22 @@ fn the_slave_fixture_is_whole_and_masked() {
     assert!(f.rows.keys().all(|(_, w, step)| *w == 32 && step == "r"));
 }
 
+/// The slave's reset values are what its read pass read, and so is its `DSPID` (the constant the
+/// slave gets too).
+#[test]
+fn the_slave_tables_agree_with_the_fixture() {
+    let slave = records(&fixture_named("slave-p2-read"));
+    let rv = bus::measured::reset_values_slave();
+    assert!(rv.len() > 100);
+    let consts = bus::MeasuredReads::bf703_master(false, true);
+    for (a, v) in rv.iter().copied().chain([(0x1fc0_5000, 0xe505_0000)]) {
+        let (res, val, _) = &slave.rows[&(a, 32, "r".to_string())];
+        assert_eq!(res, "ok", "{a:08x}");
+        assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
+    }
+    assert_eq!(consts.constant(0x1fc0_5000), Some(0xe505_0000));
+}
+
 /// Each measured write mask keeps every bit the unit kept of the ones write in mask tier 2 (the
 /// unit kept none outside it, and kept nothing of the zeros write); a manual row is a register
 /// the pass did not write.

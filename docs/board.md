@@ -669,14 +669,13 @@ output directory writes `emmc.log` when the card took a CMD6 ([cli.md](cli.md) "
 
 Four `[os]` keys turn off what the hardware sweep measured on a unit
 ([devices/measured.md](devices/measured.md), which has the rules and their sources). All are on
-by default. `write_masks` applies to both cores (two BF703s); the others to the master only,
-and the slave keeps storage either way.
+by default. `read_faults` applies to the master only; the others to both cores (two BF703s).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `read_faults` | `true` | a master read of an MMR address whose read faulted on the unit raises `EXCAUSE` 0x2E, as on the unit, before any device sees it. Writes keep today's behaviour. `false`: such reads return the backing store, as before the measurement |
-| `id_registers` | `true` | a master read of one of the 176 read-only constants the dense pass found (the CoreSight components' identification registers and ROM table, the core's `DSPID`) returns its value, before any device sees it. `false`: those addresses read the backing store, as before the measurement |
-| `reset_values` | `true` | at power-on the master's backing store holds the reset values the unit and the HRM agree on, for 114 registers no device model gives a value (revision IDs, the L2 controller's error address registers, the SCB's defaults and others). `false`: they read 0 until written |
+| `id_registers` | `true` | a read of one of the 176 read-only constants the dense pass found (the CoreSight components' identification registers and ROM table, the core's `DSPID`) returns its value, before any device sees it, on either core. `false`: those addresses read the backing store, as before the measurement |
+| `reset_values` | `true` | at power-on each core's backing store holds the reset values the unit and the HRM agree on for that core: 114 registers on the master, 106 on the slave, none of which a device model gives a value (revision IDs, the L2 controller's error address registers, the SCB's defaults and others). `false`: they read 0 until written |
 | `write_masks` | `true` | a write to one of the registers of `write_masks.tsv` that falls to the backing store keeps only the bits mask tier 2 showed kept and the HRM gives as R/W (SPORT, EPPI0, CNT0, HADC0), on either core. `false`: every bit is stored, as before the measurement |
 
 Each key enters the config hash only when `false`, so a file without them keeps its hash and its

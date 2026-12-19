@@ -159,6 +159,9 @@ python3 -I tools/hw-sweep/sweep.py read-faults READ-FIXTURE.tsv DENSE-FIXTURE.ts
 python3 -I tools/hw-sweep/sweep.py emu --no-presets ... --out EMU-NP.tsv
 python3 -I tools/hw-sweep/sweep.py reset-values FIXTURE.tsv EMU-NP.tsv \
     --out crates/bus/src/measured/reset_values.tsv
+python3 -I tools/hw-sweep/sweep.py emu-session --core slave --no-presets ... --out EMU-S-NP.tsv
+python3 -I tools/hw-sweep/sweep.py reset-values SLAVE-FIXTURE.tsv EMU-S-NP.tsv \
+    --out crates/bus/src/measured/reset_values_slave.tsv
 ```
 
 `mask` applies `reads.tsv` to a unit's record file as a pass would today, for a file whose
@@ -169,11 +172,12 @@ every reader of a record file expands it back to one row a word, so the comparis
 The dense fixture is written so: 256000 rows, 220 pages of them all zero, in 323 lines.
 `read-faults` and `reset-values` make two of emu-xy's measured tables (`docs/devices/
 measured.md`): `read-faults` from the read and the dense fixtures together (a word that faults in
-one and reads in the other is an error), `reset-values` from the read fixture and an emulator pass
-with the presets off. The others, `constants.tsv` (the dense pass's read-only constants),
-`addr_errors.tsv` (what the fault-status pass showed a refused read leaves) and
-`write_masks.tsv` (the bits mask tier 2 showed kept, where the HRM confirms them), are edited by
-hand; `crates/cli/tests/hw_sweep.rs` checks each constant against the dense fixture and each
+one and reads in the other is an error), `reset-values` from a read fixture (the master's or the
+slave's) and an emulator pass of the same core with the presets off. The others,
+`constants.tsv` (the dense pass's read-only constants), `addr_errors.tsv` (what the fault-status
+pass showed a refused read leaves) and `write_masks.tsv` (the bits mask tier 2 showed kept, where
+the HRM confirms them), are edited by hand; `crates/cli/tests/hw_sweep.rs` checks each constant
+against the dense fixture, the slave's reset values and `DSPID` against its fixture and each
 measured write mask against the tier 2 fixture.
 
 ```bash
@@ -745,7 +749,12 @@ At the unit, after steps 1 to 3 of "On a unit", and only with the owner's go for
 Watch for the same messages as tier 1: `A RESTORE FAILED` (power switch; do not run again until
 understood), `BLOCK N DID NOT ANSWER` (power switch, steps 1 to 3, `--resume`).
 
-## The slave's read pass (`unit --core slave`), not yet run on a unit
+## The slave's read pass (`unit --core slave`)
+
+Run on a unit on 2026-12-19 (the fixture `crates/cli/tests/hw_sweep/unit-slave-p2-read.tsv`,
+compact): all 1530 registers read, none hung. What it showed and what emu-xy now does with it
+is in `docs/devices/measured.md`; `known-slave.tsv` lists what still differs, with why. The
+emulator's classes in a slave session's record file (`emu=`) come from the slave's MMR audit.
 
 The first look at the second processor's registers. It reaches the slave through the master's
 monitor only: each step is one `BUS` request whose program is one bridge session of the shape

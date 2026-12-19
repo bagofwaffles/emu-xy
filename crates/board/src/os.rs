@@ -566,15 +566,17 @@ pub struct OsSection {
     /// block's address error status (`bus::AddrErrors::bf703_master`). The slave is not
     /// measured and keeps storage either way.
     pub no_read_faults: bool,
-    /// `id_registers = false` (this field `true`): the master's measured read-only constants
-    /// (the CoreSight components' identification registers, `DSPID`) read storage, as before
-    /// the measurement. The default: they read the values a unit showed
-    /// (`bus::measured`, `constants.tsv`). The slave keeps storage either way.
+    /// `id_registers = false` (this field `true`): the measured read-only constants (the
+    /// CoreSight components' identification registers, `DSPID`) read storage, as before the
+    /// measurement. The default: they read the values a unit's master showed, on both cores
+    /// (`bus::measured`, `constants.tsv`; the slave is a BF703 of its own and read the same
+    /// `DSPID`).
     pub no_id_registers: bool,
-    /// `reset_values = false` (this field `true`): the master's MMRs that no device model gives
-    /// a value come out of power-on as 0, as before the measurement. The default: those whose
-    /// reset value the HRM gives and a unit showed start with it (`bus::measured::reset_values`,
-    /// `docs/devices/measured.md`). The slave keeps 0 either way.
+    /// `reset_values = false` (this field `true`): the MMRs that no device model gives a value
+    /// come out of power-on as 0, as before the measurement. The default: those whose reset
+    /// value the HRM gives and a unit showed start with it, each core with what its own read
+    /// pass showed (`bus::measured::reset_values`, `reset_values_slave`,
+    /// `docs/devices/measured.md`).
     pub no_reset_values: bool,
     /// `write_masks = false` (this field `true`): a write to an MMR that falls to the backing
     /// store keeps every bit, as before the measurement. The default: the registers of
@@ -1740,13 +1742,16 @@ impl OsBoard {
         file.strict.apply(slave.as_mut())?;
         file.strict.bus(&mut mb, d(ids::SEC));
         file.strict.bus(&mut sb, d(ids::SEC));
-        // measured on the master only, but the write masks (a BF703 each): the slave keeps
-        // storage
+        // the read faults measured on the master only (the slave's read pass skipped them);
+        // the constants, reset values and write masks on both (a BF703 each)
         if !os.no_read_faults || !os.no_id_registers {
             mb.set_measured_reads(Some(bus::MeasuredReads::bf703_master(
                 !os.no_read_faults,
                 !os.no_id_registers,
             )));
+        }
+        if !os.no_id_registers {
+            sb.set_measured_reads(Some(bus::MeasuredReads::bf703_master(false, true)));
         }
         if !os.no_read_faults {
             mb.set_addr_errors(Some(bus::AddrErrors::bf703_master()));
@@ -1754,6 +1759,9 @@ impl OsBoard {
         if !os.no_reset_values {
             for &(a, v) in bus::measured::reset_values() {
                 mb.mmr_init(a, v);
+            }
+            for &(a, v) in bus::measured::reset_values_slave() {
+                sb.mmr_init(a, v);
             }
         }
         if !os.no_write_masks {

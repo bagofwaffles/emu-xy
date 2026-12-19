@@ -19,9 +19,10 @@
 //! - `addr_errors.tsv` (edited by hand): the address error status bit each block sets when one
 //!   of its addresses refuses a read ([`AddrErrors`]), measured for some blocks and taken from
 //!   the HRM for others, each row saying which.
-//! - `reset_values.tsv` (`sweep.py reset-values`): registers whose unit value is the HRM's reset
-//!   value where the emulator read 0 from plain storage ([`reset_values`]); a board presets the
-//!   backing store with them ([`crate::SystemBus::mmr_init`]).
+//! - `reset_values.tsv` and `reset_values_slave.tsv` (`sweep.py reset-values`, from the master's
+//!   and the slave's read pass): registers whose unit value is the HRM's reset value where the
+//!   emulator read 0 from plain storage ([`reset_values`], [`reset_values_slave`]); a board
+//!   presets each core's backing store with its own ([`crate::SystemBus::mmr_init`]).
 //! - `write_masks.tsv` (edited by hand): the bits of registers no device model serves that a
 //!   write keeps, where a mask pass measured it and the HRM's field table gives the same R/W bits
 //!   ([`WriteMasks`]); a bus with the table ([`crate::SystemBus::set_write_masks`]) stores only
@@ -386,6 +387,16 @@ pub fn reset_values() -> &'static [(u32, u32)] {
     })
 }
 
+/// The OS board's slave's reset values (`measured/reset_values_slave.tsv`, from the slave's read
+/// pass): `(address, value)` of 32-bit registers, parsed on first use.
+pub fn reset_values_slave() -> &'static [(u32, u32)] {
+    static T: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    T.get_or_init(|| {
+        parse_reset_values(include_str!("measured/reset_values_slave.tsv"))
+            .expect("reset_values_slave.tsv")
+    })
+}
+
 /// The span [`WriteMasks`] covers: the system MMRs.
 const WM_BASE: u32 = 0x2000_0000;
 const WM_END: u32 = 0x2040_0000;
@@ -629,7 +640,7 @@ mod tests {
         assert_eq!(v.unwrap(), [(0x2000_0070, 0x20)]);
         let e = parse_reset_values("addr\twidth\tvalue\tname\n20000072\t16\t0020\tX\n");
         assert!(e.unwrap_err().contains("not `addr 32"));
-        assert!(!reset_values().is_empty());
+        assert!(!reset_values().is_empty() && !reset_values_slave().is_empty());
         // none is a measured fault: a register that reads cannot fault
         let f = MeasuredReads::bf703_master(true, true);
         assert!(reset_values().iter().all(|&(a, _)| !f.faults(a)));

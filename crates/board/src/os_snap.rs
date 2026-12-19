@@ -154,7 +154,7 @@ pub fn config_hash(file: &BoardFile) -> u64 {
     } else {
         h
     };
-    // `[os] reset_values = false` leaves the master's unmodelled MMRs at 0 from power-on
+    // `[os] reset_values = false` leaves the unmodelled MMRs at 0 from power-on
     let h = if os.no_reset_values {
         fnv64(h, b"reset_values off")
     } else {

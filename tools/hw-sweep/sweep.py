@@ -6,7 +6,7 @@
     sweep.py selftest                       run the routine on a small plan in emu-xy's `cost
                                             call` and check every record it writes
     sweep.py emu   --bootloader LDR --testos LDR [--start ram-boot|os] [--out FILE]
-                   [--watch-hwerr] [--no-presets]
+                   [--watch-hwerr] [--no-presets] [--repeat N]
                                             run the read pass in emu-xy through the test OS's
                                             monitor, write the record file
     sweep.py decode DIR [--out FILE]        a finished emulator run's output directory into the
@@ -32,8 +32,9 @@
                                             read_faults.tsv)
     sweep.py reset-values FIXTURE EMU --out F
                                             the HRM reset values the unit read where emu-xy
-                                            (a pass with --no-presets) read 0 from storage (crates/bus/src/measured/
-                                            reset_values.tsv)
+                                            (a pass of the same core with --no-presets) read 0
+                                            from storage (crates/bus/src/measured/
+                                            reset_values.tsv, reset_values_slave.tsv)
 
 Only `unit` without --dry-run talks to a unit, through waffle-boot's tools/testos_mon.py
 (WAFFLE_BOOT_DIR or TESTOS_MON). Python 3, standard library only.
