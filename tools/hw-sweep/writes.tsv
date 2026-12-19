@@ -8,11 +8,17 @@
 #   allow           the mask pattern: save, all ones, read, zeros, read, restore, read
 #   allow-masked    as allow, but the "ones" word leaves the `clear` bits clear (masked-ones),
 #                   and a register that holds any of them set already is not written (busy)
+#   case            a register the behaviour cases of its tier may write (sweep.py --pass
+#                   case-<device>; not the mask pass): one 32-bit register a row, every value
+#                   with the `clear` bits clear and the `set` bits set, checked by the case
+#                   compiler and again by the case routine; `clear` and `set` both ffffffff
+#                   marks a register the routine only puts back (no case may write it)
 # core: master, slave or both. tier: the allow list's tier; `-` for deny rows. clear: the bits
-# the "ones" word leaves clear (hex), `-` for none. Sources: the emulator's models
+# the "ones" word leaves clear (hex), `-` for none. set: a case row's bits every value keeps
+# set (hex); `-` or absent for none. Sources: the emulator's models
 # (crates/devices/src), the device notes (docs/devices/*.md) and waffle-boot's drivers;
 # [inference] where none shows it.
-start	end	core	rule	tier	clear	reason
+start	end	core	rule	tier	clear	reason	set
 # Irreversible, or reaching the flash
 20075000	20075fff	both	deny	-	-	OTPC0: OTP programming is irreversible; never read either
 20057000	20057fff	master	deny	-	-	SPI2 (master): the flash controller; TFIFO words are flash commands (spi2.rs)
@@ -76,3 +82,21 @@ start	end	core	rule	tier	clear	reason
 2007f008	2007f00b	master	allow-masked	1	00000001	DMA3 CFG with EN clear
 2008a008	2008a00b	master	allow-masked	1	00000001	DMA14 CFG with EN clear
 2008b008	2008b00b	master	allow-masked	1	00000001	DMA15 CFG with EN clear
+# Case tier case-timer (master): timer 7 only, its pin PA_04 checked to be a GPIO before every
+# case; no other timer, pin, SPI, DMA or SEC register. Rows in restore order, last first.
+2004302c	2004302f	master	case	case-timer	ffffff7f	TIMER0_DATA_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-31), acknowledged after every armed case	-
+20043030	20043033	master	case	case-timer	ffffff7f	TIMER0_STAT_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-32), acknowledged after every armed case	-
+20043010	20043013	master	case	case-timer	ffffffff	TIMER0_STOP_CFG: put back only (a write sets every timer's stop mode); cases use STOP_CFG_SET and STOP_CFG_CLR	ffffffff
+2004301c	2004301f	master	case	case-timer	ffffff00	TIMER0_DATA_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043020	20043023	master	case	case-timer	ffffff00	TIMER0_STAT_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043038	2004303b	master	case	case-timer	-	TIMER0_BCAST_PER: reaches only timers with BPEREN set; the routine refuses an armed case while any other timer has a broadcast enable	-
+2004303c	2004303f	master	case	case-timer	-	TIMER0_BCAST_WID: as BCAST_PER, with BWIDEN	-
+20043040	20043043	master	case	case-timer	-	TIMER0_BCAST_DLY: as BCAST_PER, with BDLYEN	-
+20043140	20043143	master	case	case-timer	ffff8740	TMR7_CFG: OUTDIS always set (the pin is never driven); TGLTRIG, EMURUN, TINSEL, CLKSEL (SCLK0 only), SLAVETRIG and the reserved bits always clear (HRM Table 21-36)	00000800
+20043148	2004314b	master	case	case-timer	-	TMR7_PER: any period	-
+2004314c	2004314f	master	case	case-timer	-	TMR7_WID: any width	-
+20043150	20043153	master	case	case-timer	-	TMR7_DLY: any delay	-
+20043008	2004300b	master	case	case-timer	ffffff7f	TIMER0_RUN_SET: timer 7's bit only (no other timer is started); TIMER0_RUN itself is not on the list, as a write to it reaches every timer	-
+2004300c	2004300f	master	case	case-timer	ffffff7f	TIMER0_RUN_CLR: timer 7's bit only	-
+20043014	20043017	master	case	case-timer	ffffff7f	TIMER0_STOP_CFG_SET: timer 7's bit only (abrupt stop, HRM p. 935)	-
+20043018	2004301b	master	case	case-timer	ffffff7f	TIMER0_STOP_CFG_CLR: timer 7's bit only (graceful stop)	-

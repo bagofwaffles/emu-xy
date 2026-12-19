@@ -71,7 +71,7 @@ PLAN2_MAGIC = 0x32535748        # "HWS2"
 ST_NOEXC, ST_BUSY, ST_RFAIL, ST_CLEAR, ST_MDATA = 5, 6, 7, 8, 9
 ARG_CLEAR, ARG_ARMED = 1 << 18, 1 << 19
 MODES = {'fault-status': 1, 'mask': 2}
-PASSES = ['read', 'dense', 'fault-status', 'mask']
+PASSES = ['read', 'dense', 'fault-status', 'mask', 'case-timer']   # case-*: CASE_TIERS
 
 # The core MMR pages read word by word (L1 data and instruction control with the CPLBs, the
 # event controller, the core timer, the branch predictor), and the core area whose first words
@@ -571,16 +571,16 @@ def script(reqs, start_ns, pre=()):
 OS_KEYS = []
 
 
-def board_file(bootloader, testos, limit_ns, interp=False):
+def board_file(bootloader, testos, limit_ns, interp=False, run_keys=(), cpu=None):
     """The emulator's board: emu-xy's first stage and `bootloader` in the built flash, the test
     OS monitor as the card's OS too (what a normal start would boot), a USB host, the S-06 check
     byte, and the MMR audit that says what served each read."""
     lines = ['# hw-sweep read pass (tools/hw-sweep/sweep.py emu)', '[images]',
              'bootloader = "%s"' % bootloader, '[os]', 'crc = "s06"', 'os = "%s"' % testos,
              'stall_ms = %d' % (limit_ns // 1_000_000 + 1000)] + OS_KEYS + ['[usb]', 'host = true',
-             '[io]', 'mmr_audit = true', '[run]', 'limit_ns = %d' % limit_ns]
+             '[io]', 'mmr_audit = true', '[run]', 'limit_ns = %d' % limit_ns] + list(run_keys)
     if not interp:
-        lines += ['[cpu]', 'tier = "translator"']
+        lines += ['[cpu]', 'tier = "%s"' % (cpu or 'translator')]
     return '\n'.join(lines) + '\n'
 
 
@@ -625,13 +625,14 @@ def emu_prepare(bootloader, testos, run_dir, path='ram-boot', start_ms=None):
     return pre, start
 
 
-def emu_run(run_dir, reqs, pre, start, interp=False, label=''):
+def emu_run(run_dir, reqs, pre, start, interp=False, label='', run_keys=(), cpu=None):
     """Run emu-xy on `reqs` sent open loop from `start`; the run's output directory."""
     text, end = script(reqs, start, pre)
     with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
         f.write(text)
     with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
-        f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, interp))
+        f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, interp, run_keys,
+                           cpu))
     out_dir = os.path.join(run_dir, 'out')
     cmd = emu_cmd() + ['run', os.path.join(run_dir, 'board.toml'), '--scenario',
                        os.path.join(run_dir, 'script.txt'), '--out', out_dir]
@@ -667,8 +668,9 @@ def with_pass(meta, spec):
 
 
 def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, keep=None,
-        path='ram-boot', spec=None):
-    """A pass in emu-xy, open loop; the read pass when `spec` is None."""
+        path='ram-boot', spec=None, cpu=None):
+    """A pass in emu-xy, open loop; the read pass when `spec` is None. A case pass runs with
+    CASE_RUN_KEYS and on the `cpu` tier (translator, or timed for its `time` rules)."""
     if spec is None:
         info = build()
         blocks = plan('master')
@@ -679,6 +681,7 @@ def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, 
         info, blocks, plan_data = spec['info'], spec['blocks'], spec['plan']
         image, flags, rows, name = spec['image'], spec['flags'], spec['rows'], spec['name']
     run_dir = keep or os.path.join(BUILD, 'emu-run' if name == 'read' else 'emu-run-' + name)
+    run_keys = CASE_RUN_KEYS if name in CASE_TIERS else ()
     pre, start = emu_prepare(bootloader, testos, run_dir, path, start_ms)
     # The script is sent open loop, so it reads a fixed number of records back. A run that
     # wrote more is run again reading them all: the run is deterministic, so the second one
@@ -686,7 +689,7 @@ def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, 
     bound = READ_RECORDS
     while True:
         out_dir = emu_run(run_dir, requests(info, plan_data, blocks, watch, bound, image, flags),
-                          pre, start, interp, path)
+                          pre, start, interp, path, run_keys, cpu)
         words, _ = results_from(replies(os.path.join(out_dir, 'cdc.log')))
         n = words.get(RES_ADDR + 8)
         if n is None or n <= bound:
@@ -694,8 +697,11 @@ def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, 
         print('%d records, more than the %d read: once more' % (n, bound))
         bound = n
     out = out or os.path.join(BUILD, 'emu-master-p2-%s.tsv' % name)
-    decode(out_dir, out, blocks=blocks, meta=emu_meta(info, bootloader, testos, path, spec),
-           rows=rows)
+    meta = emu_meta(info, bootloader, testos, path, spec)
+    if name in CASE_TIERS:
+        meta['cpu'] = 'interp' if interp else cpu or 'translator'
+        meta['run'] = ' '.join(k.replace(' ', '') for k in run_keys)
+    decode(out_dir, out, blocks=blocks, meta=meta, rows=rows)
     return out
 
 
@@ -862,7 +868,7 @@ def rows_from(blocks, recs):
 
 HEADER_KEYS = [('side', 'side'), ('core', 'core'), ('point', 'point'), ('pass', 'pass_'),
                ('probe', 'probe'), ('plan', 'plan'), ('chain', 'chain'), ('unit', 'unit'),
-               ('emu-xy', 'emu_xy')]
+               ('emu-xy', 'emu_xy'), ('cpu', 'cpu'), ('run', 'run')]
 
 
 def write_records(path, meta, rows):
@@ -1386,12 +1392,14 @@ def build_pass(name, core='master', allow=None, clears=None):
     return assemble(src, 'pass-' + name, '_pass_entry', core)
 
 
-def pass_spec(name, core='master', records=None, clear=False):
+def pass_spec(name, core='master', records=None, clear=False, only=None):
     """Everything a pass needs, built now: {name, info, image, blocks, plan, rows, flags,
     plan_hash, allow}. `read` is the read pass as `built()` makes it; `dense` the read routine
     with the dense plan (`records`: the record file whose single probes choose the pages, the
     fixture by default); `fault-status` and `mask` the second routine with their plans."""
     allow = None
+    if name in CASE_TIERS:
+        return case_spec(name, core, armed=True, only=only)  # the emulator runs every case
     if name == 'read':
         info, image, blocks, plan_data = built()
         rows = rows_from
@@ -1430,6 +1438,8 @@ def pass_spec(name, core='master', records=None, clear=False):
 
 
 def info_stem(name):
+    if name in CASE_TIERS:
+        return 'cases-' + name
     return 'sweep' if name in ('read', 'dense') else 'pass-' + name
 
 
@@ -1577,7 +1587,1095 @@ def pass_lines(spec):
     return out
 
 
+# --- Behaviour cases ------------------------------------------------------------------------
+#
+# A case is a short list of operations on one device, written as text (cases/<device>.case),
+# compiled here into plan words that the case routine (cases.S) interprets on the unit and in
+# emu-xy. Each tier names the cases' file, the timers it may run, the pin each timer drives
+# (checked by the routine before every case), the address ranges the routine may read and its
+# bounds. The writes come from writes.tsv's `case` rows of the tier (deny by default; a deny
+# row wins), with the kept-clear and kept-set bits each written value must have; the routine is
+# built with them compiled in and checks every write itself.
+
+CASE_MAGIC = 0x33535748         # "HWS3"
+CASE_MODE = 3
+# Record statuses of the case routine (beside ST_OK, ST_EXC, ST_REFUSED, ST_RFAIL, ST_BLOCK).
+ST_TIMEOUT, ST_CHECK, ST_ABORT, ST_PIN, ST_STOP, ST_RESTORE, ST_SAVED, ST_WROTE = \
+    10, 11, 12, 13, 14, 15, 16, 17
+CASE_RESULTS = {ST_OK: 'ok', ST_TIMEOUT: 'timeout', ST_CHECK: 'check-failed', ST_SAVED: 'saved',
+                ST_WROTE: 'wrote'}
+# Why a case was aborted (the abort record's aux and the marker's value).
+A_EXC, A_REFUSED, A_READ, A_TIMEOUT, A_CHECK, A_CLI, A_CASE, A_BADOP, A_FULL = range(1, 10)
+ABORTS = {0: 'none', A_EXC: 'exception', A_REFUSED: 'write-refused', A_READ: 'read-refused',
+          A_TIMEOUT: 'poll-timeout', A_CHECK: 'check-failed', A_CLI: 'interrupts-off-bound',
+          A_CASE: 'case-bound', A_BADOP: 'bad-op', A_FULL: 'results-full'}
+# Why a write was refused (the abort's value).
+RF_ARMED, RF_LIST, RF_CLEAR, RF_SET, RF_DENY, RF_SAVE = range(1, 7)
+REFUSALS = {RF_ARMED: 'the run is not armed', RF_LIST: 'not on the routine\'s allow list',
+            RF_CLEAR: 'sets a kept-clear bit', RF_SET: 'clears a kept-set bit',
+            RF_DENY: 'on the never-read list', RF_SAVE: 'not a register the routine keeps'}
+RS_VALUE = 0x10                 # a restore's aux: the read-back differs (else the abort code)
+PIN_STEP, STOP_STEP, RESTORE_STEP = 0xFFFD, 0xFFFE, 0xFFFF
+KIND_ACTION, KIND_STATE, KIND_W1C = 0, 1, 2
+CASE_OPS = {'rd': (1, 1), 'wr': (2, 2), 'sample': (3, 3), 'poll': (4, 4), 'wait': (5, 1),
+            'stamp': (6, 0), 'cli': (7, 1), 'sti': (8, 0), 'loop': (9, 1), 'next': (10, 0),
+            'check': (11, 3), 'save': (12, 1), 'end': (13, 0)}
+OP_NAMES = {v[0]: k for k, v in CASE_OPS.items()}
+CASE_ERRORS = {
+    7: 'the case writes and the run is not armed: the routine did nothing',
+    9: 'the case\'s timer is not in the routine\'s pin table: refused, nothing written',
+    10: 'the timer\'s pin is given to a peripheral (its PORT_FER bit is set): refused, nothing '
+        'written. Stop: the pin map is not what the cases assume',
+    11: 'a timer is running, or another timer has a broadcast enable in its CFG: refused, '
+        'nothing written',
+    12: 'a pre-flight read faulted or was refused: nothing written'}
+CASE_READ_COST = 47             # core cycles of a system MMR read on the unit (timing suite)
+TIMER0 = 0x20043000
+
+
+def tmr(n, reg):
+    """Timer n's CFG, CNT, PER, WID or DLY."""
+    return TIMER0 + 0x60 + 0x20 * n + ['CFG', 'CNT', 'PER', 'WID', 'DLY'].index(reg) * 4
+
+
+# The tiers. `kinds`: per register name, what the routine does with it at the end of an armed
+# case: KIND_STATE kept and written back, read back under `vmask`; KIND_W1C a latch whose timer
+# bit is acknowledged; KIND_ACTION nothing (the stop covers it). `saves`: the register a case
+# must `save` before writing this one (the compiler's check that its restore is not missing).
+# PER, WID and DLY are written back but not read back: on the hardware a write to a stopped
+# PWMOUT timer goes to the buffer and a read returns the active value (HRM p. 932, Table 21-6),
+# so after a case that ran the timer the restored value is only seen at the next start.
+CASE_TIERS = {
+    'case-timer': dict(
+        file='cases/timer.case', device='TIMER0', timers=(7,),
+        # timer: (pin, PORT_FER, its bit, PORT_MUX, its field): the data sheet's TM0_TMR7 site,
+        # PA_04 (design addendum); the routine refuses the case while that FER bit reads 1
+        pins={7: ('PA_04', 0x20040000, 1 << 4, 0x20040030, 3 << 8)},
+        reads=[(0x20043000, 0x200431FF, 'TIMER0: every register of the block, read-only status '
+                                        'included'),
+               (0x20040000, 0x2004017F, 'PORTA-C: FER, MUX and the pin registers (reads only)'),
+               (0x20046000, 0x2004600B, 'WDOG0 CTL, CNT, STAT: the clock cross-check'),
+               (0x200017F4, 0x200017F7, 'TRU0_GCTL: the trigger unit is off'),
+               (0x20004010, 0x20004013, 'SEC0_FCTL'),
+               (0x20004888, 0x2000489F, 'SEC0 SCTL and SSTAT 17 to 19: timer 7\'s sources')],
+        cli_cap=800_000,            # 2 ms at 400 MHz: interrupts off at most this long
+        case_cap=20_000_000,        # 50 ms: one case, well under the monitor's 2 s watchdog
+        stop_reads=64,
+        kinds={'TIMER0_RUN_SET': (KIND_ACTION, 0, None),
+               'TIMER0_RUN_CLR': (KIND_ACTION, 0, None),
+               'TIMER0_STOP_CFG': (KIND_STATE, 0xFF, 'TIMER0_STOP_CFG'),
+               'TIMER0_STOP_CFG_SET': (KIND_ACTION, 0, 'TIMER0_STOP_CFG'),
+               'TIMER0_STOP_CFG_CLR': (KIND_ACTION, 0, 'TIMER0_STOP_CFG'),
+               'TIMER0_DATA_IMSK': (KIND_STATE, 0xFF, 'TIMER0_DATA_IMSK'),
+               'TIMER0_STAT_IMSK': (KIND_STATE, 0xFF, 'TIMER0_STAT_IMSK'),
+               'TIMER0_DATA_ILAT': (KIND_W1C, 0x80, None),
+               'TIMER0_STAT_ILAT': (KIND_W1C, 0x80, None),
+               'TIMER0_BCAST_PER': (KIND_STATE, 0xFFFFFFFF, 'TIMER0_BCAST_PER'),
+               'TIMER0_BCAST_WID': (KIND_STATE, 0xFFFFFFFF, 'TIMER0_BCAST_WID'),
+               'TIMER0_BCAST_DLY': (KIND_STATE, 0xFFFFFFFF, 'TIMER0_BCAST_DLY'),
+               'TMR7_CFG': (KIND_STATE, 0x1FFFF, 'TMR7_CFG'),
+               'TMR7_PER': (KIND_STATE, 0, 'TMR7_PER'), 'TMR7_WID': (KIND_STATE, 0, 'TMR7_WID'),
+               'TMR7_DLY': (KIND_STATE, 0, 'TMR7_DLY')},
+        # CFG.TMODE values a case may write (host check): IDLE 0, continuous PWMOUT 12, single
+        # pulse 13 (Table 21-36); no input mode, which would wait on a pin
+        tmodes=(0, 12, 13))}
+CASE_TIER_NAMES = list(CASE_TIERS)
+
+
+def case_names(tier):
+    """{name: address} the case files may use, beside hex addresses: the HRM's names of the
+    tier's device (TIMER0_RUN; RUN for short), TMRn_CFG/CNT/PER/WID/DLY, and the other names
+    the reads need (WDOG0_STAT, PORTA_FER, TRU0_GCTL, SEC0_FCTL, SEC0_SCTLn, SEC0_SSTATn)."""
+    out = {}
+    for a, w, inst, name in registers():
+        if '[' not in name and w == 32:
+            out.setdefault(name, a)
+    for n in range(8):
+        for r in ('CFG', 'CNT', 'PER', 'WID', 'DLY'):
+            out['TMR%d_%s' % (n, r)] = tmr(n, r)
+    for k in list(out):
+        if k.startswith('TIMER0_'):
+            out[k[len('TIMER0_'):]] = out[k]
+    for n in range(0, 100):
+        out['SEC0_SCTL%d' % n] = 0x20004800 + 8 * n
+        out['SEC0_SSTAT%d' % n] = 0x20004804 + 8 * n
+    return out
+
+
+def reg_name(addr, _cache={}):
+    """A register's name for the listings (the HRM's, TMRn_ for the timers), else its address."""
+    if 'r' not in _cache:
+        r = {}
+        for a, _, _, name in registers():
+            if '[' not in name:
+                r.setdefault(a, name)
+        for n in range(8):
+            for x in ('CFG', 'CNT', 'PER', 'WID', 'DLY'):
+                r[tmr(n, x)] = 'TMR%d_%s' % (n, x)
+        _cache['r'] = r
+    return _cache['r'].get(addr, '%08x' % addr)
+
+
+def case_allow(tier, core='master', writes_path=None, regs=None):
+    """The tier's write list from writes.tsv: [(addr, name, keep_clear, keep_set, kind, vmask,
+    save_as, reason)]. Only `case` rows of the tier; any deny row touching one refuses the whole
+    tier (deny wins); every register on it needs its kind in the tier."""
+    t = CASE_TIERS[tier]
+    w = ranges(writes_path or os.path.join(HERE, 'writes.tsv'), core)
+    out = []
+    for s, e, rule, r in w:
+        if rule != 'case' or r.get('tier') != tier:
+            continue
+        for d_s, d_e, d_rule, d_r in w:
+            if d_rule == 'deny' and s <= d_e and e >= d_s:
+                sys.exit('writes.tsv: the %s row %08x-%08x touches a deny row (%s): a deny wins'
+                         % (tier, s, e, d_r['reason']))
+        if e - s != 3 or s % 4:
+            sys.exit('writes.tsv: a %s row is one 32-bit register, not %08x-%08x' % (tier, s, e))
+        name = reg_name(s)
+        kind = t['kinds'].get(name)
+        if kind is None:
+            sys.exit('writes.tsv: %s (%08x) is in %s but the tier says nothing of how it is put '
+                     'back (CASE_TIERS kinds)' % (name, s, tier))
+        clear = 0 if r.get('clear', '-') in ('-', '', None) else int(r['clear'], 16)
+        keep = 0 if r.get('set', '-') in ('-', '', None) else int(r['set'], 16)
+        if clear & keep and not clear == keep == 0xFFFFFFFF:      # both all ones: put back only
+            sys.exit('writes.tsv: %s keeps bits %08x both clear and set' % (name, clear & keep))
+        out.append((s, name, clear, keep, kind[0], kind[1], kind[2], r['reason']))
+    return out
+
+
+class CaseError(Exception):
+    """A case file the compiler refuses."""
+
+
+def case_value(text, timer):
+    """A number of a case file: hex, decimal, `TBIT` (the case's timer's bit), `|` between."""
+    v = 0
+    for part in text.split('|'):
+        part = part.strip()
+        if part == 'TBIT':
+            v |= 1 << timer
+        else:
+            v |= int(part, 0)
+    return v & 0xFFFFFFFF
+
+
+def parse_rule(text):
+    """{kind, args} of a `; rule` comment: exact [V], time from=LABEL sclk=N tol=T, slope
+    [per=X] [tol=T], range [min=A] [max=B], order, report."""
+    p = text.split()
+    if not p:
+        return None
+    kind, args = p[0], {}
+    for x in p[1:]:
+        if '=' in x:
+            k, _, v = x.partition('=')
+            args[k] = v
+        else:
+            args['value'] = x
+    if kind not in ('exact', 'time', 'slope', 'range', 'order', 'report'):
+        raise CaseError('unknown compare rule %r' % kind)
+    if kind == 'time' and not ('from' in args and 'sclk' in args):
+        raise CaseError('a time rule needs from=LABEL and sclk=N')
+    return dict(kind=kind, args=args)
+
+
+def read_cases(path, tier):
+    """The cases of a case file: [{name, timer, predict, emu, ops: [{op, args, rule, label,
+    line}]}], with `block NAME ... endblock` bodies put in where `include NAME` stands."""
+    with open(path) as f:
+        lines = f.read().split('\n')
+    blocks, cases, cur, blk, timer = {}, [], None, None, None
+    for no, raw in enumerate(lines, 1):
+        body, _, rule = raw.partition(';')
+        rule = rule.split('#', 1)[0]
+        p = body.split('#', 1)[0].split()
+        if not p:
+            continue
+        where = '%s:%d' % (os.path.basename(path), no)
+        k = p[0]
+        try:
+            if k == 'tier':
+                if p[1] != tier:
+                    raise CaseError('the file is for tier %s, not %s' % (p[1], tier))
+            elif k == 'timer' and cur is None:
+                timer = int(p[1])
+            elif k == 'block':
+                blk = blocks.setdefault(p[1], [])
+            elif k == 'endblock':
+                blk = None
+            elif k == 'case':
+                cur = dict(name=p[1], timer=timer, predict=[], emu=[], ops=[], line=where)
+                cases.append(cur)
+            elif cur is None and blk is None:
+                raise CaseError('%r outside a case' % k)
+            elif k in ('predict', 'emu'):
+                (cur or {}).setdefault(k, []).append(raw.split(k, 1)[1].strip())
+            elif k == 'timer':
+                cur['timer'] = int(p[1])
+            elif k == 'include':
+                if p[1] not in blocks:
+                    raise CaseError('no block %s' % p[1])
+                cur['ops'] += [dict(o, line=where + ' (from %s)' % o['line'])
+                               for o in blocks[p[1]]]
+            elif k == 'end' and blk is None:
+                cur['ops'].append(dict(op='end', args=[], rule=None, label=None, line=where))
+                cur = None
+            else:
+                if k not in CASE_OPS:
+                    raise CaseError('unknown op %r' % k)
+                label = None
+                args = []
+                for x in p[1:]:
+                    if x.startswith('@'):
+                        label = x[1:]
+                    else:
+                        args.append(x)
+                op = dict(op=k, args=args, rule=parse_rule(rule) if rule.strip() else None,
+                          label=label, line=where)
+                (blk if blk is not None else cur['ops']).append(op)
+        except (CaseError, ValueError, IndexError) as e:
+            raise CaseError('%s: %s' % (where, e))
+    if cur is not None:
+        raise CaseError('%s: case %s has no end' % (os.path.basename(path), cur['name']))
+    return cases
+
+
+def compile_cases(tier, path=None, allow=None, only=None):
+    """The tier's cases compiled: (cases, plan bytes). Each case: {name, timer, writes, ops
+    (with step, words, addr), max_records, labels, predict, emu}. Refuses (CaseError) a case
+    that writes outside the tier's list or its kept bits, a write with no `save` of its register
+    before it (its restore would be missing), a TMODE the tier does not allow, a read outside
+    the tier's read ranges, a timer without a pin entry, a CLI window or a case longer than its
+    bound, an open CLI or loop at the end, nested CLIs, loops deeper than two."""
+    t = CASE_TIERS[tier]
+    path = path or os.path.join(HERE, t['file'])
+    allow = allow if allow is not None else case_allow(tier)
+    by_addr = {a[0]: a for a in allow}
+    names = case_names(tier)
+    cases = read_cases(path, tier)
+    if only is not None:
+        cases = [c for c in cases if c['name'] in only]
+    seen = set()
+    out = []
+    words = []
+    for c in cases:
+        if c['name'] in seen:
+            raise CaseError('case %s twice' % c['name'])
+        seen.add(c['name'])
+        timer = c['timer']
+        if timer not in t['timers'] or timer not in t['pins']:
+            raise CaseError('%s: timer %s is not one of the tier\'s (%s): no pin entry'
+                            % (c['line'], timer, t['timers']))
+
+        def addr_of(x, op):
+            k = x.upper()
+            if k.startswith('TMR_'):
+                k = 'TMR%d_%s' % (timer, k[4:])
+            if k in names:
+                return names[k]
+            try:
+                return int(x, 16) if not x.startswith('0x') else int(x, 0)
+            except ValueError:
+                raise CaseError('%s: no register %s' % (op['line'], x))
+        ops, saved, cli, loops, writes, cli_base = [], set(), None, [], False, 1
+        mult = [1]                     # loop multipliers, for the bounds and the record count
+        cli_cycles, case_cycles, nrec = 0, 0, 1     # the pin record
+        labels = {}
+        for step, o in enumerate(c['ops'], 1):
+            op, a = o['op'], o['args']
+            code, n = CASE_OPS[op]
+            flags = 0
+            if op == 'poll' and len(a) == 5 and a[4] == 'continue':
+                flags, a = 1, a[:4]
+            if len(a) != n:
+                raise CaseError('%s: %s takes %d operands' % (o['line'], op, n))
+            ins = [code | flags << 8 | step << 16]
+            addr = None
+            rec = 0
+            cost = 20
+            if op in ('rd', 'wr', 'sample', 'poll', 'check', 'save'):
+                addr = addr_of(a[0], o)
+                ins.append(addr)
+            if op in ('rd', 'sample', 'poll', 'check', 'save'):
+                if not any(s <= addr and addr + 3 <= e for s, e, _ in t['reads']):
+                    raise CaseError('%s: %08x is not in the tier\'s read ranges' % (o['line'],
+                                                                                   addr))
+            if op == 'wr':
+                v = case_value(a[1], timer)
+                ins.append(v)
+                ent = by_addr.get(addr)
+                if ent is None:
+                    raise CaseError('%s: a write to %s (%08x): not in writes.tsv\'s %s rows '
+                                    '(deny by default)' % (o['line'], a[0], addr, tier))
+                _, name, kclear, kset, kind, _, save_as, _ = ent
+                if v & kclear:
+                    raise CaseError('%s: %s <- %08x sets kept-clear bits %08x'
+                                    % (o['line'], name, v, v & kclear))
+                if v & kset != kset:
+                    raise CaseError('%s: %s <- %08x clears kept-set bits %08x%s'
+                                    % (o['line'], name, v, kset & ~v,
+                                       ' (OUTDIS: the timer\'s output buffer must stay '
+                                       'disabled)' if name.endswith('_CFG') else ''))
+                if name.endswith('_CFG') and name.startswith('TMR') and v & 0xF not in \
+                        t['tmodes']:
+                    raise CaseError('%s: %s <- %08x: TMODE %d is not one the tier allows (%s)'
+                                    % (o['line'], name, v, v & 0xF, t['tmodes']))
+                if save_as and save_as not in saved:
+                    raise CaseError('%s: a write to %s with no `save %s` before it: its '
+                                    'restore would be missing' % (o['line'], name, save_as))
+                writes = True
+                rec, cost = 1, 22 + 20
+            elif op == 'save':
+                ent = by_addr.get(addr)
+                if ent is None or ent[4] == KIND_ACTION:
+                    raise CaseError('%s: save %s: not a register the tier keeps'
+                                    % (o['line'], a[0]))
+                saved.add(ent[1])
+                rec, cost = 1, CASE_READ_COST + 20
+            elif op in ('rd', 'check'):
+                if op == 'check':
+                    ins += [case_value(a[1], timer), case_value(a[2], timer)]
+                rec, cost = 1, CASE_READ_COST + 20
+            elif op == 'sample':
+                cnt, gap = case_value(a[1], timer), case_value(a[2], timer)
+                if cnt == 0:
+                    raise CaseError('%s: sample of 0 reads' % o['line'])
+                ins += [cnt, gap]
+                rec, cost = cnt, cnt * (CASE_READ_COST + 60) + (cnt - 1) * gap
+            elif op == 'poll':
+                mask, val, most = (case_value(x, timer) for x in a[1:4])
+                if most == 0:
+                    raise CaseError('%s: a poll needs a bound' % o['line'])
+                ins += [mask, val, most]
+                rec, cost = 1, most + CASE_READ_COST + 40
+            elif op == 'wait':
+                ins.append(case_value(a[0], timer))
+                cost = ins[-1] + 40
+            elif op in ('stamp', 'sti'):
+                rec = 1
+                if op == 'sti':
+                    if cli is None:
+                        raise CaseError('%s: sti without cli' % o['line'])
+                    if cli_cycles > cli:
+                        raise CaseError('%s: the interrupts-off window can take %d cycles, '
+                                        'more than its %d' % (o['line'], cli_cycles, cli))
+                    cli = None
+            elif op == 'cli':
+                most = case_value(a[0], timer)
+                if cli is not None:
+                    raise CaseError('%s: cli inside a cli window' % o['line'])
+                if not 0 < most <= t['cli_cap']:
+                    raise CaseError('%s: cli %d: the bound is 1 to %d cycles'
+                                    % (o['line'], most, t['cli_cap']))
+                ins.append(most)
+                cli, cli_cycles, cli_base = most, 0, mult[-1]
+            elif op == 'loop':
+                cnt = case_value(a[0], timer)
+                if not 0 < cnt <= 1000 or len(loops) == 2:
+                    raise CaseError('%s: loop of %d, or deeper than two' % (o['line'], cnt))
+                ins.append(cnt)
+                loops.append((cnt, cli))
+                mult.append(mult[-1] * cnt)
+            elif op == 'next':
+                if not loops:
+                    raise CaseError('%s: next without loop' % o['line'])
+                cnt, at = loops.pop()
+                mult.pop()
+                if at != cli:
+                    raise CaseError('%s: a loop must open and close inside the same cli window'
+                                    % o['line'])
+            elif op == 'end':
+                if cli is not None or loops:
+                    raise CaseError('%s: case %s ends with a cli window or a loop open'
+                                    % (o['line'], c['name']))
+            nrec += rec * mult[-1]
+            case_cycles += cost * mult[-1]
+            if cli is not None and op != 'cli':
+                cli_cycles += cost * (mult[-1] // cli_base)
+            if o['label']:
+                labels[o['label']] = step       # a label again: `time` takes the latest
+            ops.append(dict(o, step=step, code=code, words=ins, addr=addr))
+        if case_cycles > t['case_cap']:
+            raise CaseError('%s: case %s can take %d cycles, more than its %d'
+                            % (c['line'], c['name'], case_cycles, t['case_cap']))
+        seen_labels = set()
+        for o in ops:
+            r = o['rule']
+            if r and r['kind'] == 'time' and r['args']['from'] not in seen_labels:
+                raise CaseError('%s: time from=%s: no label of that name before it'
+                                % (o['line'], r['args']['from']))
+            if o['label']:
+                seen_labels.add(o['label'])
+        kept = sum(1 for a in allow if a[4] != KIND_ACTION)
+        nrec += 1 + 1 + (kept if writes else 0)     # abort, stop, restores
+        out.append(dict(name=c['name'], timer=timer, writes=writes, ops=ops, labels=labels,
+                        first=len(words), max_records=nrec, predict=c['predict'], emu=c['emu'],
+                        cycles=case_cycles))
+        for o in ops:
+            words += o['words']
+    data = struct.pack('<5I', CASE_MAGIC, VERSION, CASE_MODE, len(out), len(words))
+    data += b''.join(struct.pack('<3I', c['first'], c['timer'], 1 if c['writes'] else 0)
+                     for c in out)
+    data += b''.join(struct.pack('<I', w) for w in words)
+    if len(data) > PLAN_MAX:
+        raise CaseError('the plan is %d bytes, over its %d' % (len(data), PLAN_MAX))
+    return out, data
+
+
+def case_blocks(cases):
+    """The session's blocks: one a case, its entries the records it can write at most (the
+    addresses its ops name, for the hang message)."""
+    out = []
+    for c in cases:
+        addrs = [o['addr'] for o in c['ops'] if o['addr'] is not None] or [TIMER0]
+        lst = [(addrs[k % len(addrs)], 4, None, {'case': c['name']})
+               for k in range(c['max_records'])]
+        out.append(('case %s' % c['name'], lst))
+    return out
+
+
+V3_FIELDS = ['ADDED', 'EVT3', 'EXC', 'CAUSE', 'L0CNT', 'L0PC', 'L1CNT', 'L1PC', 'HSEQ', 'ARMED',
+             'TIMER', 'TBIT', 'PC', 'STEP', 'FLAGS', 'T0', 'CLION', 'CLIT0', 'CLIMAX', 'IMASK',
+             'ABORT', 'ABORTV', 'ABORTA', 'RESULT', 'RFAIL', 'LDEPTH', 'DONE', 'OPA', 'OPB',
+             'OPC', 'OPD']
+
+
+def constants3(tier):
+    t = CASE_TIERS[tier]
+    c = {k: v for k, v in constants().items() if not k.startswith('V_')}
+    c.update(('V_%s' % k, 4 * i) for i, k in enumerate(V3_FIELDS))
+    c.update(('Q_%s' % k, 4 * i) for i, k in enumerate(Q_FIELDS))
+    assert c['V_L1PC'] + 4 <= 60      # `P1 += V_L0CNT` is a 7-bit immediate
+    c.update(VAR3_BYTES=4 * len(V3_FIELDS), Q_TABLE=4 * len(Q_FIELDS), MODE=CASE_MODE,
+             CASE_MAGIC=CASE_MAGIC, ST_TIMEOUT=ST_TIMEOUT, ST_CHECK=ST_CHECK,
+             ST_ABORT=ST_ABORT, ST_STOP=ST_STOP, ST_RESTORE=ST_RESTORE, ST_SAVED=ST_SAVED,
+             ST_WROTE=ST_WROTE, ST_RFAIL=ST_RFAIL, A_EXC=A_EXC, A_REFUSED=A_REFUSED,
+             A_READ=A_READ, A_TIMEOUT=A_TIMEOUT, A_CHECK=A_CHECK, A_CLI=A_CLI, A_CASE=A_CASE,
+             A_BADOP=A_BADOP, A_FULL=A_FULL, RF_ARMED=RF_ARMED, RF_LIST=RF_LIST,
+             RF_CLEAR=RF_CLEAR, RF_SET=RF_SET, RF_DENY=RF_DENY, RF_SAVE=RF_SAVE,
+             RS_VALUE=RS_VALUE, KIND_W1C=KIND_W1C, OP_MAX=max(OP_NAMES), ENTRY_BYTES=20,
+             PIN_BYTES=20, PIN_INFO=PIN_STEP << 16 | ST_PIN, STOP_INFO=STOP_STEP << 16,
+             RESTORE_INFO=RESTORE_STEP << 16, CLI_CAP=t['cli_cap'], CASE_CAP=t['case_cap'],
+             STOP_READS=t['stop_reads'], TIMER_RUN=TIMER0 + 4, TIMER_RUN_CLR=TIMER0 + 0xC,
+             TIMER_STOP_CFG_SET=TIMER0 + 0x14, TMR0_CFG=TIMER0 + 0x60)
+    return c
+
+
+def case_tables(tier, allow, pins=None, reads=None):
+    """The tables compiled into the case routine: the allow list {addr, keep clear, keep set,
+    kind, verify mask}, the keep area, the pin table {timer, FER, bit, MUX, field} and the read
+    ranges."""
+    t = CASE_TIERS[tier]
+    pins = pins if pins is not None else t['pins']
+    reads = reads if reads is not None else [(s, e) for s, e, _ in t['reads']]
+    return {'ALLOW': ['\t.long %d' % len(allow)] + ['\t.long %#x, %#x, %#x, %d, %#x' % (
+                a, clear, keep, kind, vmask) for a, _, clear, keep, kind, vmask, _, _ in allow],
+            'GSAVE': ['\t.space %d' % (4 * max(1, len(allow)))],
+            'PINS': ['\t.long %d' % len(pins)] + ['\t.long %d, %#x, %#x, %#x, %#x' % (
+                n, fer, bit, mux, field) for n, (_, fer, bit, mux, field) in sorted(pins.items())],
+            'RALLOW': ['\t.long %d' % len(reads)] + ['\t.long %#x, %#x' % r for r in reads]}
+
+
+def build_cases(tier, core='master', allow=None, pins=None, reads=None, stem=None):
+    """The case routine for `tier`, build/cases-<tier>.bin, with the tier's write list (or
+    `allow`), pin table and read ranges compiled in. `stem` names a test build."""
+    allow = allow if allow is not None else case_allow(tier, core)
+    with open(os.path.join(HERE, 'cases.S')) as f:
+        src = preprocess(f.read(), core, constants3(tier), case_tables(tier, allow, pins, reads))
+    return assemble(src, stem or 'cases-' + tier, '_case_entry', core)
+
+
+def case_rule_text(r):
+    if not r:
+        return None
+    return ':'.join([r['kind']] + ['%s=%s' % kv for kv in sorted(r['args'].items())])
+
+
+def default_rule(op):
+    return {'rd': 'exact', 'wr': 'exact', 'check': 'exact', 'save': 'exact', 'poll': 'exact',
+            'sample': 'report', 'stamp': 'report', 'sti': 'report'}.get(op)
+
+
+def case_rows_of(cases, recs_by_case):
+    """The record file's rows of a case pass: per case, in order, the pin record (step
+    `CASE.pin`), each op's records (`CASE.STEP.K`, K counting that step's records: loops and
+    samples), an abort (`CASE.abort`), the stop (`CASE.stop`), each register put back
+    (`CASE.restore`) and the end (`CASE.end`: done, aborted, hang or skipped). Classes: `op=`,
+    `cyc=` (core cycles since the case started), `reads=` (a poll), `rule=` (how compare treats
+    it), `reason=`."""
+    rows = []
+    for ci, c in enumerate(cases):
+        name = c['name']
+        recs = recs_by_case.get(ci)
+        if recs is None or recs == 'skipped':
+            rows.append((0, 4, '%s.end' % name, 'skipped' if recs == 'skipped' else 'hang', '-',
+                         []))
+            continue
+        by_step = {o['step']: o for o in c['ops']}
+        count = {}
+        for a, step, aux, st, v1, v2 in recs:
+            if st == ST_BLOCK:
+                cls = ['cyc=%d' % v2] + (['reason=%s' % ABORTS.get(v1, v1)] if v1 else [])
+                rows.append((0, 4, '%s.end' % name, 'aborted' if v1 else 'done', '%08x' % v1,
+                             cls))
+                continue
+            if step == PIN_STEP and st == ST_PIN:
+                rows.append((a, 4, '%s.pin' % name, 'ok', '%08x' % v1, ['mux=%08x' % v2]))
+                continue
+            if step == STOP_STEP:
+                rows.append((a, 4, '%s.stop' % name, 'stopped' if st == ST_STOP else
+                             'STOP-FAILED', '%08x' % v2, [] if st == ST_STOP else [
+                                 'what=%s' % ('still-running' if aux == RS_VALUE else
+                                              ABORTS.get(aux, aux))]))
+                continue
+            if step == RESTORE_STEP:
+                rows.append((a, 4, '%s.restore' % name, 'held' if st == ST_RESTORE else
+                             'RESTORE-FAILED', '%08x' % v2, ['saved=%08x' % v1] + (
+                                 [] if st == ST_RESTORE else ['what=%s' % (
+                                     'read-back-differs' if aux == RS_VALUE else
+                                     ABORTS.get(aux, aux))])))
+                continue
+            o = by_step.get(step, {'op': '?', 'rule': None})
+            if st == ST_ABORT:
+                cls = ['reason=%s' % ABORTS.get(aux, aux), 'step=%d' % step, 'op=%s' % o['op']]
+                if aux == A_REFUSED:
+                    cls.append('refusal=%s' % REFUSALS.get(v1, v1).replace(' ', '-'))
+                elif aux == A_EXC:
+                    cls.append('cause=%02x' % v1)
+                rows.append((a, 4, '%s.abort' % name, 'abort', '%08x' % v1, cls))
+                continue
+            k = count.get(step, 0)
+            count[step] = k + 1
+            res = CASE_RESULTS.get(st, 'st%02x' % st)
+            cls = ['op=%s' % o['op'], 'cyc=%d' % v2]
+            if o['op'] == 'poll':
+                cls.append('reads=%d' % aux)
+            rt = case_rule_text(o['rule']) or default_rule(o['op'])
+            if rt:
+                cls.append('rule=%s' % rt)
+            if o.get('label'):
+                cls.append('label=%s' % o['label'])
+            rows.append((a, 4, '%s.%d.%d' % (name, step, k), res, '%08x' % v1, cls))
+    return rows
+
+
+def case_spec_rows(cases):
+    """A rows function for Session and decode: the blocks are the cases, in order."""
+    def rows(blocks, recs):
+        per = {}
+        cur = []
+        for r in recs:
+            if r[3] == ST_BLOCK:
+                cur.append(r)
+                per[r[0]] = cur
+                cur = []
+            else:
+                cur.append(r)
+        return case_rows_of(cases, per)
+    return rows
+
+
+# --- Comparing case records --------------------------------------------------------------
+
+def file_header(path):
+    """{key: value} of a record file's `# key value` lines."""
+    hdr = {}
+    with open(path) as f:
+        for line in f:
+            if not line.startswith('#'):
+                break
+            k, _, v = line[2:].rstrip('\n').partition(' ')
+            hdr[k] = v
+    return hdr
+
+
+def case_file_rows(path):
+    """(header, [(case, step, k or None, addr, result, value, {class: value})]) of a case pass's
+    record file, in file order."""
+    hdr, out = {}, []
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if line.startswith('# '):
+                k, _, v = line[2:].partition(' ')
+                hdr[k] = v
+                continue
+            if not line or line.startswith('#') or line.startswith('addr\t'):
+                continue
+            p = line.split('\t')
+            case, _, rest = p[2].partition('.')
+            step, _, k = rest.partition('.')
+            cls = {}
+            for x in ([] if p[5] == '-' else p[5].split(',')):
+                kk, _, vv = x.partition('=')
+                cls[kk] = vv
+            out.append((case, step, int(k) if k else None, int(p[0], 16), p[3], p[4], cls))
+    return hdr, out
+
+
+def case_r(rows):
+    """CCLK/SCLK0 from a file's own T0 (the slope of WDOG0_STAT, which counts down at SCLK0), or
+    4 (the CGU decode) when it has none: (r, where from)."""
+    pts = [(int(c['cyc']), int(v, 16)) for case, _, _, a, res, v, c in rows
+           if a == 0x20046008 and res == 'ok' and case.startswith('T0') and 'cyc' in c]
+    s = fit_slope(pts)
+    if s is not None and s < 0:
+        return -1 / s, 'T0 slope'
+    return 4.0, 'assumed'
+
+
+def fit_slope(pts):
+    """The least-squares slope of [(x, y)] over runs where x increases (a series split by
+    another window starts again); None for fewer than two points."""
+    if len(pts) < 2:
+        return None
+    n = len(pts)
+    mx = sum(x for x, _ in pts) / n
+    my = sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in pts) / sxx
+
+
+ABORT_KEY, FAIL_KEY = 1_000_000, 1_000_001
+
+
+def rule_args(rule):
+    kind, _, args = (rule or '').partition(':')
+    return kind, dict(x.split('=', 1) for x in args.split(':') if '=' in x)
+
+
+def case_derive(rows, r):
+    """Per case: {case: {'status': text, 'items': {(step, k): (text, number, result)}, 'rules':
+    {(step, k): (rule, op, addr)}}}: each ruled record's derived quantity. `time`: the SCLK0
+    counts from the latest record before it with its `from` label; `slope`: a sample's counts per
+    core cycle (k -1); `range`: its lowest and highest value (k -1); `exact`, `report`, `order`:
+    the result and value. An abort, and a stop or restore that failed, are items too."""
+    out, last, series = {}, {}, {}
+    for case, step, k, a, res, v, c in rows:
+        d = out.setdefault(case, {'status': None, 'items': {}, 'rules': {}})
+        if step == 'end':
+            d['status'] = res + (' (%s)' % c.get('reason', '?') if res == 'aborted' else '')
+            continue
+        if step == 'abort':
+            d['items'][(ABORT_KEY, 0)] = ('abort: %s at step %s' % (c.get('reason'),
+                                                                   c.get('step')), None, res)
+            d['rules'][(ABORT_KEY, 0)] = ('exact', c.get('op', '?'), a)
+            continue
+        if step in ('pin', 'stop', 'restore'):
+            if res not in ('ok', 'held', 'stopped'):
+                d['items'][(FAIL_KEY, a)] = ('%s %s' % (step, res), None, res)
+                d['rules'][(FAIL_KEY, a)] = ('exact', step, a)
+            continue
+        cyc = int(c['cyc']) if 'cyc' in c else None
+        if 'label' in c and cyc is not None:
+            last[(case, c['label'])] = cyc
+        kind, args = rule_args(c.get('rule'))
+        key = (int(step), k)
+        if kind in ('slope', 'range'):
+            key = (int(step), -1)
+            series.setdefault((case, key), []).append((cyc, int(v, 16) if res == 'ok' else None))
+            d['rules'][key] = (c['rule'], c.get('op', '?'), a)
+            continue
+        d['rules'][key] = (c.get('rule', 'report'), c.get('op', '?'), a)
+        if kind == 'time':
+            t0 = last.get((case, args.get('from')))
+            if t0 is None or cyc is None or res != 'ok':
+                d['items'][key] = (res, None, res)
+            else:
+                n = (cyc - t0) / r
+                d['items'][key] = ('%.0f sclk' % n, n, res)
+        else:
+            d['items'][key] = ('%s %s' % (res, v) if res != 'ok' else v, None, res)
+    for (case, key), pts in series.items():
+        good = [(x, y) for x, y in pts if y is not None and x is not None]
+        d = out[case]
+        if rule_args(d['rules'][key][0])[0] == 'slope':
+            s = fit_slope(good)
+            d['items'][key] = ('%.4f/cycle' % s if s is not None else 'no fit', s, 'ok')
+        else:
+            ys = [y for _, y in good]
+            d['items'][key] = ('%d..%d' % (min(ys), max(ys)) if ys else 'none',
+                               None, 'ok')
+    return out
+
+
+def case_verdict(rule, u, e):
+    """'agree', 'DIFFER' or 'report' for one ruled item of the two sides."""
+    kind, args = rule_args(rule)
+    if kind in ('report', 'order'):
+        return 'report'
+    if u is None or e is None:
+        return 'DIFFER'
+    ut, un, ur = u
+    et, en, er = e
+    if ur != er:
+        return 'DIFFER'
+    if kind in ('time', 'slope'):
+        if un is None and en is None:
+            return 'agree'              # the same result with no time on either side
+        tol = float(args.get('tol', 25 if kind == 'time' else 1e-3))
+        return 'agree' if un is not None and en is not None and abs(un - en) <= tol else 'DIFFER'
+    return 'agree' if ut == et else 'DIFFER'
+
+
+def case_predicted(rule):
+    """What a rule says the manual predicts, in words."""
+    kind, args = rule_args(rule)
+    if kind == 'time':
+        return '%s sclk from @%s (tol %s)' % (args['sclk'], args['from'], args.get('tol', 25))
+    if kind == 'slope' and 'per' in args:
+        return '%s/cycle' % args['per']
+    if kind == 'range':
+        return '%s..%s' % (args.get('min', '?'), args.get('max', '?'))
+    if kind == 'exact' and 'value' in args:
+        return args['value']
+    return '-'
+
+
+def case_manual(rule, item):
+    """Whether one side's item is what the manual predicts: 'yes', 'NO' or '-' (no
+    prediction in the rule)."""
+    kind, args = rule_args(rule)
+    if item is None:
+        return '-'
+    text, num, res = item
+    try:
+        if kind == 'time':
+            return 'yes' if num is not None and abs(num - float(args['sclk'])) <= float(
+                args.get('tol', 25)) else 'NO'
+        if kind == 'slope' and 'per' in args:
+            return 'yes' if num is not None and abs(num - float(args['per'])) <= float(
+                args.get('tol', 1e-3)) else 'NO'
+        if kind == 'range' and ('min' in args or 'max' in args):
+            lo, _, hi = text.partition('..')
+            return 'yes' if int(lo) >= int(args.get('min', lo)) and int(hi) <= int(
+                args.get('max', hi)) else 'NO'
+        if kind == 'exact' and 'value' in args:
+            return 'yes' if text == args['value'] else 'NO'
+    except ValueError:
+        return 'NO'
+    return '-'
+
+
+def case_texts(tier):
+    """{case: (predict lines, emu lines)} of the tier's case file, for the report."""
+    try:
+        return {c['name']: (c['predict'], c['emu'])
+                for c in read_cases(os.path.join(HERE, CASE_TIERS[tier]['file']), tier)}
+    except (OSError, CaseError):
+        return {}
+
+
+def case_report(unit_path, emu_path, known_path=None):
+    """The case pass's comparison in Markdown: per case its status on each side and, per ruled
+    record, what the manual predicts (the rule in the case file), the unit's result and
+    emu-xy's. The check fails on a difference no row of the known list (`case step reason
+    removes`; step `*` for the whole case) covers, or on a row that covers none."""
+    uh, ur = case_file_rows(unit_path)
+    eh, er = case_file_rows(emu_path)
+    if uh.get('pass') != eh.get('pass'):
+        sys.exit('compare: %s is a %s pass, %s a %s pass' % (unit_path, uh.get('pass'), emu_path,
+                                                            eh.get('pass')))
+    ru, ufrom = case_r(ur)
+    re_, efrom = case_r(er)
+    ud, ed = case_derive(ur, ru), case_derive(er, re_)
+    known = [(k['case'], k['step'], k['reason']) for k in read_tsv(known_path)] \
+        if known_path and os.path.exists(known_path) else []
+    used, unlisted = set(), 0
+    untimed = eh.get('cpu') != 'timed'
+    texts = case_texts(uh.get('pass'))
+    lines = ['# hw-sweep case comparison', '',
+             '- unit: %s (%s side, r = CCLK/SCLK0 %.3f, %s)' % (
+                 os.path.basename(unit_path), uh.get('side'), ru, ufrom),
+             '- emu: %s (%s side, cpu tier %s, %s, r %.3f, %s)' % (
+                 os.path.basename(emu_path), eh.get('side'), eh.get('cpu', '?'),
+                 eh.get('run', 'default run settings'), re_, efrom)]
+    if uh.get('plan') != eh.get('plan'):
+        lines.append('- the plans differ: unit %s, emu %s' % (uh.get('plan'), eh.get('plan')))
+    if untimed:
+        lines.append('- the emulator side ran untimed: its `time` rules are reported, not '
+                     'compared (an MMR read costs one cycle there, about 47 on the unit)')
+    cases = []
+    for case, *_ in ur + er:
+        if case not in cases:
+            cases.append(case)
+    body = ['', '| Case | Unit | emu-xy |', '|---|---|---|']
+    for case in cases:
+        body.append('| %s | %s | %s |' % (case, (ud.get(case) or {}).get('status') or '(none)',
+                                         (ed.get(case) or {}).get('status') or '(none)'))
+    body.append('')
+    for case in cases:
+        u = ud.get(case, {'items': {}, 'rules': {}})
+        e = ed.get(case, {'items': {}, 'rules': {}})
+        body += ['## %s' % case, '']
+        pr, em = texts.get(case, ([], []))
+        body += ['- manual: %s' % ' '.join(pr)] if pr else []
+        body += ['- emu-xy today: %s' % ' '.join(em)] if em else []
+        body += ['', '| Step | Op | Register | Manual predicts | Unit | as manual | emu-xy | '
+                 'as manual | Unit vs emu-xy |', '|---|---|---|---|---|---|---|---|---|']
+        for key in sorted(set(u['items']) | set(e['items'])):
+            rule, op, a = u['rules'].get(key) or e['rules'].get(key)
+            ui, ei = u['items'].get(key), e['items'].get(key)
+            verdict = case_verdict(rule, ui, ei)
+            if verdict == 'DIFFER' and untimed and rule.startswith('time'):
+                verdict = 'report (untimed)'
+            if verdict == 'DIFFER':
+                hit = next((i for i, (kc, ks, _) in enumerate(known)
+                            if kc == case and ks in ('*', str(key[0]))), None)
+                if hit is None:
+                    unlisted += 1
+                else:
+                    used.add(hit)
+                    verdict = 'differs (known)'
+            if key[0] == ABORT_KEY:
+                step = 'abort'
+            elif key[0] == FAIL_KEY:
+                step = 'end'
+            else:
+                step = '%d' % key[0] if key[1] < 0 else '%d.%d' % key
+            body.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
+                step, op, reg_name(a) if a else '-', case_predicted(rule),
+                ui[0] if ui else '(none)', case_manual(rule, ui), ei[0] if ei else '(none)',
+                case_manual(rule, ei), verdict))
+        body.append('')
+    stale = [k for i, k in enumerate(known) if i not in used]
+    if stale:
+        body += ['## Known entries that no longer differ', ''] + [
+            '- %s %s: %s' % k for k in stale] + ['']
+    lines.append('- %d differences not on the known list, %d known entries no longer differ'
+                 % (unlisted, len(stale)))
+    return '\n'.join(lines + body) + '\n', not unlisted and not stale
+
+
+def case_lines(spec):
+    """What a case pass will do, printed before a session opens anything: each register it may
+    write with the kept bits, the pin check, the bounds, and the cases."""
+    t = CASE_TIERS[spec['tier']]
+    out = ['the case routine WRITES only these %d registers, each value checked by the routine '
+           'itself (kept-clear bits clear, kept-set bits set), and refuses any other address; '
+           'every register marked kept is read before the case and written back and read back '
+           'after it, on every path:' % len(spec['allow'])]
+    kinds = {KIND_ACTION: 'action', KIND_STATE: 'kept', KIND_W1C: 'latch, acknowledged'}
+    for a, name, clear, keep, kind, vmask, _, _ in spec['allow']:
+        if clear == keep == 0xFFFFFFFF:
+            out.append('  %08x %-22s no case writes it; put back only%s' % (
+                a, name, ', read back under %08x' % vmask))
+            continue
+        out.append('  %08x %-22s keep clear %08x keep set %08x  %s%s' % (
+            a, name, clear, keep, kinds[kind],
+            ', read back under %08x' % vmask if kind == KIND_STATE else ''))
+    for n, (pin, fer, bit, mux, field) in sorted(t['pins'].items()):
+        out.append('before every case: timer %d\'s pin %s must not be a function pin '
+                   '(PORT_FER %08x bit %08x reads 0; PORT_MUX %08x recorded), else nothing runs'
+                   % (n, pin, fer, bit, mux))
+    out.append('interrupts off at most %d cycles at a time; a case at most %d cycles; armed '
+               'cases only with every timer stopped' % (t['cli_cap'], t['case_cap']))
+    for k, c in enumerate(spec['cases']):
+        out.append('case %2d %-18s timer %d  %s, at most %d records and %d cycles' % (
+            k, c['name'], c['timer'], 'WRITES' if c['writes'] else 'reads only',
+            c['max_records'], c['cycles']))
+    return out
+
+
 # --- The comparison -----------------------------------------------------------------------
+
+def case_image(name, core, allow):
+    """The case routine built with `allow`: (info, its bytes)."""
+    info = build_cases(name, core, allow=allow)
+    with open(os.path.join(BUILD, info_stem(name) + '.bin'), 'rb') as f:
+        return info, f.read()
+
+
+def case_spec(name, core='master', armed=False, only=None, path=None):
+    """A case pass's spec (as pass_spec's): the tier's cases compiled with writes.tsv's list,
+    the routine built with it. Unarmed (no owner's go) the plan holds only the cases that write
+    nothing; armed, every case (or `only`), and each RUN carries the armed bit."""
+    allow = case_allow(name, core)
+    all_cases, _ = compile_cases(name, path=path, allow=allow)
+    names = [c['name'] for c in all_cases]
+    if only:
+        bad = [n for n in only if n not in names]
+        if bad:
+            sys.exit('no case %s in %s' % (', '.join(bad), CASE_TIERS[name]['file']))
+        pick = [n for n in names if n in only]
+    else:
+        pick = names
+    writes = {c['name'] for c in all_cases if c['writes']}
+    if not armed:
+        if only and any(n in writes for n in pick):
+            sys.exit('%s write registers: they run only with %s %s'
+                     % (', '.join(n for n in pick if n in writes), OWNERS_GO, name))
+        pick = [n for n in pick if n not in writes]
+    cases, plan_data = compile_cases(name, path=path, allow=allow, only=set(pick))
+    info, image = case_image(name, core, allow)
+    blocks = case_blocks(cases)
+    os.makedirs(BUILD, exist_ok=True)
+    stem = os.path.join(BUILD, 'plan-%s-%s' % (core, name))
+    with open(stem + '.bin', 'wb') as f:
+        f.write(plan_data)
+    print('build/plan-%s-%s.bin: %d cases (%s), %d bytes'
+          % (core, name, len(cases), ' '.join(c['name'] for c in cases), len(plan_data)))
+    return dict(name=name, info=info, image=image, blocks=blocks, plan=plan_data,
+                rows=case_spec_rows(cases), flags=ARG_ARMED if armed else 0,
+                plan_hash=hashlib.sha256(plan_data).hexdigest()[:16], allow=allow, clear=False,
+                cases=cases, armed=armed, tier=name, skipped=[n for n in names if n not in pick])
+
+
+# The emulator's settings for a case pass (design section 6): events at the end of a quarter
+# microsecond, so a poll sees a timer event at most 25 SCLK0 counts late.
+CASE_RUN_KEYS = ['quantum_ns = 250']
+
+
+def selftest_cases(tier='case-timer'):
+    """The case routine under `emu-xy cost call` (bare bus: the timer's registers are
+    storage there, no device event fires and there is no WDOG0), against what it must refuse
+    and keep. Test builds point the pin check and a few entries at RAM words (SELF_T):
+      1 unarmed: a case that writes returns error 7 and writes nothing
+      2 a WR in a case marked as writing nothing, armed: refused (not armed), nothing written
+      3 armed, a write to a RAM word not on the list: refused; one with a kept-clear bit
+        (OUTDIS cleared in TMR7_CFG): refused; another timer's RUN_SET bit: refused
+      4 the pin check: FER (a RAM word) with the pin's bit set: error 10, nothing written
+      5 an exception (a misaligned MMR read, 0x20004002: exception 0x24) after a write: the
+        case aborts, every register is put back (TMR7_PER read back 0)
+      6 a latch that cannot be acknowledged (a RAM word listed as write-1-to-clear): the
+        restore fails, the routine returns error 6 after its marker
+      7 a poll's bound and the interrupts-off bound end the case (abort reasons 4 and 6)"""
+    ok = True
+    t = SELF_T
+    allow = case_allow(tier)
+    base = [(a, n, c, s, k, m, sv, r) for a, n, c, s, k, m, sv, r in allow]
+    test_allow = base + [(t + 8, 'RAM W1C', 0xFFFFFF7F, 0, KIND_W1C, 0x80, None, 'test')]
+    reads = [(s, e) for s, e, _ in CASE_TIERS[tier]['reads']] + [(t, t + 0x1F),
+                                                                  (0x20004000, 0x20004003)]
+    pins_ok = CASE_TIERS[tier]['pins']
+    info = build_cases(tier, allow=test_allow, reads=reads, stem='cases-selftest')
+    pin_t = {7: ('test', t + 0x10, 1 << 4, t + 0x14, 0x300)}
+    info_pin = build_cases(tier, allow=test_allow, pins=pin_t, reads=reads,
+                           stem='cases-selftest-pin')
+
+    def op(name, *args, step=0, flags=0):
+        return [CASE_OPS[name][0] | flags << 8 | step << 16] + list(args)
+
+    def plan(*cases):
+        words, table = [], []
+        for timer, cflags, ops in cases:
+            table.append((len(words), timer, cflags))
+            for k, o in enumerate(ops, 1):
+                o = list(o)
+                o[0] |= k << 16 if not o[0] >> 16 else 0
+                words += o
+        data = struct.pack('<5I', CASE_MAGIC, VERSION, CASE_MODE, len(table), len(words))
+        data += b''.join(struct.pack('<3I', *x) for x in table)
+        return data + b''.join(struct.pack('<I', w) for w in words)
+
+    def run(label, inf, stem, data, arg, pokes, n=48):
+        got = cost_run(stem, inf, arg, data, pokes, n, [(t, 8)])
+        ret = got.get(RES_ADDR + 20, 0)
+        recs = records(got) if got.get(RES_ADDR) == RES_MAGIC else []
+        print('%s: returned %08x, %d records' % (label, ret, len(recs)))
+        return got, ret, recs
+
+    def check(what, cond):
+        print('  %-60s %s' % (what, 'ok' if cond else 'FAILED'))
+        return bool(cond)
+
+    def abort_of(recs):
+        a = [r for r in recs if r[3] == ST_ABORT]
+        return (a[0][2], a[0][4]) if a else (None, None)
+
+    def restores(recs):
+        return {r[0]: r for r in recs if r[1] == RESTORE_STEP}
+    pokes = [(t, 0x5A5A5A5A), (t + 8, 0), (t + 0x10, 0x10), (t + 0x14, 0)]
+    cfg, per = tmr(7, 'CFG'), tmr(7, 'PER')
+
+    # 1 unarmed
+    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    got, ret, recs = run('1 unarmed, a case that writes', info, 'cases-selftest', data,
+                         ARG_EMPTY, pokes)
+    ok &= check('error 7, no record', ret == ERR_BASE + 7 and not recs)
+    ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
+    # 2 a write in a case marked as writing nothing
+    data = plan((7, 0, [op('wr', t, 1), op('end')]))
+    got, ret, recs = run('2 armed bit, case marked read-only', info, 'cases-selftest', data,
+                         ARG_EMPTY | ARG_ARMED, pokes)
+    ok &= check('refused: not armed', abort_of(recs) == (A_REFUSED, RF_ARMED))
+    ok &= check('no stop and no restore', not any(r[1] in (STOP_STEP, RESTORE_STEP)
+                                                  for r in recs))
+    ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
+    # 3 refusals of the list and its masks
+    for label, ops, why in (
+            ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
+            ('TMR7_CFG with OUTDIS clear', [op('save', cfg), op('wr', cfg, 0x003C)], RF_SET),
+            ('TMR7_CFG with CLKSEL set', [op('save', cfg), op('wr', cfg, 0x093C)], RF_CLEAR),
+            ('RUN_SET with timer 6\'s bit', [op('wr', TIMER0 + 8, 0xC0)], RF_CLEAR),
+            ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 0x80)], RF_LIST)):
+        data = plan((7, 1, ops + [op('end')]))
+        got, ret, recs = run('3 armed, ' + label, info, 'cases-selftest', data,
+                             ARG_EMPTY | ARG_ARMED, pokes)
+        ok &= check('refused (%s)' % REFUSALS[why], abort_of(recs) == (A_REFUSED, why))
+        ok &= check('stopped and restored, returned the records',
+                    ret == len(recs) and any(r[1] == STOP_STEP and r[3] == ST_STOP
+                                             for r in recs))
+        ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
+    # 4 the pin check
+    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    got, ret, recs = run('4 the pin\'s FER bit set', info_pin, 'cases-selftest-pin', data,
+                         ARG_EMPTY | ARG_ARMED, pokes)
+    ok &= check('error 10 after the pin record', ret == ERR_BASE + 10 and len(recs) == 1
+                and recs[0][3] == ST_PIN and recs[0][4] == 0x10)
+    ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
+    # 5 an exception after a write
+    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('rd', per),
+                        op('rd', 0x20004002), op('wr', t, 1), op('end')]))
+    got, ret, recs = run('5 a misaligned read after a write', info, 'cases-selftest', data,
+                         ARG_EMPTY | ARG_ARMED, pokes)
+    reason, cause = abort_of(recs)
+    ok &= check('aborted on the exception (cause %s)' % (cause if cause is None else
+                                                          '%02x' % cause),
+                reason == A_EXC and cause == 0x24)
+    r = restores(recs).get(per)
+    ok &= check('TMR7_PER put back: saved 0, read back 0',
+                r and r[3] == ST_RESTORE and r[4] == 0 and r[5] == 0)
+    ok &= check('every kept register restored, the routine returned its records',
+                ret == len(recs) and all(x[3] == ST_RESTORE for x in restores(recs).values()))
+    ok &= check('nothing after the exception ran (the RAM word)', got.get(t) == 0x5A5A5A5A)
+    # 6 a failed restore
+    data = plan((7, 1, [op('wr', t + 8, 0x80), op('end')]))
+    got, ret, recs = run('6 a latch that does not clear', info, 'cases-selftest', data,
+                         ARG_EMPTY | ARG_ARMED, pokes)
+    r = restores(recs).get(t + 8)
+    ok &= check('error 6', ret == ERR_BASE + 6)
+    ok &= check('its restore record says the read-back differs',
+                r and r[3] == ST_RFAIL and r[2] == RS_VALUE and r[5] == 0x80)
+    ok &= check('the rest were still put back and the marker written',
+                restores(recs).get(per, (0, 0, 0, 0))[3] == ST_RESTORE
+                and recs[-1][3] == ST_BLOCK)
+    # 7 the bounds
+    data = plan((7, 0, [op('poll', t, 0xFF, 0x01, 50000), op('end')]),
+                (7, 0, [op('cli', 100000), op('wait', 1000000), op('sti'), op('end')]),
+                (7, 0, [op('cli', 2000000), op('wait', 1000000), op('sti'), op('end')]),
+                (7, 0, [op('poll', t, 0xFF, 0x01, 50000, flags=1), op('end')]))
+    for k, (want, label) in enumerate(((A_TIMEOUT, 'a poll past its bound'),
+                                       (A_CLI, 'a wait past cli 100000'),
+                                       (A_CLI, 'a wait past cli 2000000 (capped)'),
+                                       (None, 'a poll past its bound, go on'))):
+        got, ret, recs = run('7 ' + label, info, 'cases-selftest', data, ARG_EMPTY | k,
+                             pokes)
+        reason, val = abort_of(recs)
+        ok &= check('abort %s' % ABORTS.get(want, 'none'), reason == want)
+        if want == A_CLI:
+            cap = 100000 if k == 1 else CASE_TIERS[tier]['cli_cap']
+            ok &= check('ended within %d cycles of its bound (%d)' % (2000, val),
+                        cap <= val < cap + 2000)
+        if want is None or want == A_TIMEOUT:
+            p = [x for x in recs if x[3] == ST_TIMEOUT]
+            ok &= check('the poll recorded timeout after %d reads' % (p[0][2] if p else -1),
+                        p and p[0][2] > 1)
+    return ok
 
 def row_addrs(text, width):
     """The addresses of a record row's `addr`: one (`a`), or a run (`a-b`, 32-bit rows only:
@@ -2233,12 +3331,16 @@ class FakeMonitor:
       w1c       {addr: mask}: bits a write of 1 clears and a write of 0 leaves
       allow     the mask routine's compiled-in list (mask_registers' form); default writes.tsv's
       clears    the fault-status routine's compiled-in clear list; default STATUS_CLEAR
+    The case routine (cases.S) too, with a simple timer (routine3):
+      case_tier   the tier whose tables it holds (default case-timer)
+      case_allow, case_pins, case_reads   its compiled-in tables, when not the tier's
     `ops` lists the opcodes received, `log` the frames as cdc.log lines, `writes` the register
     writes the modelled routines made."""
 
     def __init__(self, regs=None, drop=(), corrupt=(), hang=None, fault_reset=False,
                  runs=None, note=None, deny=None, late=(), faults=None, on_fault=None,
-                 wfaults=None, wfault_once=None, ro=None, w1c=None, allow=None, clears=None):
+                 wfaults=None, wfault_once=None, ro=None, w1c=None, allow=None, clears=None,
+                 case_tier='case-timer', case_allow=None, case_pins=None, case_reads=None):
         self.mem = bytearray(LOAD_END - BASE)
         self.regs = dict(regs or {})
         self.faults, self.on_fault = dict(faults or {}), on_fault
@@ -2247,6 +3349,9 @@ class FakeMonitor:
         self.allow = allow
         self.clears = clears if clears is not None else STATUS_CLEAR
         self.seqstat, self.writes = 0, []
+        self.case_tier, self.case_allow = case_tier, case_allow
+        self.case_pins, self.case_reads = case_pins, case_reads
+        self.cyc, self.tmr = 0, None
         if fault_reset:
             self.regs[SEC_FCTL] = FCTL_EN | FCTL_SREN
             self.regs[SEC_SCTL7] = SCTL_FEN
@@ -2375,6 +3480,8 @@ class FakeMonitor:
         magic, version, nblocks, _ = struct.unpack_from('<4I', self.mem, PLAN_ADDR - BASE)
         if magic == PLAN2_MAGIC and version == VERSION:
             return self.routine2(arg)
+        if magic == CASE_MAGIC and version == VERSION:
+            return self.routine3(arg)
         if magic != PLAN_MAGIC or version != VERSION:
             return ERR_BASE + 1
         if block >= nblocks:
@@ -2578,6 +3685,402 @@ class FakeMonitor:
                 break
         recs.append([block, done, 0, ST_BLOCK, 0, 0])
         return self.store(recs, ret)
+
+
+    # the case routine (cases.S), with a simple timer 7
+    def routine3(self, arg):
+        """cases.S on the plan in this memory, with the tier's compiled-in tables (or
+        `case_allow`, `case_pins`, `case_reads`) and a simple TIMER0 timer: CNT counts SCLK0
+        (a quarter of the fake CYCLES) from 1 to PER, DATA_ILAT latches timer 7's request by
+        IRQMODE when unmasked, a single pulse ends at DLY + WID and clears its RUN bit, and every
+        stop is abrupt. Reads cost 47 cycles, writes 22, as on the unit."""
+        block = arg & 0xFFFF
+        q = PLAN_ADDR - BASE
+        _, _, mode, count, nwords = struct.unpack_from('<5I', self.mem, q)
+        if mode != CASE_MODE:
+            return ERR_BASE + 8
+        if block >= count:
+            return ERR_BASE + 2
+        fctl, sctl = self.word(SEC_FCTL), self.word(SEC_SCTL7)
+        self.put(RES_ADDR + 24, fctl, sctl)
+        if fctl & FCTL_EN and fctl & FCTL_SREN and sctl & SCTL_FEN:
+            return ERR_BASE + 3
+        first, timer, cflags = struct.unpack_from('<3I', self.mem, q + 20 + 12 * block)
+        words = struct.unpack_from('<%dI' % nwords, self.mem, q + 20 + 12 * count)
+        if cflags & 1 and not arg & ARG_ARMED:
+            return ERR_BASE + 7
+        armed = bool(cflags & 1)
+        if self.runs is not None:
+            n = self.runs.get(block, 2)
+            if n is None or n >= ERR_BASE:
+                return n
+            recs = [[0, 0, 0, ST_OK, 0, 0] for _ in range(n - 1)]
+            recs.append([block, n - 1, 0, ST_BLOCK, 0, 0])
+            return self.store(recs)
+        tier = self.case_tier
+        allow = self.case_allow if self.case_allow is not None else case_allow(tier)
+        pins = self.case_pins if self.case_pins is not None else CASE_TIERS[tier]['pins']
+        reads = self.case_reads if self.case_reads is not None else [
+            (s, e) for s, e, _ in CASE_TIERS[tier]['reads']]
+        t = CASE_TIERS[tier]
+        by = {a[0]: a for a in allow}
+        tbit = 1 << (timer & 7)
+        recs = []
+        v = dict(step=0, t0=0, cli=None, abort=0, aa=0, av=0)
+        fullstop = []
+
+        def rec(a, info, v1, v2=None):
+            recs.append([a, info >> 16, (info >> 8) & 0xFF, info & 0xFF, v1,
+                         self.cyc - v['t0'] if v2 is None else v2])
+
+        def put(a, step, aux, st, v1):
+            recs.append([a, step, aux, st, v1, self.cyc - v['t0']])
+
+        def fail(reason, a=0, val=0):
+            v['abort'], v['aa'], v['av'] = reason, a, val
+            return False
+
+        def bounds():
+            if self.cyc - v['t0'] >= t['case_cap']:
+                return fail(A_CASE, 0, self.cyc - v['t0'])
+            if v['cli'] is not None and self.cyc - v['cli'][0] >= v['cli'][1]:
+                return fail(A_CLI, 0, self.cyc - v['cli'][0])
+            return True
+
+        def readable(a):
+            if 0x20075000 <= a <= 0x20075FFF or 0x40000000 <= a <= 0x4FFFFFFF:
+                return False
+            if any(s <= a <= e for s, e in self.deny):
+                return False
+            return any(s <= a <= e for s, e in reads)
+
+        def rd(a):
+            self.cyc += 47
+            if not readable(a):
+                return fail(A_READ, a), 0
+            try:
+                return True, self.timer_rd(a)
+            except FakeMonitor.Fault as e:
+                return fail(A_EXC, a, e.cause), 0
+
+        def wr(a, val, restore=False):
+            self.cyc += 22
+            if not armed:
+                return fail(A_REFUSED, a, RF_ARMED)
+            ent = by.get(a)
+            if ent is None:
+                return fail(A_REFUSED, a, RF_LIST)
+            if not restore:
+                if val & ent[2]:
+                    return fail(A_REFUSED, a, RF_CLEAR)
+                if val & ent[3] != ent[3]:
+                    return fail(A_REFUSED, a, RF_SET)
+            if 0x20075000 <= a <= 0x20075FFF or 0x40000000 <= a <= 0x4FFFFFFF or any(
+                    s <= a <= e for s, e in self.deny):
+                return fail(A_REFUSED, a, RF_DENY)
+            try:
+                self.timer_wr(a, val)
+            except FakeMonitor.Fault as e:
+                return fail(A_EXC, a, e.cause)
+            return True
+
+        pin = pins.get(timer)
+        if pin is None:
+            return ERR_BASE + 9
+        _, fer_a, fer_bit, mux_a, _ = pin
+        ok1, fer = rd(fer_a)
+        ok2, mux = rd(mux_a)
+        if not (ok1 and ok2):
+            return ERR_BASE + 12
+        put(fer_a, PIN_STEP, 0, ST_PIN, fer)
+        recs[-1][5] = mux
+        if fer & fer_bit:
+            return self.store(recs, ERR_BASE + 10)
+        saved = {}
+        if armed:
+            ok, run = rd(TIMER0 + 4)
+            if not ok:
+                return self.store(recs, ERR_BASE + 12)
+            if run:
+                return self.store(recs, ERR_BASE + 11)
+            for n in range(8):
+                if n == timer:
+                    continue
+                ok, c = rd(tmr(n, 'CFG'))
+                if not ok:
+                    return self.store(recs, ERR_BASE + 12)
+                if c & 0x7000:
+                    return self.store(recs, ERR_BASE + 11)
+            for a, _, _, _, kind, _, _, _ in allow:
+                if kind != KIND_ACTION:
+                    ok, val = rd(a)
+                    if not ok:
+                        return self.store(recs, ERR_BASE + 12)
+                    saved[a] = val
+        v['t0'] = self.cyc
+        pc = first
+        loops = []
+        done = False
+        while not done:
+            if not bounds():
+                break
+            w = words[pc]
+            pc += 1
+            op, flags, v['step'] = w & 0xFF, (w >> 8) & 0xFF, w >> 16
+            step = v['step']
+            ok = True
+            self.cyc += 10
+            if op == 1:
+                a = words[pc]
+                pc += 1
+                ok, val = rd(a)
+                if ok:
+                    put(a, step, 0, ST_OK, val)
+            elif op == 2:
+                a, val = words[pc:pc + 2]
+                pc += 2
+                ok = wr(a, val)
+                if ok:
+                    put(a, step, 0, ST_WROTE, val)
+            elif op == 3:
+                a, n, gap = words[pc:pc + 3]
+                pc += 3
+                for k in range(n):
+                    ok, val = rd(a)
+                    if not ok:
+                        break
+                    put(a, step, 0, ST_OK, val)
+                    if k < n - 1:
+                        end = self.cyc + gap
+                        while ok and self.cyc < end:
+                            ok = bounds()
+                            self.cyc += 10
+                        if not ok:
+                            break
+            elif op == 4:
+                a, mask, want, most = words[pc:pc + 4]
+                pc += 4
+                t1, n, st = self.cyc, 0, ST_TIMEOUT
+                while True:
+                    ok = bounds()
+                    if not ok:
+                        break
+                    ok, val = rd(a)
+                    if not ok:
+                        break
+                    n += 1
+                    if val & mask == want:
+                        st = ST_OK
+                        break
+                    self.cyc += 10
+                    if self.cyc - t1 >= most:
+                        break
+                if ok:
+                    put(a, step, min(n, 255), st, val)
+                    if st == ST_TIMEOUT and not flags & 1:
+                        ok = fail(A_TIMEOUT, a, val)
+            elif op == 5:
+                end = self.cyc + words[pc]
+                pc += 1
+                while ok and self.cyc < end:
+                    ok = bounds()
+                    self.cyc += 10
+            elif op == 6:
+                put(0, step, 0, ST_OK, self.cyc - v['t0'])
+            elif op == 7:
+                most = min(words[pc], t['cli_cap'])
+                pc += 1
+                if v['cli'] is not None:
+                    ok = fail(A_BADOP)
+                else:
+                    v['cli'] = (self.cyc, most)
+            elif op == 8:
+                if v['cli'] is None:
+                    ok = fail(A_BADOP)
+                else:
+                    put(0, step, 0, ST_OK, self.cyc - v['cli'][0])
+                    v['cli'] = None
+            elif op == 9:
+                n = words[pc]
+                pc += 1
+                if n == 0 or len(loops) == 2:
+                    ok = fail(A_BADOP)
+                else:
+                    loops.append([n, pc])
+            elif op == 10:
+                if not loops:
+                    ok = fail(A_BADOP)
+                else:
+                    loops[-1][0] -= 1
+                    if loops[-1][0]:
+                        pc = loops[-1][1]
+                    else:
+                        loops.pop()
+            elif op == 11:
+                a, mask, want = words[pc:pc + 3]
+                pc += 3
+                ok, val = rd(a)
+                if ok:
+                    good = val & mask == want
+                    put(a, step, 0, ST_OK if good else ST_CHECK, val)
+                    if not good:
+                        ok = fail(A_CHECK, a, val)
+            elif op == 12:
+                a = words[pc]
+                pc += 1
+                ent = by.get(a)
+                if not armed:
+                    ok = fail(A_REFUSED, a, RF_ARMED)
+                elif ent is None or ent[4] == KIND_ACTION:
+                    ok = fail(A_REFUSED, a, RF_SAVE)
+                else:
+                    ok, val = rd(a)
+                    if ok:
+                        put(a, step, 0, ST_SAVED, val)
+            elif op == 13:
+                done = True
+            else:
+                ok = fail(A_BADOP)
+            if not ok:
+                break
+        if v['abort'] and v['abort'] != A_FULL:
+            put(v['aa'], v['step'], v['abort'], ST_ABORT, v['av'])
+        v['cli'] = None
+        rfail = False
+        if armed:
+            v['step'] = 0
+            run = 0
+            ok = wr(TIMER0 + 0x14, tbit) and wr(TIMER0 + 0xC, tbit)
+            what = 0 if ok else v['abort']
+            if ok:
+                for _ in range(t['stop_reads']):
+                    ok, run = rd(TIMER0 + 4)
+                    if not ok or not run & tbit:
+                        break
+                if not ok:
+                    what = v['abort']
+                elif run & tbit:
+                    what = RS_VALUE
+            if what:
+                rfail = True
+                recs.append([TIMER0 + 4, STOP_STEP, what, ST_RFAIL, run if ok else 0,
+                             run if ok else 0])
+            else:
+                recs.append([TIMER0 + 4, STOP_STEP, 0, ST_STOP, run, run])
+            for a, _, _, _, kind, vmask, _, _ in reversed(allow):
+                if kind == KIND_ACTION:
+                    continue
+                kept = saved[a]
+                want = kept
+                ok = True
+                if kind == KIND_W1C:
+                    want = 0
+                    ok, cur = rd(a)
+                    if ok and cur & vmask:
+                        ok = wr(a, tbit)
+                else:
+                    ok = wr(a, kept, restore=True)
+                back = 0
+                if ok:
+                    ok, back = rd(a)
+                if not ok:
+                    rfail = True
+                    recs.append([a, RESTORE_STEP, v['abort'], ST_RFAIL, kept, 0])
+                elif (back ^ want) & vmask:
+                    rfail = True
+                    recs.append([a, RESTORE_STEP, RS_VALUE, ST_RFAIL, kept, back])
+                else:
+                    recs.append([a, RESTORE_STEP, 0, ST_RESTORE, kept, back])
+        recs.append([block, len(recs), 0, ST_BLOCK, v['abort'], self.cyc - v['t0']])
+        return self.store(recs, ERR_BASE + 6 if rfail else None)
+
+    def timer_now(self):
+        """Timer 7's model brought up to the fake CYCLES: its request latched per IRQMODE, a
+        single pulse ended."""
+        tm = self.tmr
+        if tm is None:
+            return
+        n = tm['n']
+        bit = 1 << n
+        sclk = (self.cyc - tm['start']) // 4
+        cfg = self.regs.get(tmr(n, 'CFG'), 0)
+        mode, irq = cfg & 0xF, (cfg >> 4) & 3
+        per, wid, dly = tm['per'], tm['wid'], tm['dly']
+        if mode == 13:
+            events = [dly] if irq == 1 else [dly + wid] if irq == 2 else []
+            if sclk >= dly + wid:
+                self.regs[TIMER0 + 4] = self.regs.get(TIMER0 + 4, 0) & ~bit
+                self.tmr = None
+        else:
+            first = {1: dly, 2: dly + wid}.get(irq, per)
+            events = [first + k * per for k in range(0, (sclk // max(per, 1)) + 2)] \
+                if per else []
+        if any(tm['seen'] < e <= sclk for e in events):
+            if not self.regs.get(TIMER0 + 0x1C, 0xFF) & bit:
+                self.regs[TIMER0 + 0x2C] = self.regs.get(TIMER0 + 0x2C, 0) | bit
+        tm['seen'] = sclk
+        if self.tmr is not None:
+            self.regs[tmr(n, 'CNT')] = 1 + sclk % per if per else 1
+
+    def timer_rd(self, a):
+        if TIMER0 <= a < TIMER0 + 0x200:
+            self.timer_now()
+        return self.rd(a)
+
+    def timer_wr(self, a, val):
+        self.timer_now()
+        if a == TIMER0 + 0x8 or a == TIMER0 + 0xC or a == TIMER0 + 0x2C or a == TIMER0 + 0x30:
+            # RUN_SET, RUN_CLR and the latches act on bits; nothing is stored
+            once = self.wfault_once.pop(a, None)
+            cause = self.wfaults.get(a, once)
+            if cause is not None:
+                self.seqstat = (self.seqstat & ~0x3F) | cause
+                raise FakeMonitor.Fault(cause)
+            self.writes.append((a, val))
+            if a in (TIMER0 + 0x2C, TIMER0 + 0x30):
+                ro = self.ro.get(a, 0)
+                self.regs[a] = self.regs.get(a, 0) & ~(val & ~ro)
+                return
+            run = self.regs.get(TIMER0 + 4, 0)
+            for n in range(8):
+                if not val & 1 << n:
+                    continue
+                if a == TIMER0 + 0x8 and not run & 1 << n:
+                    run |= 1 << n
+                    self.tmr = dict(n=n, start=self.cyc, seen=0,
+                                    per=self.regs.get(tmr(n, 'PER'), 0),
+                                    wid=self.regs.get(tmr(n, 'WID'), 0),
+                                    dly=self.regs.get(tmr(n, 'DLY'), 0))
+                    self.regs[tmr(n, 'CNT')] = 1
+                elif a == TIMER0 + 0xC:
+                    run &= ~(1 << n)
+                    if self.tmr and self.tmr['n'] == n:
+                        self.tmr = None
+            self.regs[TIMER0 + 4] = run
+            return
+        if a in (TIMER0 + 0x14, TIMER0 + 0x18):
+            self.writes.append((a, val))
+            s = self.regs.get(TIMER0 + 0x10, 0)
+            self.regs[TIMER0 + 0x10] = s | val if a == TIMER0 + 0x14 else s & ~val
+            return
+        self.wr(a, val)
+
+def case_regs():
+    """The registers a case pass reads, with the values the unit's read pass saw: the
+    stand-in monitor's starting point for the case routine."""
+    r = {TIMER0 + 0x1C: 0xFF, TIMER0 + 0x20: 0xFF, TIMER0 + 0x24: 0xFF,
+         0x20040000: 0x4040, 0x20040030: 0x30002000, 0x20046004: 0x0BEBC200}
+    for n in range(8):
+        r[tmr(n, 'CNT')] = 1
+    return r
+
+
+def fake_for(spec, **kw):
+    """The stand-in monitor for a pass's dry run or the emulator session's guess."""
+    if spec and spec['name'] in CASE_TIERS:
+        return FakeMonitor(regs=case_regs(), case_tier=spec['name'], case_allow=spec['allow'],
+                           **kw)
+    return FakeMonitor(allow=spec and spec['allow'], **kw)
 
 
 def describe(p):
@@ -2948,7 +4451,9 @@ class Session:
         if ret == ERR_BASE + 6:
             self.restore_failed(i, 0 if first else self.count)
         if ret >= ERR_BASE:
-            why = ROUTINE_ERRORS.get(ret - ERR_BASE, 'error %#x' % ret)
+            errors = {**ROUTINE_ERRORS, **CASE_ERRORS} if self.pass_ in CASE_TIERS \
+                else ROUTINE_ERRORS
+            why = errors.get(ret - ERR_BASE, 'error %#x' % ret)
             self.mark(i, 'failed', 'the routine returned %08x: %s' % (ret, why))
             raise Stop('block %d: the routine returned %08x: %s' % (i, ret, why))
         try:
@@ -2974,6 +4479,14 @@ class Session:
                     for k in range(0, len(words), 4)]
             self.append_records(i, recs)
             body = [r for r in recs if r[3] != ST_BLOCK]
+            if self.pass_ in CASE_TIERS:
+                bad = [r for r in body if r[1] in (STOP_STEP, RESTORE_STEP) and r[3] == ST_RFAIL]
+                detail = '; '.join(
+                    '%s %s: %s' % (reg_name(a), 'stop' if step == STOP_STEP else 'restore',
+                                   'saved %08x, read back %08x' % (v1, v2) if aux == RS_VALUE
+                                   else ABORTS.get(aux, aux))
+                    for a, step, aux, st, v1, v2 in bad) or 'no failed record came back'
+                body = []
             for k in range(0, len(body) - 1, 2):
                 (a, _, aux, st, saved, pat), (ones, _, baux, _, zeros, rest) = body[k:k + 2]
                 if st == ST_RFAIL:
@@ -3008,9 +4521,15 @@ class Session:
             a, inf, v1, v2 = words[4 * k:4 * k + 4]
             recs.append((a, inf >> 16, (inf >> 8) & 0xFF, inf & 0xFF, v1, v2))
         body = recs[:-1]
-        ok = (recs and recs[-1][3] == ST_BLOCK and recs[-1][0] == i
-              and recs[-1][1] == probes_n and all(r[3] != ST_BLOCK for r in body)
-              and sum(r[1] for r in body) == probes_n)
+        if self.pass_ in CASE_TIERS:
+            # a case's records: its marker counts them, at most what the compiler allowed
+            ok = (recs and recs[-1][3] == ST_BLOCK and recs[-1][0] == i
+                  and recs[-1][1] == len(body) and len(body) <= probes_n
+                  and all(r[3] != ST_BLOCK for r in body))
+        else:
+            ok = (recs and recs[-1][3] == ST_BLOCK and recs[-1][0] == i
+                  and recs[-1][1] == probes_n and all(r[3] != ST_BLOCK for r in body)
+                  and sum(r[1] for r in body) == probes_n)
         if not ok:
             raise BadResults('block %d: its %d records do not end with its marker or do not cover its '
                        '%d probes' % (i, ret, probes_n))
@@ -3199,7 +4718,38 @@ def unit(a):
     register it will write before anything else, and opens the device only with the owner's go
     for its tier (OWNERS_GO)."""
     p = getattr(a, 'pass_', None) or 'read'
-    if p == 'read':
+    go = getattr(a, 'owners_go', None)
+    if p in CASE_TIERS:
+        if go is not None and go != p:
+            print('%s %s: this is the %s pass; its go names %s. Nothing was opened'
+                  % (OWNERS_GO, go, p, p), file=sys.stderr)
+            return 2
+        only = [x for x in (getattr(a, 'cases', None) or '').split(',') if x] or None
+        full = case_spec(p, armed=True, only=only)
+        for line in case_lines(full):
+            print(line)
+        writers = [c['name'] for c in full['cases'] if c['writes']]
+        if go != p and only and writers:
+            print('%s write registers: they run only with %s %s; nothing was opened'
+                  % (', '.join(writers), OWNERS_GO, p), file=sys.stderr)
+            return 2
+        spec = full if go == p else case_spec(p, armed=False, only=only)
+        if not spec['cases']:
+            print('no case of %s runs without %s %s (each one writes); nothing was opened'
+                  % (', '.join(only or []), OWNERS_GO, p), file=sys.stderr)
+            return 2
+        if go != p:
+            print('without %s %s only the cases that write nothing run (%s), unarmed: the '
+                  'routine writes no register. Left out: %s'
+                  % (OWNERS_GO, p, ' '.join(c['name'] for c in spec['cases']),
+                     ' '.join(spec['skipped']) or 'none'))
+        else:
+            print('ARMED (%s %s): the routine may write the registers above, each RUN one case: '
+                  '%s' % (OWNERS_GO, p, ' '.join(c['name'] for c in spec['cases'])))
+        print('pass %s: routine %s.bin (sha256 %s), plan %s, %d RUNs'
+              % (p, info_stem(p), spec['info']['sha'], spec['plan_hash'], len(spec['blocks'])))
+        info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
+    elif p == 'read':
         info, image, blocks, plan_data = built()
         spec = dict(name='read', rows=rows_from, flags=0, allow=None)
     else:
@@ -3213,13 +4763,20 @@ def unit(a):
               'given when the owner has said go for tier %s in this session; nothing was opened'
               % (OWNERS_GO, MASK_TIER, MASK_TIER), file=sys.stderr)
         return 2
-    sdir = a.session or os.path.join(BUILD, 'unit-session' + ('' if p == 'read' else '-' + p))
-    out = a.out or os.path.join(BUILD, 'unit-master-p2-%s.tsv' % p)
+    sfx = '' if p == 'read' else '-' + p
+    if p in CASE_TIERS and not spec['armed']:
+        sfx += '-unarmed'             # its plan differs: a session of its own
+    sdir = a.session or os.path.join(BUILD, 'unit-session' + sfx)
+    out = a.out or os.path.join(BUILD, 'unit-master-p2-%s.tsv' % (p + sfx[len(p) + 1:]
+                                                                  if p != 'read' else p))
     meta = with_pass(unit_meta(info, a.bootloader, a.testos, a.unit_label),
                      spec if p != 'read' else None)
     kw = dict(pass_=p, rows=spec['rows'], flags=spec['flags'])
     if a.first_block_only and p not in ('read', 'dense'):
         sys.exit('--first-block-only is for the read and dense passes')
+    first_case = getattr(a, 'first_case_only', False)
+    if first_case and p not in CASE_TIERS:
+        sys.exit('--first-case-only is for the case passes')
     if a.dry_run:
         # Nothing is opened: the replies come from the fake monitor, so the reads after each
         # RUN are sized by its made-up records, not by what a unit would return.
@@ -3230,12 +4787,12 @@ def unit(a):
             n[0] += 1
             print('%5d %-8s %s' % (n[0], what, frame(payload, n[0]).hex()))
         with tempfile.TemporaryDirectory() as d:
-            s = Session(ChannelLink(FakeMonitor(allow=spec['allow']), 'dry run'), image, info,
+            s = Session(ChannelLink(fake_for(spec), 'dry run'), image, info,
                         plan_data, blocks, os.path.join(d, 's'), os.path.join(d, 'out.tsv'),
                         meta, a.watch_hwerr, a.allow_fault_reset, echo=echo,
                         say=lambda *x: None, **kw)
             try:
-                s.run(first_only=a.first_block_only)
+                s.run(first_only=a.first_block_only or first_case)
             except Stop as e:
                 print('dry run stopped: %s' % e)
         print('dry run: %d frames; no device was opened. The READs after each RUN are sized by '
@@ -3246,11 +4803,13 @@ def unit(a):
         s = Session(link, image, info, plan_data, blocks, sdir, out, meta, a.watch_hwerr,
                     a.allow_fault_reset, **kw)
         try:
-            res = s.run(a.resume, a.skip_hung, a.first_block_only)
+            res = s.run(a.resume, a.skip_hung, a.first_block_only or first_case)
         except Stop as e:
             print(str(e), file=sys.stderr)
             return e.code
-        if a.first_block_only:
+        if first_case:
+            first_case_report(s, spec)
+        elif a.first_block_only:
             first_block_report(s, blocks, a.emu_records or os.path.join(
                 BUILD, 'emu-master-p2-%s.tsv' % p))
         elif res:
@@ -3258,6 +4817,18 @@ def unit(a):
         return 0
     finally:
         link.close()
+
+
+def first_case_report(s, spec):
+    """The first case's rows, printed, after a --first-case-only session."""
+    recs = s.stored_records().get(0, [])
+    c = spec['cases'][0]
+    rows = case_rows_of([c], {0: recs})
+    print('case %s: %d rows' % (c['name'], len(rows)))
+    for a, n, step, res, val, cls in rows:
+        print('  %-14s %08x %-14s %-9s %s' % (step, a, res, val, ','.join(cls)))
+    print('stopped after case %s. Check the rows by hand; run with --resume to carry on.'
+          % c['name'])
 
 
 def first_block_report(s, blocks, emu_path):
@@ -3295,19 +4866,24 @@ def emu_session(a):
         spec, kw, sfx = None, {}, ''
     else:
         spec = pass_spec(p, records=getattr(a, 'records', None),
-                         clear=getattr(a, 'clear_status', False))
+                         clear=getattr(a, 'clear_status', False),
+                         only=[x for x in (getattr(a, 'cases', None) or '').split(',') if x]
+                         or None)
         info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
         kw, sfx = dict(pass_=p, rows=spec['rows'], flags=spec['flags']), '-' + p
     run_dir = a.run_dir or os.path.join(BUILD, 'emu-session-run' + sfx)
     sdir = a.session or os.path.join(BUILD, 'emu-session' + sfx)
     out = a.out or os.path.join(BUILD, 'emu-master-p2-session%s.tsv' % sfx)
     meta = emu_meta(info, a.bootloader, a.testos, a.start, spec)
+    if p in CASE_TIERS:
+        meta['cpu'] = 'interp' if a.interp else getattr(a, 'cpu', None) or 'translator'
+        meta['run'] = ' '.join(k.replace(' ', '') for k in CASE_RUN_KEYS)
     runs = None
     for attempt in range(1, 5):
         guess_dir = os.path.join(BUILD, 'emu-session-guess')
         if os.path.exists(guess_dir):
             shutil.rmtree(guess_dir)
-        g = Session(ChannelLink(FakeMonitor(runs=runs, allow=spec and spec['allow'])), image,
+        g = Session(ChannelLink(fake_for(spec, runs=runs)), image,
                     info, plan_data, blocks, guess_dir, os.path.join(guess_dir, 'out.tsv'), meta,
                     a.watch_hwerr, say=lambda *x: None, **kw)
         try:
@@ -3316,7 +4892,8 @@ def emu_session(a):
             pass
         pre, start = emu_prepare(a.bootloader, a.testos, run_dir, a.start, a.start_ms)
         out_dir = emu_run(run_dir, g.sent, pre, start, a.interp,
-                          '%s, session pass %d' % (a.start, attempt))
+                          '%s, session pass %d' % (a.start, attempt),
+                          CASE_RUN_KEYS if p in CASE_TIERS else (), getattr(a, 'cpu', None))
         pairs = replies(os.path.join(out_dir, 'cdc.log'))
         if os.path.exists(sdir):
             shutil.rmtree(sdir)
@@ -3398,7 +4975,14 @@ def main():
                          '(STATUS_CLEAR, printed first); off by default')
     ap.add_argument(OWNERS_GO, dest='owners_go', metavar='TIER',
                     help='unit --pass mask: the owner has said go for this tier (1) in this '
-                         'session; without it the mask pass opens nothing')
+                         'session; without it the mask pass opens nothing. unit --pass '
+                         'case-timer: go for tier case-timer arms the cases that write; '
+                         'without it only the read-only cases run')
+    ap.add_argument('--cases', help='--pass case-*: only these cases (comma-separated names)')
+    ap.add_argument('--first-case-only', action='store_true',
+                    help='unit --pass case-*: the first case only, its rows printed')
+    ap.add_argument('--timed', dest='cpu', action='store_const', const='timed',
+                    help='emu, emu-session --pass case-*: the timed tier (for `time` rules)')
     a = ap.parse_args()
     if a.clear_status and a.pass_ != 'fault-status':
         sys.exit('--clear-status is for --pass fault-status')
@@ -3406,7 +4990,13 @@ def main():
         sys.exit('--watch-hwerr is for the read routine (--pass read or dense)')
     if a.no_presets:
         OS_KEYS.append('reset_values = false')
-    if a.cmd in ('plan', 'build') and a.pass_ != 'read':
+    if a.cases and a.pass_ not in CASE_TIERS:
+        sys.exit('--cases is for the case passes')
+    only = [x for x in (a.cases or '').split(',') if x] or None
+    if a.cmd in ('plan', 'build') and a.pass_ in CASE_TIERS:
+        for line in case_lines(pass_spec(a.pass_, a.core, only=only)):
+            print(line)
+    elif a.cmd in ('plan', 'build') and a.pass_ != 'read':
         for line in pass_lines(pass_spec(a.pass_, a.core, a.records, a.clear_status)):
             print(line)
     elif a.cmd == 'plan':
@@ -3418,6 +5008,8 @@ def main():
             ok = selftest_status()
         elif a.pass_ == 'mask':
             ok = selftest_mask()
+        elif a.pass_ in CASE_TIERS:
+            ok = selftest_cases(a.pass_)
         else:
             selftest()
         print('selftest: %s' % ('passed' if ok else 'FAILED'))
@@ -3426,9 +5018,9 @@ def main():
         if not a.bootloader or not a.testos:
             sys.exit('emu needs --bootloader and --testos')
         spec = None if a.pass_ == 'read' else pass_spec(a.pass_, a.core, a.records,
-                                                         a.clear_status)
+                                                         a.clear_status, only)
         emu(a.bootloader, a.testos, a.out, a.watch_hwerr, a.start_ms, a.interp, a.run_dir,
-            a.start, spec)
+            a.start, spec, a.cpu)
     elif a.cmd == 'unit':
         if a.resume and a.skip_hung:
             sys.exit('--resume or --skip-hung, not both')
@@ -3440,7 +5032,10 @@ def main():
     elif a.cmd == 'decode':
         decode(a.files[0], a.out or os.path.join(BUILD, 'emu-master-p2-read.tsv'))
     elif a.cmd == 'compare':
-        text, ok = report(a.files[0], a.files[1], a.known)
+        if file_header(a.files[0]).get('pass', '') in CASE_TIERS:
+            text, ok = case_report(a.files[0], a.files[1], a.known)
+        else:
+            text, ok = report(a.files[0], a.files[1], a.known)
         if a.out:
             with open(a.out, 'w') as f:
                 f.write(text)

@@ -1,0 +1,426 @@
+# hw-sweep behaviour cases: TIMER0, timer 7 only (tier case-timer). Format: README.md,
+# "Behaviour cases". One op a line; `; rule` after an op says how compare treats its records;
+# `@name` labels a record for `time from=name`. TMR_ names are the case's timer's registers.
+# Counts: P, W, D in SCLK0 counts (100 MHz); cycles are core cycles (400 MHz), r = 4.
+# HRM references are to the ADSP-BF70x HRM, chapter 21 (TIMER).
+tier case-timer
+timer 7
+
+# Saved first in every armed case (the compiler refuses a write whose register has no save);
+# the routine itself keeps every register of its list and puts each back at the end.
+block save
+  save TMR_CFG
+  save TMR_PER
+  save TMR_WID
+  save TMR_DLY
+  save DATA_IMSK
+  save STAT_IMSK
+  save STOP_CFG
+endblock
+
+# An abrupt stop (HRM p. 935), then RUN read until timer 7's bit is 0.
+block stop
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  wr DATA_ILAT TBIT
+endblock
+
+case T0
+  predict reads only. WDOG0_STAT counts down at SCLK0: slope -0.25 per core cycle (CGU: CCLK/SCLK0 =
+  predict 4).
+  predict TIMER0 as the read pass saw it: RUN 0, the masks ff, every timer's CNT 1; PA_04 not a
+  predict function pin; TRU0 off.
+  emu emu-xy's WDOG0 counts at SCLK0 = CCLK/4; timer registers as the read pass's fixture.
+  rd TIMER0_RUN ; exact value=00000000
+  rd STOP_CFG
+  rd DATA_IMSK ; exact value=000000ff
+  rd STAT_IMSK ; exact value=000000ff
+  rd TRG_MSK ; exact value=000000ff
+  rd TRG_IE
+  rd DATA_ILAT
+  rd STAT_ILAT
+  rd ERR_TYPE
+  rd BCAST_PER
+  rd BCAST_WID
+  rd BCAST_DLY
+  rd TMR0_CFG
+  rd TMR1_CFG
+  rd TMR2_CFG
+  rd TMR3_CFG
+  rd TMR4_CFG
+  rd TMR5_CFG
+  rd TMR6_CFG
+  rd TMR7_CFG
+  rd TMR7_CNT ; exact value=00000001
+  rd TMR7_PER
+  rd TMR7_WID
+  rd TMR7_DLY
+  rd PORTA_FER ; exact value=00004040
+  rd PORTA_MUX ; exact value=30002000
+  rd PORTB_FER
+  rd PORTB_MUX
+  rd PORTC_FER
+  rd PORTC_MUX
+  rd TRU0_GCTL ; exact value=00000000
+  rd SEC0_FCTL ; report
+  rd SEC0_SCTL17
+  rd SEC0_SCTL18
+  rd SEC0_SCTL19
+  rd WDOG0_CTL ; report
+  cli 800000
+  sample WDOG0_STAT 32 20000 ; slope per=-0.25 tol=0.001
+  sti
+end
+
+case T1
+  predict CNT counts SCLK0 from the start: slope 0.25 per core cycle (HRM p. 932, Table 21-37); it
+  predict keeps its value after the stop (p. 973).
+  emu CNT is storage in emu-xy: it reads 1 throughout (slope 0).
+  include save
+  wr TMR_CFG 0x083c                  # OUTDIS | IRQMODE 3 | continuous PWMOUT
+  wr TMR_PER 0x08000000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  sample TMR_CNT 32 20000 ; slope per=0.25 tol=0.001
+  sti
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  rd TMR_CNT ; report
+  wait 4000
+  rd TMR_CNT ; report
+  include stop
+end
+
+case T2
+  predict CNT runs 1..P (P = 2000) and wraps (Fig. 21-1, p. 935); at enable it is set to 0 or 1 (p.
+  predict 973).
+  emu CNT reads 1.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 2000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  sample TMR_CNT 400 0 ; range min=1 max=2000
+  sti
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  rd TMR_CNT ; report
+  wr RUN_SET TBIT
+  rd TMR_CNT ; report
+  rd TMR_CNT ; report
+  include stop
+end
+
+case T3a
+  predict PER, WID, DLY are not writable while TMODE is IDLE (Table 21-6, p. 932): each reads 0.
+  emu emu-xy stores them: each reads the value written.
+  include save
+  wr TMR_CFG 0x0800                  # OUTDIS, TMODE 0 (idle)
+  wr TMR_PER 0x1234
+  wr TMR_WID 0x0567
+  wr TMR_DLY 0x0089
+  rd TMR_PER ; exact value=00000000
+  rd TMR_WID ; exact value=00000000
+  rd TMR_DLY ; exact value=00000000
+end
+
+case T3b
+  predict written while stopped in PWMOUT the values go to the buffer; reads return the active
+  predict value, so 0 before the start and the values after it (p. 932).
+  emu the value at once.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 3000
+  wr TMR_WID 100
+  wr TMR_DLY 50
+  rd TMR_PER ; report
+  rd TMR_WID ; report
+  rd TMR_DLY ; report
+  wr RUN_SET TBIT
+  rd TMR_PER ; exact value=00000bb8
+  rd TMR_WID ; exact value=00000064
+  rd TMR_DLY ; exact value=00000032
+  include stop
+end
+
+case T3c
+  predict written while running, PER reads the old value until the period ends, then the new one (p.
+  predict 932, Table 21-6).
+  emu the new value at once.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 4000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  wait 2000
+  wr TMR_PER 8000 @write
+  rd TMR_PER ; report
+  poll TMR_PER 0xffffffff 8000 100000 ; time from=start sclk=4000 tol=50
+  rd TMR_CNT ; report
+  sti
+  include stop
+end
+
+case T3d
+  predict a PER written in IDLE is lost when the mode becomes PWMOUT (reads 0); a mode change does
+  predict not clear a PER written in PWMOUT (p. 933).
+  emu emu-xy keeps every write.
+  include save
+  wr TMR_CFG 0x0800
+  wr TMR_PER 5000
+  wr TMR_CFG 0x083c
+  rd TMR_PER ; exact value=00000000
+  wr TMR_PER 6000
+  wr TMR_CFG 0x0800
+  wr TMR_CFG 0x083c
+  rd TMR_PER ; report
+  wr RUN_SET TBIT
+  rd TMR_PER ; report
+  include stop
+end
+
+block t4-run
+  wr TMR_PER 20000
+  wr TMR_WID 6000
+  wr TMR_DLY 4000
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+  cli 800000
+  wr RUN_SET TBIT @start
+endblock
+
+case T4
+  predict continuous, P 20000, W 6000, D 4000: IRQMODE 1 requests at D, 2 at D+W, 3 at P, then once
+  predict a period (Table 21-36, p. 971).
+  emu every IRQMODE: first at one period after the start, then each period.
+  include save
+  wr TMR_CFG 0x081c                  # IRQMODE 1
+  include t4-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=4000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=24000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=44000 tol=50
+  sti
+  include stop
+  wr TMR_CFG 0x082c                  # IRQMODE 2
+  include t4-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=10000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=30000 tol=50
+  sti
+  include stop
+  wr TMR_CFG 0x083c                  # IRQMODE 3
+  include t4-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=20000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=40000 tol=50
+  sti
+  include stop
+end
+
+case T5
+  predict DATA_ILAT latches only unmasked requests; a latched bit holds while masked and W1C clears
+  predict it (Table 21-25, p. 956).
+  emu the same.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 10000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr DATA_IMSK 0xff
+  wr DATA_ILAT TBIT
+  wr RUN_SET TBIT
+  wait 130000
+  rd DATA_ILAT ; exact value=00000000
+  wr DATA_IMSK 0x7f
+  poll DATA_ILAT TBIT TBIT 100000 ; exact
+  wr DATA_IMSK 0xff
+  wait 50000
+  rd DATA_ILAT ; exact value=00000080
+  wr DATA_ILAT TBIT
+  rd DATA_ILAT ; exact value=00000000
+  wait 90000
+  rd DATA_ILAT ; exact value=00000000
+  include stop
+end
+
+case T6
+  predict (a) graceful: RUN stays set until the period ends; (b) abrupt: RUN clears at once; (c)
+  predict graceful stop and RUN_SET within the period: runs on as if nothing happened (p. 935-936).
+  emu RUN clears at once in every case; (c) starts a new train.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 20000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr DATA_IMSK 0x7f
+  wr STOP_CFG_CLR TBIT              # (a) graceful
+  cli 800000
+  wr RUN_SET TBIT @a
+  wait 5000
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 120000 ; time from=a sclk=20000 tol=50
+  sti
+  include stop
+  wr STOP_CFG_SET TBIT              # (b) abrupt
+  cli 800000
+  wr RUN_SET TBIT
+  wait 5000
+  wr RUN_CLR TBIT @b
+  poll RUN TBIT 0 20000 ; time from=b sclk=0 tol=150   # the poll's first read is a full one
+  sti
+  include stop
+  wr STOP_CFG_CLR TBIT              # (c) graceful stop, then started again in the period
+  cli 800000
+  wr RUN_SET TBIT @c
+  wait 5000
+  wr RUN_CLR TBIT
+  wait 2000
+  wr RUN_SET TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=c sclk=20000 tol=50
+  sti
+  include stop
+end
+
+case T7
+  predict single pulse, D 10000: IRQMODE 2 (W 1) requests at the pulse's end, D+W; IRQMODE 1 (W
+  predict 5000) at D; IRQMODE 3 none; RUN clears itself at the end (p. 933-934).
+  emu the pulse ends D+W SCLK0 after the start, the request at D (1) or the end (2).
+  include save
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+  wr TMR_CFG 0x082d                  # IRQMODE 2, single pulse
+  wr TMR_WID 1
+  wr TMR_DLY 10000
+  cli 800000
+  wr RUN_SET TBIT @p2
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=p2 sclk=10001 tol=50
+  poll RUN TBIT 0 200000 ; report    # read after the poll above: late by one op
+  sti
+  rd TMR_CNT ; report
+  wr DATA_ILAT TBIT
+  wr TMR_CFG 0x081d                  # IRQMODE 1
+  wr TMR_WID 5000
+  cli 800000
+  wr RUN_SET TBIT @p1
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=p1 sclk=10000 tol=50
+  poll RUN TBIT 0 200000 ; time from=p1 sclk=15000 tol=50
+  sti
+  wr DATA_ILAT TBIT
+  wr TMR_CFG 0x083d                  # IRQMODE 3
+  cli 800000
+  wr RUN_SET TBIT @p3
+  poll RUN TBIT 0 200000 ; time from=p3 sclk=15000 tol=50
+  sti
+  rd DATA_ILAT ; exact value=00000000
+  include stop
+end
+
+case T8
+  predict errors latch STAT_ILAT and ERR_TYPE bits 15:14 and do not stop the timer: single pulse W 0
+  predict b#11 at the start; continuous P 1 b#10; W+D > P found at the rollover (Tables 21-9 to
+  predict 21-12, p. 948-949).
+  emu emu-xy has no ERR_TYPE or STAT_ILAT behaviour: both read 0.
+  include save
+  wr STAT_IMSK 0x7f
+  wr TMR_CFG 0x082d                  # single pulse, W 0
+  wr TMR_WID 0
+  wr TMR_DLY 100
+  wr RUN_SET TBIT
+  wait 4000
+  rd ERR_TYPE ; exact value=0000c000
+  rd STAT_ILAT ; exact value=00000080
+  rd RUN ; report
+  include stop
+  wr TMR_CFG 0x083c                  # continuous, P 1
+  wr TMR_PER 1
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr RUN_SET TBIT
+  wait 4000
+  rd ERR_TYPE ; report
+  rd STAT_ILAT ; report
+  rd RUN ; exact value=00000080
+  include stop
+  wr TMR_CFG 0x083c                  # continuous, W + D > P
+  wr TMR_PER 1000
+  wr TMR_WID 800
+  wr TMR_DLY 400
+  wr RUN_SET TBIT
+  wait 12000
+  rd ERR_TYPE ; report
+  rd STAT_ILAT ; report
+  rd RUN ; exact value=00000080
+  include stop
+end
+
+case T9
+  predict CFG cannot be changed while the timer runs (p. 935): the write is ignored, CFG reads 083c
+  predict and the request comes at P (IRQMODE 3).
+  emu emu-xy stores CFG at once and uses it at the next start only: the request still comes at P.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 10000
+  wr TMR_WID 3000
+  wr TMR_DLY 2000
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+  cli 800000
+  wr RUN_SET TBIT @start
+  wr TMR_CFG 0x082c                  # IRQMODE 2 while running
+  rd TMR_CFG ; exact value=0000083c
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=10000 tol=50
+  sti
+  include stop
+end
+
+case T10
+  predict with BPEREN set, a BCAST_PER write reaches TMR7_PER, through the buffer at the period's
+  predict end [inference] (p. 947).
+  emu BCAST_PER is storage: TMR7_PER never changes (the poll times out, reported).
+  include save
+  save BCAST_PER
+  wr TMR_CFG 0x483c                  # BPEREN | OUTDIS | IRQMODE 3 | continuous
+  wr TMR_PER 10000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  wr BCAST_PER 6000
+  rd BCAST_PER ; report
+  poll TMR_PER 0xffffffff 6000 100000 continue ; time from=start sclk=10000 tol=50
+  sti
+  include stop
+end
+
+case T11
+  predict a second RUN_SET while running does not restart the timer: CNT runs on and the request
+  predict comes P after the first start (p. 935).
+  emu the same (a set bit is not started again).
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 10000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+  cli 800000
+  wr RUN_SET TBIT @start
+  wait 10000
+  rd TMR_CNT ; report
+  wr RUN_SET TBIT
+  rd TMR_CNT ; report
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=10000 tol=50
+  sti
+  include stop
+end

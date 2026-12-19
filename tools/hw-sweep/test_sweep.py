@@ -1072,6 +1072,340 @@ class MaskPass(SessionCase):
             self.assertTrue(sweep.selftest_status(), out.getvalue())
 
 
+CASE_HEAD = 'tier case-timer\ntimer 7\n'
+SAVES = ''.join('  save %s\n' % r for r in ('TMR_CFG', 'TMR_PER', 'TMR_WID', 'TMR_DLY',
+                                            'DATA_IMSK', 'STAT_IMSK', 'STOP_CFG'))
+
+
+class CaseCompiler(unittest.TestCase):
+    """The case compiler's refusals, on small case files."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def compile(self, body, saves=True):
+        p = write(self.d, 't.case', CASE_HEAD + 'case X\n' + (SAVES if saves else '') + body
+                  + 'end\n')
+        return sweep.compile_cases('case-timer', path=p)
+
+    def refused(self, body, text, saves=True):
+        with self.assertRaises(sweep.CaseError) as cm:
+            self.compile(body, saves)
+        self.assertIn(text, str(cm.exception))
+
+    def test_a_write_outside_the_tier(self):
+        self.refused('  wr TMR6_CFG 0x0800\n', "not in writes.tsv's case-timer rows")
+        self.refused('  wr 0x20057000 0\n', "not in writes.tsv's case-timer rows")    # SPI2
+        self.refused('  wr TIMER0_RUN TBIT\n', "not in writes.tsv's case-timer rows")
+        self.refused('  wr TRG_MSK 0xff\n', "not in writes.tsv's case-timer rows")
+
+    def test_a_write_without_its_save(self):
+        self.refused('  wr TMR_PER 5\n', 'no `save TMR7_PER` before it', saves=False)
+        self.refused('  wr STOP_CFG_SET TBIT\n', 'no `save TIMER0_STOP_CFG`', saves=False)
+
+    def test_outdis_cleared_and_the_kept_clear_bits(self):
+        self.refused('  wr TMR_CFG 0x003c\n', 'OUTDIS')
+        self.refused('  wr TMR_CFG 0x093c\n', 'sets kept-clear bits 00000100')    # CLKSEL
+        self.refused('  wr TMR_CFG 0x0880c\n', 'sets kept-clear bits 00008000')   # EMURUN
+        self.refused('  wr TMR_CFG 0x0805\n', 'TMODE 5')                          # an input mode
+
+    def test_another_timers_run_bit(self):
+        self.refused('  wr RUN_SET 0xc0\n', 'sets kept-clear bits 00000040')
+        self.refused('  wr RUN_CLR 0x01\n', 'sets kept-clear bits 00000001')
+        self.refused('  wr DATA_ILAT 0xff\n', 'sets kept-clear bits 0000007f')
+        self.refused('  wr DATA_IMSK 0x00\n', 'clears kept-set bits 0000007f')
+
+    def test_put_back_only_registers(self):
+        self.refused('  wr STOP_CFG 0x80\n', 'sets kept-clear bits')
+        self.refused('  wr STOP_CFG 0\n', 'clears kept-set bits')
+
+    def test_reads_and_bounds(self):
+        self.refused('  rd 0x20057000\n', "not in the tier's read ranges")         # SPI2
+        self.refused('  rd 0x200d0000\n', "not in the tier's read ranges")         # USB0
+        self.refused('  cli 900000\n  sti\n', 'the bound is 1 to 800000 cycles')
+        self.refused('  cli 1000\n  wait 5000\n  sti\n', 'more than its 1000')
+        self.refused('  cli 1000\n', 'ends with a cli window or a loop open')
+        self.refused('  sti\n', 'sti without cli')
+        self.refused('  poll RUN TBIT 0 0\n', 'a poll needs a bound')
+        self.refused('  wait 30000000\n', 'more than its 20000000')
+        self.refused('  poll RUN TBIT 0 100 ; time from=nowhere sclk=1\n', 'no label')
+        self.refused('  loop 2\n  loop 2\n  loop 2\n  next\n  next\n  next\n', 'deeper than two')
+
+    def test_a_good_case_and_its_plan(self):
+        cases, data = self.compile('  wr TMR_CFG 0x083c\n  wr TMR_PER 100\n'
+                                   '  wr RUN_SET TBIT @go\n'
+                                   '  poll DATA_ILAT TBIT TBIT 1000 ; time from=go sclk=100\n')
+        c = cases[0]
+        self.assertTrue(c['writes'])
+        magic, version, mode, count, nwords = struct.unpack_from('<5I', data)
+        self.assertEqual((magic, mode, count), (sweep.CASE_MAGIC, sweep.CASE_MODE, 1))
+        self.assertEqual(struct.unpack_from('<3I', data, 20), (0, 7, 1))
+        self.assertEqual(len(data), 20 + 12 + 4 * nwords)
+        ops = [o['op'] for o in c['ops']]
+        self.assertEqual(ops[-1], 'end')
+        self.assertEqual(c['ops'][-2]['words'][1:], [sweep.TIMER0 + 0x2C, 0x80, 0x80, 1000])
+
+    def test_the_timer_file(self):
+        cases, data = sweep.compile_cases('case-timer')
+        names = [c['name'] for c in cases]
+        self.assertEqual(names[0], 'T0')
+        self.assertFalse(cases[0]['writes'], 'T0 writes nothing')
+        self.assertTrue(all(c['writes'] for c in cases[1:]))
+        self.assertEqual(names, ['T0', 'T1', 'T2', 'T3a', 'T3b', 'T3c', 'T3d', 'T4', 'T5', 'T6',
+                                 'T7', 'T8', 'T9', 'T10', 'T11'])
+        allow = {a[0] for a in sweep.case_allow('case-timer')}
+        for c in cases:
+            for o in c['ops']:
+                if o['op'] == 'wr':
+                    self.assertIn(o['addr'], allow)
+
+
+class CaseTier(unittest.TestCase):
+    """writes.tsv's case-timer rows."""
+
+    def test_only_timer_7_and_the_shared_registers(self):
+        allow = sweep.case_allow('case-timer')
+        addrs = {a for a, *_ in allow}
+        self.assertTrue(all(0x20043000 <= a < 0x20043060 or sweep.tmr(7, 'CFG') <= a <=
+                            sweep.tmr(7, 'DLY') for a in addrs))
+        self.assertNotIn(sweep.TIMER0 + 4, addrs, 'TIMER0_RUN: a write reaches every timer')
+        self.assertNotIn(sweep.tmr(7, 'CNT'), addrs)
+        self.assertNotIn(sweep.TIMER0 + 0x24, addrs, 'TRG_MSK')
+        self.assertNotIn(sweep.TIMER0 + 0x28, addrs, 'TRG_IE')
+        cfg = [x for x in allow if x[1] == 'TMR7_CFG'][0]
+        self.assertEqual((cfg[2], cfg[3]), (0xFFFF8740, 0x800))       # OUTDIS always set
+        for a, name, clear, keep, kind, *_ in allow:
+            if name.endswith(('_SET', '_CLR', '_ILAT')):
+                self.assertEqual(clear, 0xFFFFFF7F, name)              # timer 7's bit only
+
+    def test_the_mask_pass_is_unchanged(self):
+        regs = sweep.mask_registers()
+        self.assertEqual(len([a for a, *_ in regs if 0x20043000 <= a < 0x20044000]), 43)
+        self.assertEqual(sweep.write_rule(sweep.ranges(os.path.join(HERE, 'writes.tsv'),
+                                                       'master'), 0x20043008)[0], 'deny')
+
+    def test_a_deny_row_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = open(os.path.join(HERE, 'writes.tsv')).read()
+            p = write(d, 'w.tsv', src + '20043140\t20043143\tmaster\tdeny\t-\t-\ttest\n')
+            with self.assertRaises(SystemExit) as cm:
+                sweep.case_allow('case-timer', writes_path=p)
+            self.assertIn('a deny wins', str(cm.exception))
+
+
+class CasePass(SessionCase):
+    """The case pass's session against the stand-in monitor's model of cases.S."""
+
+    def spec(self, armed=True, only=None, path=None):
+        saved = sweep.case_image
+        sweep.case_image = lambda name, core, allow: (INFO, IMAGE)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return sweep.case_spec('case-timer', armed=armed, only=only, path=path)
+        finally:
+            sweep.case_image = saved
+
+    def session(self, fake, spec, name='c', flags=None):
+        return sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, spec['plan'], spec['blocks'],
+                             os.path.join(self.d, name), os.path.join(self.d, name + '.tsv'),
+                             dict(META, pass_='case-timer'), say=self.said.append,
+                             pass_='case-timer', rows=spec['rows'],
+                             flags=spec['flags'] if flags is None else flags)
+
+    def fake(self, **kw):
+        regs = sweep.case_regs()
+        regs.update(kw.pop('regs', {}))
+        return sweep.FakeMonitor(regs=regs, **kw)
+
+    def rows(self, out):
+        return {r[1] + ('' if r[2] is None else '.%d' % r[2]) if r[1] not in (
+            'pin', 'end', 'abort', 'stop', 'restore') else r[1] + ':%08x' % r[3]: r
+            for r in sweep.case_file_rows(out)[1] if r[0] == self.case}
+
+    def test_unarmed_only_t0_and_nothing_written(self):
+        spec = self.spec(armed=False)
+        self.assertEqual([c['name'] for c in spec['cases']], ['T0'])
+        self.assertEqual(spec['flags'], 0)
+        fake = self.fake()
+        out = self.session(fake, spec).run()
+        self.assertEqual(fake.writes, [])
+        self.case = 'T0'
+        r = self.rows(out)
+        self.assertEqual(r['end:00000000'][4], 'done')
+        self.assertEqual(r['1.0'][5], '00000000')            # TIMER0_RUN
+        s = self.session(fake, spec, name='g')
+        with self.assertRaises(sweep.Stop):                   # no armed bit in this session
+            s.guard(bytes([sweep.MON_RUN]) + struct.pack('<III', ENTRY, sweep.ARG_ARMED,
+                                                         sweep.RUN_MS))
+
+    def test_armed_every_case_runs_and_is_put_back(self):
+        spec = self.spec(armed=True)
+        fake = self.fake()
+        before = dict(fake.regs)
+        out = self.session(fake, spec).run()
+        allow = {a for a, *_ in spec['allow']}
+        self.assertTrue(fake.writes)
+        self.assertTrue(all(a in allow for a, _ in fake.writes),
+                        [hex(a) for a, _ in fake.writes if a not in allow])
+        for a, *_ in spec['allow']:
+            if a in before:
+                self.assertEqual(fake.regs.get(a), before[a], hex(a))
+        self.assertEqual(fake.regs.get(sweep.TIMER0 + 4, 0), 0, 'every timer stopped')
+        _, rows = sweep.case_file_rows(out)
+        ends = {r[0]: r[4] for r in rows if r[1] == 'end'}
+        self.assertEqual(set(ends.values()), {'done'}, ends)
+        self.assertFalse([r for r in rows if r[4] in ('RESTORE-FAILED', 'STOP-FAILED')])
+        # the stand-in's timer: IRQMODE 1, 2, 3 request at D, D+W and P (T4)
+        self.case = 'T4'
+        r = self.rows(out)
+        t = [int(r['%d.0' % k][6]['cyc']) for k in (15, 16)]
+        self.assertAlmostEqual((t[1] - t[0]) / 4, 4000, delta=40)
+
+    def test_the_pin_check_refuses(self):
+        spec = self.spec(armed=True)
+        fake = self.fake(regs={0x20040000: 0x4050})          # PA_04 given to a peripheral
+        e = self.stop(self.session(fake, spec))
+        self.assertIn('PORT_FER bit is set', str(e))
+        self.assertEqual(fake.writes, [])
+
+    def test_a_running_timer_refuses(self):
+        spec = self.spec(armed=True, only=['T1'])
+        fake = self.fake(regs={sweep.TIMER0 + 4: 0x01})
+        e = self.stop(self.session(fake, spec))
+        self.assertIn('a timer is running', str(e))
+        self.assertEqual(fake.writes, [])
+
+    def test_a_poll_timeout_aborts_into_the_restore(self):
+        p = write(self.d, 't.case', CASE_HEAD + 'case X\n' + SAVES + '  wr TMR_PER 77\n'
+                  '  poll RUN TBIT TBIT 5000\n  wr TMR_DLY 5\nend\n')
+        spec = self.spec(path=p)
+        fake = self.fake()
+        out = self.session(fake, spec).run()
+        self.case = 'X'
+        r = self.rows(out)
+        self.assertEqual(r['end:00000000'][4], 'aborted')
+        abort = [v for k, v in r.items() if k.startswith('abort')][0]
+        self.assertEqual(abort[6]['reason'], 'poll-timeout')
+        self.assertNotIn((sweep.tmr(7, 'DLY'), 5), fake.writes, 'nothing after the abort')
+        self.assertEqual(fake.regs[sweep.tmr(7, 'PER')], 0, 'put back')
+
+    def test_an_exception_aborts_into_the_restore(self):
+        p = write(self.d, 't.case', CASE_HEAD + 'case X\n' + SAVES + '  wr TMR_PER 77\n'
+                  '  rd TMR_CNT\n  wr TMR_DLY 5\nend\n')
+        spec = self.spec(path=p)
+        fake = self.fake(faults={sweep.tmr(7, 'CNT'): 0x24})
+        out = self.session(fake, spec).run()
+        self.case = 'X'
+        abort = [v for k, v in self.rows(out).items() if k.startswith('abort')][0]
+        self.assertEqual((abort[6]['reason'], abort[6]['cause']), ('exception', '24'))
+        self.assertEqual(fake.regs[sweep.tmr(7, 'PER')], 0)
+
+    def test_a_failed_restore_stops_the_session(self):
+        spec = self.spec(armed=True, only=['T3a'])
+        # DATA_IMSK bit 7 as a write-1-to-clear bit: writing back the saved ff clears it
+        fake = self.fake(w1c={sweep.TIMER0 + 0x1C: 0x80})
+        s = self.session(fake, spec)
+        e = self.stop(s)
+        self.assertEqual(e.code, 3)
+        self.assertIn('A RESTORE FAILED', str(e))
+        self.assertIn('TIMER0_DATA_IMSK restore: saved 000000ff, read back 0000007f', str(e))
+        self.assertEqual(self.states(s), {0: 'restore-failed'})
+        e = self.stop(self.session(fake, spec), resume=True)
+        self.assertIn('restore failed in block 0', str(e))
+
+    def test_an_unarmed_run_of_a_writing_case_writes_nothing(self):
+        spec = self.spec(armed=True, only=['T1'])
+        fake = self.fake()
+        e = self.stop(self.session(fake, spec, flags=0))
+        self.assertIn('not armed', str(e))
+        self.assertEqual(fake.writes, [])
+
+    def unit_args(self, **kw):
+        a = dict(session=os.path.join(self.d, 'u'), out=None, bootloader=None, testos=None,
+                 unit_label=None, dry_run=False, watch_hwerr=False, allow_fault_reset=False,
+                 first_block_only=False, first_case_only=False, port=None, resume=False,
+                 skip_hung=False, emu_records=None, pass_='case-timer', records=None,
+                 clear_status=False, owners_go=None, cases=None)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def run_unit(self, **kw):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.case_image
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.case_image = lambda name, core, allow: (INFO, IMAGE)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = sweep.unit(self.unit_args(**kw))
+        except AssertionError as e:
+            code = str(e)
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.case_image = saved
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_owners_go_names_the_tier(self):
+        code, out, err = self.run_unit(owners_go='1')
+        self.assertEqual(code, 2)
+        self.assertIn('nothing was opened', err.lower())
+        # the write list with its forced bits is printed before anything is opened
+        code, out, err = self.run_unit(owners_go='case-timer', cases='T1,T4')
+        self.assertEqual(code, 'a device was opened')
+        self.assertIn('TMR7_CFG', out)
+        self.assertIn('keep set 00000800', out)
+        self.assertIn('ARMED', out)
+        # without the go only T0 would run, unarmed
+        code, out, err = self.run_unit()
+        self.assertEqual(code, 'a device was opened')
+        self.assertIn('only the cases that write nothing run (T0)', out)
+        code, out, err = self.run_unit(cases='T4')
+        self.assertEqual(code, 2)
+
+    def test_the_dry_run_prints_and_opens_nothing(self):
+        for go in (None, 'case-timer'):
+            code, out, err = self.run_unit(dry_run=True, owners_go=go)
+            self.assertEqual(code, 0, err)
+            self.assertIn('no device was opened', out)
+            self.assertIn('keep clear ffff8740 keep set 00000800', out)
+            runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+            self.assertEqual(len(runs), 1 if go is None else 15)
+        code, out, err = self.run_unit(dry_run=True, owners_go='case-timer',
+                                       first_case_only=True)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 1)
+
+    def test_compare_a_case_pass(self):
+        spec = self.spec(armed=True, only=['T0', 'T4'])
+        u = self.session(self.fake(), spec, name='u').run()
+        e = self.session(self.fake(), spec, name='e').run()
+        text, ok = sweep.case_report(u, e)
+        self.assertTrue(ok, text)
+        self.assertIn('| T4 | done | done |', text)
+        self.assertIn('4000 sclk from @start', text)
+        # a value that differs is a difference, unless the known list has it
+        src = open(e).read().replace('T0.1.0\tok\t00000000', 'T0.1.0\tok\t00000080')
+        e2 = write(self.d, 'e2.tsv', src)
+        text, ok = sweep.case_report(u, e2)
+        self.assertFalse(ok)
+        k = write(self.d, 'k.tsv', 'case\tstep\treason\nT0\t1\ttest\n')
+        text, ok = sweep.case_report(u, e2, k)
+        self.assertTrue(ok, text)
+        self.assertIn('differs (known)', text)
+
+    @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
+                         'needs BFIN_GNU_BIN and EMU_XY')
+    def test_the_case_routine_in_emu_xy(self):
+        # the real routine under `emu-xy cost call`: unarmed writes nothing, the list and its
+        # masks, the pin check, the restore after an exception, a failed restore, the bounds
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(sweep.selftest_cases(), out.getvalue())
+
+
 class SessionLinks(unittest.TestCase):
     def test_replay_checks_each_request(self):
         a, b = bytes([0]), bytes([1, 0, 0, 0, 0x20, 1])

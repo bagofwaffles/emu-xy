@@ -28,6 +28,8 @@ reset values and the other measured behaviour from them (`docs/devices/measured.
   OS monitor at `0x89F00000`. The read pass and the dense pass run it.
 - `passes.S`: the second routine, built once for the fault-status probe and once for the mask
   pass (below). The read routine's binary is left as it was.
+- `cases.S` and `cases/`: the case routine and the behaviour cases it runs (`--pass case-timer`,
+  below; not yet run on a unit).
 - `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
   a unit (or in emu-xy) request by request, writes the record file, compares two record files and
   checks a write list against the table.
@@ -438,6 +440,177 @@ Watch for:
 - The pre-flight check stopping: nothing was run.
 - Then `compare` each unit file against its emulator file.
 
+## Behaviour cases (`--pass case-timer`)
+
+Not yet run on a unit. The passes above read registers, or write each one in a fixed pattern;
+a behaviour case drives one device through a short sequence (start a timer, wait for its
+request, stop it) and records what it saw and when, so emu-xy's device model can be checked
+against what the hardware does over time, not only against reset values. Built and tested in
+emu-xy and against the stand-in monitor; the session at the unit is below.
+
+- `cases.S`: the case routine, a third routine beside `sweep.S` and `passes.S` (whose binaries are
+  unchanged). It interprets a case written as data (the plan) and enforces the safety rules
+  itself, whatever the plan says.
+- `cases/timer.case`: the timer cases, T0 to T11, timer 7 only.
+- `writes.tsv`: the `case` rows of tier `case-timer` are the only registers the routine may
+  write, each with the bits every value keeps clear and set.
+
+### The case format
+
+One op a line; `#` starts a comment; `; RULE` after an op says how `compare` treats its records;
+`@NAME` on an op labels its record for a later `time from=NAME`. Register names are the HRM's
+(`TIMER0_RUN`, or `RUN` for short; `WDOG0_STAT`, `PORTA_FER`, `SEC0_SCTL18`), `TMRn_CFG` and
+the like, `TMR_CFG` for the case's own timer, or a hex address. Values are numbers, `TBIT` (the
+case's timer's bit) or several joined by `|`.
+
+```
+tier case-timer
+timer 7
+block stop                      # ops `include stop` puts in place
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+endblock
+case T9
+  predict the manual's prediction, printed by compare
+  emu what emu-xy does today, printed by compare
+  save TMR_CFG
+  wr TMR_CFG 0x083c             # OUTDIS | IRQMODE 3 | continuous PWMOUT
+  cli 800000
+  wr RUN_SET TBIT @start
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=10000 tol=50
+  sti
+  include stop
+end
+```
+
+| Op | Operands | Does | Records |
+| --- | --- | --- | --- |
+| `rd` | addr | one read | the value |
+| `wr` | addr value | one checked write | the value written |
+| `sample` | addr n gap | `n` reads `gap` cycles apart | each value |
+| `poll` | addr mask value cycles [`continue`] | reads until `(v & mask) == value`, at most `cycles` | the last value, `ok` or `timeout`, the reads made; a timeout aborts the case unless `continue` |
+| `wait` | cycles | busy wait on `CYCLES` | nothing |
+| `stamp` | | | the cycles since the case started |
+| `cli` / `sti` | cycles (`cli`) | interrupts off for at most that long (and 800,000) | at `sti`, the cycles they were off |
+| `loop` / `next` | count | repeat the ops between (two levels) | nothing |
+| `check` | addr mask value | aborts the case unless `(v & mask) == value` | the value, `ok` or `check-failed` |
+| `save` | addr | names a register the case changes (the compiler refuses a write without it) | the value |
+| `end` | | the end of the case | |
+
+Every record carries the core cycles since the case started. Rules: `exact [value=V]` (the
+default for reads and writes: the two sides' values must be equal; with a value, each side is
+also checked against it), `time from=LABEL sclk=N tol=T` (the SCLK0 counts since the label's
+record, through r = CCLK/SCLK0 taken from T0's slope, must be within `T` of `N` on each side,
+and of each other on the timed tier), `slope per=X tol=T` (a sample's counts per core cycle),
+`range min=A max=B`, `report` (printed, never compared).
+
+To add a case: write it in the case file, run `sweep.py plan --pass case-timer` (the compiler
+checks it), `selftest --pass case-timer` and `emu --pass case-timer`, and `test_sweep.py`. A
+write to a register not yet in the tier needs a new `case` row in `writes.tsv`, with its reason,
+its kept bits, and its kind in `CASE_TIERS` (how it is put back); new assembly is needed only for
+a new op.
+
+### What the routine enforces itself
+
+- Writes only in an armed run (the `RUN` argument's bit 19, sent only with the owner's go) of a
+  case the plan marks as writing; only to an address of its compiled-in list, with the entry's
+  kept-clear bits clear and kept-set bits set (`TMR7_CFG` always with `OUTDIS`; the
+  `_SET`/`_CLR`/`ILAT` registers with timer 7's bit only); never to an address of the read
+  routine's deny list. A run that is not armed writes nothing at all.
+- Before every case: the timer's pin (timer 7: PA_04, `PORTA_FER` bit 4) must not be given to a
+  peripheral, else nothing runs (error 10); armed, every timer must be stopped and no other timer
+  may have a broadcast enable (error 11).
+- Armed, before the first write, every register of its list that holds state is read and kept.
+  At the end, on every path (an exception, a refused write, a failed check, a poll that timed out,
+  a bound reached): interrupts back on, the timer stopped at once and `RUN` read until its bit
+  is 0, every kept register written back in reverse order and read back, timer 7's request
+  latches acknowledged (only when set). `PER`, `WID` and `DLY` are written back but not compared:
+  on the hardware a read returns the active value, not the buffered one (HRM p. 932). A read-back
+  that differs is a failed restore: error 6, and the session stops with `A RESTORE FAILED`.
+- Interrupts off at most the `cli` operand and never more than 800,000 cycles (2 ms); a whole
+  case at most 20,000,000 cycles (50 ms). Every op, and every wait, poll and sample inside one,
+  checks the bounds and aborts the case into its restore when one ends.
+- Reads only of TIMER0, PORTA to PORTC, WDOG0, `TRU0_GCTL` and the SEC's `FCTL` and timer 7's
+  `SCTL`/`SSTAT`; never the OTP, the flash or the read routine's never-read list. No SPI, USB,
+  eMMC, clock, DDR, watchdog configuration or SEC register is ever written.
+
+`case_allow` in `sweep.py` makes the list from `writes.tsv` (`sweep.py plan --pass case-timer`
+prints it); the compiler refuses a case that writes outside it, breaks a kept bit, writes a
+register it has not `save`d, uses a `TMODE` other than 0, 12 or 13, reads outside the ranges,
+or can exceed a bound by its own count.
+
+### The timer cases
+
+All on timer 7, with its output disabled and its SEC sources not enabled (the cases poll the
+latches). P, W, D are in SCLK0 counts (100 MHz; 4 core cycles each).
+
+| Case | Measures | The manual says | emu-xy today |
+| --- | --- | --- | --- |
+| T0 | reads only, not armed: TIMER0, PORTA to PORTC, TRU0, the SEC's timer 7 sources; 32 samples of `WDOG0_STAT` | WDOG0 counts down at SCLK0: slope -0.25 per cycle | -0.25 |
+| T1 | `CNT` against `CYCLES` while running; `CNT` after the stop | counts SCLK0 (slope 0.25), keeps its value after a stop | `CNT` reads 1 |
+| T2 | `CNT` read back to back for P = 2000; again after a restart | runs 1 to P; 0 or 1 at enable | reads 1 |
+| T3a | `PER`, `WID`, `DLY` written in IDLE | not writable: read 0 | stored |
+| T3b | written while stopped in PWMOUT, read before and after the start | buffered: 0 before, the values after | the values at once |
+| T3c | `PER` written while running | old value until the period ends | new value at once |
+| T3d | a `PER` written in IDLE, then the mode set | lost | kept |
+| T4 | first request per IRQMODE (P 20000, D 4000, W 6000) | D, D + W, P; then each period | P for every mode |
+| T5 | masking and the latch | latches unmasked only; holds while masked | the same |
+| T6 | graceful stop, abrupt stop, graceful stop then restart in the period | RUN until the period ends; at once; runs on | at once every time; restart starts a new train |
+| T7 | single pulse, IRQMODE 2, 1 and 3 | request at the end, at D, none; RUN clears itself | the same within a read |
+| T8 | programming errors: pulse with W 0, P 1, W + D > P | `ERR_TYPE` and `STAT_ILAT` set, the timer runs on | both read 0 |
+| T9 | `CFG` written while running | ignored | stored (used at the next start) |
+| T10 | `BCAST_PER` with `BPEREN` | reaches `PER` at the period's end [inference] | storage only: the poll times out (reported) |
+| T11 | a second `RUN_SET` while running | no restart | the same |
+
+In emu-xy (`sweep.py emu --pass case-timer`, translator tier, `[run] quantum_ns = 250` set by the
+tool; `--timed` for the timed tier): every case runs to its end, every restore holds, and the
+rows show the right-hand column. `time` rules are compared between the sides only on the timed
+tier; on the others each side is still checked against the manual.
+
+From the design: `TIMER0_RUN` itself and `STOP_CFG` are not writable by a case (a write to either
+reaches every timer); the cases use the `_SET` and `_CLR` registers, so the design's T6(d) and
+the `RUN` write of T11 are left out. T12 (the SEC's pending bit) and the core timer cases are not
+written: both need writes the owner has not allowed (the SEC and core MMRs are denied).
+
+### At the unit (not yet run)
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3:
+
+1. `sweep.py unit --pass case-timer --dry-run`: prints the write list (16 registers and the
+   kept bits), the pin check, the bounds, the cases, then the frames. Without the owner's go only
+   T0 is in the plan. Nothing is opened.
+2. `sweep.py unit --pass case-timer --bootloader waffle-boot.ldr --testos waffle-test-mon.ldr`:
+   T0, unarmed (writes nothing): one RUN, a line `block 0 case T0 ... records`, and
+   `build/unit-master-p2-case-timer-unarmed.tsv`. Check its rows: `T0.pin` `00004040` (PA_04 not a
+   function pin), `T0.end done`, the `WDOG0_STAT` samples falling about 5,000 per 20,000 cycles.
+   An error 10 (`PORT_FER bit is set`) means the pin map is not what the cases assume: stop there.
+3. Only with the owner's go for tier `case-timer`: `sweep.py unit --pass case-timer --dry-run
+   --i-have-the-owners-go-for-tier case-timer`, read the list.
+4. The smallest armed case first, in a session of its own: `sweep.py unit --pass case-timer
+   --i-have-the-owners-go-for-tier case-timer --cases T3a --session build/unit-session-case-t3a
+   --out build/unit-master-p2-case-t3a.tsv ...`. It writes only `TMR7_CFG`, `PER`, `WID`, `DLY`
+   and never starts the timer. Expect `T3a.end done` and a `held` row for each register put back.
+5. The whole pass: `sweep.py unit --pass case-timer --i-have-the-owners-go-for-tier case-timer
+   --first-case-only ...` (T0 again, its rows printed), then the same with `--resume`: 15 RUNs in
+   all, each under 4 ms of work. Writes `build/unit-master-p2-case-timer.tsv`.
+6. `sweep.py emu --pass case-timer ...` and `compare build/unit-master-p2-case-timer.tsv
+   build/emu-master-p2-case-timer.tsv`: per case, the manual's prediction, the unit's result and
+   emu-xy's, with whether each side matches the manual. A second emulator file with `--timed`
+   compares the `time` rules between the sides too. No known list exists yet: every model gap
+   shows as a difference until `known-case-timer.tsv` is written from this first unit file.
+
+Watch for:
+
+- `BLOCK N DID NOT ANSWER`: the case hung (the routine bounds itself, so this would be a bus
+  read that never completes). Power switch off and on: every timer and mask returns to its reset
+  value. Start the test OS again and run with `--resume`; the hung case is logged and left out.
+- `A RESTORE FAILED`: a timer register did not read back what it held before. Power switch off
+  and on (every register returns to its reset value); the session will not go on, even with
+  `--resume`, until the failure is understood. The message names the register and both values.
+- A routine error before anything was written (`a timer is running`, `the case's timer is not in
+  the routine's pin table`, `a pre-flight read faulted`): nothing was written; stop and report.
+
 ## What was tested against what
 
 - `test_sweep.py` drives the real driver against `FakeMonitor`, an in-process stand-in that takes
@@ -457,6 +630,20 @@ Watch for:
   a refused read and its handler's cause, the clear list, the mask routine refusing a RAM word,
   `SEC0_FCTL` and a pattern with `CFG`'s enable bit, an unarmed run writing nothing, and two DMA0
   registers restored.
+- The case pass: the compiler's refusals (a write outside the tier, a missing `save`, `OUTDIS`
+  cleared, another timer's bit, `TIMER0_RUN`, a read outside the ranges, the bounds); the
+  stand-in's model of `cases.S` with a simple timer (`CNT`, the request by IRQMODE, the single
+  pulse): only T0 unarmed, every case armed and put back, the pin check, a running timer, a poll
+  timeout and an exception each aborting into the restore, a failed restore stopping the session,
+  an unarmed run of a writing case; `unit --pass case-timer` needing the go named for its tier,
+  printing the list first, and opening nothing on `--dry-run`; `compare` of case files with a
+  known list. With `BFIN_GNU_BIN` and `EMU_XY` set, `selftest --pass case-timer` runs the real
+  routine under `emu-xy cost call` (where the timer's registers are storage and no event fires):
+  an unarmed writing case returns error 7 and writes nothing; a write in a case marked read-only
+  is refused; a RAM word, `OUTDIS` cleared, `CLKSEL` set, timer 6's `RUN_SET` bit and `TIMER0_RUN`
+  are refused; the pin check (FER pointed at a RAM word) refuses; a misaligned MMR read after a
+  write aborts and `TMR7_PER` is put back; a latch that does not clear fails its restore with
+  error 6; a poll and both interrupts-off bounds end their cases just past the bound.
 - `emu-session` runs the driver against emu-xy by replay, as above: two sessions give the same
   file, the same as `emu`'s.
 - The unit link (`UnitLink`) ran the first master pass on a unit, the fixture.
