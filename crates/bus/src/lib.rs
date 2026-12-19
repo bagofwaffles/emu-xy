@@ -35,7 +35,7 @@ pub use device::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
 pub use machine::{
     CoreState, EventHook, FiredEvent, Machine, MachineStats, Progress, Suspension, TurnProbe,
 };
-pub use measured::{AddrError, AddrErrors, MeasuredRead, MeasuredReads};
+pub use measured::{AddrError, AddrErrors, MeasuredRead, MeasuredReads, WriteMasks};
 pub use memmap::{MemoryMap, Region, RegionKind};
 pub use ram::{GuestArena, RamBuf};
 pub use system::{BusError, SystemBus, UnmappedMmr};

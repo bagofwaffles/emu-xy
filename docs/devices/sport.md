@@ -1,7 +1,9 @@
 # SPORT0 / SPORT1 and the TDM links (`devices::sport`)
 
 **HRM:** "Serial Port (SPORT)" chapter (ch. 31). Addresses Tables A-59/A-60; `CTL` bits Table 31-23
-(bits 31:26 are read-only status: writes do not set them, they read 0), `MCTL` Table 31-29,
+(bits 31:26 are read-only status: writes do not set them, they read 0; bits 23:22 are reserved
+and keep nothing either, as a unit's SPORT0 showed in mask tier 2, [measured.md](measured.md)),
+`MCTL` Table 31-29 (a write keeps its R/W fields, `0x03FF7FF5`, as measured too),
 `CTL2` Table 31-21, DMA SIDs `0x1d`/`0x1f`/`0x21`/`0x23` from the SEC source list. Values from
 `sport_init`'s writes. SPORT0 at
 `0x2004d000` (the slave's, the codec's port, DMA0 receive / DMA1 transmit), SPORT1 at

@@ -576,6 +576,11 @@ pub struct OsSection {
     /// reset value the HRM gives and a unit showed start with it (`bus::measured::reset_values`,
     /// `docs/devices/measured.md`). The slave keeps 0 either way.
     pub no_reset_values: bool,
+    /// `write_masks = false` (this field `true`): a write to an MMR that falls to the backing
+    /// store keeps every bit, as before the measurement. The default: the registers of
+    /// `bus::WriteMasks::bf703` keep only the bits a unit kept and the HRM gives as R/W, on
+    /// both cores (`docs/devices/measured.md`).
+    pub no_write_masks: bool,
 }
 
 /// Build the card `opxy-mkemmc --os <os> [--content <dir>]` builds, with its default
@@ -1735,7 +1740,8 @@ impl OsBoard {
         file.strict.apply(slave.as_mut())?;
         file.strict.bus(&mut mb, d(ids::SEC));
         file.strict.bus(&mut sb, d(ids::SEC));
-        // measured on the master only: the slave keeps storage
+        // measured on the master only, but the write masks (a BF703 each): the slave keeps
+        // storage
         if !os.no_read_faults || !os.no_id_registers {
             mb.set_measured_reads(Some(bus::MeasuredReads::bf703_master(
                 !os.no_read_faults,
@@ -1749,6 +1755,10 @@ impl OsBoard {
             for &(a, v) in bus::measured::reset_values() {
                 mb.mmr_init(a, v);
             }
+        }
+        if !os.no_write_masks {
+            mb.set_write_masks(Some(bus::WriteMasks::bf703()));
+            sb.set_write_masks(Some(bus::WriteMasks::bf703()));
         }
         mb.set_dcache(file.dcache.for_core(0));
         sb.set_dcache(file.dcache.for_core(1));

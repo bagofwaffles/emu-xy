@@ -160,6 +160,12 @@ pub fn config_hash(file: &BoardFile) -> u64 {
     } else {
         h
     };
+    // `[os] write_masks = false` keeps every bit of a write to storage
+    let h = if os.no_write_masks {
+        fnv64(h, b"write_masks off")
+    } else {
+        h
+    };
     // `[nordic]` changes the Nordic peer's replies and its snapshot; a file without it
     // (or with `silent`) hashes as one from before the key existed
     // (`silent` reads none of the other keys, so it hashes as no table does)
@@ -1750,9 +1756,12 @@ mod tests {
         assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let base = parse("[os]\nos = \"a.ldr\"\n").unwrap();
         let os = base.os.as_ref().unwrap();
-        assert!(!os.no_read_faults && !os.no_reset_values && !os.no_id_registers);
+        assert!(
+            !os.no_read_faults && !os.no_reset_values && !os.no_id_registers && !os.no_write_masks
+        );
         let on = parse(
-            "[os]\nos = \"a.ldr\"\nread_faults = true\nreset_values = true\nid_registers = true\n",
+            "[os]\nos = \"a.ldr\"\nread_faults = true\nreset_values = true\nid_registers = true\n\
+             write_masks = true\n",
         )
         .unwrap();
         assert_eq!(config_hash(&on), config_hash(&base), "true: as no key");
@@ -1762,11 +1771,14 @@ mod tests {
         assert!(rv.os.as_ref().unwrap().no_reset_values);
         let ir = parse("[os]\nos = \"a.ldr\"\nid_registers = false\n").unwrap();
         assert!(ir.os.as_ref().unwrap().no_id_registers);
+        let wm = parse("[os]\nos = \"a.ldr\"\nwrite_masks = false\n").unwrap();
+        assert!(wm.os.as_ref().unwrap().no_write_masks);
         let h = [
             config_hash(&base),
             config_hash(&rf),
             config_hash(&rv),
             config_hash(&ir),
+            config_hash(&wm),
         ];
         for i in 0..h.len() {
             for j in i + 1..h.len() {
@@ -1777,6 +1789,7 @@ mod tests {
             "read_faults = 0",
             "reset_values = \"no\"",
             "id_registers = 1",
+            "write_masks = \"yes\"",
         ] {
             let e = parse(&format!("[os]\n{bad}\n")).unwrap_err();
             assert!(e.contains("is `true` or `false`"), "{bad}: {e}");

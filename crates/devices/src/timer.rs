@@ -124,7 +124,7 @@ pub const DATA_IMSK: u32 = TIMER_BASE + 0x1c;
 pub const STAT_IMSK: u32 = TIMER_BASE + 0x20;
 /// `TIMER0_TRG_MSK`.
 pub const TRG_MSK: u32 = TIMER_BASE + 0x24;
-/// The bits `DATA_IMSK`, `STAT_IMSK` and `TRG_MSK` keep (one per timer).
+/// The bits `DATA_IMSK`, `STAT_IMSK`, `TRG_MSK` and `STOP_CFG` keep (one per timer).
 pub const TIMER_BITS: u32 = 0xff;
 /// The bits `TMR_CFG` keeps (Table 21-36: bits 16:0).
 pub const CFG_BITS: u32 = 0x1_ffff;
@@ -660,7 +660,7 @@ impl Device for Timer {
     fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width, value: u64) -> MmrWrite {
         let v = value as u32 & 0xff;
         let keep = match (addr & !3, Timer::tmr_reg(addr)) {
-            (DATA_IMSK | STAT_IMSK | TRG_MSK, _) => Some(TIMER_BITS),
+            (DATA_IMSK | STAT_IMSK | TRG_MSK | STOP_CFG, _) => Some(TIMER_BITS),
             (_, Some(0)) => {
                 // p. 21-8: CFG cannot be changed while the timer runs
                 if self.run & (1 << ((addr - TMR0_CFG) / 0x20)) != 0 {
@@ -1130,14 +1130,14 @@ mod tests {
         assert_eq!((t4.run, t4.single, t4.due[6]), (0x40, 0, 7));
     }
 
-    /// What the registers keep of a write, as a unit's mask pass showed: the mask registers
-    /// bits 7:0, `TMR_CFG` bits 16:0, `TMR_CNT` nothing (it reads 1); `PER`, `WID`, `DLY`
+    /// What the registers keep of a write, as a unit's mask passes showed: the mask registers
+    /// and `STOP_CFG` (tier 2) bits 7:0, `TMR_CFG` bits 16:0, `TMR_CNT` nothing (it reads 1); `PER`, `WID`, `DLY`
     /// nothing while the timer is idle (Table 21-6), under both rule sets.
     #[test]
     fn the_registers_keep_what_a_unit_keeps() {
         let (mut b, _log) = bus();
         add(&mut b, Timer::with_default_clock(DeviceId(0)));
-        for r in [DATA_IMSK, STAT_IMSK, TRG_MSK] {
+        for r in [DATA_IMSK, STAT_IMSK, TRG_MSK, STOP_CFG] {
             w32(&mut b, r, 0xffff_ffff);
             assert_eq!(r32(&mut b, r), 0xff, "{r:08x}");
             b.write(r + 1, Width::B1, 0xff).unwrap();

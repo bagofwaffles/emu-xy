@@ -312,6 +312,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "read_faults",
             "reset_values",
             "id_registers",
+            "write_masks",
         ],
     ),
     ("io", os_io::IO_KEYS),
@@ -660,6 +661,14 @@ impl BoardFile {
                     (Some(b), _) => !b,
                     (None, false) => false,
                     (None, true) => return Err("[os] reset_values is `true` or `false`".into()),
+                },
+                no_write_masks: match (
+                    t.bool("os", "write_masks"),
+                    t.keys("os").contains(&"write_masks"),
+                ) {
+                    (Some(b), _) => !b,
+                    (None, false) => false,
+                    (None, true) => return Err("[os] write_masks is `true` or `false`".into()),
                 },
             })
         };

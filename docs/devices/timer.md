@@ -45,8 +45,9 @@ what the real firmware does, so it waits behind the key until the owner chooses 
 ## Under both rule sets
 
 - **Start and stop.** Writing `RUN`, or `RUN_SET`/`RUN_CLR` (which read 0), sets the running
-  set. A second start of a running timer does nothing (case T11). `STOP_CFG_SET`/`_CLR` set and
-  clear `STOP_CFG` and read 0. A stopped timer's pending events are silent, and a start begins a
+  set. A second start of a running timer does nothing (case T11). `STOP_CFG` keeps bits 7:0, one
+  a timer (Table 21-33; mask tier 2 read `0xff` after writing ones); `STOP_CFG_SET`/`_CLR` set
+  and clear it and read 0. A stopped timer's pending events are silent, and a start begins a
   new train whose events are due from the new start (drift-free; the due time rides in the event
   token).
 - **Requests.** An unmasked request latches `DATA_ILAT` bit `n` (W1C) and raises source `0xb +

@@ -354,6 +354,37 @@ fn the_slave_fixture_is_whole_and_masked() {
     assert!(f.rows.keys().all(|(_, w, step)| *w == 32 && step == "r"));
 }
 
+/// Each measured write mask keeps every bit the unit kept of the ones write in mask tier 2 (the
+/// unit kept none outside it, and kept nothing of the zeros write); a manual row is a register
+/// the pass did not write.
+#[test]
+fn the_write_mask_table_agrees_with_the_fixture() {
+    let mask = records(&fixture_named("master-p2-mask-2"));
+    let table =
+        std::fs::read_to_string(root().join("crates/bus/src/measured/write_masks.tsv")).unwrap();
+    let mut measured = 0;
+    for line in table.lines().filter(|l| !l.starts_with('#')).skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let a = u32::from_str_radix(f[0], 16).unwrap();
+        let kept = u32::from_str_radix(f[1], 16).unwrap();
+        assert_eq!(bus::WriteMasks::bf703().kept(a), Some(kept), "{a:08x}");
+        let read = |step: &str| {
+            let (res, val, _) = &mask.rows[&(a, 32, step.to_string())];
+            assert_eq!(res, "ok", "{a:08x} {step}");
+            u32::from_str_radix(val, 16).unwrap()
+        };
+        if f[3] == "measured" {
+            measured += 1;
+            let ones = read("ones");
+            assert_eq!(ones & !kept, 0, "{a:08x}: the unit kept {ones:08x}");
+            assert_eq!(read("zeros"), 0, "{a:08x}");
+        } else {
+            assert!(!mask.rows.contains_key(&(a, 32, "ones".to_string())));
+        }
+    }
+    assert!(measured >= 20, "{measured}");
+}
+
 #[test]
 fn the_measured_tables_agree_with_the_fixture() {
     let f = records(&fixture());

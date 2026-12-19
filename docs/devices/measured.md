@@ -1,10 +1,10 @@
-# What a unit's master showed of its MMRs (`bus::measured`)
+# What a unit showed of its MMRs (`bus::measured`)
 
 **Source:** a unit, not the manual. The hardware sweep (`tools/hw-sweep/`) read every system
 MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after the
 chain the fixtures' headers name (the factory first stage, waffle-boot 0.9.66, the test OS
-started from RAM). Five passes ran on the same unit; their record files (masked where a read
-could hold a unit value) are the fixtures in `crates/cli/tests/hw_sweep/`:
+started from RAM). These passes ran on the same unit; their record files (masked where a read could hold a unit value) are the
+fixtures in `crates/cli/tests/hw_sweep/`:
 
 | Pass | Fixture | What it read |
 | --- | --- | --- |
@@ -13,10 +13,12 @@ could hold a unit value) are the fixtures in `crates/cli/tests/hw_sweep/`:
 | fault-status | `unit-master-p2-fault-status.tsv` | the status registers before and after one refused read, ten cases |
 | mask | `unit-master-p2-mask.tsv` | the bits TIMER0's and six DMA channels' registers keep |
 | case-timer | `unit-master-p2-case-timer.tsv` | timer 7 driven through the cases of `tools/hw-sweep/cases/timer.case` (T0 to T11), with the core cycle of each access; run on 2026-12-19 with waffle-boot 0.9.66 |
+| fault-status, clearing | `unit-master-p2-fault-status-clear.tsv`, `-clear2.tsv` | the fault-status pass writing the clear list before each case, twice on one boot (2026-12-19) |
+| mask tier 2 | `unit-master-p2-mask-2.tsv` | the bits 119 registers of SPORT0, EPPI0, CAN0/1, CNT0, HADC0 and TIMER0 keep (2026-12-19) |
 
 The tables below are made from them and compiled into the bus crate (`crates/bus/src/
-measured/`). Everything here applies to the **master only**, on the OS board, and is on by
-default. The slave has not been measured, and keeps today's behaviour. A second read pass on the
+measured/`). They apply on the OS board and are on by default, on the master only but the
+write masks, which apply to both cores (the OP-XY has two BF703 chips). A second read pass on the
 same unit differed from the first in five words only (the watchdog's counter and its alias, a
 CRC result and two USB link words), so the values are repeatable.
 
@@ -234,6 +236,49 @@ compares reads that the change would alter:
   clear it (`w 20080030/4=1`), and its UART receive loop polls `STAT` with `XCNT_CUR`; the OS's
   SPORT handler does the same on DMA2. The unit also reads RUN 2 (data transfer, `0x6200`)
   from the running UART receive ring, where the reference and emu-xy read 1.
+
+### Mask tier 2 (2026-12-19)
+
+The same pass over SPORT0 (the master's, which nothing on the master uses), EPPI0, CAN0 and CAN1
+(four mailboxes each), CNT0, HADC0 and the TIMER0 registers tier 1 left out. A register's kept
+bits are applied only where the HRM's field table gives exactly those bits as R/W (or the
+register as write-one-to-clear and read-only, so a write keeps nothing); the registers that kept
+a bit the HRM calls reserved are left as they were and listed in `known-mask-2.tsv`.
+
+| Registers | The unit kept | emu-xy now | HRM |
+| --- | --- | --- | --- |
+| `TIMER0_STOP_CFG` | bits 7:0 | the same, in the timer model ([timer.md](timer.md)) | Table 21-33, p. 965 |
+| SPORT `CTL_A`/`_B` | `003FBBFE` of the pattern: the R/W fields (bits 25:24, 21:0) | `0x033FFFFF` kept, in the SPORT model and for the master's SPORT0 in the table | Tables 31-23, 31-24 |
+| SPORT `MCTL_A`/`_B` | `03FF7FF4` | `0x03FF7FF5` kept, likewise | Tables 31-29, 31-30 |
+| SPORT `ERR_A`/`_B` | bits 2:0 (bits 4 and 6 are write-one-to-clear) | bits 2:0 | Tables 31-27, 31-28 |
+| SPORT `MSTAT_A`/`_B` | nothing (read-only) | nothing | Tables 31-31, 31-32 |
+| SPORT `DIV`, `CS0`-`CS3` | every bit | every bit, as before | |
+| `EPPI0_STAT` | nothing | nothing | Table 32-64 (W1C and read-only) |
+| `EPPI0_HCNT`, `HDLY`, `VCNT`, `VDLY`, `FRAME`, `LINE`, `CLKDIV` | bits 15:0 | bits 15:0 | Tables 32-59, 32-60, 32-65, 32-66, 32-52, 32-62, 32-48 |
+| `EPPI0_IMSK` | bits 7:0 | bits 7:0 | Table 32-61 |
+| `CNT0_STAT` | nothing | nothing | Table 24-15 (W1C and read-only) |
+| `HADC0_CHAN_MSK`, `IMSK`, `STAT` | bits 15:0, 17:0, nothing | the same | Tables 34-7, 34-10, 34-11 |
+| `SPORT0_CTL2_A`/`_B`, `EPPI0_CTL2`, `CNT0_CFG`, `CNT0_IMSK`, `CNT0_DEBNCE` | bits the HRM gives as reserved too (`known-mask-2.tsv`) | every bit, as before | Tables 31-21, 31-22, 32-50, 24-8, 24-12, 24-11 |
+| `TIMER0_STAT_ILAT` | nothing (W1C) | the same with `[strict] gp_timer_hardware` only ([timer.md](timer.md)) | Table 21-31 |
+| CAN mailbox words | every bit of the pattern | every bit, as before | |
+
+The registers no device model serves (or whose model leaves the register to the backing store)
+are in `write_masks.tsv` (edited by hand): address, kept bits, `measured` or `manual` (SPORT1's
+same registers, by the same tables), and the HRM table and page of the PDF. The bus keeps only
+those bits of a write that falls to the backing store (`SystemBus::set_write_masks`), on both
+cores: on the slave SPORT0 is the codec's port, its `CTL` and `MCTL` in the SPORT model and its
+`ERR` and `MSTAT` in storage, and the master's SPORT1 the same. A write to a register not in the
+table costs one more indexed load. `crates/cli/tests/hw_sweep.rs` checks that the unit kept no bit
+outside a measured row.
+
+Before applying them the firmware's writes were checked (`[os] log_from_ms = 0`, both chains, 4
+s): the SPORT `CTL` values (`0x000811F0`, `0x010811F0`, `0x020811F0`, `0x030811F0`, and
+`0x010811F1`, `0x030811F1` on the slave) and `MCTL` values (`0x511`, `0x711`) keep every bit
+written, and no chain writes `ERR`, `MSTAT`, EPPI0, CNT0, HADC0 or `TIMER0_STOP_CFG` (it uses
+`STOP_CFG_SET`). No firmware write sets a bit the unit does not keep. Both chains ran the same
+with the masks on and off.
+
+`[os] write_masks = false` keeps every bit again.
 
 ## Status and set/clear registers the models now read as the manual says
 

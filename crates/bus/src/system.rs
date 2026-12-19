@@ -3,7 +3,7 @@
 
 use crate::backing::Backing;
 use crate::device::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
-use crate::measured::{AddrError, AddrErrors, MeasuredRead, MeasuredReads};
+use crate::measured::{AddrError, AddrErrors, MeasuredRead, MeasuredReads, WriteMasks};
 use crate::memmap::{MemoryMap, Region, RegionKind};
 use crate::ram::RamBuf;
 use crate::timeline::Timeline;
@@ -406,6 +406,9 @@ pub struct SystemBus {
     /// The address error status a refused read leaves ([`SystemBus::set_addr_errors`]);
     /// `None`: nothing. Configuration, not state: the latched bits are in the backing store.
     addr_errors: Option<&'static AddrErrors>,
+    /// The bits a backing-store write keeps of the registers listed
+    /// ([`SystemBus::set_write_masks`]); `None`: all. Configuration, not state.
+    write_masks: Option<&'static WriteMasks>,
     shared: Shared,
     /// The backing-store audit ([`SystemBus::set_backing_audit`]): address -> (reads,
     /// writes) that took the backing path; `None` when off.
@@ -447,6 +450,7 @@ impl SystemBus {
             policy: UnmappedMmr::default(),
             measured: None,
             addr_errors: None,
+            write_masks: None,
             audit: None,
             yield_before: None,
             yield_edge: None,
@@ -616,6 +620,14 @@ impl SystemBus {
     /// register, so snapshots keep them. `None`: nothing is left.
     pub fn set_addr_errors(&mut self, table: Option<&'static AddrErrors>) {
         self.addr_errors = table;
+    }
+
+    /// Store only the bits the table keeps of a write to a listed register that falls to the
+    /// backing store (no device model, or a model that leaves the register to storage), the
+    /// rest read 0 (`docs/devices/measured.md`, [`WriteMasks`]); `None`: every bit is stored.
+    /// Reads and the MMR trace see what was written as before.
+    pub fn set_write_masks(&mut self, table: Option<&'static WriteMasks>) {
+        self.write_masks = table;
     }
 
     /// The table [`SystemBus::set_measured_reads`] gave, if any.
@@ -1152,7 +1164,10 @@ impl SystemBus {
         if trace {
             self.emit(MmrEvent::Write { addr, width, value });
         }
-        let stored = value & !Self::action_bits(addr, width);
+        let mut stored = value & !Self::action_bits(addr, width);
+        if let Some(k) = self.write_masks.and_then(|t| t.kept(addr)) {
+            stored &= u64::from(k) >> (8 * (addr & 3));
+        }
         // the kept address error bits: write-one-to-clear, never set by a write
         let kept = self
             .addr_errors
@@ -1877,6 +1892,48 @@ mod tests {
         assert!(b.read(0x2004_3000, Width::B4).is_ok());
         b.set_measured_reads(None);
         assert_eq!(b.read(0x2004_4010, Width::B4).unwrap(), 7);
+    }
+
+    /// A listed register keeps only its kept bits of a write that falls to the backing store,
+    /// at every width and lane, for no device or a device that leaves the write to storage; a
+    /// device that handles the write, an unlisted word and an untraced write are as before
+    /// except that the untraced write is masked too (it is the same store).
+    #[test]
+    fn write_masks_keep_the_listed_bits() {
+        let t: &'static WriteMasks = Box::leak(Box::new(
+            WriteMasks::parse(
+                "addr\tkept\tname\tfrom\tsource\n\
+                 20043004\t0000ffff\tE\tmanual\ts\n2004d000\t033fffff\tC\tmeasured\ts\n\
+                 2004d024\t0\tM\tmeasured\ts\n",
+            )
+            .unwrap(),
+        ));
+        let (mut b, _) = bus();
+        b.add_device(Box::new(Echo {
+            base: 0x2004_3000,
+            last: 0,
+        }))
+        .unwrap();
+        b.set_write_masks(Some(t));
+        b.write(0x2004_D000, Width::B4, 0xffff_ffff).unwrap();
+        assert_eq!(b.read(0x2004_D000, Width::B4).unwrap(), 0x033f_ffff);
+        b.write(0x2004_D003, Width::B1, 0xff).unwrap();
+        assert_eq!(b.read(0x2004_D000, Width::B4).unwrap(), 0x033f_ffff);
+        b.write(0x2004_D002, Width::B2, 0).unwrap();
+        assert_eq!(b.read(0x2004_D000, Width::B4).unwrap(), 0xffff);
+        b.write(0x2004_D024, Width::B4, 0x3ff).unwrap();
+        assert_eq!(b.read(0x2004_D024, Width::B4).unwrap(), 0);
+        b.write(0x2004_D004, Width::B4, 0xffff_ffff).unwrap();
+        assert_eq!(b.read(0x2004_D004, Width::B4).unwrap(), 0xffff_ffff);
+        b.write_untraced(0x2004_D000, Width::B4, 0xffff_ffff)
+            .unwrap();
+        assert_eq!(b.read(0x2004_D000, Width::B4).unwrap(), 0x033f_ffff);
+        // the device leaves +4 to storage: masked; +0 it handles itself
+        b.write(0x2004_3004, Width::B4, 0x1234_5678).unwrap();
+        assert_eq!(b.read(0x2004_3004, Width::B4).unwrap(), 0x5678);
+        b.set_write_masks(None);
+        b.write(0x2004_D024, Width::B4, 0x3ff).unwrap();
+        assert_eq!(b.read(0x2004_D024, Width::B4).unwrap(), 0x3ff);
     }
 
     /// A measured constant reads its value at every width before the device or the backing

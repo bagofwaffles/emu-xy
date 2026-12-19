@@ -35,8 +35,10 @@ reset values and the other measured behaviour from them (`docs/devices/measured.
   checks a write list against the table.
 - `known.tsv`: the differences between the read pass's fixture and emu-xy's pass, each with why
   it differs (or "not yet explained" and what it would take) and what would remove it;
-  `known-dense.tsv`, `known-fault-status.tsv`, `known-mask.tsv` and `known-case-timer.tsv` the
-  same for the other passes (the case list by case and step).
+  `known-dense.tsv`, `known-fault-status.tsv`, `known-fault-status-clear.tsv` and
+  `-clear2.tsv` (the clear pass, its first and second run), `known-mask.tsv`, `known-mask-2.tsv`,
+  `known-case-timer.tsv` and `known-slave.tsv` the same for the other passes (the case list by
+  case and step).
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -168,9 +170,11 @@ The dense fixture is written so: 256000 rows, 220 pages of them all zero, in 323
 `read-faults` and `reset-values` make two of emu-xy's measured tables (`docs/devices/
 measured.md`): `read-faults` from the read and the dense fixtures together (a word that faults in
 one and reads in the other is an error), `reset-values` from the read fixture and an emulator pass
-with the presets off. The other two, `constants.tsv` (the dense pass's read-only constants) and
-`addr_errors.tsv` (what the fault-status pass showed a refused read leaves), are edited by hand;
-`crates/cli/tests/hw_sweep.rs` checks each constant against the dense fixture.
+with the presets off. The others, `constants.tsv` (the dense pass's read-only constants),
+`addr_errors.tsv` (what the fault-status pass showed a refused read leaves) and
+`write_masks.tsv` (the bits mask tier 2 showed kept, where the HRM confirms them), are edited by
+hand; `crates/cli/tests/hw_sweep.rs` checks each constant against the dense fixture and each
+measured write mask against the tier 2 fixture.
 
 ```bash
 python3 -I tools/hw-sweep/sweep.py check-writes LIST [--core master]
@@ -387,6 +391,14 @@ On the unit (the fixture) each of the nine reads set the fault address to the ad
 DSTAT to `0x00020000`; the CGU0, SEC0, SMPU0 and TRU0 holes also set their block's address error
 bit (TRU0 its ERRADDR too); the other five left no block status. emu-xy does all of this since
 the fixture (`docs/devices/measured.md`); what still differs is in `known-fault-status.tsv`.
+
+With `--clear-status` it ran on a unit on 2026-12-19, twice in a row on one boot (fixtures
+`unit-master-p2-fault-status-clear.tsv` and `-clear2.tsv`): each clear took the bit the case
+before had set, `TRU0_ERRADDR` kept its offset through the clear, and `CGU0_STAT` and
+`SMPU0_STAT`, which the clear list does not write, kept bit 16 into the second run. emu-xy's
+passes (`sweep.py emu --pass fault-status --clear-status`, with `--repeat 2` for the second run:
+the pass's requests twice on one boot) differ from them only as the pass without the clears
+does.
 
 ### Write mask (`--pass mask`)
 
@@ -665,7 +677,10 @@ Watch for:
 
 ## Write mask, tier 2 (`--pass mask --tier 2`)
 
-Not yet run on a unit. The mask pass as above (the same routine code, `passes.S` MODE 2), built
+Run on a unit on 2026-12-19 with waffle-boot 0.9.66 (the fixture
+`crates/cli/tests/hw_sweep/unit-master-p2-mask-2.tsv`; what the unit kept, and what emu-xy now
+does with it, is in `docs/devices/measured.md`; `known-mask-2.tsv` lists what still differs).
+The mask pass as above (the same routine code, `passes.S` MODE 2), built
 with tier 2's list from `writes.tsv`: 119 registers of the master in 7 blocks, one an instance.
 It is a pass of its own, `mask-2`: its routine `build/pass-mask-2.bin`, its plan, its session
 directory `build/unit-session-mask-2` and its record files `build/unit-master-p2-mask-2.tsv` and
@@ -706,9 +721,11 @@ Left out, with the reason (each is in `writes.tsv`'s tier 2 comment):
 - Everything the test OS uses or that belongs to an SPI, as in tier 1's deny rows.
 
 The CAN mailbox words are RAM with undefined power-on contents, which `reads.tsv` masks: the
-saved and restored values on those rows may identify the chip. `sweep.py mask` masks every row
-of those addresses before a fixture is made; their writable masks come from `sweep.py mask-facts`
-on the unmasked file, which stays out of the repository.
+saved and restored values on those rows may identify the chip. In a mask pass's record file
+`sweep.py mask` masks only the `save` and `restore` rows of those addresses (result `masked`),
+and `compare` masks the same rows of the emulator's file, so the `ones` and `zeros` read-backs,
+the writable bits, stay in the fixture and are compared. On the unit eight of the 64 `LENGTH`
+words held bits outside their pattern at power-on, so the routine left them unwritten (`busy`).
 
 In emu-xy: `sweep.py emu --pass mask --tier 2 --bootloader waffle-boot.ldr --testos
 waffle-test-mon.ldr` (about 40 s); every register is restored there.

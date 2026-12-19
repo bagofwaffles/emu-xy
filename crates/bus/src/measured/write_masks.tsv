@@ -1,0 +1,38 @@
+# The bits a write keeps of registers no device model serves (or that a model leaves to the
+# backing store): edited by hand (docs/devices/measured.md). A write that falls to the backing
+# store keeps `kept` and stores 0 in the other bits, so a write-one-to-clear or read-only
+# register a model does not serve keeps nothing. `from`: measured (mask tier 2 on a unit's
+# master: the bits it kept of a write of ones are the R/W bits of the HRM table the source
+# names, page of the PDF) or manual (the same register of another instance of the block, by the
+# same HRM table, not measured). A register whose kept bits the HRM does not confirm (the unit
+# kept a reserved bit) is not listed (tools/hw-sweep/known-mask-2.tsv). Sorted by address.
+addr	kept	name	from	source
+2004d000	033fffff	SPORT0_CTL_A	measured	R/W fields of Table 31-23, p. 1606 (31:26 read-only status, 23:22 reserved)
+2004d008	03ff7ff5	SPORT0_MCTL_A	measured	R/W fields of Table 31-29, p. 1628
+2004d020	00000007	SPORT0_ERR_A	measured	R/W bits 2:0 of Table 31-27, p. 1624 (bits 4 and 6 write-one-to-clear)
+2004d024	00000000	SPORT0_MSTAT_A	measured	read-only, Table 31-31, p. 1631
+2004d080	033fffff	SPORT0_CTL_B	measured	R/W fields of Table 31-24, p. 1614 (31:26 read-only status, 23:22 reserved)
+2004d088	03ff7ff5	SPORT0_MCTL_B	measured	R/W fields of Table 31-30, p. 1630
+2004d0a0	00000007	SPORT0_ERR_B	measured	R/W bits 2:0 of Table 31-28, p. 1626 (bits 4 and 6 write-one-to-clear)
+2004d0a4	00000000	SPORT0_MSTAT_B	measured	read-only, Table 31-32, p. 1632
+2004e000	033fffff	SPORT1_CTL_A	manual	R/W fields of Table 31-23, p. 1606 (31:26 read-only status, 23:22 reserved)
+2004e008	03ff7ff5	SPORT1_MCTL_A	manual	R/W fields of Table 31-29, p. 1628
+2004e020	00000007	SPORT1_ERR_A	manual	R/W bits 2:0 of Table 31-27, p. 1624 (bits 4 and 6 write-one-to-clear)
+2004e024	00000000	SPORT1_MSTAT_A	manual	read-only, Table 31-31, p. 1631
+2004e080	033fffff	SPORT1_CTL_B	manual	R/W fields of Table 31-24, p. 1614 (31:26 read-only status, 23:22 reserved)
+2004e088	03ff7ff5	SPORT1_MCTL_B	manual	R/W fields of Table 31-30, p. 1630
+2004e0a0	00000007	SPORT1_ERR_B	manual	R/W bits 2:0 of Table 31-28, p. 1626 (bits 4 and 6 write-one-to-clear)
+2004e0a4	00000000	SPORT1_MSTAT_B	manual	read-only, Table 31-32, p. 1632
+20063000	00000000	EPPI0_STAT	measured	write-one-to-clear and read-only bits, Table 32-64, p. 1719
+20063004	0000ffff	EPPI0_HCNT	measured	R/W bits 15:0, Table 32-59, p. 1712
+20063008	0000ffff	EPPI0_HDLY	measured	R/W bits 15:0, Table 32-60, p. 1713
+2006300c	0000ffff	EPPI0_VCNT	measured	R/W bits 15:0, Table 32-65, p. 1721
+20063010	0000ffff	EPPI0_VDLY	measured	R/W bits 15:0, Table 32-66, p. 1722
+20063014	0000ffff	EPPI0_FRAME	measured	R/W bits 15:0, Table 32-52, p. 1705
+20063018	0000ffff	EPPI0_LINE	measured	R/W bits 15:0, Table 32-62, p. 1716
+2006301c	0000ffff	EPPI0_CLKDIV	measured	R/W bits 15:0, Table 32-48, p. 1694
+20063034	000000ff	EPPI0_IMSK	measured	R/W bits 7:0, Table 32-61, p. 1715
+20070008	00000000	CNT0_STAT	measured	write-one-to-clear and read-only bits, Table 24-15, p. 1033
+20074004	0000ffff	HADC0_CHAN_MSK	measured	R/W bits 15:0, Table 34-7, p. 1839
+20074008	0003ffff	HADC0_IMSK	measured	R/W bits 17:0, Table 34-10, p. 1843
+2007400c	00000000	HADC0_STAT	measured	write-one-to-clear and read-only bits, Table 34-11, p. 1844

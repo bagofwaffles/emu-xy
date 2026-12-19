@@ -100,6 +100,11 @@ pub const CTL2_FSMUXSEL: u32 = 1;
 /// `CTL` bits 31:26, DXSPRI, DERRPRI, DXSSEC and DERRSEC: read-only status (Table 31-23),
 /// not modelled (they read 0: buffers empty, no error).
 pub const CTL_STATUS: u32 = 0xfc00_0000;
+/// The `CTL` bits a write keeps: the R/W fields of Table 31-23 (bits 25:24 and 21:0; 23:22 are
+/// reserved), as a unit's master SPORT0 kept them (mask tier 2, `docs/devices/measured.md`).
+pub const CTL_BITS: u32 = 0x033f_ffff;
+/// The `MCTL` bits a write keeps: the R/W fields of Table 31-29 (bits 25:16, 14:4, 2, 0).
+pub const MCTL_BITS: u32 = 0x03ff_7ff5;
 /// The SEC sources of the audio DMA channels (inferred, see the module doc).
 pub const DMA0_SID: u32 = 0x1d;
 pub const DMA1_SID: u32 = 0x1f;
@@ -605,7 +610,7 @@ impl Device for Sport {
         match off & 0x7f {
             CTL => {
                 let was = self.ctl[half] & (CTL_SPENPRI | CTL_SPENSEC) != 0;
-                self.ctl[half] = v & !CTL_STATUS;
+                self.ctl[half] = v & CTL_BITS;
                 let now = v & (CTL_SPENPRI | CTL_SPENSEC) != 0;
                 if was != now {
                     ctx.log_fmt(format_args!(
@@ -616,7 +621,7 @@ impl Device for Sport {
                     ));
                 }
             }
-            MCTL => self.mctl[half] = v,
+            MCTL => self.mctl[half] = v & MCTL_BITS,
             _ => {}
         }
         MmrWrite::Backing
@@ -1088,6 +1093,22 @@ mod tests {
         let ctl = SPORT0_BASE + CTL;
         b.write(ctl, Width::B4, 0xfc00_0110).unwrap();
         assert_eq!(b.read(ctl, Width::B4).unwrap(), 0x110);
+    }
+
+    /// What `CTL` and `MCTL` keep of a write of ones (the enables left clear), as a unit's
+    /// SPORT0 kept them in mask tier 2: the R/W fields of Tables 31-23 and 31-29, in both halves.
+    #[test]
+    fn ctl_and_mctl_keep_what_a_unit_keeps() {
+        let (mut b, _log, _codec, _link) = setup();
+        for half in [0, HALF_B] {
+            let base = SPORT0_BASE + half;
+            w32(&mut b, base + CTL, 0xfcff_bbfe);
+            assert_eq!(r32(&mut b, base + CTL), 0x003f_bbfe);
+            w32(&mut b, base + MCTL, 0xffff_fffe);
+            assert_eq!(r32(&mut b, base + MCTL), 0x03ff_7ff4);
+            w32(&mut b, base + MCTL, 0);
+            assert_eq!(r32(&mut b, base + MCTL), 0);
+        }
     }
 
     /// A signal at the TDM rate gives each TDM frame, at its time in whole ns, the next of its

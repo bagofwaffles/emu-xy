@@ -22,6 +22,10 @@
 //! - `reset_values.tsv` (`sweep.py reset-values`): registers whose unit value is the HRM's reset
 //!   value where the emulator read 0 from plain storage ([`reset_values`]); a board presets the
 //!   backing store with them ([`crate::SystemBus::mmr_init`]).
+//! - `write_masks.tsv` (edited by hand): the bits of registers no device model serves that a
+//!   write keeps, where a mask pass measured it and the HRM's field table gives the same R/W bits
+//!   ([`WriteMasks`]); a bus with the table ([`crate::SystemBus::set_write_masks`]) stores only
+//!   those bits of a write that falls to the backing store.
 
 use std::sync::OnceLock;
 
@@ -382,6 +386,109 @@ pub fn reset_values() -> &'static [(u32, u32)] {
     })
 }
 
+/// The span [`WriteMasks`] covers: the system MMRs.
+const WM_BASE: u32 = 0x2000_0000;
+const WM_END: u32 = 0x2040_0000;
+const WM_PAGES: usize = ((WM_END - WM_BASE) >> 12) as usize;
+
+/// The bits a write keeps of the registers in `write_masks.tsv`: a bit per 4 KiB page of the
+/// system MMRs (a page with none costs a write one indexed load), then the page's registers by
+/// address.
+#[derive(Debug)]
+pub struct WriteMasks {
+    pages: [u64; WM_PAGES / 64],
+    /// `(address, kept bits)`, sorted by address.
+    regs: Vec<(u32, u32)>,
+}
+
+impl WriteMasks {
+    /// `addr<TAB>kept<TAB>name<TAB>from<TAB>source` rows after that header, hex, word addresses
+    /// inside `0x20000000..0x20400000`, sorted; `from` is `measured` (a mask pass on a unit) or
+    /// `manual` (the HRM gives the block as the same as a measured one). `#` lines are comments.
+    pub fn parse(text: &str) -> Result<WriteMasks, String> {
+        let mut t = WriteMasks {
+            pages: [0; WM_PAGES / 64],
+            regs: Vec::new(),
+        };
+        let mut head = false;
+        for (n, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if !head {
+                if f != ["addr", "kept", "name", "from", "source"] {
+                    return Err(format!(
+                        "line {}: the header is `addr kept name from source`",
+                        n + 1
+                    ));
+                }
+                head = true;
+                continue;
+            }
+            let bad = || {
+                format!(
+                    "line {}: `{line}` is not `addr kept name from source`",
+                    n + 1
+                )
+            };
+            let [a, k, _, from, _] = f[..] else {
+                return Err(bad());
+            };
+            let a = u32::from_str_radix(a, 16).map_err(|_| bad())?;
+            let k = u32::from_str_radix(k, 16).map_err(|_| bad())?;
+            if !matches!(from, "measured" | "manual") {
+                return Err(format!("line {}: from is measured or manual", n + 1));
+            }
+            if a % 4 != 0
+                || !(WM_BASE..WM_END).contains(&a)
+                || t.regs.last().is_some_and(|&(p, _)| p >= a)
+            {
+                return Err(format!(
+                    "line {}: {a:08x} is not a word after the previous inside \
+                     {WM_BASE:08x}..{WM_END:08x}",
+                    n + 1
+                ));
+            }
+            let page = ((a - WM_BASE) >> 12) as usize;
+            t.pages[page / 64] |= 1 << (page % 64);
+            t.regs.push((a, k));
+        }
+        Ok(t)
+    }
+
+    /// The BF703's table (`measured/write_masks.tsv`), parsed once.
+    pub fn bf703() -> &'static WriteMasks {
+        static T: OnceLock<WriteMasks> = OnceLock::new();
+        T.get_or_init(|| {
+            WriteMasks::parse(include_str!("measured/write_masks.tsv")).expect("write_masks.tsv")
+        })
+    }
+
+    /// The bits a write keeps of the word holding `addr`, if it is in the table.
+    #[inline]
+    pub fn kept(&self, addr: u32) -> Option<u32> {
+        let off = addr.wrapping_sub(WM_BASE);
+        if off >= WM_END - WM_BASE {
+            return None;
+        }
+        let page = (off >> 12) as usize;
+        if self.pages[page / 64] & (1 << (page % 64)) == 0 {
+            return None;
+        }
+        let w = addr & !3;
+        self.regs
+            .binary_search_by_key(&w, |&(a, _)| a)
+            .ok()
+            .map(|i| self.regs[i].1)
+    }
+
+    /// The registers and their kept bits, by address.
+    pub fn regs(&self) -> &[(u32, u32)] {
+        &self.regs
+    }
+}
+
 /// `addr<TAB>width<TAB>value<TAB>name` rows after that header; `#` lines are comments. Only
 /// 32-bit registers at word addresses (the presets are whole words of the backing store).
 pub fn parse_reset_values(text: &str) -> Result<Vec<(u32, u32)>, String> {
@@ -478,6 +585,40 @@ mod tests {
                    b	20000800	20001fff	20001004	1	1	-	manual	s
 ";
         assert!(AddrErrors::parse(two).is_err());
+    }
+
+    #[test]
+    fn write_masks_parse_and_look_up() {
+        let t = WriteMasks::parse(
+            "# c\naddr\tkept\tname\tfrom\tsource\n\
+             2004d000\t033fffff\tX_CTL\tmeasured\ts\n2004d024\t0\tX_MSTAT\tmanual\ts\n",
+        )
+        .unwrap();
+        assert_eq!(t.kept(0x2004_d000), Some(0x033f_ffff));
+        assert_eq!(
+            t.kept(0x2004_d002),
+            Some(0x033f_ffff),
+            "any byte of the word"
+        );
+        assert_eq!(t.kept(0x2004_d024), Some(0));
+        assert_eq!(t.kept(0x2004_d004), None, "same page, not listed");
+        assert_eq!(t.kept(0x2004_e000), None);
+        assert_eq!(t.kept(0x1fc0_0000), None);
+        assert_eq!(t.kept(0x3000_0000), None);
+        for bad in [
+            "addr\tkept\tname\tfrom\tsource\n2004d002\t1\tX\tmanual\ts\n",
+            "addr\tkept\tname\tfrom\tsource\n2004d000\t1\tX\tguess\ts\n",
+            "addr\tkept\tname\tfrom\tsource\n2004d004\t1\tX\tmanual\ts\n2004d000\t1\tY\tmanual\ts\n",
+            "addr\tkept\n",
+            "addr\tkept\tname\tfrom\tsource\n1fc00000\t1\tX\tmanual\ts\n",
+        ] {
+            assert!(WriteMasks::parse(bad).is_err(), "{bad}");
+        }
+        let b = WriteMasks::bf703();
+        assert!(!b.regs().is_empty());
+        // none is a measured fault: a register a pass wrote cannot fault
+        let f = MeasuredReads::bf703_master(true, false);
+        assert!(b.regs().iter().all(|&(a, _)| !f.faults(a)));
     }
 
     #[test]
