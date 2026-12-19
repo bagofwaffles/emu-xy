@@ -11,7 +11,7 @@
 //!   the MMR trace hook. Implements [`cpu_api::Bus`].
 //! - [`timeline::Timeline`]: the global nanosecond event queue with deterministic ordering.
 //! - [`measured`]: what a unit's master showed of its MMRs: the reads that fault
-//!   ([`measured::ReadFaults`]) and reset values.
+//!   and the read-only constants ([`measured::MeasuredReads`]) and reset values.
 //! - [`machine::Machine`]: cores in quanta, `IDLE` ending a quantum early, time skipping,
 //!   snapshot and restore of everything.
 //!
@@ -35,7 +35,7 @@ pub use device::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
 pub use machine::{
     CoreState, EventHook, FiredEvent, Machine, MachineStats, Progress, Suspension, TurnProbe,
 };
-pub use measured::ReadFaults;
+pub use measured::{MeasuredRead, MeasuredReads};
 pub use memmap::{MemoryMap, Region, RegionKind};
 pub use ram::{GuestArena, RamBuf};
 pub use system::{BusError, SystemBus, UnmappedMmr};

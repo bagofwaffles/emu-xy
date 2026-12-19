@@ -311,6 +311,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "user_area",
             "read_faults",
             "reset_values",
+            "id_registers",
         ],
     ),
     ("io", os_io::IO_KEYS),
@@ -643,6 +644,14 @@ impl BoardFile {
                     (Some(b), _) => !b,
                     (None, false) => false,
                     (None, true) => return Err("[os] read_faults is `true` or `false`".into()),
+                },
+                no_id_registers: match (
+                    t.bool("os", "id_registers"),
+                    t.keys("os").contains(&"id_registers"),
+                ) {
+                    (Some(b), _) => !b,
+                    (None, false) => false,
+                    (None, true) => return Err("[os] id_registers is `true` or `false`".into()),
                 },
                 no_reset_values: match (
                     t.bool("os", "reset_values"),

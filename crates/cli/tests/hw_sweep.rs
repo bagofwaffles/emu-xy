@@ -235,9 +235,10 @@ fn the_mask_fixture_is_whole_and_masked() {
 #[test]
 fn the_measured_tables_agree_with_the_fixture() {
     let f = records(&fixture());
-    let faults = bus::ReadFaults::bf703_master();
+    let dense = records(&fixture_of("dense"));
+    let faults = bus::MeasuredReads::bf703_master(true, false);
     let mut faulted = 0;
-    for ((a, w, _), (res, _, _)) in &f.rows {
+    for ((a, w, _), (res, _, _)) in f.rows.iter().chain(&dense.rows) {
         if *w != 32 {
             continue;
         }
@@ -250,6 +251,14 @@ fn the_measured_tables_agree_with_the_fixture() {
         assert_eq!(res, "ok", "{a:08x}");
         assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
     }
+    // every constant is what the unit read, in a page no HRM register is on
+    let consts = bus::MeasuredReads::bf703_master(false, true).constants();
+    assert!(consts.len() > 100);
+    for &(a, v) in consts {
+        let (res, val, _) = &dense.rows[&(a, 32, "r".to_string())];
+        assert_eq!(res, "ok", "{a:08x}");
+        assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
+    }
     let Some(dir) = scratch("measured") else {
         return;
     };
@@ -259,6 +268,7 @@ fn the_measured_tables_agree_with_the_fixture() {
         .arg(root().join("tools/hw-sweep/sweep.py"))
         .arg("read-faults")
         .arg(fixture())
+        .arg(fixture_of("dense"))
         .arg("--out")
         .arg(&out)
         .output();

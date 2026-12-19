@@ -562,9 +562,14 @@ pub struct OsSection {
     /// `read_faults = false` (this field `true`): the master's reads of the MMR addresses that
     /// faulted on a unit read storage, as before the measurement. The default (no key, or
     /// `true`, this field `false`): they raise EXCAUSE 0x2E as on the unit
-    /// (`bus::ReadFaults::bf703_master`, `docs/devices/measured.md`). The slave is not
+    /// (`bus::MeasuredReads::bf703_master`, `docs/devices/measured.md`). The slave is not
     /// measured and keeps storage either way.
     pub no_read_faults: bool,
+    /// `id_registers = false` (this field `true`): the master's measured read-only constants
+    /// (the CoreSight components' identification registers, `DSPID`) read storage, as before
+    /// the measurement. The default: they read the values a unit showed
+    /// (`bus::measured`, `constants.tsv`). The slave keeps storage either way.
+    pub no_id_registers: bool,
     /// `reset_values = false` (this field `true`): the master's MMRs that no device model gives
     /// a value come out of power-on as 0, as before the measurement. The default: those whose
     /// reset value the HRM gives and a unit showed start with it (`bus::measured::reset_values`,
@@ -1728,8 +1733,11 @@ impl OsBoard {
         file.strict.bus(&mut mb, d(ids::SEC));
         file.strict.bus(&mut sb, d(ids::SEC));
         // measured on the master only: the slave keeps storage
-        if !os.no_read_faults {
-            mb.set_read_faults(Some(bus::ReadFaults::bf703_master()));
+        if !os.no_read_faults || !os.no_id_registers {
+            mb.set_measured_reads(Some(bus::MeasuredReads::bf703_master(
+                !os.no_read_faults,
+                !os.no_id_registers,
+            )));
         }
         if !os.no_reset_values {
             for &(a, v) in bus::measured::reset_values() {
@@ -2345,8 +2353,9 @@ impl OsBoard {
     /// The MMR audit of `core`: every MMR its OS touched, one line each:
     /// `addr reads writes backing_reads backing_writes served_by`, where `served_by` is the
     /// claiming device's name, `backing:<device>` when that device left some accesses to the
-    /// backing store, `backing` for an address no device claims, or `core` for a core MMR the
-    /// core served itself (it never reached the bus).
+    /// backing store, `backing` for an address no device claims, `measured` for a measured
+    /// read-only constant (`bus::measured`, which answers before any device), or `core` for a
+    /// core MMR the core served itself (it never reached the bus).
     pub fn mmr_audit(&self, core: CoreId) -> String {
         let bus = self.m.bus(core);
         let backed: BTreeMap<u32, (u64, u64)> = bus
@@ -2359,7 +2368,9 @@ impl OsBoard {
         for (a, r, w) in mk.touched() {
             let claim = bus.claimant(a).map(|id| bus.device(id).name().to_string());
             let (br, bw) = backed.get(&a).copied().unwrap_or((0, 0));
+            let constant = bus.measured_reads().and_then(|m| m.constant(a)).is_some();
             let by = match (claim, br + bw > 0) {
+                _ if constant => "measured".into(),
                 (Some(d), false) => d,
                 (Some(d), true) => format!("backing:{d}"),
                 (None, true) => "backing".into(),

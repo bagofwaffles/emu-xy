@@ -1,16 +1,27 @@
 # What a unit's master showed of its MMRs (`bus::measured`)
 
-**Source:** a unit, not the manual. The hardware read pass (`tools/hw-sweep/`) read every
-system MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after
-the chain the fixture's header names (the factory first stage, waffle-boot, the test OS started
-from RAM). The masked record file is the fixture `crates/cli/tests/hw_sweep/
-unit-master-p2-read.tsv`. Two tables are made from it by `tools/hw-sweep/sweep.py` and compiled
-into the bus crate (`crates/bus/src/measured/`); neither is edited by hand.
+**Source:** a unit, not the manual. The hardware sweep (`tools/hw-sweep/`) read every system
+MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after the
+chain the fixtures' headers name (the factory first stage, waffle-boot 0.9.66, the test OS
+started from RAM). Four passes ran on the same unit; their masked record files are the fixtures
+in `crates/cli/tests/hw_sweep/`:
 
-Both apply to the **master only**, on the OS board, and both are on by default. The slave has
-not been measured, and keeps today's behaviour.
+| Pass | Fixture | What it read |
+| --- | --- | --- |
+| read | `unit-master-p2-read.tsv` | every word of each page a register is on, one word of every other page |
+| dense | `unit-master-p2-dense.tsv` | every word of the 250 pages whose one word read a value |
+| fault-status | `unit-master-p2-fault-status.tsv` | the status registers before and after one refused read, ten cases |
+| mask | `unit-master-p2-mask.tsv` | the bits TIMER0's and six DMA channels' registers keep |
+
+The tables below are made from them and compiled into the bus crate (`crates/bus/src/
+measured/`). Everything here applies to the **master only**, on the OS board, and is on by
+default. The slave has not been measured, and keeps today's behaviour. A second read pass on the
+same unit differed from the first in five words only (the watchdog's counter and its alias, a
+CRC result and two USB link words), so the values are repeatable.
 
 ## Reads that fault (`read_faults.tsv`, `[os] read_faults`)
+
+Made by `sweep.py read-faults` from the read and the dense pass fixtures.
 
 On the unit, a read of an MMR address the hardware reference does not list as a register
 raises an exception: `EXCAUSE` 0x2E, which the Blackfin+ Programming Reference's table of
@@ -24,12 +35,18 @@ instruction that read. The pass recorded 59,303 such reads:
 - the gaps between the registers of the pages that hold them, read word by word;
 - one listed register, `DMC0_CPHY_CTL` (`0x200c01c0`).
 
-`sweep.py read-faults` turns the faulting words into byte ranges, 526 of them. The bus parses
-them once per process into a page table (`bus::ReadFaults`): per 4 KiB page, none, all, or a
-bitmap of its words. A master read in a faulting word fails with `BusFault::ReadRefused`
-before any device sees it, and the core raises 0x2E ([faults.md](faults.md)). The check is
-two indexed loads with no allocation. A 30 s OS run took the same time with it on and off,
-within 1 %.
+The dense pass then read every word of the 250 pages whose one probe had read a value. 220 read
+0 everywhere; 14 read everywhere, some words with a value; 6 fault but at a few words, and
+those 5835 faulting words are in the table too: the core pages `0x1FC05000` (3 words read),
+`0x1FC07000` (19), `0x1FC08000` (3) and `0x1FC09000` (1), page `0x20007000` (its first 257
+words read) and the core debug component at `0x20011000` (26 words read).
+
+`sweep.py read-faults` turns the faulting words into byte ranges, 543 of them. The bus parses
+them once per process, with the constants below, into a page table (`bus::MeasuredReads`): per
+4 KiB page, nothing, all faulting, or a map of its words. A master read in a faulting word fails
+with `BusFault::ReadRefused` before any device sees it, and the core raises 0x2E
+([faults.md](faults.md)). The check is two indexed loads with no allocation. A 30 s OS run took
+the same time with it on and off, within 1 %.
 
 What it does not cover:
 
@@ -48,6 +65,46 @@ model on and off.
 
 `[os] read_faults = false` turns it off: those reads return the backing store again, as before
 the measurement.
+
+## Read-only constants (`constants.tsv`, `[os] id_registers`)
+
+The dense pass found the system's CoreSight debug and trace components, which HRM ch. 37
+describes without a register list, at `0x20010000` to `0x2001B000`: each page ends with the
+CoreSight identification registers (ARM IHI 0029, the CoreSight Architecture Specification),
+and the ROM table at `0x20010000` lists the other eleven pages. Read by their peripheral IDs:
+
+| Page | Component |
+| --- | --- |
+| `0x20010000` | ROM table (Analog Devices part 0x80A) |
+| `0x20011000` | the core's debug component (Analog Devices part 0x000; mostly faults) |
+| `0x20012000` | CSPFT0, the program flow trace (masked by `reads.tsv`) |
+| `0x20013000`, `0x20019000`, `0x2001A000` | three CTIs (ARM part 0x906) |
+| `0x20014000` | STM (ARM part 0x962) |
+| `0x20015000` | funnel (ARM part 0x908) |
+| `0x20016000`, `0x20017000` | two TMCs (ARM part 0x961) |
+| `0x20018000` | TPIU (ARM part 0x912) |
+| `0x2001B000` | SWO (ARM part 0x914) |
+
+`constants.tsv` (edited by hand) holds the registers whose value a public specification
+fixes and the unit showed: 176 words.
+
+- the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
+- each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
+  identification registers (`+FD0` to `+FFC`), and those of the SCB's interconnect page at
+  `0x20201000` (ARM part 0x301);
+- the core's `DSPID` at `0x1FC05000`: `0xE5050000`, COMPANY 0xE5 (Analog Devices), MAJOR 5
+  (Blackfin+), COREID 0 (the master), as the PRM's DSPID figure gives (Figure 9-1, Table 9-7).
+
+A master read of one gets its value before any device sees it, at any width; a write changes
+nothing a read sees. `crates/cli/tests/hw_sweep.rs` checks each value against the dense fixture.
+The other readable words of these pages are left as storage and listed in
+`tools/hw-sweep/known-dense.tsv` with what each probably is: the lock, claim and authentication
+registers change with what is written to them, the control registers read their reset values
+but are read/write, the integration registers read input levels, and some words have no
+documentation at all (the core debug component's, a word of core page `0x1FC09000`, a word in
+three SCB pages).
+
+`[os] id_registers = false` turns them off: those reads return the backing store again.
 
 ## Reset values (`reset_values.tsv`, `[os] reset_values`)
 

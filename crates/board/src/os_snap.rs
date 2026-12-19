@@ -148,6 +148,12 @@ pub fn config_hash(file: &BoardFile) -> u64 {
     } else {
         h
     };
+    // `[os] id_registers = false` lets the master read storage at the measured constants
+    let h = if os.no_id_registers {
+        fnv64(h, b"id_registers off")
+    } else {
+        h
+    };
     // `[os] reset_values = false` leaves the master's unmodelled MMRs at 0 from power-on
     let h = if os.no_reset_values {
         fnv64(h, b"reset_values off")
@@ -1732,7 +1738,7 @@ mod tests {
         }
     }
 
-    /// `[os] read_faults`, `reset_values`: on when absent or `true` (hashing as no key, the
+    /// `[os] read_faults`, `reset_values`, `id_registers`: on when absent or `true` (hashing as no key, the
     /// pinned hash of the `[os] crc` test), off with `false` (each its own hash), refused when
     /// not a bool.
     #[test]
@@ -1744,16 +1750,34 @@ mod tests {
         assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let base = parse("[os]\nos = \"a.ldr\"\n").unwrap();
         let os = base.os.as_ref().unwrap();
-        assert!(!os.no_read_faults && !os.no_reset_values);
-        let on = parse("[os]\nos = \"a.ldr\"\nread_faults = true\nreset_values = true\n").unwrap();
+        assert!(!os.no_read_faults && !os.no_reset_values && !os.no_id_registers);
+        let on = parse(
+            "[os]\nos = \"a.ldr\"\nread_faults = true\nreset_values = true\nid_registers = true\n",
+        )
+        .unwrap();
         assert_eq!(config_hash(&on), config_hash(&base), "true: as no key");
         let rf = parse("[os]\nos = \"a.ldr\"\nread_faults = false\n").unwrap();
         assert!(rf.os.as_ref().unwrap().no_read_faults);
         let rv = parse("[os]\nos = \"a.ldr\"\nreset_values = false\n").unwrap();
         assert!(rv.os.as_ref().unwrap().no_reset_values);
-        let h = [config_hash(&base), config_hash(&rf), config_hash(&rv)];
-        assert!(h[0] != h[1] && h[0] != h[2] && h[1] != h[2]);
-        for bad in ["read_faults = 0", "reset_values = \"no\""] {
+        let ir = parse("[os]\nos = \"a.ldr\"\nid_registers = false\n").unwrap();
+        assert!(ir.os.as_ref().unwrap().no_id_registers);
+        let h = [
+            config_hash(&base),
+            config_hash(&rf),
+            config_hash(&rv),
+            config_hash(&ir),
+        ];
+        for i in 0..h.len() {
+            for j in i + 1..h.len() {
+                assert_ne!(h[i], h[j], "{i} {j}");
+            }
+        }
+        for bad in [
+            "read_faults = 0",
+            "reset_values = \"no\"",
+            "id_registers = 1",
+        ] {
             let e = parse(&format!("[os]\n{bad}\n")).unwrap_err();
             assert!(e.contains("is `true` or `false`"), "{bad}: {e}");
         }

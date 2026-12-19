@@ -64,7 +64,7 @@ pub enum BusFault {
     UnmappedMmr { addr: u32 },
     /// An MMR address whose read the silicon answers with an error instead of a value: a
     /// reserved offset in a peripheral's page or an unpopulated page, as the BF703 master's
-    /// answered a read pass on a unit (the bus crate's `measured::ReadFaults`,
+    /// answered a read pass on a unit (the bus crate's `measured::MeasuredReads`,
     /// `docs/devices/measured.md`). The core raises EXCAUSE 0x2E, the code the unit gave.
     ReadRefused { addr: u32 },
 }

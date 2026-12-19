@@ -3,7 +3,7 @@
 
 use crate::backing::Backing;
 use crate::device::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
-use crate::measured::ReadFaults;
+use crate::measured::{MeasuredRead, MeasuredReads};
 use crate::memmap::{MemoryMap, Region, RegionKind};
 use crate::ram::RamBuf;
 use crate::timeline::Timeline;
@@ -399,9 +399,10 @@ pub struct SystemBus {
     /// Sorted by start: (start, end, device).
     claims: Vec<(u32, u64, DeviceId)>,
     policy: UnmappedMmr,
-    /// The MMR reads that fault on the silicon ([`SystemBus::set_read_faults`]); `None`: none.
-    /// Configuration, not state.
-    read_faults: Option<&'static ReadFaults>,
+    /// The MMR reads the silicon answers other than with storage, as measured: faults and
+    /// read-only constants ([`SystemBus::set_measured_reads`]); `None`: none. Configuration,
+    /// not state.
+    measured: Option<&'static MeasuredReads>,
     shared: Shared,
     /// The backing-store audit ([`SystemBus::set_backing_audit`]): address -> (reads,
     /// writes) that took the backing path; `None` when off.
@@ -441,7 +442,7 @@ impl SystemBus {
             names: Vec::new(),
             claims: Vec::new(),
             policy: UnmappedMmr::default(),
-            read_faults: None,
+            measured: None,
             audit: None,
             yield_before: None,
             yield_edge: None,
@@ -596,16 +597,16 @@ impl SystemBus {
         self.policy
     }
 
-    /// Answer a read of an address `faults` names with [`BusFault::ReadRefused`] before any
-    /// device or the unmapped-MMR policy sees it (`docs/devices/measured.md`); `None`: no
-    /// such reads. Writes are not affected.
-    pub fn set_read_faults(&mut self, faults: Option<&'static ReadFaults>) {
-        self.read_faults = faults;
+    /// Answer a read of an address the table says faults with [`BusFault::ReadRefused`], and
+    /// one of a constant with the constant, before any device or the unmapped-MMR policy sees
+    /// it (`docs/devices/measured.md`); `None`: no such reads. Writes are not affected.
+    pub fn set_measured_reads(&mut self, table: Option<&'static MeasuredReads>) {
+        self.measured = table;
     }
 
-    /// The table [`SystemBus::set_read_faults`] gave, if any.
-    pub fn read_faults(&self) -> Option<&'static ReadFaults> {
-        self.read_faults
+    /// The table [`SystemBus::set_measured_reads`] gave, if any.
+    pub fn measured_reads(&self) -> Option<&'static MeasuredReads> {
+        self.measured
     }
 
     /// Preset an MMR's backing value (the reference's `mmr_init`).
@@ -1016,8 +1017,14 @@ impl SystemBus {
     /// [`SystemBus::mmr_read_quiet`], and whether the value came from the backing store (a
     /// read the audit counted).
     fn mmr_read_inner(&mut self, addr: u32, width: Width) -> Result<(u64, bool), BusFault> {
-        if self.read_faults.is_some_and(|f| f.faults(addr)) {
-            return Err(BusFault::ReadRefused { addr });
+        if let Some(m) = self.measured {
+            match m.check(addr) {
+                MeasuredRead::Plain => {}
+                MeasuredRead::Refused => return Err(BusFault::ReadRefused { addr }),
+                MeasuredRead::Constant(v) => {
+                    return Ok((u64::from(v >> (8 * (addr & 3))) & width.mask(), false));
+                }
+            }
         }
         let value = match self.claim_for(addr) {
             Some(id) => match self.with_device(id, |d, ctx| d.read(ctx, addr, width)) {
@@ -1762,8 +1769,8 @@ mod tests {
     /// storage; a word beside it reads; a bus without the table reads the stored value.
     #[test]
     fn measured_read_faults_refuse_reads_only() {
-        let t: &'static ReadFaults = Box::leak(Box::new(
-            ReadFaults::parse("start\tend\n20043004\t20043007\n20044000\t20044fff\n").unwrap(),
+        let t: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::parse("start\tend\n20043004\t20043007\n20044000\t20044fff\n").unwrap(),
         ));
         let (mut b, log) = bus();
         b.add_device(Box::new(Echo {
@@ -1771,7 +1778,7 @@ mod tests {
             last: 0,
         }))
         .unwrap();
-        b.set_read_faults(Some(t));
+        b.set_measured_reads(Some(t));
         b.write_untraced(0x2004_4010, Width::B4, 7).unwrap();
         let n = log.borrow().len();
         for (addr, w) in [(0x2004_3004, Width::B4), (0x2004_3006, Width::B2)] {
@@ -1788,8 +1795,29 @@ mod tests {
         );
         assert_eq!(log.borrow().len(), n, "the device saw no refused read");
         assert!(b.read(0x2004_3000, Width::B4).is_ok());
-        b.set_read_faults(None);
+        b.set_measured_reads(None);
         assert_eq!(b.read(0x2004_4010, Width::B4).unwrap(), 7);
+    }
+
+    /// A measured constant reads its value at every width before the device or the backing
+    /// store, whatever was written there; the next word is the store's.
+    #[test]
+    fn measured_constants_read_their_value() {
+        let t: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::with_constants(
+                "start\tend\n",
+                "addr\tvalue\tname\tsource\n20010ff4\t11223390\tCIDR1\ts\n",
+            )
+            .unwrap(),
+        ));
+        let (mut b, _) = bus();
+        b.set_measured_reads(Some(t));
+        b.write_untraced(0x2001_0FF4, Width::B4, 7).unwrap();
+        b.write_untraced(0x2001_0FF8, Width::B4, 9).unwrap();
+        assert_eq!(b.read(0x2001_0FF4, Width::B4).unwrap(), 0x1122_3390);
+        assert_eq!(b.read(0x2001_0FF6, Width::B2).unwrap(), 0x1122);
+        assert_eq!(b.read(0x2001_0FF5, Width::B1).unwrap(), 0x33);
+        assert_eq!(b.read(0x2001_0FF8, Width::B4).unwrap(), 9);
     }
 
     /// `BusError`: an unclaimed system MMR reads 0, keeps no write, and each access notifies

@@ -12,8 +12,7 @@ addr	width	kind	mask	reason	removes
 1fc0000c	32	value	4	not yet explained: core DSTAT and DCPLB_FAULT_ADDR hold an error on the unit; probably the sweep's own refused reads before them, which emu-xy's read fault model does not record in DSTAT	a measurement of DSTAT after one refused read, then DSTAT in the read fault model
 1fc02100	32	value	8000	not yet explained: core EVT_OVERRIDE reads 8000 on the unit (a chain value: the factory first stage or waffle-boot may set it)	reading it at the unit after each boot stage
 1fc02104	32	value	1f	IMASK: the unit reads bits 0-4 set and emu-xy 0; probably the PRM's always-enabled events, not yet checked against the PRM	the core's IMASK read giving bits 0-4 if the PRM confirms
-1fc05000	32	value	e5050000	not yet explained: undocumented core MMR pages that read on the unit (one probe each); emu-xy keeps them as storage	a full read of these pages and the PRM's core MMR list
-1fc09000	32	value	1	not yet explained: undocumented core MMR pages that read on the unit (one probe each); emu-xy keeps them as storage	a full read of these pages and the PRM's core MMR list
+1fc09000	32	value	1	not yet explained: core page 1fc09000 reads 1 at +000, the only word of the page that reads (the dense pass); the PRM lists no register there	the PRM's or the core's documentation
 1fc0a000	32	value	1	not yet explained: BP_CFG bit 0 is set in emu-xy and clear on the unit	the branch predictor's configuration checked against the PRM and the boot's writes
 1fc0a004	32	live	*	a counter beside BP_CFG that moves on the unit (live); emu-xy keeps storage	a model of the counter
 20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (the unit booted through the factory first stage, emu-xy through its own)	an emulator pass through the factory first stage
@@ -41,10 +40,9 @@ addr	width	kind	mask	reason	removes
 20006800-2000681c	32	value	500	SMPU0: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
 20008010	32	value	20	L2CTL0 STAT/ISTAT hold status the unit's run set (the HRM reset value is 0); a run value	an L2 controller model
 20008038	32	value	ff	L2CTL0 STAT/ISTAT hold status the unit's run set (the HRM reset value is 0); a run value	an L2 controller model
-20010000	32	value	1003	not yet explained: undocumented system MMR pages that read on the unit (one probe each)	a full read of these pages
-20011000	32	value	20	not yet explained: undocumented system MMR pages that read on the unit (one probe each)	a full read of these pages
-20015000	32	value	300	not yet explained: undocumented system MMR pages that read on the unit (one probe each)	a full read of these pages
-20018000	32	value	ff	not yet explained: undocumented system MMR pages that read on the unit (one probe each)	a full read of these pages
+20011000	32	value	20	not yet explained: the core debug component of the CoreSight system (ADI part 000 by its peripheral ID, not documented in the HRM or PRM) reads 20 at +000 (the dense pass and known-dense.tsv)	the component's documentation
+20015000	32	value	300	the CoreSight funnel (ARM part 908): its control register reads 300, its reset value by offset in ARM's funnel programmers' model (known-dense.tsv); emu-xy keeps storage	a funnel model, or the register preset at its reset value once checked against the text
+20018000	32	value	ff	the CoreSight TPIU (ARM part 912): its supported port sizes register reads ff, read-only (known-dense.tsv); emu-xy keeps storage	a TPIU model
 2004000c	32	value	4	PORTA-C DATA/INEN: the pin levels and the input enables the two chains set differ (the unit's board against emu-xy's modelled pins and boot)	an emulator pass through the factory chain with the unit's pin levels
 20040010-20040014	32	value	44	PORTA-C DATA/INEN: the pin levels and the input enables the two chains set differ (the unit's board against emu-xy's modelled pins and boot)	an emulator pass through the factory chain with the unit's pin levels
 20040024	32	value	c0	PORTA-C DATA/INEN: the pin levels and the input enables the two chains set differ (the unit's board against emu-xy's modelled pins and boot)	an emulator pass through the factory chain with the unit's pin levels
