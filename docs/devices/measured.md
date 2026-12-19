@@ -237,6 +237,24 @@ backing store now keeps `0x02778000`).
 | RCU0 `MSG_SET`, `MSG_CLR` | 0 | `MSG` | 0 ([rcu.md](rcu.md)) | HRM Tables 35-11, 35-12 (R0/W1C, R0/W1S: reading returns 0) |
 | core `BP_CFG` (`0x1FC0A000`) | `0x02778000` | `0x02778001`, as the OS wrote it | `CLRBP` (bit 0) not kept ([os_stubs.md](os_stubs.md)) | PRM Table 4-33, p. 4-82 (R0/W) |
 
+Left as they are, with their known-list entries:
+
+- PORTA-C `INEN`, `INEN_SET`, `INEN_CLR`: one register on the unit (all three read the same
+  word) and in the HRM (Tables 20-18 to 20-20), three stored registers in emu-xy. Making them
+  one breaks the reference replay: its hold and boot runs read port A's `INEN` as 0 after an
+  `INEN_SET` of `0x80` (`mmr.log` line 338). Changing that is the owner's call.
+- PORTA-C `DATA_SET`, `DATA_CLR`: the unit reads the output latch there (as `DATA_TGL`), while
+  the HRM says they read as `DATA` does, the pins where the input is enabled (p. 20-45); emu-xy
+  follows the HRM. Unit and manual disagree, so nothing changed.
+- Core `IMASK` bits 4:0: PRM Table 4-30 (p. 4-77) gives them as read-only and always set, as
+  the unit reads them. Reading them set through the MMR changes the expected values of
+  `cpu-bf`'s `cli_clears_imask` test (`tests/asm/interp/cli.s`, from the oracle corpus), so it
+  waits for the owner.
+- UART `STAT` `CTS` and `SCTS`: they follow the CTS pin's level on the board, which no manual
+  gives; the counters need the UART chapter read first.
+- DMA `STAT`'s bus-width and run fields, and the timer's `PER`/`WID`/`DLY` while idle (above):
+  both change the reference replay's outcome and wait for the owner.
+
 ## The check
 
 `crates/cli/tests/hw_sweep.rs` checks:
