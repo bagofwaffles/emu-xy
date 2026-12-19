@@ -70,7 +70,9 @@ RESULT_NAMES = {ST_OK: 'ok', ST_HWERR: 'hwerr', ST_REFUSED: 'refused', ST_IVHW: 
 PLAN2_MAGIC = 0x32535748        # "HWS2"
 ST_NOEXC, ST_BUSY, ST_RFAIL, ST_CLEAR, ST_MDATA = 5, 6, 7, 8, 9
 ARG_CLEAR, ARG_ARMED = 1 << 18, 1 << 19
-MODES = {'fault-status': 1, 'mask': 2}
+MODES = {'fault-status': 1, 'mask': 2, 'mask-2': 2}
+# the mask pass's tiers: each its own pass name (plan, routine, session and record file)
+MASK_PASSES = {'mask': '1', 'mask-2': '2'}
 PASSES = ['read', 'dense', 'fault-status', 'mask', 'case-timer']   # case-*: CASE_TIERS
 
 # The core MMR pages read word by word (L1 data and instruction control with the CPLBs, the
@@ -1377,7 +1379,7 @@ def pass_tables(name, allow=None, clears=None):
         clears = clears if clears is not None else STATUS_CLEAR
         clear = ['\t.long %d' % len(clears)] + ['\t.long %#x, %#x' % (a, v)
                                                  for a, v, _, _ in clears]
-    if name == 'mask':
+    if name in MASK_PASSES:
         allow_t = ['\t.long %d' % len(allow)] + ['\t.long %#x, 4, %#x' % (a, keep)
                                                   for a, _, _, _, keep in allow]
     return {'CLEAR': clear, 'ALLOW': allow_t}
@@ -1413,8 +1415,8 @@ def pass_spec(name, core='master', records=None, clear=False, only=None):
             info = build_pass(name, core)
             blocks, plan_data = status_plan(clear)
             rows = status_rows
-        elif name == 'mask':
-            allow = mask_registers(core)
+        elif name in MASK_PASSES:
+            allow = mask_registers(core, tier=MASK_PASSES[name])
             info = build_pass(name, core, allow=allow)
             blocks, plan_data = mask_plan(allow)
             rows = mask_rows
@@ -1431,7 +1433,7 @@ def pass_spec(name, core='master', records=None, clear=False, only=None):
         print('build/plan-%s-%s.bin: %d blocks, %d entries, %d bytes'
               % (core, name, len(blocks), sum(len(lst) for _, lst in blocks), len(plan_data)))
     flags = (ARG_CLEAR if name == 'fault-status' and clear else 0) | \
-            (ARG_ARMED if name == 'mask' else 0)
+            (ARG_ARMED if name in MASK_PASSES else 0)
     return dict(name=name, info=info, image=image, blocks=blocks, plan=plan_data, rows=rows,
                 flags=flags, plan_hash=hashlib.sha256(plan_data).hexdigest()[:16], allow=allow,
                 clear=clear)
@@ -1577,7 +1579,8 @@ def pass_lines(spec):
             out.append('no register is written (the status clear is off; --clear-status would '
                        'write: %s)' % ', '.join('%s %08x <- %08x' % (n, a, v)
                                                 for a, v, n, _ in STATUS_CLEAR))
-    elif name == 'mask':
+    elif name in MASK_PASSES:
+        out.append('tier %s of writes.tsv' % MASK_PASSES[name])
         out.append('the routine WRITES each of these %d registers (all ones but the kept-clear '
                    'bits, then 0, then the saved value), and refuses any other address:'
                    % len(spec['allow']))
@@ -2900,7 +2903,7 @@ def report(unit_path, emu_path, known_path=None):
         lines += ['- %s %d %s: %s' % (known_name(a), w, k, reason)
                   for a, w, k, _, reason, _ in stale]
         lines.append('')
-    if up == 'mask':
+    if up in MASK_PASSES:
         for side, path in (('unit', unit_path), ('emu', emu_path)):
             lines += ['## Mask facts, %s' % side, '', '```'] + \
                 mask_facts_text(path).rstrip('\n').split('\n') + ['```', '']
@@ -4417,7 +4420,7 @@ class Session:
         # the results area emptied by the first run of a session, and before a block whose
         # records might not fit (every earlier block's are on disk already); the mask pass
         # writes two records a register
-        most = 2 * probes_n + 1 if self.pass_ == 'mask' else probes_n + 1
+        most = 2 * probes_n + 1 if self.pass_ in MASK_PASSES else probes_n + 1
         first = self.count is None or self.count + most > RES_MAX
         arg = i | (ARG_WATCH if self.watch else 0) | (ARG_EMPTY if first else 0) | self.flags
         self.log['next'] = i
@@ -4713,6 +4716,23 @@ def built():
 OWNERS_GO = '--i-have-the-owners-go-for-tier'
 
 
+def mask_pass_of(pass_, tier, go):
+    """The pass `--pass` names with `--tier` and the owner's go: `--pass mask` is tier 1, or
+    the tier `--tier` or the go names (mask-2 for tier 2); a go for another tier than --tier's
+    stops here, before anything is built or opened."""
+    if pass_ != 'mask':
+        if tier is not None:
+            sys.exit('--tier is for --pass mask')
+        return pass_
+    if tier is None and go in MASK_PASSES.values():
+        tier = go
+    tier = tier or '1'
+    if go is not None and go != tier:
+        sys.exit('%s %s, but the pass is tier %s: nothing was built or opened'
+                 % (OWNERS_GO, go, tier))
+    return {t: n for n, t in MASK_PASSES.items()}[tier]
+
+
 def unit(a):
     """`sweep.py unit`: a pass on a unit, closed loop, or --dry-run. The mask pass prints every
     register it will write before anything else, and opens the device only with the owner's go
@@ -4758,10 +4778,11 @@ def unit(a):
         info, image, blocks, plan_data = spec['info'], spec['image'], spec['blocks'], spec['plan']
         for line in pass_lines(spec):
             print(line)
-    if p == 'mask' and not a.dry_run and getattr(a, 'owners_go', None) != MASK_TIER:
-        print('the mask pass WRITES the registers above. It opens the unit only with %s %s, '
-              'given when the owner has said go for tier %s in this session; nothing was opened'
-              % (OWNERS_GO, MASK_TIER, MASK_TIER), file=sys.stderr)
+    if p in MASK_PASSES and not a.dry_run and getattr(a, 'owners_go', None) != MASK_PASSES[p]:
+        t = MASK_PASSES[p]
+        print('the mask pass WRITES the registers above (tier %s). It opens the unit only with %s '
+              '%s, given when the owner has said go for tier %s in this session; nothing was '
+              'opened' % (t, OWNERS_GO, t, t), file=sys.stderr)
         return 2
     sfx = '' if p == 'read' else '-' + p
     if p in CASE_TIERS and not spec['armed']:
@@ -4974,16 +4995,20 @@ def main():
                     help='--pass fault-status: before each case WRITE the clear list '
                          '(STATUS_CLEAR, printed first); off by default')
     ap.add_argument(OWNERS_GO, dest='owners_go', metavar='TIER',
-                    help='unit --pass mask: the owner has said go for this tier (1) in this '
-                         'session; without it the mask pass opens nothing. unit --pass '
+                    help='unit --pass mask: the owner has said go for this tier (1 or 2) in '
+                         'this session; without it the mask pass opens nothing. unit --pass '
                          'case-timer: go for tier case-timer arms the cases that write; '
                          'without it only the read-only cases run')
+    ap.add_argument('--tier', choices=sorted(MASK_PASSES.values()),
+                    help='--pass mask: the tier of writes.tsv (default 1, or the tier the owner\'s '
+                         'go names); tier 2 is its own plan, session and record file (mask-2)')
     ap.add_argument('--cases', help='--pass case-*: only these cases (comma-separated names)')
     ap.add_argument('--first-case-only', action='store_true',
                     help='unit --pass case-*: the first case only, its rows printed')
     ap.add_argument('--timed', dest='cpu', action='store_const', const='timed',
                     help='emu, emu-session --pass case-*: the timed tier (for `time` rules)')
     a = ap.parse_args()
+    a.pass_ = mask_pass_of(a.pass_, a.tier, a.owners_go)
     if a.clear_status and a.pass_ != 'fault-status':
         sys.exit('--clear-status is for --pass fault-status')
     if a.watch_hwerr and a.pass_ not in ('read', 'dense'):
@@ -5008,6 +5033,9 @@ def main():
             ok = selftest_status()
         elif a.pass_ == 'mask':
             ok = selftest_mask()
+        elif a.pass_ in MASK_PASSES:
+            sys.exit('selftest: tier 1\'s (selftest --pass mask) checks the routine; a tier is the '
+                     'same code with another list, run in emu-xy by `emu --pass mask --tier N`')
         elif a.pass_ in CASE_TIERS:
             ok = selftest_cases(a.pass_)
         else:

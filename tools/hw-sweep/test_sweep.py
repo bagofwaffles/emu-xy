@@ -8,6 +8,7 @@ toolchain, an emulator or a unit; with WAFFLE_BOOT_DIR set, one test imports tes
 """
 import argparse
 import contextlib
+import hashlib
 import io
 import os
 import struct
@@ -53,7 +54,7 @@ class Tables(unittest.TestCase):
     def test_writes_deny_by_default_and_tier_1(self):
         # a TIMER0 timer's period (tier 1) is allowed; an address on no row is not
         self.assertEqual(sweep.check_writes([(0x20043068, 4)], 'master'), [])
-        bad = sweep.check_writes([(0x20070000, 4)], 'master')    # CNT0: on no row
+        bad = sweep.check_writes([(0x20070014, 4)], 'master')    # CNT0_CNTR: on no row
         self.assertEqual(bad[0][2], 'not on the allow list')
         # tier 1 is the master's: the slave allows nothing yet
         self.assertTrue(sweep.check_writes([(0x20043068, 4)], 'slave'))
@@ -1070,6 +1071,147 @@ class MaskPass(SessionCase):
     def test_the_status_routine_in_emu_xy(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertTrue(sweep.selftest_status(), out.getvalue())
+
+
+class MaskTier2(SessionCase):
+    """Tier 2 of the mask pass: its own list, plan, session and record file (pass mask-2)."""
+
+    def regs(self):
+        return sweep.mask_registers(tier='2')
+
+    def test_the_tier_2_list(self):
+        regs = self.regs()
+        by = {a: (n, i, p, k) for a, n, i, p, k in regs}
+        self.assertEqual({i for _, i, _, _ in by.values()},
+                         {'TIMER0', 'SPORT0', 'EPPI0', 'CAN0', 'CAN1', 'CNT0', 'HADC0'})
+        self.assertEqual(len(regs), 119)
+        self.assertEqual(sweep.check_writes([(a, 4) for a in by], 'master'), [])
+        for a in by:
+            # nothing belonging to an SPI (SPI0-2, SPIHP0), no DMA channel, no flash window
+            self.assertFalse(0x20055000 <= a < 0x20059000, '%08x is an SPI\'s' % a)
+            self.assertFalse(0x2007C000 <= a < 0x200A4000, '%08x is a DMA channel' % a)
+            self.assertFalse(0x40000000 <= a < 0x50000000)
+        left_out = {0x20043004: 'TIMER0_RUN', 0x20043008: 'RUN_SET', 0x2004300C: 'RUN_CLR',
+                    0x20043014: 'STOP_CFG_SET', 0x20043018: 'STOP_CFG_CLR',
+                    0x20043028: 'TRG_IE', 0x2007000C: 'CNT0_CMD', 0x20070014: 'CNT0_CNTR',
+                    0x20074000: 'HADC0_CTL', 0x20074010: 'HADC0_DATA0',
+                    0x2004D040: 'SPORT0_TXPRI_A', 0x2004D048: 'SPORT0_TXSEC_A',
+                    0x2004D0C0: 'SPORT0_TXPRI_B', 0x2004D0C8: 'SPORT0_TXSEC_B',
+                    0x2006C200: 'CAN0_MC1', 0x2006C208: 'CAN0_TRS1', 0x2006C2A0: 'CAN0_CTL',
+                    0x2006D2A0: 'CAN1_CTL', 0x2006C300: 'CAN0_AM00L', 0x2006C460: 'CAN0 MB3'}
+        for a, what in left_out.items():
+            self.assertNotIn(a, by, what)
+        # no CAN control register, acceptance mask or mailbox but 0, 1, 30 and 31
+        for a, (n, i, _, _) in by.items():
+            if i.startswith('CAN'):
+                self.assertIn((a & 0xFFF) // 0x20, (0x20, 0x21, 0x3E, 0x3F), '%08x %s' % (a, n))
+        keeps = {'SPORT0_CTL_A': 0x03004401, 'SPORT0_CTL_B': 0x03004401, 'SPORT0_MCTL_A': 1,
+                 'SPORT0_MCTL_B': 1, 'EPPI0_CTL': 0x603, 'CNT0_CFG': 1}
+        for a, (n, i, p, k) in by.items():
+            self.assertEqual(p & k, 0, 'the ones word never sets a kept-clear bit')
+            self.assertEqual(p, 0xFFFFFFFF & ~k)
+            if n in keeps:
+                self.assertEqual(k, keeps[n], n)
+            elif n.endswith('_LENGTH'):
+                self.assertEqual(k, 0xFFFFFFF0, n)
+            elif i.startswith('CAN'):
+                self.assertEqual(k, 0xFFFF0000, n)
+            else:
+                self.assertEqual(k, 0, n)
+        # enables kept clear: SPORT SPENPRI/SPENSEC, EPPI EN, CNT EN, MCE
+        self.assertTrue(by[0x2004D000][3] & 0x01000001 == 0x01000001)
+        self.assertTrue(by[0x20063020][3] & 1 and by[0x20070000][3] & 1)
+
+    def test_tier_1_is_unchanged_and_apart(self):
+        t1 = sweep.mask_registers()
+        _, data = sweep.mask_plan(t1)
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:16], 'e791970871329890')
+        self.assertFalse({a for a, *_ in t1} & {a for a, *_ in self.regs()})
+
+    def test_the_pass_names(self):
+        self.assertEqual(sweep.mask_pass_of('mask', None, None), 'mask')
+        self.assertEqual(sweep.mask_pass_of('mask', '2', None), 'mask-2')
+        self.assertEqual(sweep.mask_pass_of('mask', None, '2'), 'mask-2')
+        self.assertEqual(sweep.mask_pass_of('mask', '1', '1'), 'mask')
+        self.assertEqual(sweep.mask_pass_of('read', None, None), 'read')
+        for args in (('mask', '2', '1'), ('mask', '1', '2'), ('read', '2', None),
+                     ('mask', None, '3')):
+            with self.assertRaises(SystemExit):
+                sweep.mask_pass_of(*args)
+
+    def unit_args(self, **kw):
+        a = dict(session=os.path.join(self.d, 'u'), out=None, bootloader=None, testos=None,
+                 unit_label=None, dry_run=False, watch_hwerr=False, allow_fault_reset=False,
+                 first_block_only=False, port=None, resume=False, skip_hung=False,
+                 emu_records=None, pass_='mask-2', records=None, clear_status=False,
+                 owners_go=None)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def with_fake_build(self, fn):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        allow = self.regs()
+        blocks, data = sweep.mask_plan(allow)
+        spec = dict(name='mask-2', info=INFO, image=IMAGE, blocks=blocks, plan=data,
+                    rows=sweep.mask_rows, flags=sweep.ARG_ARMED, plan_hash='0' * 16,
+                    allow=allow, clear=False)
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.pass_spec
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.pass_spec = lambda *a, **k: spec
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fn()
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.pass_spec = saved
+        return code, out.getvalue(), err.getvalue(), allow
+
+    def test_it_will_not_start_without_the_go_for_tier_2(self):
+        for go in (None, '1'):
+            code, out, err, allow = self.with_fake_build(
+                lambda: sweep.unit(self.unit_args(owners_go=go)))
+            self.assertEqual(code, 2)
+            self.assertIn('%s 2' % sweep.OWNERS_GO, err)
+            self.assertIn('nothing was opened', err)
+            for a, _, _, _, _ in allow:
+                self.assertIn('%08x' % a, out)
+
+    def test_the_dry_run_lists_every_register_and_opens_nothing(self):
+        code, out, _, allow = self.with_fake_build(
+            lambda: sweep.unit(self.unit_args(dry_run=True)))
+        self.assertEqual(code, 0)
+        self.assertIn('tier 2 of writes.tsv', out)
+        self.assertIn('WRITES each of these %d registers' % len(allow), out)
+        for a, _, _, p, _ in allow:
+            self.assertIn('%08x' % a, out)
+        self.assertIn('no device was opened', out)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 7)
+
+    def test_a_tier_2_session_with_the_stand_in(self):
+        allow = self.regs()
+        blocks, data = sweep.mask_plan(allow)
+        # registers at rest as the unit's read pass saw them (0, HADC0_CHAN_MSK ff00), but
+        # one CAN word whose upper half is set: busy, so not written
+        regs = {a: 0 for a, *_ in allow}
+        regs.update({0x20074004: 0xFF00, 0x2006C7FC: 0x10000})
+        fake = sweep.FakeMonitor(regs=regs, w1c={0x2004302C: 0xFFFFFFFF},
+                                 allow=allow)
+        s = sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, data, blocks,
+                          os.path.join(self.d, 't2'), os.path.join(self.d, 't2.tsv'),
+                          dict(META, pass_='mask-2'), say=self.said.append, pass_='mask-2',
+                          rows=sweep.mask_rows, flags=sweep.ARG_ARMED)
+        _, rows = sweep.read_records(s.run())
+        self.assertEqual(rows[(0x2004D000, 32, 'save')][2], ['pattern=fcffbbfe'])
+        self.assertEqual(rows[(0x20074004, 32, 'restore')], ('ok', '0000ff00', ['restore=held']))
+        self.assertEqual(rows[(0x2004302C, 32, 'ones')][1], '00000000', 'W1C at 0 stays 0')
+        written = {a for a, _ in fake.writes}
+        self.assertEqual(written, {a for a, *_ in allow} - {0x2006C7FC})
+        self.assertIn('busy', rows[(0x2006C7FC, 32, 'save')][2])
+        for a, v in fake.writes:
+            k = {r[0]: r[4] for r in allow}[a]
+            self.assertTrue(v & k == 0 or v == 0, 'no kept-clear bit written as 1')
 
 
 CASE_HEAD = 'tier case-timer\ntimer 7\n'

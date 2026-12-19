@@ -647,3 +647,68 @@ Watch for:
 - `emu-session` runs the driver against emu-xy by replay, as above: two sessions give the same
   file, the same as `emu`'s.
 - The unit link (`UnitLink`) ran the first master pass on a unit, the fixture.
+
+## Write mask, tier 2 (`--pass mask --tier 2`)
+
+Not yet run on a unit. The mask pass as above (the same routine code, `passes.S` MODE 2), built
+with tier 2's list from `writes.tsv`: 119 registers of the master in 7 blocks, one an instance.
+It is a pass of its own, `mask-2`: its routine `build/pass-mask-2.bin`, its plan, its session
+directory `build/unit-session-mask-2` and its record files `build/unit-master-p2-mask-2.tsv` and
+`build/emu-master-p2-mask-2.tsv`. Tier 1's routine, plan and fixture are unchanged.
+
+| Block | Registers | Kept clear in the ones word |
+| --- | --- | --- |
+| TIMER0 | 7: `STOP_CFG`, `DATA_ILAT`, `STAT_ILAT`, `ERR_TYPE`, `BCAST_PER`, `BCAST_WID`, `BCAST_DLY` | none |
+| SPORT0 (master) | 20: `CTL`, `DIV`, `MCTL`, `CS0`-`CS3`, `ERR`, `MSTAT`, `CTL2` of halves A and B | `CTL`: `SPENPRI`, `ICLK`, `IFS`, `SPENSEC`, `SPTRAN` (`03004401`); `MCTL`: `MCE` |
+| EPPI0 | 19: `STAT` to `CTL2` | `CTL`: `EN`, `DIR`, `ICLKGEN`, `IFSGEN` (`00000603`) |
+| CAN0, CAN1 | 32 each: the eight words of mailboxes 0, 1, 30 and 31 | the upper 16 bits (`ffff0000`); `LENGTH` all but `DLC` (`fffffff0`) |
+| CNT0 | 6: `CFG`, `IMSK`, `STAT`, `DEBNCE`, `MAX`, `MIN` | `CFG`: `EN` |
+| HADC0 | 3: `CHAN_MSK`, `IMSK`, `STAT` | none |
+
+Why these are safe with the blocks idle: waffle-boot has no SPORT0 (master), EPPI, CNT, HADC or
+CAN driver and the test OS never starts a GP timer; every enable, every bit that would drive a
+clock or frame sync out, and the transmit direction stay clear, so no pin is driven; the
+blocks' SEC sources are not enabled by the test OS; the write-1-to-clear status registers
+(`DATA_ILAT`, `STAT_ILAT`, `EPPI0_STAT`, `CNT0_STAT`, `HADC0_STAT`, the `ERR` status bits) read 0
+at rest on the unit, so the pattern clears nothing and the restore writes 0. A register holding a
+kept-clear bit set already is not written (`busy`), as in tier 1.
+
+Left out, with the reason (each is in `writes.tsv`'s tier 2 comment):
+
+- `TIMER0_RUN`, `RUN_SET`, `RUN_CLR`: they start timers, and timers 0, 1 and 3 share pins with
+  SPI0's selects, the bridge's ready line and the eMMC's command line. The behaviour cases cover
+  `RUN_SET` and `RUN_CLR` for timer 7 alone.
+- `TIMER0_STOP_CFG_SET`, `_CLR`: their effect lands in `STOP_CFG`, which their own restore cannot
+  put back (the pass assumes a plain restore).
+- `TIMER0_TRG_IE`: lets a trigger start or stop a timer. TRU0 is off, but no path that could
+  start a timer is opened.
+- `CNT0_CMD` (actions), `CNT0_CNTR` (the manual does not say whether a software write sets a
+  zero or overflow status).
+- `HADC0_CTL` (the zeros word would clear `PD` and power the converter up), `HADC0_DATA` (results).
+- SPORT0's `TXPRI`/`TXSEC` (a write pushes a word) and `RXPRI`/`RXSEC` (a read pops).
+- CAN0/1 control, mailbox enable, transmit request and abort registers, the acceptance masks and
+  mailboxes 2 to 29 (the same RAM as the four measured).
+- Everything the test OS uses or that belongs to an SPI, as in tier 1's deny rows.
+
+The CAN mailbox words are RAM with undefined power-on contents, which `reads.tsv` masks: the
+saved and restored values on those rows may identify the chip. `sweep.py mask` masks every row
+of those addresses before a fixture is made; their writable masks come from `sweep.py mask-facts`
+on the unmasked file, which stays out of the repository.
+
+In emu-xy: `sweep.py emu --pass mask --tier 2 --bootloader waffle-boot.ldr --testos
+waffle-test-mon.ldr` (about 40 s); every register is restored there.
+
+At the unit, after steps 1 to 3 of "On a unit", and only with the owner's go for tier 2:
+
+1. `sweep.py unit --pass mask --tier 2 --dry-run`: prints the 119 registers with their kept-clear
+   bits and every frame; opens nothing.
+2. `sweep.py unit --pass mask --i-have-the-owners-go-for-tier 2 --bootloader waffle-boot.ldr
+   --testos waffle-test-mon.ldr`: the go names the tier, so `--tier 2` is not needed (a go for 1
+   with `--tier 2` stops before anything is built). Expect `pre-flight: ...`, then 7 lines
+   `block N mask INSTANCE ... records` (TIMER0 14, SPORT0 40, EPPI0 38, CAN0 64, CAN1 64, CNT0
+   12, HADC0 6, each plus its marker), and `build/unit-master-p2-mask-2.tsv`.
+3. `sweep.py mask-facts build/unit-master-p2-mask-2.tsv`, then `sweep.py mask` it into a fixture
+   and `compare` it with the emulator's file.
+
+Watch for the same messages as tier 1: `A RESTORE FAILED` (power switch; do not run again until
+understood), `BLOCK N DID NOT ANSWER` (power switch, steps 1 to 3, `--resume`).

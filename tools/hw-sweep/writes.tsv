@@ -100,3 +100,48 @@ start	end	core	rule	tier	clear	reason	set
 2004300c	2004300f	master	case	case-timer	ffffff7f	TIMER0_RUN_CLR: timer 7's bit only	-
 20043014	20043017	master	case	case-timer	ffffff7f	TIMER0_STOP_CFG_SET: timer 7's bit only (abrupt stop, HRM p. 935)	-
 20043018	2004301b	master	case	case-timer	ffffff7f	TIMER0_STOP_CFG_CLR: timer 7's bit only (graceful stop)	-
+# Tier 2 (master): more idle blocks the test OS never uses (no SPORT, EPPI, CNT, HADC or CAN
+# driver in waffle-boot's sources), and the rest of TIMER0. Each block's enables, clock and
+# frame-sync outputs and direction bits are kept clear in the ones word; the zeros word and the
+# restore write what the register held (0 or the reset value at rest on the unit's read pass).
+# Left out on purpose: TIMER0_RUN, RUN_SET, RUN_CLR (start timers whose pins are SPI0 selects,
+# the bridge's ready line and the eMMC command line); TIMER0_STOP_CFG_SET and _CLR (their effect
+# lands in STOP_CFG, which their own restore cannot put back); TIMER0_TRG_IE (lets a trigger
+# start a timer; TRU0 is off, but no path that could start a timer is opened); CNT0_CMD (actions)
+# and CNT0_CNTR (whether a software write sets a zero or overflow status is not stated);
+# HADC0_CTL (its zeros word clears PD and powers the converter up) and HADC0_DATA (results);
+# SPORT0 TXPRI/TXSEC (a write pushes a transmit word) and RXPRI/RXSEC (a read pops); CAN0/1
+# control, mailbox enable, transmit request and abort registers, and all but four mailboxes.
+20043010	20043013	master	allow	2	-	TIMER0_STOP_CFG: per-timer stop mode, acts only when a running timer is stopped; every timer is stopped (TIMER0_RUN read 0) and the test OS never starts one (HRM Table 21-33)
+2004302c	20043033	master	allow	2	-	TIMER0_DATA_ILAT, STAT_ILAT: write 1 to clear latches of stopped timers; both read 0 at rest on the unit, so no write clears anything and the restore writes 0 (HRM Tables 21-25, 21-31); their SEC sources 11-19 are not enabled by the test OS
+20043034	20043037	master	allow	2	-	TIMER0_ERR_TYPE: read-only, a write is ignored without a bus error (HRM Table 21-27)
+20043038	20043043	master	allow	2	-	TIMER0_BCAST_PER, WID, DLY: reach only timers whose CFG has BPEREN, BWIDEN or BDLYEN; every TMRn_CFG is 0 at rest; they read 0 (HRM Tables 21-22 to 21-24)
+2004d000	2004d02b	master	allow	2	-	SPORT0 half A (master) CTL, DIV, MCTL, CS0-3, ERR, MSTAT, CTL2: the master's SPORT0 is idle (SPORT1 is the link; waffle-boot has no SPORT0 driver); TXPRI/RXPRI at +40 are outside the range
+2004d080	2004d0ab	master	allow	2	-	SPORT0 half B (master): as half A
+2004d000	2004d003	master	allow-masked	2	03004401	SPORT0_CTL_A: SPENPRI (0), ICLK (10, an internal clock drives SPT0_ACLK out), IFS (14, internal frame sync), SPENSEC (24) and SPTRAN (25, transmit) kept clear (HRM Table 31-23)
+2004d080	2004d083	master	allow-masked	2	03004401	SPORT0_CTL_B: as CTL_A (HRM Table 31-24)
+2004d008	2004d00b	master	allow-masked	2	00000001	SPORT0_MCTL_A: MCE (multichannel enable) kept clear (HRM Table 31-29)
+2004d088	2004d08b	master	allow-masked	2	00000001	SPORT0_MCTL_B: MCE kept clear (HRM Table 31-30)
+20063000	2006304f	master	allow	2	-	EPPI0 STAT to CTL2 (the reserved word at +38 faults and is in no register list): waffle-boot has no EPPI driver; STAT is write 1 to clear and reads 0 at rest
+20063020	20063023	master	allow-masked	2	00000603	EPPI0_CTL: EN (0), DIR (1, transmit), ICLKGEN (9, drives EPPI_CLK) and IFSGEN (10, drives the frame syncs) kept clear (HRM Table 32-49)
+2006c400	2006c41f	master	allow-masked	2	ffff0000	CAN0 mailbox 0 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006c410	2006c413	master	allow-masked	2	fffffff0	CAN0 mailbox 0 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006c420	2006c43f	master	allow-masked	2	ffff0000	CAN0 mailbox 1 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006c430	2006c433	master	allow-masked	2	fffffff0	CAN0 mailbox 1 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006c7c0	2006c7df	master	allow-masked	2	ffff0000	CAN0 mailbox 30 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006c7d0	2006c7d3	master	allow-masked	2	fffffff0	CAN0 mailbox 30 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006c7e0	2006c7ff	master	allow-masked	2	ffff0000	CAN0 mailbox 31 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006c7f0	2006c7f3	master	allow-masked	2	fffffff0	CAN0 mailbox 31 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006d400	2006d41f	master	allow-masked	2	ffff0000	CAN1 mailbox 0 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006d410	2006d413	master	allow-masked	2	fffffff0	CAN1 mailbox 0 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006d420	2006d43f	master	allow-masked	2	ffff0000	CAN1 mailbox 1 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006d430	2006d433	master	allow-masked	2	fffffff0	CAN1 mailbox 1 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006d7c0	2006d7df	master	allow-masked	2	ffff0000	CAN1 mailbox 30 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006d7d0	2006d7d3	master	allow-masked	2	fffffff0	CAN1 mailbox 30 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+2006d7e0	2006d7ff	master	allow-masked	2	ffff0000	CAN1 mailbox 31 (DATA0-3, LENGTH, TIMESTAMP, ID0, ID1): RAM; every mailbox is disabled (MC1, MC2 read 0) and the controller is in configuration mode (CTL read 80); the upper 16 bits of each 16-bit register kept clear (HRM p. 27-4)
+2006d7f0	2006d7f3	master	allow-masked	2	fffffff0	CAN1 mailbox 31 LENGTH: only DLC (3:0); the manual says to write the upper 12 bits as 0 (HRM p. 27-5)
+20070000	20070003	master	allow-masked	2	00000001	CNT0_CFG: EN kept clear; the other bits choose modes and pin polarities of a disabled counter whose pins are inputs (HRM Table 24-8)
+20070004	2007000b	master	allow	2	-	CNT0_IMSK, STAT: interrupt masks of a disabled counter (its SEC source is not enabled) and write 1 to clear status that reads 0 at rest (HRM Tables 24-12, 24-15)
+20070010	20070013	master	allow	2	-	CNT0_DEBNCE: the input filter's prescale (HRM Table 24-11)
+20070018	2007001f	master	allow	2	-	CNT0_MAX, MIN: boundary registers; a software write sets no status (HRM p. 24-13)
+20074004	2007400f	master	allow	2	-	HADC0_CHAN_MSK, IMSK, STAT: the channel mask and interrupt masks of a converter held in reset and powered down (CTL read 1aa: NRST 0, PD 1 [inference: NRST active low]), STAT write 1 to clear and 0 at rest (HRM Tables 34-7, 34-10, 34-11)
