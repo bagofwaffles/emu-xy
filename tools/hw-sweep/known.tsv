@@ -12,7 +12,6 @@ addr	width	kind	mask	reason	removes
 1fc02100	32	value	8000	not yet explained: core EVT_OVERRIDE reads 8000 on the unit (a chain value: the factory first stage or waffle-boot may set it)	reading it at the unit after each boot stage
 1fc02104	32	value	1f	IMASK: the unit reads bits 0-4 set and emu-xy 0; probably the PRM's always-enabled events, not yet checked against the PRM	the core's IMASK read giving bits 0-4 if the PRM confirms
 1fc09000	32	value	1	not yet explained: core page 1fc09000 reads 1 at +000, the only word of the page that reads (the dense pass); the PRM lists no register there	the PRM's or the core's documentation
-1fc0a000	32	value	1	not yet explained: BP_CFG bit 0 is set in emu-xy and clear on the unit	the branch predictor's configuration checked against the PRM and the boot's writes
 1fc0a004	32	live	*	a counter beside BP_CFG that moves on the unit (live); emu-xy keeps storage	a model of the counter
 20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (the unit booted through the factory first stage, emu-xy through its own)	an emulator pass through the factory first stage
 20000024-2000005c	32	value	89000000	RCU0_SVECT1 and the 14 unlisted words after it read 89000000 on the unit (the slave's start vector the unit's chain wrote, seen at every word: an alias of one register); emu-xy's chain leaves 0	an RCU model of SVECT1 and its aliases and the factory chain's write

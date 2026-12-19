@@ -20,7 +20,7 @@ written for any of them.
 | `0x20205020` | `SCB0_IB7_SYNC` | both | 0/1 | benign stub | interconnect sync mode, written once; the bus fabric is not timed |
 | `0x202c2020` | `SCB0_MST30_SYNC` | both | 0/1 | benign stub | as above |
 | `0x202c3020` | `SCB0_MST31_SYNC` | both | 0/1 | benign stub | as above |
-| `0x1fc0a000` | `BP_CFG` (core MMR, PRM ch. 4 "Blackfin+ BP Register Descriptions", Tables 4-32 and 4-33, pp. 4-80..4-82) | both | 0/1 | benign stub | the branch predictor's configuration (see below); `BP_STAT` (`0x1fc0a004`) is never read. The emulator has no branch predictor, so the write has no functional effect. `cpu-bf` does not serve it and it falls to the backing store |
+| `0x1fc0a000` | `BP_CFG` (core MMR, PRM ch. 4 "Blackfin+ BP Register Descriptions", Tables 4-32 and 4-33, pp. 4-80..4-82) | both | 0/1 | benign stub | the branch predictor's configuration (see below); `BP_STAT` (`0x1fc0a004`) is never read. The emulator has no branch predictor, so the write has no functional effect. `cpu-bf` does not serve it and it falls to the backing store, which does not keep `CLRBP` (bit 0, R0/W) |
 | `0x200d0001` … `0x200d0394` | USB0 | master | — | modelled | the OS board installs `devices::usb` on the master (`board::os_usb`, [usb.md](usb.md) "On the OS board"); every USB0 access of a detached content run is served by the device (`crates/cli/tests/os_usb.rs`) |
 
 ## Status and count registers read from the backing store
@@ -55,4 +55,7 @@ are also set; the text extraction does not describe them.
 
 Branch prediction changes timing only. The core timing model (`cpu-bf` `timing`) does not use
 this register, so the write is documented, not served. Serving it would mean a core MMR in
-`cpu-bf` with no behaviour behind it.
+`cpu-bf` with no behaviour behind it. The bus keeps the written value but not `CLRBP`, which
+Table 4-33 (p. 4-82) gives as R0/W, a write-one action: it reads `0x02778000` after the write,
+as a unit does ([measured.md](measured.md)). The write itself is traced as made, and with
+`timing-fetch` it still clears the timing model's table.

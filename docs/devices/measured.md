@@ -226,13 +226,16 @@ Where the read pass showed a model reading something the manual rules out, and t
 what the register reads, the model was changed in its device (not in a table), and the known
 list's entry went. Each change was checked against the reference boot emulator's replay
 (`crates/devices/tests/refboot_replay.rs`, all three runs: no change) and against 30 s of both
-real firmware chains above.
+real firmware chains above: every output the same, apart from the end-of-run state hashes after
+the `BP_CFG` change (the OS's start code writes `0x02778001` there once on each core, and the
+backing store now keeps `0x02778000`).
 
 | Register | The unit | emu-xy before | emu-xy now | Manual |
 | --- | --- | --- | --- | --- |
 | SEC0 `SSTAT<n>` | 0 at rest, after the test OS's write of `0x100` to each | what was written (`0x100`) | `PND`/`ACT` from the model, write-one-to-clear, `ERR`/`ERRC` with `ERREN` ([sec.md](sec.md)) | HRM Table 8-27, pp. 310-311 |
 | SPI0/SPI2 `IMSK_SET`, `IMSK_CLR`; SPI0 `ILAT_CLR` | read as `IMSK` and `ILAT` read (0 at rest) | what was written | `IMSK` and `ILAT` ([spi.md](spi.md), [spi2.md](spi2.md)) | HRM Tables 29-20, 29-22, 29-23 (R/W1C and R/W1S bits of those registers) |
 | RCU0 `MSG_SET`, `MSG_CLR` | 0 | `MSG` | 0 ([rcu.md](rcu.md)) | HRM Tables 35-11, 35-12 (R0/W1C, R0/W1S: reading returns 0) |
+| core `BP_CFG` (`0x1FC0A000`) | `0x02778000` | `0x02778001`, as the OS wrote it | `CLRBP` (bit 0) not kept ([os_stubs.md](os_stubs.md)) | PRM Table 4-33, p. 4-82 (R0/W) |
 
 ## The check
 

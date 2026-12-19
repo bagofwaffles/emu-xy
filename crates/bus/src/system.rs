@@ -1106,6 +1106,20 @@ impl SystemBus {
         Ok(value)
     }
 
+    /// The bits of a stored register that a write does not keep: action bits that read 0.
+    /// `BP_CFG.CLRBP` (core MMR `0x1FC0A000`, bit 0) is R0/W, a write-one action that clears
+    /// the branch predictor's table (PRM Table 4-33, p. 4-82); a unit reads `BP_CFG` without
+    /// it after the OS wrote it with it (docs/devices/measured.md). The write is traced as
+    /// written.
+    fn action_bits(addr: u32, width: Width) -> u64 {
+        const BP_CFG: u32 = 0x1fc0_a000;
+        if addr == BP_CFG && width == Width::B4 {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Outside the core MMRs ([`UnmappedMmr::BusError`]).
     fn system_mmr(addr: u32) -> bool {
         let c = crate::memmap::CORE_MMR;
@@ -1138,6 +1152,7 @@ impl SystemBus {
         if trace {
             self.emit(MmrEvent::Write { addr, width, value });
         }
+        let stored = value & !Self::action_bits(addr, width);
         // the kept address error bits: write-one-to-clear, never set by a write
         let kept = self
             .addr_errors
@@ -1149,7 +1164,7 @@ impl SystemBus {
                     == MmrWrite::Backing
                 {
                     self.audit(addr, true);
-                    self.shared.backing_write(addr, width, value);
+                    self.shared.backing_write(addr, width, stored);
                 }
             }
             None => match self.policy {
@@ -1158,7 +1173,7 @@ impl SystemBus {
                 }
                 _ => {
                     self.audit(addr, true);
-                    self.shared.backing_write(addr, width, value)
+                    self.shared.backing_write(addr, width, stored)
                 }
             },
         }
@@ -1949,6 +1964,18 @@ mod tests {
         assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0005);
         b.restore(&mut snap.as_slice()).unwrap();
         assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0005);
+    }
+
+    /// PRM Table 4-33: `BP_CFG.CLRBP` (bit 0) is R0/W, a write-one action: the rest of the
+    /// register is kept, the bit reads 0, and the write is traced as the core made it.
+    #[test]
+    fn bp_cfg_clrbp_reads_0() {
+        let (mut b, log) = bus();
+        b.write(0x1fc0_a000, Width::B4, 0x0277_8001).unwrap();
+        assert_eq!(b.read(0x1fc0_a000, Width::B4).unwrap(), 0x0277_8000);
+        assert_eq!(log.borrow()[0], "w 1fc0a000/4=2778001");
+        b.write(0x1fc0_a004, Width::B4, 1).unwrap();
+        assert_eq!(b.read(0x1fc0_a004, Width::B4).unwrap(), 1, "only BP_CFG");
     }
 
     /// `BusError`: an unclaimed system MMR reads 0, keeps no write, and each access notifies
