@@ -6,7 +6,8 @@
     sweep.py selftest                       run the routine on a small plan in emu-xy's `cost
                                             call` and check every record it writes
     sweep.py emu   --bootloader LDR --testos LDR [--start ram-boot|os] [--out FILE]
-                   [--watch-hwerr]          run the read pass in emu-xy through the test OS's
+                   [--watch-hwerr] [--no-presets]
+                                            run the read pass in emu-xy through the test OS's
                                             monitor, write the record file
     sweep.py decode DIR [--out FILE]        a finished emulator run's output directory into the
                                             record file (emu does this itself)
@@ -24,6 +25,15 @@
                                             known list; exits 1 on an unlisted or stale entry
     sweep.py check-writes FILE [--core C]   refuse an address list any address of which the
                                             write table does not allow
+    sweep.py mask FILE --out F              a record file with reads.tsv's masked and skipped
+                                            ranges applied (a unit's file before it is committed)
+    sweep.py read-faults FIXTURE --out F    the byte ranges whose reads faulted on the unit, for
+                                            emu-xy's bus (crates/bus/src/measured/
+                                            read_faults.tsv)
+    sweep.py reset-values FIXTURE EMU --out F
+                                            the HRM reset values the unit read where emu-xy
+                                            (a pass with --no-presets) read 0 from storage (crates/bus/src/measured/
+                                            reset_values.tsv)
 
 Only `unit` without --dry-run talks to a unit, through waffle-boot's tools/testos_mon.py
 (WAFFLE_BOOT_DIR or TESTOS_MON). Python 3, standard library only.
@@ -541,13 +551,17 @@ def script(reqs, start_ns, pre=()):
     return '\n'.join(lines) + '\n', t
 
 
+# `[os]` lines every emulator board gets (`--no-presets`: `reset_values = false`).
+OS_KEYS = []
+
+
 def board_file(bootloader, testos, limit_ns, interp=False):
     """The emulator's board: emu-xy's first stage and `bootloader` in the built flash, the test
     OS monitor as the card's OS too (what a normal start would boot), a USB host, the S-06 check
     byte, and the MMR audit that says what served each read."""
     lines = ['# hw-sweep read pass (tools/hw-sweep/sweep.py emu)', '[images]',
              'bootloader = "%s"' % bootloader, '[os]', 'crc = "s06"', 'os = "%s"' % testos,
-             'stall_ms = %d' % (limit_ns // 1_000_000 + 1000), '[usb]', 'host = true',
+             'stall_ms = %d' % (limit_ns // 1_000_000 + 1000)] + OS_KEYS + ['[usb]', 'host = true',
              '[io]', 'mmr_audit = true', '[run]', 'limit_ns = %d' % limit_ns]
     if not interp:
         lines += ['[cpu]', 'tier = "translator"']
@@ -1019,29 +1033,55 @@ def fmt_row(r):
     return val if res == 'ok' else res
 
 
+def known_addrs(text):
+    """(first, last, stride) of a known.tsv `addr`: `a`, `a-b` (every word from a to b) or
+    `a-b/s` (a, a+s, ... up to b), hex."""
+    span, _, step = text.partition('/')
+    lo, _, hi = span.partition('-')
+    lo = int(lo, 16)
+    hi = int(hi, 16) if hi else lo
+    step = int(step, 16) if step else 4
+    if hi < lo or step <= 0 or (hi - lo) % step:
+        raise ValueError('known.tsv: bad address range %r' % text)
+    return lo, hi, step
+
+
+def known_covers(addrs, a):
+    lo, hi, step = addrs
+    return lo <= a <= hi and (a - lo) % step == 0
+
+
+def known_name(addrs):
+    lo, hi, step = addrs
+    if lo == hi:
+        return '%08x' % lo
+    return '%08x-%08x' % (lo, hi) + ('' if step == 4 else '/%x' % step)
+
+
 def read_known(path):
-    """[(addr, width, kind, mask or None, reason, removes)] of a known.tsv."""
+    """[((first, last, stride), width, kind, mask or None, reason, removes)] of a known.tsv. An
+    entry's addresses are one (`a`) or a range (`a-b`, every word; `a-b/s`, every s bytes)."""
     out = []
     if not path or not os.path.exists(path):
         return out
     for r in read_tsv(path):
         m = r['mask']
-        out.append((int(r['addr'], 16), int(r['width']), r['kind'],
+        out.append((known_addrs(r['addr']), int(r['width']), r['kind'],
                     None if m == '*' else int(m, 16), r['reason'], r.get('removes', '')))
     return out
 
 
 def check_known(diffs, known):
-    """(unlisted differences, stale known entries). A known entry covers a difference at its
-    address, width and kind whose differing bits are inside its mask (`*`: any); an entry that
-    covers none is stale."""
+    """(unlisted differences, stale known entries). A known entry covers a difference at one of
+    its addresses, its width and kind whose differing bits are inside its mask (`*`: any); an
+    entry that covers none is stale (a range entry is stale only when it covers none at all)."""
     used = set()
     unlisted = []
     for d in diffs:
         a, w, _, kind, mask, _, _ = d
         hit = None
         for i, (ka, kw, kk, km, _, _) in enumerate(known):
-            if ka == a and kw == w and kk == kind and (km is None or mask & ~km == 0):
+            if known_covers(ka, a) and kw == w and kk == kind and (km is None or mask & ~km == 0):
                 hit = i
                 break
         if hit is None:
@@ -1088,9 +1128,148 @@ def report(unit_path, emu_path, known_path=None):
         lines.append('')
     if stale:
         lines += ['## Known entries that no longer differ', '']
-        lines += ['- %08x %d %s: %s' % (a, w, k, reason) for a, w, k, _, reason, _ in stale]
+        lines += ['- %s %d %s: %s' % (known_name(a), w, k, reason)
+                  for a, w, k, _, reason, _ in stale]
         lines.append('')
     return '\n'.join(lines) + '\n', not unlisted and not stale
+
+
+# --- Fixtures -----------------------------------------------------------------------------
+
+def mask_records(src, dst, reads_path=None):
+    """Write `src` (a record file) to `dst` with reads.tsv's classes applied as a pass would
+    apply them today: a row a `masked` range touches loses its value (`masked`, with `live` kept
+    when the two reads differed), one a `skip` or `labelled` range touches becomes `skipped`.
+    For a unit's file whose values must not be committed, and for re-masking a file recorded
+    before a range was added. Returns the number of rows changed."""
+    hdr_lines, rows = [], []
+    core = 'master'
+    with open(src) as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if line.startswith('#') or line.startswith('addr\t') or not line:
+                if line.startswith('# core '):
+                    core = line.split()[2]
+                if line and not line.startswith('# masked '):
+                    hdr_lines.append(line)
+                continue
+            rows.append(line.split('\t'))
+    cls_ranges = ranges(reads_path or os.path.join(HERE, 'reads.tsv'), core)
+    changed = 0
+    for p in rows:
+        a, n = int(p[0], 16), int(p[1]) // 8
+        c, _ = read_class(cls_ranges, a, n)
+        cls = [] if p[5] == '-' else p[5].split(',')
+        if c == 'masked' and p[3] not in ('masked', 'skipped'):
+            p[3], p[4] = 'masked', '-'
+            p[5] = ','.join([x for x in cls if x == 'live'] + ['reason=masked'])
+            changed += 1
+        elif c in ('skip', 'labelled') and p[3] != 'skipped':
+            p[3], p[4], p[5] = 'skipped', '-', 'reason=' + c
+            changed += 1
+    head = [h for h in hdr_lines if not h.startswith('addr\t')]
+    with open(reads_path or os.path.join(HERE, 'reads.tsv'), 'rb') as f:
+        head.append('# masked reads.tsv %s' % hashlib.sha256(f.read()).hexdigest()[:16])
+    with open(dst, 'w') as f:
+        f.write('\n'.join(head + ['addr\twidth\tstep\tresult\tvalue\tclass']
+                          + ['\t'.join(p) for p in rows]) + '\n')
+    return changed
+
+
+READ_FAULT = 'exc2e'            # what the unit's master answered a read of a hole with
+
+
+def read_fault_ranges(records_path, regs=None):
+    """The byte ranges [(start, end)] (both ends included) whose reads the unit's record file
+    says fault with exception 0x2E: each faulting word of a page read word by word, and the
+    whole 4 KiB page of a page read at one word only (a page no HRM register is on). Rows
+    skipped or masked are not faults; neither is anything outside the pages the pass read."""
+    _, rows = read_records(records_path)
+    regs = regs if regs is not None else registers()
+    populated = set(instance_pages(regs))
+    per_page = {}
+    for (a, _, _), _ in rows.items():
+        per_page[a & ~0xFFF] = per_page.get(a & ~0xFFF, 0) + 1
+    spans = []
+    for (a, w, _), (res, _, _) in sorted(rows.items()):
+        if not is_fault(res):
+            continue
+        if res != READ_FAULT:
+            sys.exit('%08x: %s, not the %s this table holds' % (a, res, READ_FAULT))
+        page = a & ~0xFFF
+        if per_page[page] == 1 and page not in populated:
+            s, e = page, page + 0xFFF
+        else:
+            s, e = a & ~3, (a & ~3) + 3
+        if spans and spans[-1][1] + 1 >= s:
+            spans[-1][1] = max(spans[-1][1], e)
+        else:
+            spans.append([s, e])
+    return [tuple(x) for x in spans]
+
+
+def reset_values(unit_path, emu_path, reg_path=None):
+    """[(addr, bits, value, name)]: the registers whose value on the unit is the HRM's reset value
+    (hrm_registers.tsv's `reset`) and not 0, where emu-xy read 0 from plain storage
+    (`emu=unmapped` or `emu=storage:...`: no device model gives the register a value) after the
+    same boot chain. Rows that move (`live`, `expect=live`) are left out. Both sides agreeing on
+    a value the manual gives, against an emulator that never wrote the register, is the evidence
+    that the register comes out of reset with it and nobody wrote it. EMU must come from a pass
+    without the presets (`sweep.py emu --no-presets`), or every preset would read as written."""
+    rows = read_tsv(reg_path or os.path.join(HERE, 'hrm_registers.tsv'))
+    hrm = {}
+    for r in rows:
+        if r.get('reset', '-') != '-':
+            hrm[(int(r['addr'], 16), int(r['width']))] = (int(r['reset'], 16), r['name'])
+    _, unit = read_records(unit_path)
+    _, emu_rows = read_records(emu_path)
+    out = []
+    for (a, w, step), (ur, uv, uc) in sorted(unit.items()):
+        reg = hrm.get((a, w))
+        e = emu_rows.get((a, w, step))
+        if reg is None or e is None or ur != 'ok' or e[0] != 'ok':
+            continue
+        er, ev, ec = e
+        if any(c in ('live', 'expect=live') for c in uc + ec):
+            continue
+        if not any(c == 'emu=unmapped' or c.startswith('emu=storage:') for c in ec):
+            continue
+        u = int(uv, 16)
+        if u == reg[0] and u != 0 and int(ev, 16) == 0:
+            out.append((a, w, u, reg[1]))
+    return out
+
+
+def write_reset_values(unit_path, emu_path, out):
+    hdr, _ = read_records(unit_path)
+    vals = reset_values(unit_path, emu_path)
+    lines = ['# Reset values of the master\'s registers no device model gives a value: generated by',
+             '# tools/hw-sweep/sweep.py reset-values from the read pass fixture, the emulator\'s',
+             '# record file and hrm_registers.tsv; do not edit (docs/devices/measured.md).',
+             '# Each is the HRM\'s reset value and what the unit read where the emulator read',
+             '# plain storage (%s, %s; %s).'
+             % (hdr.get('core', '?'), hdr.get('point', '?'), hdr.get('chain', '?')),
+             'addr\twidth\tvalue\tname']
+    lines += ['%08x\t%d\t%08x\t%s' % v for v in vals]
+    with open(out, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    return vals
+
+
+def write_read_faults(records_path, out):
+    hdr, _ = read_records(records_path)
+    spans = read_fault_ranges(records_path)
+    lines = ['# The master core\'s reads that fault on a unit: generated by tools/hw-sweep/sweep.py',
+             '# read-faults from the read pass fixture; do not edit (docs/devices/measured.md).',
+             '# Measured: %s, %s, %s; %s' % (hdr.get('side', '?'), hdr.get('core', '?'),
+                                             hdr.get('point', '?'), hdr.get('chain', '?')),
+             '# Byte ranges, both ends included: a read of any width touching one raises %s.'
+             % READ_FAULT,
+             'start\tend']
+    lines += ['%08x\t%08x' % s for s in spans]
+    with open(out, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    return spans
 
 
 # --- The session: request and reply -------------------------------------------------------
@@ -2207,7 +2386,8 @@ def emu_session(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument('cmd', choices=['plan', 'build', 'selftest', 'emu', 'decode', 'compare',
-                                    'check-writes', 'unit', 'emu-session'])
+                                    'check-writes', 'unit', 'emu-session', 'mask',
+                                    'read-faults', 'reset-values'])
     ap.add_argument('files', nargs='*')
     ap.add_argument('--core', choices=['master', 'slave'], default='master')
     ap.add_argument('--bootloader', help='emu: the bootloader LDR (waffle-boot.ldr)')
@@ -2217,6 +2397,9 @@ def main():
     ap.add_argument('--watch-hwerr', action='store_true',
                     help='emu: watch the SEC source 7 (the routine writes SCTL7 and SSTAT7)')
     ap.add_argument('--start-ms', type=float, help='emu: guest time of the first request')
+    ap.add_argument('--no-presets', action='store_true',
+                    help='emu, emu-session: the master\'s measured reset values off '
+                         '(`[os] reset_values = false`), for sweep.py reset-values')
     ap.add_argument('--interp', action='store_true',
                     help='emu: the interpreter, not the translator')
     ap.add_argument('--run-dir', help='emu: where the run goes (default build/emu-run)')
@@ -2242,6 +2425,8 @@ def main():
                     help='unit: print every frame it would send; open no device')
     ap.add_argument('--unit-label', help='unit: a name for the unit in the record file')
     a = ap.parse_args()
+    if a.no_presets:
+        OS_KEYS.append('reset_values = false')
     if a.cmd == 'plan':
         plan(a.core)
     elif a.cmd == 'build':
@@ -2271,6 +2456,21 @@ def main():
         else:
             sys.stdout.write(text)
         sys.exit(0 if ok else 1)
+    elif a.cmd == 'mask':
+        if len(a.files) != 1 or not a.out:
+            sys.exit('mask needs one record file and --out')
+        n = mask_records(a.files[0], a.out)
+        print('%s: %d rows masked or skipped by reads.tsv' % (a.out, n))
+    elif a.cmd == 'read-faults':
+        if len(a.files) != 1 or not a.out:
+            sys.exit('read-faults needs the unit\'s record file and --out')
+        spans = write_read_faults(a.files[0], a.out)
+        print('%s: %d ranges, %d bytes' % (a.out, len(spans), sum(e - s + 1 for s, e in spans)))
+    elif a.cmd == 'reset-values':
+        if len(a.files) != 2 or not a.out:
+            sys.exit('reset-values needs the unit\'s and the emulator\'s record files and --out')
+        vals = write_reset_values(a.files[0], a.files[1], a.out)
+        print('%s: %d registers' % (a.out, len(vals)))
     elif a.cmd == 'check-writes':
         addrs = []
         with open(a.files[0]) as f:

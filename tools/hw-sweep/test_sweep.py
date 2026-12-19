@@ -246,8 +246,81 @@ class Compare(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn('20000014 32 value: fixed long ago', text)
 
+    def test_a_range_entry_covers_its_words_and_stride(self):
+        self.assertEqual(sweep.known_addrs('20000000-2000000c'), (0x20000000, 0x2000000C, 4))
+        self.assertEqual(sweep.known_addrs('20000000-20000010/10'), (0x20000000, 0x20000010, 16))
+        self.assertTrue(sweep.known_covers((0x20000000, 0x20000010, 16), 0x20000010))
+        self.assertFalse(sweep.known_covers((0x20000000, 0x20000010, 16), 0x20000008))
+        with self.assertRaises(ValueError):
+            sweep.known_addrs('20000000-20000006')
+        rows = ['20000000\t32\treset value\t1\t-\t-',
+                '20000008-2000000c\t32\tfault\t*\tthe page\t-',
+                '2000000c\t32\tlive\t*\t-\t-']
+        with tempfile.TemporaryDirectory() as d:
+            up, ep, kp = self.files(d, rows)
+            _, ok = sweep.report(up, ep, kp)
+            self.assertTrue(ok, 'a range covers the fault at its first word')
+            up, ep, kp = self.files(d, rows + ['20000014-20000020/c\t32\tvalue\t*\tgone\t-'])
+            text, ok = sweep.report(up, ep, kp)
+            self.assertFalse(ok, 'a range that covers nothing is stale')
+            self.assertIn('20000014-20000020/c 32 value: gone', text)
+
     def test_the_committed_known_list_parses(self):
         self.assertEqual(sweep.read_known(os.path.join(HERE, 'known.tsv')), [])
+
+class Derived(unittest.TestCase):
+    """mask, read-faults and reset-values: the files made from a unit's record file."""
+    UNIT = ('# hw-sweep 1\n# side unit\n# core master\n# point p2-monitor\n# pass read\n'
+            '# chain first-stage=f\n'
+            'addr\twidth\tstep\tresult\tvalue\tclass\n'
+            '20000000\t32\tr\tok\t00000020\t-\n'
+            '20000004\t32\tr\texc2e\t-\t-\n'
+            '20000008\t32\tr\texc2e\t-\t-\n'
+            '2000000c\t32\tr\tok\t00000007\t-\n'
+            '20000010\t32\tr\tok\t12345678\t-\n'
+            '20001000\t32\tr\texc2e\t-\t-\n')
+    EMU = ('# hw-sweep 1\n# side emu\n# core master\n# point p2-monitor\n# pass read\n'
+           'addr\twidth\tstep\tresult\tvalue\tclass\n'
+           '20000000\t32\tr\tok\t00000000\temu=unmapped\n'
+           '20000004\t32\tr\texc2e\t-\t-\n'
+           '20000008\t32\tr\texc2e\t-\t-\n'
+           '2000000c\t32\tr\tok\t00000000\temu=device:x\n'
+           '20000010\t32\tr\tok\t00000000\temu=unmapped\n'
+           '20001000\t32\tr\texc2e\t-\t-\n')
+    REGS = ('addr\twidth\twidth_from\tinstance\tname\treset\n'
+            '20000000\t32\tfigure\tX0\tX0_REVID\t00000020\n'
+            '2000000c\t32\tfigure\tX0\tX0_STAT\t00000007\n'
+            '20000010\t32\tfigure\tX0\tX0_DATA\t00000000\n')
+
+    def test_read_faults_merge_words_and_take_a_lone_probe_page_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            up = write(d, 'unit.tsv', self.UNIT)
+            regs = sweep.registers(write(d, 'regs.tsv', self.REGS))
+            self.assertEqual(sweep.read_fault_ranges(up, regs),
+                             [(0x20000004, 0x2000000B), (0x20001000, 0x20001FFF)])
+
+    def test_reset_values_need_the_manual_the_unit_and_storage(self):
+        with tempfile.TemporaryDirectory() as d:
+            up = write(d, 'unit.tsv', self.UNIT)
+            ep = write(d, 'emu.tsv', self.EMU)
+            rp = write(d, 'regs.tsv', self.REGS)
+            # X0_STAT: a device gives it; X0_DATA: the manual says 0, the unit's value is a run's
+            self.assertEqual(sweep.reset_values(up, ep, rp), [(0x20000000, 32, 0x20, 'X0_REVID')])
+
+    def test_mask_applies_reads_tsv(self):
+        reads = ('start\tend\tcore\tclass\treason\n'
+                 '20000010\t20000013\tboth\tmasked\ta serial number\n')
+        with tempfile.TemporaryDirectory() as d:
+            up = write(d, 'unit.tsv', self.UNIT)
+            rp = write(d, 'reads.tsv', reads)
+            out = os.path.join(d, 'out.tsv')
+            sweep.mask_records(up, out, rp)
+            with open(out) as f:
+                text = f.read()
+        self.assertNotIn('12345678', text)
+        self.assertIn('20000010\t32\tr\tmasked\t-\t', text)
+        self.assertIn('20000004\t32\tr\texc2e', text, 'faults are kept')
+        self.assertIn('# masked reads.tsv ', text)
 
 
 ENTRY = sweep.BASE

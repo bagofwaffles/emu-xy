@@ -7,11 +7,15 @@ HRM.txt is the hardware reference ("ADSP-BF70x Blackfin+ Processor Hardware Refe
 text, one PDF page after another (the maintainers' copy is made with a PDF-to-text tool). The
 manual is ADI's and is not in this repository; only the facts below are written out:
 
-    addr  width  width_from  instance  name
+    addr  width  width_from  instance  name  reset
 
 - addr, name, instance: from Appendix A ("ADSP-BF70x Register List"), one row per address and
   name, the instance being the table's ("Table A-n: ADSP-BF70x <instance> MMR Register
   Addresses"). Two names at one address (USB0's host and peripheral views) are two rows.
+- reset: the register's reset value from Appendix A's "Reset Value" column (hex). The text has
+  the column's values apart from their addresses (a page's addresses, then its values), but in
+  the same order over the whole appendix, so the n-th value is the n-th address's; the
+  extraction refuses to write anything when the two counts differ.
 - width: the register's width in bits, 8, 16 or 32. Appendix A gives none, so it is taken, in
   this order, from
   - `figure`: the register's diagram in its chapter ("<generic name> Register Diagram"), whose
@@ -60,6 +64,25 @@ def registers(app):
             name = m.group(2) + (m.group(4) or m.group(5) or '')
             rows.add((int(m.group(1), 16), inst, name))
     return sorted(rows)
+
+
+VALUE = re.compile(r'\b0x([0-9A-F]{8})\b')
+
+
+def reset_values(app):
+    """[(addr, name, reset)] in the appendix's order: each `0x2xxxxxxx NAME` pair takes the
+    next hex word that is not itself an address of a pair."""
+    marks = [m.start() for m in TABLE.finditer(app)]
+    start = marks[0]
+    pairs, starts = [], set()
+    for m in PAIR.finditer(app, start):
+        pairs.append((int(m.group(1), 16), m.group(2) + (m.group(4) or m.group(5) or '')))
+        starts.add(m.start())
+    values = [int(m.group(1), 16) for m in VALUE.finditer(app, start) if m.start() not in starts]
+    if len(values) != len(pairs):
+        sys.exit('%d addresses but %d reset values: the column cannot be paired'
+                 % (len(pairs), len(values)))
+    return [(a, n, v) for (a, n), v in zip(pairs, values)]
 
 
 def diagram_widths(body):
@@ -125,15 +148,22 @@ def main():
         text = f.read()
     body, app = appendix(text)
     rows = registers(app)
+    resets = {}
+    for addr, name, v in reset_values(app):
+        if resets.setdefault((addr, name), v) != v:
+            sys.exit('%08x %s: two reset values' % (addr, name))
     widths = diagram_widths(body)
     out = ['# hw-sweep register list: ADSP-BF70x system MMRs (HRM Appendix A), made by',
            '# tools/hw-sweep/hrm_extract.py. Facts only: address, width, where the width came',
-           '# from, instance, name. Width sources: figure (the chapter\'s register diagram),',
-           '# align (the address\'s alignment), assumed (32, no evidence).',
-           'addr\twidth\twidth_from\tinstance\tname']
+           '# from, instance, name, reset value (Appendix A). Width sources: figure (the',
+           '# chapter\'s register diagram), align (the address\'s alignment), assumed (32, no',
+           '# evidence).',
+           'addr\twidth\twidth_from\tinstance\tname\treset']
     for addr, inst, name in rows:
         w, src = width_of(addr, name, inst, widths)
-        out.append('%08x\t%d\t%s\t%s\t%s' % (addr, w, src, inst, name))
+        v = resets.get((addr, name))
+        out.append('%08x\t%d\t%s\t%s\t%s\t%s' % (addr, w, src, inst, name,
+                                                 '-' if v is None else '%08x' % v))
     with open(a.out, 'w') as f:
         f.write('\n'.join(out) + '\n')
     insts = sorted({r[1] for r in rows})

@@ -50,6 +50,13 @@ start	end	core	class	reason
 20048000	2004800f	both	masked	TAPC0 IDCODE, USERCODE, SDBGKEY_CTL, SDBGKEY_STAT: debug identity
 20048020	20048fff	both	masked	TAPC0 DBGCTL and the rest of its page
 20012000	20012fff	both	masked	CSPFT0: secure debug and part features
+200d1000	200d127f	both	masked	RTC0 page below its registers: every word reads the RTC's CLK, the unit's time (measured on a unit, master)
+200d12a8	200d1fff	both	masked	RTC0 page above its registers: every word reads the RTC's CLK (measured on a unit, master)
+2006c300	2006cfff	both	masked	CAN0 acceptance masks and mailboxes: RAM, whose power-on contents can identify a chip [inference]
+2006d300	2006dfff	both	masked	CAN1 acceptance masks and mailboxes: RAM, whose power-on contents can identify a chip [inference]
+200c101c	200c103f	both	masked	DMC0 PHY_STAT0-5 and CAL_PADCTL0-2: the DDR PHY's calibration results for this unit's memory
+200d0384	200d0393	both	masked	USB0 words past the register list, beside the PHY's: not documented; they may hold PHY trim [inference]
+200d039c	200d0fff	both	masked	USB0 words past the register list, after PLL_OSC: not documented; they may hold PHY trim [inference]
 # Moves by itself
 20002024	2000202b	both	live	CGU0 TSCOUNT0/1: the time stamp counter
 20046008	2004600b	both	live	WDOG0 STAT: the watchdog's count
