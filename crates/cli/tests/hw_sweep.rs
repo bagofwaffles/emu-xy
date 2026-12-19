@@ -1,11 +1,14 @@
 //! The hardware sweep's passes (`tools/hw-sweep/`) against their fixtures, a unit's master MMR
 //! reads at the test OS's monitor masked by `tools/hw-sweep/reads.tsv`, and the tables made from
-//! them (`crates/bus/src/measured/`, `docs/devices/measured.md`). Five fixtures in `hw_sweep/`:
+//! them (`crates/bus/src/measured/`, `docs/devices/measured.md`). The fixtures in `hw_sweep/`:
 //! the read pass (every register page, one word of each other page), the dense pass (every word
 //! of the pages whose one word read a value), the fault-status pass (what a refused read leaves
-//! behind), the mask pass (the bits TIMER0's and six DMA channels' registers keep) and the timer
+//! behind; again with its clear list, twice on one boot: `-clear` and `-clear2`), the mask pass
+//! (the bits TIMER0's and six DMA channels' registers keep) and its tier 2 (`mask-2`: TIMER0's
+//! other registers, SPORT0, EPPI0, four CAN mailboxes of each CAN, CNT0, HADC0), the timer
 //! cases (`tools/hw-sweep/cases/timer.case`: timer 7 driven through starts, stops, requests and
-//! errors, with the core cycle of every record).
+//! errors, with the core cycle of every record), and the slave's read pass
+//! (`unit-slave-p2-read.tsv`, read through the master monitor's PEEK).
 //!
 //! - **The fixtures** are whole and masked: each header names its pass and the chain with the
 //!   images' SHA-256 prefixes, every row is a record, and no row a masked or skipped range of
@@ -18,7 +21,8 @@
 //!   `python3`) `read_faults.tsv` is what `sweep.py read-faults` makes from the read and dense
 //!   fixtures.
 //! - **The emulator's passes** match them apart from the known lists' entries
-//!   (`tools/hw-sweep/known.tsv` for the read pass, `known-PASS.tsv` for the others); an
+//!   (`tools/hw-sweep/known.tsv` for the master's read pass, `known-PASS.tsv` for the others,
+//!   `known-slave.tsv` for the slave's); an
 //!   unlisted difference or a stale entry fails. Needs `python3`, `BFIN_GNU_BIN` (the Blackfin
 //!   toolchain that builds the probe routines), `HW_SWEEP_BOOTLOADER` (the waffle-boot image the
 //!   unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the SHA-256
@@ -40,11 +44,14 @@ fn fixture() -> PathBuf {
     fixture_of("read")
 }
 
-/// The unit's masked record file of a pass.
+/// The unit's masked record file of a pass on the master.
 fn fixture_of(pass: &str) -> PathBuf {
-    root().join(format!(
-        "crates/cli/tests/hw_sweep/unit-master-p2-{pass}.tsv"
-    ))
+    fixture_named(&format!("master-p2-{pass}"))
+}
+
+/// The unit's masked record file `unit-NAME.tsv`.
+fn fixture_named(name: &str) -> PathBuf {
+    root().join(format!("crates/cli/tests/hw_sweep/unit-{name}.tsv"))
 }
 
 /// The known list of a pass.
@@ -129,8 +136,20 @@ fn chain_sha<'a>(chain: &'a str, name: &str) -> Option<&'a str> {
 /// hashes, the mask), each row's result and value, and no value where reads.tsv masks or skips
 /// for the master. Returns it and the number of rows with a value.
 fn whole_and_masked(pass: &str, results: &[&str]) -> (Records, usize) {
-    let f = records(&fixture_of(pass));
-    for (k, v) in [("side", "unit"), ("core", "master"), ("pass", pass)] {
+    whole_and_masked_file(&fixture_of(pass), "master", pass, results)
+}
+
+/// The same for the fixture at `path`, of `core`. In a mask pass's fixture a masked range hides
+/// the saved and restored values only: the ones and zeros read-backs are the written pattern
+/// through the register's writable bits, which is what the pass measures.
+fn whole_and_masked_file(
+    path: &Path,
+    core: &str,
+    pass: &str,
+    results: &[&str],
+) -> (Records, usize) {
+    let f = records(path);
+    for (k, v) in [("side", "unit"), ("core", core), ("pass", pass)] {
         assert_eq!(
             f.head.get(k).map(String::as_str),
             Some(v),
@@ -148,7 +167,8 @@ fn whole_and_masked(pass: &str, results: &[&str]) -> (Records, usize) {
     let mut ok = 0;
     for ((a, _, step), (res, val, _)) in &f.rows {
         match res.as_str() {
-            "ok" => {
+            // `cleared`: the value the fault-status pass's clear list wrote
+            "ok" | "cleared" => {
                 assert!(
                     val.len() <= 8 && u32::from_str_radix(val, 16).is_ok(),
                     "{pass} {a:08x} {step}: {val}"
@@ -164,7 +184,7 @@ fn whole_and_masked(pass: &str, results: &[&str]) -> (Records, usize) {
     let mut hidden = Vec::new();
     for line in reads.lines().filter(|l| !l.starts_with('#')).skip(1) {
         let f: Vec<&str> = line.split('\t').collect();
-        if !matches!(f[2], "master" | "both") || !matches!(f[3], "masked" | "skip" | "labelled") {
+        if (f[2] != core && f[2] != "both") || !matches!(f[3], "masked" | "skip" | "labelled") {
             continue;
         }
         let s = u32::from_str_radix(f[0], 16).unwrap();
@@ -172,8 +192,12 @@ fn whole_and_masked(pass: &str, results: &[&str]) -> (Records, usize) {
         hidden.push((s, e));
     }
     assert!(!hidden.is_empty());
-    for ((a, w, _), (res, _, _)) in &f.rows {
+    let mask_pass = pass.starts_with("mask");
+    for ((a, w, step), (res, _, _)) in &f.rows {
         let end = a + w / 8 - 1;
+        if mask_pass && (step == "ones" || step == "zeros") {
+            continue;
+        }
         if hidden.iter().any(|&(s, e)| *a <= e && end >= s) {
             assert!(
                 res == "masked" || res == "skipped" || res == "exc2e",
@@ -236,6 +260,98 @@ fn the_mask_fixture_is_whole_and_masked() {
     }
     assert_eq!(regs.len(), 121);
     assert_eq!(f.rows.len(), 4 * 121);
+}
+
+/// Mask tier 2: 119 registers; the 8 CAN mailbox `LENGTH` words held bits outside their pattern
+/// and were left unwritten (`busy`), every other register was restored and held. The mailbox
+/// words are RAM with power-on contents: their saved and restored values are masked.
+#[test]
+fn the_mask_2_fixture_is_whole_and_masked() {
+    let (f, _) = whole_and_masked("mask-2", &["masked"]);
+    let mut regs = std::collections::BTreeSet::new();
+    let (mut busy, mut held) = (0, 0);
+    for ((a, _, step), (res, _, class)) in &f.rows {
+        regs.insert(*a);
+        let mailbox =
+            (0x2006_c400..0x2006_c800).contains(a) || (0x2006_d400..0x2006_d800).contains(a);
+        match step.as_str() {
+            "save" | "restore" if mailbox => assert_eq!(res, "masked", "{a:08x} {step}"),
+            _ => assert_eq!(res, "ok", "{a:08x} {step}"),
+        }
+        busy += usize::from(step == "save" && class.contains("busy"));
+        if step == "restore" {
+            assert!(class.contains("restore=held"), "{a:08x}: {class}");
+            held += 1;
+        }
+    }
+    assert_eq!((regs.len(), busy, held), (119, 8, 111));
+    assert_eq!(f.rows.len(), 119 + 3 * 111);
+}
+
+/// The fault-status pass with `--clear-status`, run twice on the same boot: before every case
+/// the routine writes 1 to `TRU0_STAT` bits 1:0 and `SEC0_GSTAT` bit 30. The facts the docs give
+/// as measured (`docs/devices/measured.md`) are read here from the fixtures.
+#[test]
+fn the_fault_status_clear_fixtures_are_whole() {
+    let one = whole_and_masked_file(
+        &fixture_of("fault-status-clear"),
+        "master",
+        "fault-status",
+        &["exc2e", "noexc"],
+    )
+    .0;
+    let two = whole_and_masked_file(
+        &fixture_of("fault-status-clear2"),
+        "master",
+        "fault-status",
+        &["exc2e", "noexc"],
+    )
+    .0;
+    let v = |f: &Records, a: u32, step: &str| {
+        let (res, val, _) = &f.rows[&(a, 32, step.to_string())];
+        assert_eq!(res, "ok", "{a:08x} {step}");
+        u32::from_str_radix(val, 16).unwrap()
+    };
+    let (gstat, tru_stat, tru_addr, cgu, smpu) = (
+        0x2000_4004,
+        0x2000_17ec,
+        0x2000_17e8,
+        0x2000_2008,
+        0x2000_6004,
+    );
+    for f in [&one, &two] {
+        assert!(f.head["plan"].ends_with(" clear"), "{}", f.head["plan"]);
+        for c in 0..10 {
+            for a in [tru_stat, gstat] {
+                let (res, _, _) = &f.rows[&(a, 32, format!("c{c}-clear"))];
+                assert_eq!(res, "cleared", "c{c} {a:08x}");
+            }
+        }
+        // the SEC0 hole (case 7) sets GSTAT.ADRERR; the clear before case 8 takes it away
+        assert_eq!(v(f, gstat, "c7-after") & 1 << 30, 1 << 30);
+        assert_eq!(v(f, gstat, "c8-before") & 1 << 30, 0);
+        // the TRU0 hole (the last case) sets ADDRERR and the error address
+        assert_eq!(v(f, tru_stat, "c9-after"), 2);
+        assert_eq!(v(f, tru_addr, "c9-after"), 0x1a0);
+    }
+    // run one began on a fresh boot; run two after it, with no restart: the clear took
+    // TRU0_STAT back to 0, ERRADDR kept 0x1a0, and the bits nothing wrote stayed set
+    assert_eq!(v(&one, tru_addr, "c0-before"), 0);
+    assert_eq!(v(&one, cgu, "c0-before") & 1 << 16, 0);
+    assert_eq!(v(&one, smpu, "c0-before") & 1 << 16, 0);
+    assert_eq!(v(&two, tru_stat, "c0-before"), 0);
+    assert_eq!(v(&two, tru_addr, "c0-before"), 0x1a0);
+    assert_eq!(v(&two, cgu, "c0-before") & 1 << 16, 1 << 16);
+    assert_eq!(v(&two, smpu, "c0-before") & 1 << 16, 1 << 16);
+}
+
+/// The slave's first read pass, by the master monitor's PEEK: 1530 32-bit registers, each read
+/// twice, all read.
+#[test]
+fn the_slave_fixture_is_whole_and_masked() {
+    let (f, ok) = whole_and_masked_file(&fixture_named("slave-p2-read"), "slave", "read", &[]);
+    assert_eq!((f.rows.len(), ok), (1530, 1530));
+    assert!(f.rows.keys().all(|(_, w, step)| *w == 32 && step == "r"));
 }
 
 #[test]
@@ -362,6 +478,14 @@ fn emulator_pass_matches_the_unit(pass: &str) {
 
 /// The same, with `args` given to `sweep.py emu`.
 fn emulator_pass_matches_the_unit_with(pass: &str, args: &[&str]) {
+    let mut all = vec!["emu", "--pass", pass];
+    all.extend_from_slice(args);
+    emulator_matches(&format!("master-p2-{pass}"), pass, &all);
+}
+
+/// `sweep.py ARGS` (with the images, `--out` and `--run-dir` added) against the fixture
+/// `unit-NAME.tsv`, apart from the known list `known-KNOWN.tsv` (`known.tsv` for `read`).
+fn emulator_matches(name: &str, known: &str, sweep_args: &[&str]) {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let (Some(bootloader), Some(testos), Some(_)) = (
         env("HW_SWEEP_BOOTLOADER"),
@@ -377,14 +501,15 @@ fn emulator_pass_matches_the_unit_with(pass: &str, args: &[&str]) {
     }
     let _one = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
-    let dir = scratch(&format!("pass-{pass}")).expect("a scratch directory");
-    let emu = dir.join(format!("emu-master-p2-{pass}.tsv"));
+    let dir = scratch(&format!("pass-{name}")).expect("a scratch directory");
+    let emu = dir.join(format!("emu-{name}.tsv"));
     let sweep = root().join("tools/hw-sweep/sweep.py");
-    let o = Command::new("python3")
-        .arg("-I")
-        .arg(&sweep)
-        .args(["emu", "--pass", pass])
-        .args(args)
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I").arg(&sweep).args(sweep_args);
+    if sweep_args[0] == "emu-session" {
+        cmd.arg("--session").arg(dir.join("session"));
+    }
+    let o = cmd
         .arg("--bootloader")
         .arg(&bootloader)
         .arg("--testos")
@@ -399,11 +524,12 @@ fn emulator_pass_matches_the_unit_with(pass: &str, args: &[&str]) {
         .unwrap();
     assert!(
         o.status.success(),
-        "sweep.py emu --pass {pass}: {}{}",
+        "sweep.py {}: {}{}",
+        sweep_args.join(" "),
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
-    let unit = records(&fixture_of(pass));
+    let unit = records(&fixture_named(name));
     let ours = records(&emu);
     let (uc, ec) = (&unit.head["chain"], &ours.head["chain"]);
     for image in ["waffle-boot", "testos"] {
@@ -421,17 +547,17 @@ fn emulator_pass_matches_the_unit_with(pass: &str, args: &[&str]) {
         .arg("-I")
         .arg(&sweep)
         .arg("compare")
-        .arg(fixture_of(pass))
+        .arg(fixture_named(name))
         .arg(&emu)
         .arg("--known")
-        .arg(known_of(pass))
+        .arg(known_of(known))
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&o.stdout);
     eprintln!("{}", report.lines().take(5).collect::<Vec<_>>().join("\n"));
     assert!(
         o.status.success(),
-        "{pass}: differences the known list does not list, or entries that no longer differ:\n\
+        "{name}: differences the known list does not list, or entries that no longer differ:\n\
          {report}{}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -456,6 +582,55 @@ fn the_emulator_fault_status_pass_matches_the_unit() {
 #[test]
 fn the_emulator_mask_pass_matches_the_unit() {
     emulator_pass_matches_the_unit("mask");
+}
+
+/// Mask tier 2 (`sweep.py emu --pass mask --tier 2`).
+#[test]
+fn the_emulator_mask_2_pass_matches_the_unit() {
+    emulator_matches(
+        "master-p2-mask-2",
+        "mask-2",
+        &["emu", "--pass", "mask", "--tier", "2"],
+    );
+}
+
+/// The fault-status pass with its clear list, on a fresh boot.
+#[test]
+fn the_emulator_fault_status_clear_pass_matches_the_unit() {
+    emulator_matches(
+        "master-p2-fault-status-clear",
+        "fault-status-clear",
+        &["emu", "--pass", "fault-status", "--clear-status"],
+    );
+}
+
+/// The same pass run a second time on the same boot (`--repeat 2`): what the first run's
+/// refused reads left, and what its clears took away, is what the second run starts with.
+#[test]
+fn the_emulator_fault_status_clear_second_run_matches_the_unit() {
+    emulator_matches(
+        "master-p2-fault-status-clear2",
+        "fault-status-clear2",
+        &[
+            "emu",
+            "--pass",
+            "fault-status",
+            "--clear-status",
+            "--repeat",
+            "2",
+        ],
+    );
+}
+
+/// The slave's read pass, by the master monitor's PEEK (`sweep.py emu-session --core slave`,
+/// about 50 s on the translator).
+#[test]
+fn the_emulator_slave_read_pass_matches_the_unit() {
+    emulator_matches(
+        "slave-p2-read",
+        "slave",
+        &["emu-session", "--core", "slave"],
+    );
 }
 
 /// The timer cases with the hardware-true timer rules, on the timed tier.

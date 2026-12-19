@@ -345,6 +345,36 @@ class Derived(unittest.TestCase):
         self.assertIn('20000004\t32\tr\texc2e', text, 'faults are kept')
         self.assertIn('# masked reads.tsv ', text)
 
+    def test_mask_of_a_mask_pass_keeps_the_writable_bits(self):
+        reads = ('start\tend\tcore\tclass\treason\n'
+                 '2006c400\t2006c4ff\tboth\tmasked\tmailbox RAM\n')
+        unit = ('# hw-sweep 1\n# side unit\n# core master\n# pass mask-2\n'
+                'addr\twidth\tstep\tresult\tvalue\tclass\n'
+                '2006c400\t32\tsave\tok\t00004d2e\tpattern=0000ffff\n'
+                '2006c400\t32\tones\tok\t0000ffff\t-\n'
+                '2006c400\t32\tzeros\tok\t00000000\t-\n'
+                '2006c400\t32\trestore\tok\t00004d2e\trestore=held\n'
+                '2006c410\t32\tsave\tok\t000015ab\tpattern=0000000f,busy\n'
+                '20063004\t32\tsave\tok\t00000000\tpattern=ffffffff\n')
+        with tempfile.TemporaryDirectory() as d:
+            up = write(d, 'unit.tsv', unit)
+            rp = write(d, 'reads.tsv', reads)
+            out = os.path.join(d, 'out.tsv')
+            self.assertEqual(sweep.mask_records(up, out, rp), 3)
+            with open(out) as f:
+                text = f.read()
+            facts = sweep.mask_facts(sweep.read_records(out)[1])
+        self.assertNotIn('4d2e', text)
+        self.assertNotIn('15ab', text)
+        self.assertIn('2006c400\t32\tsave\tmasked\t-\tpattern=0000ffff,reason=masked\n', text)
+        self.assertIn('2006c400\t32\tones\tok\t0000ffff\t-\n', text)
+        self.assertIn('2006c400\t32\trestore\tmasked\t-\trestore=held,reason=masked\n', text)
+        self.assertIn('2006c410\t32\tsave\tmasked\t-\tpattern=0000000f,busy,reason=masked\n', text)
+        self.assertIn('20063004\t32\tsave\tok\t00000000\t', text, 'outside the range')
+        self.assertEqual(facts[0x2006C400]['writable'], 0xFFFF)
+        self.assertTrue(facts[0x2006C400]['restored'])
+        self.assertNotIn('w1c', facts[0x2006C400], 'no candidates from a hidden value')
+
     def test_compact_runs_read_back_as_the_same_rows(self):
         unit = self.UNIT + ''.join('2000200%x\t32\tr\tok\t00000000\t-\n' % (4 * k)
                                    for k in range(4))

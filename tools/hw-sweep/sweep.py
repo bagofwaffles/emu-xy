@@ -744,9 +744,12 @@ def with_pass(meta, spec):
 
 
 def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, keep=None,
-        path='ram-boot', spec=None, cpu=None):
+        path='ram-boot', spec=None, cpu=None, repeat=1):
     """A pass in emu-xy, open loop; the read pass when `spec` is None. A case pass runs with
-    CASE_RUN_KEYS and on the `cpu` tier (translator, or timed for its `time` rules)."""
+    CASE_RUN_KEYS and on the `cpu` tier (translator, or timed for its `time` rules). `repeat`:
+    the pass's requests that many times in one boot, with no restart between (the routine and
+    the plan loaded again, every block run again, the results read back again), and the last
+    run recorded: what a unit gives when a pass is run again in the same session."""
     if spec is None:
         info = build()
         blocks = plan('master')
@@ -764,8 +767,9 @@ def emu(bootloader, testos, out=None, watch=False, start_ms=None, interp=False, 
     # writes the same records.
     bound = READ_RECORDS
     while True:
-        out_dir = emu_run(run_dir, requests(info, plan_data, blocks, watch, bound, image, flags),
-                          pre, start, interp, path, run_keys, cpu)
+        reqs = requests(info, plan_data, blocks, watch, bound, image, flags)
+        reqs = reqs + reqs[1:] * (repeat - 1)
+        out_dir = emu_run(run_dir, reqs, pre, start, interp, path, run_keys, cpu)
         words, _ = results_from(replies(os.path.join(out_dir, 'cdc.log')))
         n = words.get(RES_ADDR + 8)
         if n is None or n <= bound:
@@ -857,10 +861,11 @@ def records(words):
     return out
 
 
-def served(out_dir):
-    """{addr: (served_by, backing reads)} of the run's mmr_master.tsv (the MMR audit, counted
-    over the whole run from the OS's start: the boot chain's accesses and the routine's)."""
-    p = os.path.join(out_dir, 'mmr_master.tsv')
+def served(out_dir, core='master'):
+    """{addr: (served_by, backing reads)} of the run's mmr_master.tsv, or mmr_slave.tsv for the
+    slave (the MMR audit, counted over the whole run from the OS's start: the boot chain's
+    accesses and the routine's)."""
+    p = os.path.join(out_dir, 'mmr_%s.tsv' % core)
     if not os.path.exists(p):
         return {}
     return {int(r['addr'], 16): (r['served_by'], int(r['backing_reads'])) for r in read_tsv(p)}
@@ -977,9 +982,9 @@ def decode(out_dir, out, blocks=None, meta=None, rows=None):
     return rows
 
 
-def add_emu_classes(rows, out_dir):
-    """Each row's `emu=` class from the run's MMR audit (none when it has no audit)."""
-    by = served(out_dir)
+def add_emu_classes(rows, out_dir, core='master'):
+    """Each row's `emu=` class from the run's MMR audit of `core` (none when it has no audit)."""
+    by = served(out_dir, core)
     for a, n, step, res, val, cls in rows:
         e = emu_class(by.get(a))
         if e and res not in ('skipped', 'hang'):
@@ -1332,9 +1337,11 @@ def mask_rows(blocks, recs):
     kept-clear bit was set) is not written. An exception at a later step is that step's result
     (`at=write` or `at=read`); the steps after it are `skipped` up to the restore, which always
     runs. The restore row says `restore=held` or `restore=FAILED`; `ivhw` on it when ILAT's
-    hardware error bit was set after the sequence."""
+    hardware error bit was set after the sequence. A register in a range reads.tsv masks has its
+    saved and restored values hidden (`mask_hide`)."""
     per = block_records(recs)
     rows = []
+    hidden = ranges(os.path.join(HERE, 'reads.tsv'), 'master')
     for bi, (_, lst) in enumerate(blocks):
         got = per.get(bi, [])
         pairs = list(zip(got[0::2], got[1::2]))
@@ -1373,7 +1380,23 @@ def mask_rows(blocks, recs):
                 rows.append((a, n, 'restore', 'ok', hexw(rest, n), ['restore=FAILED'] + cls))
             else:
                 rows.append((a, n, 'restore', 'ok', hexw(rest, n), ['restore=held'] + cls))
-    return rows
+    return [mask_hide(hidden, r) for r in rows]
+
+
+MASK_HIDDEN_STEPS = ('save', 'restore')
+
+
+def mask_hide(cls_ranges, row):
+    """A mask pass's row (addr, nbytes, step, result, value, classes) with reads.tsv's `masked`
+    class applied: the saved and restored values are what the register held (in the CAN
+    mailboxes, RAM's power-on contents, which can identify a chip), so they lose their value;
+    the ones and zeros read-backs are the pattern through the register's writable bits and
+    stay, so the writable mask survives the masking."""
+    a, n, step, res, val, cls = row
+    c, _ = read_class(cls_ranges, a, n)
+    if c != 'masked' or step not in MASK_HIDDEN_STEPS or res != 'ok':
+        return row
+    return (a, n, step, 'masked', '-', [x for x in cls if x != 'live'] + ['reason=masked'])
 
 
 def mask_facts(rows):
@@ -1400,10 +1423,12 @@ def mask_facts(rows):
         rs = st.get('restore')
         f['restored'] = bool(rs and 'restore=held' in rs[2])
         s, o, z = vals['save'], vals['ones'], vals['zeros']
-        if None not in (s, o, z, pat):
+        if None not in (o, z, pat):
             m = (1 << w) - 1
             f.update(writable=o & ~z & pat & m, ones_differ=(o ^ pat) & m, zeros_differ=z & m,
-                     stuck1=o & z & m, w1c=s & ~o & pat & m, w1s=~s & o & z & pat & m)
+                     stuck1=o & z & m)
+            if s is not None:       # hidden by the mask (mask_hide): no candidates from it
+                f.update(w1c=s & ~o & pat & m, w1s=~s & o & z & pat & m)
         out[a] = f
     return out
 
@@ -2991,18 +3016,21 @@ def report(unit_path, emu_path, known_path=None):
 def mask_records(src, dst, reads_path=None, compact=False):
     """Write `src` (a record file) to `dst` with reads.tsv's classes applied as a pass would
     apply them today: a row a `masked` range touches loses its value (`masked`, with `live` kept
-    when the two reads differed), one a `skip` or `labelled` range touches becomes `skipped`.
+    when the two reads differed), one a `skip` or `labelled` range touches becomes `skipped`; in
+    a mask pass's file only the saved and restored values of a masked range go (`mask_hide`).
     For a unit's file whose values must not be committed, and for re-masking a file recorded
     before a range was added. With `compact`, runs of equal 32-bit rows are written as one
     `a-b` row (`compact_lines`). Returns the number of rows changed."""
     hdr_lines, rows = [], []
-    core = 'master'
+    core, mask_pass = 'master', False
     with open(src) as f:
         for line in f:
             line = line.rstrip('\n')
             if line.startswith('#') or line.startswith('addr\t') or not line:
                 if line.startswith('# core '):
                     core = line.split()[2]
+                if line.startswith('# pass '):
+                    mask_pass = line.split()[2] in MASK_PASSES
                 if line and not line.startswith('# masked '):
                     hdr_lines.append(line)
                 continue
@@ -3015,7 +3043,13 @@ def mask_records(src, dst, reads_path=None, compact=False):
         a, n = int(p[0], 16), int(p[1]) // 8
         c, _ = read_class(cls_ranges, a, n)
         cls = [] if p[5] == '-' else p[5].split(',')
-        if c == 'masked' and p[3] not in ('masked', 'skipped'):
+        if mask_pass and c == 'masked':
+            row = (a, n, p[2], p[3], p[4], cls)
+            hid = mask_hide(cls_ranges, row)
+            if hid != row:
+                p[3], p[4], p[5] = hid[3], hid[4], ','.join(hid[5])
+                changed += 1
+        elif c == 'masked' and p[3] not in ('masked', 'skipped'):
             p[3], p[4] = 'masked', '-'
             p[5] = ','.join([x for x in cls if x == 'live'] + ['reason=masked'])
             changed += 1
@@ -3111,7 +3145,8 @@ def reset_values(unit_path, emu_path, reg_path=None):
 def write_reset_values(unit_path, emu_path, out):
     hdr, _ = read_records(unit_path)
     vals = reset_values(unit_path, emu_path)
-    lines = ['# Reset values of the master\'s registers no device model gives a value: generated by',
+    lines = ['# Reset values of the %s\'s registers no device model gives a value: generated by'
+             % hdr.get('core', 'master'),
              '# tools/hw-sweep/sweep.py reset-values from the read pass fixture, the emulator\'s',
              '# record file and hrm_registers.tsv; do not edit (docs/devices/measured.md).',
              '# Each is the HRM\'s reset value and what the unit read where the emulator read',
@@ -5547,7 +5582,7 @@ class PeekSession(SlaveSession):
                  for _, lst in self.blocks for a, n, _, _ in lst if a in bad]
         rows.sort(key=lambda r: (r[0], r[1]))
         if self.link.audit_dir:
-            add_emu_classes(rows, self.link.audit_dir)
+            add_emu_classes(rows, self.link.audit_dir, 'slave')
         write_records(self.out, self.meta, rows)
         self.say(summary(self.out, rows, 0, len(bad)))
         return self.out
@@ -5683,6 +5718,9 @@ def main():
     ap.add_argument('--tier', choices=sorted(MASK_PASSES.values()),
                     help='--pass mask: the tier of writes.tsv (default 1, or the tier the owner\'s '
                          'go names); tier 2 is its own plan, session and record file (mask-2)')
+    ap.add_argument('--repeat', type=int, default=1,
+                    help='emu: run the pass this many times in one boot and record the last run '
+                         '(a unit\'s second run of a pass without a restart between)')
     ap.add_argument('--slave-srun', action='store_true',
                     help='--core slave: the srun way (the read routine on the slave), for a test '
                          'OS whose slave takes request 0x10; default the peek way')
@@ -5696,6 +5734,8 @@ def main():
                          '`[strict] gp_timer_hardware = true`, docs/board.md)')
     a = ap.parse_args()
     a.pass_ = mask_pass_of(a.pass_, a.tier, a.owners_go)
+    if a.repeat < 1 or (a.repeat > 1 and a.cmd != 'emu'):
+        sys.exit('--repeat is a count from 1, for emu')
     if a.clear_status and a.pass_ != 'fault-status':
         sys.exit('--clear-status is for --pass fault-status')
     if a.watch_hwerr and a.pass_ not in ('read', 'dense'):
@@ -5740,7 +5780,7 @@ def main():
         spec = None if a.pass_ == 'read' else pass_spec(a.pass_, a.core, a.records,
                                                          a.clear_status, only)
         emu(a.bootloader, a.testos, a.out, a.watch_hwerr, a.start_ms, a.interp, a.run_dir,
-            a.start, spec, a.cpu)
+            a.start, spec, a.cpu, a.repeat)
     elif a.cmd == 'unit':
         if a.resume and a.skip_hung:
             sys.exit('--resume or --skip-hung, not both')

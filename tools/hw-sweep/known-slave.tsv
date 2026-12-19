@@ -1,0 +1,128 @@
+# hw-sweep known differences, the slave's read pass: crates/cli/tests/hw_sweep/unit-slave-p2-read.tsv
+# against emu-xy's slave (sweep.py emu-session --core slave; compare --known). Format and rules as
+# known.tsv. The slave is a second BF703 of its own: the same registers and reset values as the
+# master's chip, after its own boot chain (the factory ROM booting it from the master over SPI,
+# then the test OS's slave image).
+addr	width	kind	mask	reason	removes
+2006c204	32	value	ff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006c288	32	value	8	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006c28c	32	value	80	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006c2a0	32	value	80	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006c2a4	32	value	40	CAN INT bit 6 (CANTX, read-only) follows the transmit pin, high at rest, as on the master (known.tsv); emu-xy keeps storage	a CAN model of the pin status
+2006c2b0	32	value	6060	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006c2b4	32	value	20	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d204	32	value	ff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d288	32	value	8	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d28c	32	value	80	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d2a0	32	value	80	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d2a4	32	value	40	CAN INT bit 6 (CANTX, read-only) follows the transmit pin, high at rest, as on the master (known.tsv); emu-xy keeps storage	a CAN model of the pin status
+2006d2b0	32	value	6060	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006d2b4	32	value	20	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20002048	32	value	20	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+200b1040	32	value	80000	CRC1 STAT and RESULT_CUR hold the slave chain's last CRC (a run value; the master's differs, known.tsv)	an emulator pass through the factory chain
+200b1050	32	value	5a80ed22	CRC1 STAT and RESULT_CUR hold the slave chain's last CRC (a run value; the master's differs, known.tsv)	an emulator pass through the factory chain
+2007c030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2007d030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2008a030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2008b030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2008c030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2008d030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+200a002c	32	value	8a05ed24	DMA18_ADDR_CUR reads 8a05ed24 on the slave as on the master: the end of a transfer the boot ROM or chain made on both chips (a run value)	an emulator pass through the factory chain
+2007e030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+2007f030	32	value	6000	DMA STAT bus-width bits (00006000, MBWID 1, PBWID 2, HRM Table 19-30) read 0 in emu-xy, as the reference boot emulator has them (docs/devices/dma.md, known.tsv)	the bus-width bits in devices::dma once the reference replay accepts them
+200c0008	32	value	3402001	DMC0_STAT holds the DDR controller's state after the unit's calibration (on the master it moves, known.tsv); emu-xy's DMC model reads 5	a DMC model of its status
+200c000c	32	value	440000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20003004	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2000302c	32	value	4	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20003084	32	value	20	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2006303c-20063040	32	value	ffff0000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20074000	32	value	1aa	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20074004	32	value	ff00	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008010	32	value	20	L2CTL0 STAT/ISTAT hold status the slave's run set (the HRM reset value is 0), as on the master (known.tsv): a run value	an L2 controller model
+20008014-20008018	32	value	f0f	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008038	32	value	ff	L2CTL0 STAT/ISTAT hold status the slave's run set (the HRM reset value is 0), as on the master (known.tsv): a run value	an L2 controller model
+20008040	32	value	8000000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008044	32	value	8020000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008048	32	value	8040000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2000804c	32	value	8060000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008050	32	value	8080000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008054	32	value	80a0000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008058	32	value	80c0000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2000805c	32	value	80e0000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20008060	32	value	4000000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+200080fc	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2004010c	32	value	4000	port C and PADS0 on the slave: pin levels and the slave chain's settings on its board (PADS0_PCFG0 1 as on the master)	a model of the slave board's pins
+20040124	32	value	4000	port C and PADS0 on the slave: pin levels and the slave chain's settings on its board (PADS0_PCFG0 1 as on the master)	a model of the slave board's pins
+2004012c	32	value	4000	port C and PADS0 on the slave: pin levels and the slave chain's settings on its board (PADS0_PCFG0 1 as on the master)	a model of the slave board's pins
+20040404	32	value	1	port C and PADS0 on the slave: pin levels and the slave chain's settings on its board (PADS0_PCFG0 1 as on the master)	a model of the slave board's pins
+20041020	32	value	128014	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20041024	32	value	81120414	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20041120	32	value	80144004	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20041124	32	value	4144004	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20041220	32	value	40040012	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20041224	32	value	40048112	PINT pin state and latches: the slave board's pin levels and edges since reset (a run value)	a model of the slave board's pins
+20000004	32	value	2000	RCU0_STAT bit 13 (not in HRM Table 35-16) is set on the unit's slave as on its master (known.tsv); BMODE (2, SPI slave boot) agrees	an explanation of bit 13
+20000024	32	value	89000000	RCU0_SVECT1 reads 89000000 on the slave as on the master (a start vector the boot chain wrote; the HRM reset value is 00c81010); emu-xy's chain leaves 0	an RCU model of SVECT1 and the factory chain's write
+20000060	32	value	400000	RCU0_MSG bit 22 differs: a chain value, as on the master (known.tsv)	an emulator pass through the factory chain
+20000070	32	value	20	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20205020	32	value	4	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20242100-20242104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20243100-20243104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20244100-20244104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20245100-20245104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20246100-20246104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20247100-20247104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20248100-20248104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20249100-20249104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024a100-2024a104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024b100-2024b104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024c100-2024c104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024d100-2024d104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024e100-2024e104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2024f100-2024f104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20250100-20250104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20251100-20251104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20254100-20254104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20255100-20255104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20256020	32	value	4	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20256100-20256104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20257100-20257104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20258100-20258104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2025d100-2025d104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2025e100-2025e104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2025f100-2025f104	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+202c2020	32	value	4	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+202c3020	32	value	4	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d00c	32	value	1000000	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d010	32	value	1010101	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d014	32	value	20200	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d01c	32	value	1000000	SMC0 B1CTL-B3CTL read 01000000 on the slave as on the master, where HRM Table A gives 0 (B0CTL's reset value, which the slave reads at B0CTL, is 01000000): an undocumented reset value or a chain value	reading them at the unit after each boot stage
+2005d020	32	value	1010101	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d024	32	value	20200	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d02c	32	value	1000000	SMC0 B1CTL-B3CTL read 01000000 on the slave as on the master, where HRM Table A gives 0 (B0CTL's reset value, which the slave reads at B0CTL, is 01000000): an undocumented reset value or a chain value	reading them at the unit after each boot stage
+2005d030	32	value	1010101	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d034	32	value	20200	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d03c	32	value	1000000	SMC0 B1CTL-B3CTL read 01000000 on the slave as on the master, where HRM Table A gives 0 (B0CTL's reset value, which the slave reads at B0CTL, is 01000000): an undocumented reset value or a chain value	reading them at the unit after each boot stage
+2005d040	32	value	1010101	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005d044	32	value	20200	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20006220	32	value	10	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20006800	32	value	500	SMPU SECURECTL reads 500 on the slave as on the master (known.tsv), not the HRM reset value 0: not yet explained	a manual that names the value, or a read after each boot stage
+200c8220	32	value	10	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+200c8800	32	value	500	SMPU SECURECTL reads 500 on the slave as on the master (known.tsv), not the HRM reset value 0: not yet explained	a manual that names the value, or a read after each boot stage
+20005000	32	value	ad	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2000584c	32	value	ffffffff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20005980	32	value	1	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+20005a00-20005b34	32	value	2	SPU0_SECUREP reads 2 on the slave as on the master where the HRM reset value is 1: a chain value (something before the monitor writes them); emu-xy keeps 0	reading them at the unit after each boot stage
+20043020-20043024	32	value	ff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005f010	32	value	ffff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005f02c	32	value	7ff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005f410	32	value	ffff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+2005f42c	32	value	7ff	a reset value the HRM gives and the unit's slave read (the slave's presets, crates/bus/src/measured/reset_values_slave.tsv); emu-xy presets the master only	the slave's presets
+1fc00000	32	value	11800000	not yet explained: the first word of the core MMR block reads 11800000 on the slave as on the master (known.tsv); emu-xy leaves it to storage	the core register at this address modelled
+1fc00008	32	value	20000	not yet explained: L1DM_DSTAT 00020000 and DCPLB_FAULT_ADDR 0000000c on the slave: a supervisor read fault recorded at 0xc by the slave's chain (the master shows the same kind at 0x508, known-fault-status.tsv); emu-xy records none	which access of the slave's chain faults
+1fc0000c	32	value	c	not yet explained: L1DM_DSTAT 00020000 and DCPLB_FAULT_ADDR 0000000c on the slave: a supervisor read fault recorded at 0xc by the slave's chain (the master shows the same kind at 0x508, known-fault-status.tsv); emu-xy records none	which access of the slave's chain faults
+1fc02100	32	value	8000	core EVT_OVERRIDE reads 8000 on the slave as on the master (known.tsv): a chain value or an undocumented reset value	reading it at the unit after each boot stage
+1fc02104	32	value	1f	IMASK: the unit reads bits 4:0 set, as PRM Table 4-30 gives them (read-only, always set); emu-xy reads the stored register (known.tsv: cpu-bf's cli_clears_imask test from the oracle corpus expects them clear)	the owner's decision on the IMASK read
+1fc05000	32	value	e5050000	DSPID reads e5050000 on the slave as on the master (MAJOR 5, COREID 0: each chip is a single-core BF703); emu-xy gives the master its measured constants only	the constants on the slave too
+1fc09000	32	value	1	not yet explained: core page 1fc09000 reads 1 at +000 on the slave as on the master (known.tsv); the PRM lists no register there	the PRM's or the core's documentation
+1fc0a004	32	value	2031a6	the counter beside BP_CFG (live on the master, known.tsv) reads 002031a6 on the slave and did not move between the two reads; emu-xy keeps storage	a model of the counter

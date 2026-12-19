@@ -1,0 +1,38 @@
+# hw-sweep known differences, mask pass tier 2: crates/cli/tests/hw_sweep/unit-master-p2-mask-2.tsv
+# against emu-xy's pass (sweep.py emu --pass mask --tier 2; compare --known). Format and rules as
+# known.tsv. The CAN mailbox words' saved and restored values are masked on both sides
+# (reads.tsv): only their ones and zeros read-backs are compared.
+addr	width	kind	mask	reason	removes
+2006c410-2006c430/20	32	missing	*	the CAN mailbox LENGTH word held bits outside its pattern (0000000f) on the unit, power-on RAM contents, so the routine left it unwritten (busy) and recorded its save row only; emu-xy's mailbox storage reads 0 from power-on, so the routine writes it	nothing: the unit's power-on RAM is not modelled (and is masked)
+2006c7d0-2006c7f0/20	32	missing	*	the CAN mailbox LENGTH word held bits outside its pattern (0000000f) on the unit, power-on RAM contents, so the routine left it unwritten (busy) and recorded its save row only; emu-xy's mailbox storage reads 0 from power-on, so the routine writes it	nothing: the unit's power-on RAM is not modelled (and is masked)
+2006d410-2006d430/20	32	missing	*	the CAN mailbox LENGTH word held bits outside its pattern (0000000f) on the unit, power-on RAM contents, so the routine left it unwritten (busy) and recorded its save row only; emu-xy's mailbox storage reads 0 from power-on, so the routine writes it	nothing: the unit's power-on RAM is not modelled (and is masked)
+2006d7d0-2006d7f0/20	32	missing	*	the CAN mailbox LENGTH word held bits outside its pattern (0000000f) on the unit, power-on RAM contents, so the routine left it unwritten (busy) and recorded its save row only; emu-xy's mailbox storage reads 0 from power-on, so the routine writes it	nothing: the unit's power-on RAM is not modelled (and is masked)
+20043010	32	value	ffffff00	TIMER0_STOP_CFG keeps bits 7:0 on the unit (HRM Table 21-33, one bit a timer); emu-xy's timer model stores every bit	the timer model keeping bits 7:0
+20043030	32	value	ffffffff	TIMER0_STAT_ILAT reads 0 after the ones write on the unit (write-one-to-clear, HRM Table 21-31); emu-xy stores the write unless [strict] gp_timer_hardware is on (docs/devices/timer.md: the reference replay reads it back as written)	the hardware-true timer rules by default
+2004d000	32	value	fcc00000	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-23 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d080	32	value	fcc00000	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-24 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d008	32	value	fc00800a	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-29 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d088	32	value	fc00800a	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-30 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d020	32	value	fffffff8	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-27 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d0a0	32	value	fffffff8	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-28 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d024	32	value	ffffffff	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-31 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d0a4	32	value	ffffffff	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-32 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d028	32	value	fffffff8	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-21 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+2004d0a8	32	value	fffffff8	SPORT0 (master, plain storage in emu-xy): the unit keeps only the bits HRM Table 31-22 gives as R/W; emu-xy stores every bit	a write mask for SPORT0
+20063000	32	value	ffffffff	EPPI0_STAT (plain storage in emu-xy) reads 0 after the ones write on the unit: write-one-to-clear and read-only bits (HRM Table 32-64)	a write mask for EPPI0
+20063004	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+20063008	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+2006300c	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+20063010	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+20063014	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+20063018	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+2006301c	32	value	ffff0000	EPPI0 16-bit count and delay registers (plain storage in emu-xy) keep bits 15:0 on the unit (HRM Tables 32-48 to 32-66)	a write mask for EPPI0
+20063034	32	value	ffffff00	EPPI0_IMSK keeps bits 7:0 on the unit (HRM Table 32-61); emu-xy stores every bit	a write mask for EPPI0
+2006304c	32	value	fffffffc	EPPI0_CTL2 keeps bits 1:0 on the unit; emu-xy stores every bit	a write mask for EPPI0
+20070000	32	value	fffe4000	CNT0_CFG keeps 0001bffe of fffffffe on the unit; emu-xy stores every bit	a write mask for CNT0
+20070004	32	value	ffff8000	CNT0_IMSK keeps bits 14:0 on the unit; emu-xy stores every bit	a write mask for CNT0
+20070008	32	value	ffffffff	CNT0_STAT reads 0 after the ones write on the unit (write-one-to-clear, HRM Table 24-15); emu-xy stores the write	a write mask for CNT0
+20070010	32	value	ffff7fe0	CNT0_DEBNCE keeps 0000801f on the unit; emu-xy stores every bit	a write mask for CNT0
+20074004	32	value	ffff0000	HADC0_CHAN_MSK keeps bits 15:0 on the unit (HRM Table 34-7); emu-xy stores every bit	a write mask for HADC0
+20074008	32	value	fffc0000	HADC0_IMSK keeps bits 17:0 on the unit (HRM Table 34-10); emu-xy stores every bit	a write mask for HADC0
+2007400c	32	value	ffffffff	HADC0_STAT reads 0 after the ones write on the unit (write-one-to-clear and read-only bits, HRM Table 34-11); emu-xy stores the write	a write mask for HADC0

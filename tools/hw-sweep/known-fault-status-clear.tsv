@@ -1,0 +1,10 @@
+# hw-sweep known differences, fault-status pass with its clear list (--clear-status) on a fresh
+# boot: crates/cli/tests/hw_sweep/unit-master-p2-fault-status-clear.tsv against emu-xy's pass
+# (sweep.py emu --pass fault-status --clear-status; compare --known). Format and rules as
+# known.tsv. The same four as the pass without the clears (known-fault-status.tsv): the clears
+# themselves leave nothing that differs.
+addr	width	kind	mask	reason	removes
+00000000	32	value	80000	SEQSTAT bit 19 (NSPECABT, write-1-to-clear) is set on the unit before the first case: a chain value; emu-xy has it clear	not yet explained: which access of the chain aborts
+1fc00008-1fc0000c	32	value	3fcef7fc	L1DM_DSTAT and L1DM_DCPLB_FAULT_ADDR outside the refused reads: on the unit DSTAT reads 00020000 and the fault address 00000508 before the first case, and the fault address is 00000508 again before every case, so something between cases (the monitor's own accesses, or the chain) records a supervisor read fault at 508 that emu-xy does not. The refused reads themselves now match (each case's handler reads the address and 00020000)	not yet explained: which access records 508
+20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (as in the read pass, known.tsv)	-
+20004018	32	value	10000	SEC0_FSID holds the fault of the unit's run (a run value, as in the read pass)	-
