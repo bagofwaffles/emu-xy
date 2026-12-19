@@ -3,8 +3,8 @@
 **Source:** a unit, not the manual. The hardware sweep (`tools/hw-sweep/`) read every system
 MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after the
 chain the fixtures' headers name (the factory first stage, waffle-boot 0.9.66, the test OS
-started from RAM). Four passes ran on the same unit; their masked record files are the fixtures
-in `crates/cli/tests/hw_sweep/`:
+started from RAM). Five passes ran on the same unit; their record files (masked where a read
+could hold a unit value) are the fixtures in `crates/cli/tests/hw_sweep/`:
 
 | Pass | Fixture | What it read |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ in `crates/cli/tests/hw_sweep/`:
 | dense | `unit-master-p2-dense.tsv` | every word of the 250 pages whose one word read a value |
 | fault-status | `unit-master-p2-fault-status.tsv` | the status registers before and after one refused read, ten cases |
 | mask | `unit-master-p2-mask.tsv` | the bits TIMER0's and six DMA channels' registers keep |
+| case-timer | `unit-master-p2-case-timer.tsv` | timer 7 driven through the cases of `tools/hw-sweep/cases/timer.case` (T0 to T11), with the core cycle of each access; run on 2026-12-19 with waffle-boot 0.9.66 |
 
 The tables below are made from them and compiled into the bus crate (`crates/bus/src/
 measured/`). Everything here applies to the **master only**, on the OS board, and is on by
@@ -196,8 +197,8 @@ emu-xy does now (in the device models, not in a table: [timer.md](timer.md), [dm
 | --- | --- | --- | --- |
 | `TIMER0_DATA_IMSK`, `STAT_IMSK`, `TRG_MSK` | bits 7:0 | the same | Tables 21-26, 21-32, 21-42 |
 | `TMRn_CFG` | bits 16:0 | the same | Table 21-36 |
-| `TMRn_CNT` | reads 1, ignores writes | the same (the model does not count) | Table 21-37 (R/NW) |
-| `TMRn_PER`, `WID`, `DLY` | read 0 after ones while stopped and idle | **not changed**: read back what was written | p. 21-5, Table 21-6 |
+| `TMRn_CNT` | reads 1, ignores writes | the same | Table 21-37 (R/NW) |
+| `TMRn_PER`, `WID`, `DLY` | read 0 after ones while stopped and idle | the same (the write is lost in IDLE mode) | p. 21-5, Table 21-6 |
 | DMA `CFG` | `0xD7F7F77E` (EN not written) | `0xD7F7F77F` | Table 19-26 |
 | DMA `DSCPTR_PRV`, `XCNT_CUR`, `YCNT_CUR` | ignore writes | the same | Tables 19-29, 19-32, 19-35 (R/NW) |
 | DMA `STAT` | reads `0x6000`, ignores writes but the W1C bits | **not changed**: reads 0 when idle | Table 19-30 |
@@ -205,11 +206,13 @@ emu-xy does now (in the device models, not in a table: [timer.md](timer.md), [dm
 
 Only TIMER0 (the BF703 has one timer block) and those six channels were measured. The other
 channels, MDMA's included, follow the same rules because the HRM gives every channel one
-register set. Two differences are kept because the reference boot emulator's replay
-(`crates/devices/tests/refboot_replay.rs`) compares reads that the change would alter:
+register set. The timer's `PER`, `WID` and `DLY` were thought to break the reference boot
+emulator's replay, which reads `TMR7_PER` back right after writing it (the hold run's `mmr.log`
+line 229); the timer cases showed that a write while the timer is stopped in PWMOUT mode is
+read back at once (case T3b), and the firmware sets PWMOUT before that write, so the replay is
+unchanged. One difference is kept because the replay (`crates/devices/tests/refboot_replay.rs`)
+compares reads that the change would alter:
 
-- `TMR7_PER` is read back right after being written, before the timer starts (the hold run's
-  `mmr.log` line 229); on the unit it would read the active value, 0.
 - Every DMA `STAT` read: the unit reads the bus-width fields, MBWID 1 and PBWID 2 (`0x6000`, four
   bytes each side), on every channel; the reference has 0 there. With them set, the replay
   finds 51,384 read mismatches (DMA4, 5, 10, 11, 12, 13's `STAT`, from line 5149953 on). Both
@@ -252,14 +255,41 @@ Left as they are, with their known-list entries:
   waits for the owner.
 - UART `STAT` `CTS` and `SCTS`: they follow the CTS pin's level on the board, which no manual
   gives; the counters need the UART chapter read first.
-- DMA `STAT`'s bus-width and run fields, and the timer's `PER`/`WID`/`DLY` while idle (above):
-  both change the reference replay's outcome and wait for the owner.
+- DMA `STAT`'s bus-width and run fields (above): they change the reference replay's outcome
+  and wait for the owner.
+
+## The timer cases (`case-timer`)
+
+The case pass drove timer 7 through starts, stops, requests, buffered writes and programming
+errors and recorded each access's core cycle (`tools/hw-sweep/cases/timer.case`, README "Case
+passes"). Run on a unit on 2026-12-19 with waffle-boot 0.9.66; only timer 7 was measured. What
+it showed, and what the model does now, is in [timer.md](timer.md): the count computed on read,
+the `IRQMODE` request timing, graceful and abrupt stops, `ERR_TYPE` and `STAT_ILAT`, `CFG` kept
+while running, the broadcast registers, and `PER`/`WID`/`DLY` buffered and lost while idle. The
+request timing, the graceful stop, the missing period floor and `STAT_ILAT`'s write-one-to-clear
+change the reference replay or the firmware's timing, so they are behind the board's `[strict]
+gp_timer_hardware` ([board.md](../board.md)), off by default; the rest is on for every run.
+
+With the key on, on the timed tier, emu-xy's pass differs from the unit's in two places
+(`tools/hw-sweep/known-case-timer.tsv`): `SEC0_SCTL19` (`TIMER0_STAT`'s source control, which
+emu-xy's chain enables, as the read pass found) and the counts the T2 samples happen to read,
+both inside the rule. Without the key the request times of T4 and T6 differ (a period after the
+start, not at `DLY`, `DLY + WID` or the period), T6's graceful stop is immediate, and from T8 on
+each case fails to put `STAT_ILAT` back: the routine clears it by writing ones, which the
+reference-compatible rules store.
+
+T6's abrupt-stop poll misses its tolerance of 150 counts on both sides (unit 162, emu-xy 177 on
+the timed tier): the poll's first read already saw the timer stopped, and the 162 counts are the
+cost of the op that wrote `RUN_CLR` (about 520 cycles a case op on the unit) and the read. The
+case file keeps the tolerance so the plan stays the one the unit ran; the next unit run of the
+cases should widen it.
 
 ## The check
 
 `crates/cli/tests/hw_sweep.rs` checks:
 
-- each pass's fixture is whole and masked;
+- each pass's fixture is whole and masked (the case pass's is whole: every case done, every
+  register put back, only the registers the routine may touch);
 - the fault table agrees with the read and dense fixtures, each constant with the dense
   fixture and each reset value with the read fixture;
 - with the images the unit ran and the Blackfin toolchain, emu-xy's own pass of each kind

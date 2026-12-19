@@ -641,6 +641,7 @@ def script(reqs, start_ns, pre=()):
 
 # `[os]` lines every emulator board gets (`--no-presets`: `reset_values = false`).
 OS_KEYS = []
+STRICT_KEYS = []                # the board's [strict] keys (--gp-timer-hardware)
 
 
 def board_file(bootloader, testos, limit_ns, interp=False, run_keys=(), cpu=None):
@@ -649,7 +650,8 @@ def board_file(bootloader, testos, limit_ns, interp=False, run_keys=(), cpu=None
     byte, and the MMR audit that says what served each read."""
     lines = ['# hw-sweep read pass (tools/hw-sweep/sweep.py emu)', '[images]',
              'bootloader = "%s"' % bootloader, '[os]', 'crc = "s06"', 'os = "%s"' % testos,
-             'stall_ms = %d' % (limit_ns // 1_000_000 + 1000)] + OS_KEYS + ['[usb]', 'host = true',
+             'stall_ms = %d' % (limit_ns // 1_000_000 + 1000)] + OS_KEYS + (
+                 ['[strict]'] + STRICT_KEYS if STRICT_KEYS else []) + ['[usb]', 'host = true',
              '[io]', 'mmr_audit = true', '[run]', 'limit_ns = %d' % limit_ns] + list(run_keys)
     if not interp:
         lines += ['[cpu]', 'tier = "%s"' % (cpu or 'translator')]
@@ -727,6 +729,8 @@ def emu_meta(info, bootloader, testos, path, spec=None):
                 chain='first-stage=emu-xy waffle-boot=%s testos=%s start=%s'
                       % (sha16(bootloader), sha16(testos), path),
                 emu_xy=git_commit())
+    if STRICT_KEYS:
+        meta['strict'] = ' '.join(k.replace(' ', '') for k in STRICT_KEYS)
     return with_pass(meta, spec)
 
 
@@ -940,7 +944,7 @@ def rows_from(blocks, recs):
 
 HEADER_KEYS = [('side', 'side'), ('core', 'core'), ('point', 'point'), ('pass', 'pass_'),
                ('probe', 'probe'), ('plan', 'plan'), ('chain', 'chain'), ('unit', 'unit'),
-               ('emu-xy', 'emu_xy'), ('cpu', 'cpu'), ('run', 'run')]
+               ('emu-xy', 'emu_xy'), ('cpu', 'cpu'), ('run', 'run'), ('strict', 'strict')]
 
 
 def write_records(path, meta, rows):
@@ -2464,9 +2468,11 @@ def case_report(unit_path, emu_path, known_path=None):
     lines = ['# hw-sweep case comparison', '',
              '- unit: %s (%s side, r = CCLK/SCLK0 %.3f, %s)' % (
                  os.path.basename(unit_path), uh.get('side'), ru, ufrom),
-             '- emu: %s (%s side, cpu tier %s, %s, r %.3f, %s)' % (
+             '- emu: %s (%s side, cpu tier %s, %s, %s, r %.3f, %s)' % (
                  os.path.basename(emu_path), eh.get('side'), eh.get('cpu', '?'),
-                 eh.get('run', 'default run settings'), re_, efrom)]
+                 eh.get('run', 'default run settings'),
+                 'strict %s' % eh['strict'] if eh.get('strict') else 'no strict keys', re_,
+                 efrom)]
     if uh.get('plan') != eh.get('plan'):
         lines.append('- the plans differ: unit %s, emu %s' % (uh.get('plan'), eh.get('plan')))
     if untimed:
@@ -5685,6 +5691,9 @@ def main():
                     help='unit --pass case-*: the first case only, its rows printed')
     ap.add_argument('--timed', dest='cpu', action='store_const', const='timed',
                     help='emu, emu-session --pass case-*: the timed tier (for `time` rules)')
+    ap.add_argument('--gp-timer-hardware', action='store_true',
+                    help='emu, emu-session: the GP timers\' hardware-true rules (the board\'s '
+                         '`[strict] gp_timer_hardware = true`, docs/board.md)')
     a = ap.parse_args()
     a.pass_ = mask_pass_of(a.pass_, a.tier, a.owners_go)
     if a.clear_status and a.pass_ != 'fault-status':
@@ -5693,6 +5702,8 @@ def main():
         sys.exit('--watch-hwerr is for the read routine (--pass read or dense)')
     if a.no_presets:
         OS_KEYS.append('reset_values = false')
+    if a.gp_timer_hardware:
+        STRICT_KEYS.append('gp_timer_hardware = true')
     if a.cases and a.pass_ not in CASE_TIERS:
         sys.exit('--cases is for the case passes')
     only = [x for x in (a.cases or '').split(',') if x] or None

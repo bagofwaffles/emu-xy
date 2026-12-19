@@ -21,10 +21,10 @@ addr	width	kind	mask	reason	removes
 20003008-20003018	32	value	1	not yet explained: unlisted DPM0 words read 1 on the unit; the HRM gives no registers here	a manual that names them
 20004018	32	value	10000	SEC0 FSID and CPND hold the fault and pending interrupt of the unit's run (a run value: the test OS's state at the read)	an emulator run whose interrupts match the unit's
 20004408-2000440c	32	value	44d	SEC0 FSID and CPND hold the fault and pending interrupt of the unit's run (a run value: the test OS's state at the read)	an emulator run whose interrupts match the unit's
-20004808	32	value	5	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL20)	the factory chain
-20004898	32	value	5	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL20)	the factory chain
-200048a0	32	value	105	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL20)	the factory chain
-200048a8	32	value	105	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL20)	the factory chain
+20004808	32	value	5	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL19 to SCTL21)	the factory chain
+20004898	32	value	5	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL19 to SCTL21)	the factory chain
+200048a0	32	value	105	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL19 to SCTL21)	the factory chain
+200048a8	32	value	105	SEC0 SCTL: emu-xy's chain enables sources the unit's did not (SCTL1, SCTL19 to SCTL21)	the factory chain
 20005a00-20005b34	32	value	2	SPU0_SECUREP reads 2 on the unit where the HRM's reset value is 1 (a chain value: something before the monitor writes them); emu-xy keeps 0	reading them at the unit after each boot stage
 20006228-200067fc	32	value	20102a08	SMPU0: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
 20006800-2000681c	32	value	500	SMPU0: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage

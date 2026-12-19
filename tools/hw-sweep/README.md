@@ -29,13 +29,14 @@ reset values and the other measured behaviour from them (`docs/devices/measured.
 - `passes.S`: the second routine, built once for the fault-status probe and once for the mask
   pass (below). The read routine's binary is left as it was.
 - `cases.S` and `cases/`: the case routine and the behaviour cases it runs (`--pass case-timer`,
-  below; not yet run on a unit).
+  below; run on a unit on 2026-12-19 with waffle-boot 0.9.66).
 - `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
   a unit (or in emu-xy) request by request, writes the record file, compares two record files and
   checks a write list against the table.
 - `known.tsv`: the differences between the read pass's fixture and emu-xy's pass, each with why
   it differs (or "not yet explained" and what it would take) and what would remove it;
-  `known-dense.tsv`, `known-fault-status.tsv` and `known-mask.tsv` the same for the other passes.
+  `known-dense.tsv`, `known-fault-status.tsv`, `known-mask.tsv` and `known-case-timer.tsv` the
+  same for the other passes (the case list by case and step).
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -442,11 +443,13 @@ Watch for:
 
 ## Behaviour cases (`--pass case-timer`)
 
-Not yet run on a unit. The passes above read registers, or write each one in a fixed pattern;
+Run on a unit on 2026-12-19 with waffle-boot 0.9.66 (the fixture
+`crates/cli/tests/hw_sweep/unit-master-p2-case-timer.tsv`). The passes above read registers, or write each one in a fixed pattern;
 a behaviour case drives one device through a short sequence (start a timer, wait for its
 request, stop it) and records what it saw and when, so emu-xy's device model can be checked
 against what the hardware does over time, not only against reset values. Built and tested in
 emu-xy and against the stand-in monitor; the session at the unit is below.
+`known-case-timer.tsv` lists what emu-xy's pass still differs in, and why.
 
 - `cases.S`: the case routine, a third routine beside `sweep.S` and `passes.S` (whose binaries are
   unchanged). It interprets a case written as data (the plan) and enforces the safety rules
@@ -545,35 +548,46 @@ or can exceed a bound by its own count.
 All on timer 7, with its output disabled and its SEC sources not enabled (the cases poll the
 latches). P, W, D are in SCLK0 counts (100 MHz; 4 core cycles each).
 
-| Case | Measures | The manual says | emu-xy today |
+| Case | Measures | The manual says | The unit (2026-12-19) |
 | --- | --- | --- | --- |
 | T0 | reads only, not armed: TIMER0, PORTA to PORTC, TRU0, the SEC's timer 7 sources; 32 samples of `WDOG0_STAT` | WDOG0 counts down at SCLK0: slope -0.25 per cycle | -0.25 |
-| T1 | `CNT` against `CYCLES` while running; `CNT` after the stop | counts SCLK0 (slope 0.25), keeps its value after a stop | `CNT` reads 1 |
-| T2 | `CNT` read back to back for P = 2000; again after a restart | runs 1 to P; 0 or 1 at enable | reads 1 |
-| T3a | `PER`, `WID`, `DLY` written in IDLE | not writable: read 0 | stored |
-| T3b | written while stopped in PWMOUT, read before and after the start | buffered: 0 before, the values after | the values at once |
-| T3c | `PER` written while running | old value until the period ends | new value at once |
-| T3d | a `PER` written in IDLE, then the mode set | lost | kept |
-| T4 | first request per IRQMODE (P 20000, D 4000, W 6000) | D, D + W, P; then each period | P for every mode |
+| T1 | `CNT` against `CYCLES` while running; `CNT` after the stop | counts SCLK0 (slope 0.25), keeps its value after a stop | 0.25; kept |
+| T2 | `CNT` read back to back for P = 2000; again after a restart | runs 1 to P; 0 or 1 at enable | 4 to 1997; counts again from the restart |
+| T3a | `PER`, `WID`, `DLY` written in IDLE | not writable: read 0 | 0 |
+| T3b | written while stopped in PWMOUT, read before and after the start | buffered: 0 before, the values after | the values at once (the manual's 0 is wrong) |
+| T3c | `PER` written while running | old value until the period ends | new value 4019 counts after the start (P 4000) |
+| T3d | a `PER` written in IDLE, then the mode set | lost | lost; a value set in PWMOUT kept across mode changes |
+| T4 | first request per IRQMODE (P 20000, D 4000, W 6000) | D, D + W, P; then each period | 4027, 10039, 20030; then each period |
 | T5 | masking and the latch | latches unmasked only; holds while masked | the same |
-| T6 | graceful stop, abrupt stop, graceful stop then restart in the period | RUN until the period ends; at once; runs on | at once every time; restart starts a new train |
-| T7 | single pulse, IRQMODE 2, 1 and 3 | request at the end, at D, none; RUN clears itself | the same within a read |
-| T8 | programming errors: pulse with W 0, P 1, W + D > P | `ERR_TYPE` and `STAT_ILAT` set, the timer runs on | both read 0 |
-| T9 | `CFG` written while running | ignored | stored (used at the next start) |
-| T10 | `BCAST_PER` with `BPEREN` | reaches `PER` at the period's end [inference] | storage only: the poll times out (reported) |
-| T11 | a second `RUN_SET` while running | no restart | the same |
+| T6 | graceful stop, abrupt stop, graceful stop then restart in the period | RUN until the period ends; at once; runs on | RUN cleared at 20020; stopped by the first read; request at 20041 |
+| T7 | single pulse, IRQMODE 2, 1 and 3 | request at the end, at D, none; RUN clears itself | the same; `CNT` holds D + W |
+| T8 | programming errors: pulse with W 0, P 1, W + D > P | `ERR_TYPE` and `STAT_ILAT` set, the timer runs on | `0xc000`, `0x8000`, `0xc000`; `STAT_ILAT` bit 7 |
+| T9 | `CFG` written while running | ignored | ignored |
+| T10 | `BCAST_PER` with `BPEREN` | reaches `PER` at the period's end [inference] | reads 0; `PER` took it at 10042 |
+| T11 | a second `RUN_SET` while running | no restart | no restart |
 
 In emu-xy (`sweep.py emu --pass case-timer`, translator tier, `[run] quantum_ns = 250` set by the
-tool; `--timed` for the timed tier): every case runs to its end, every restore holds, and the
-rows show the right-hand column. `time` rules are compared between the sides only on the timed
-tier; on the others each side is still checked against the manual.
+tool; `--timed` for the timed tier): every case runs to its end. The timer model follows the
+unit's column ([docs/devices/timer.md](../../docs/devices/timer.md)); the request timing, the
+graceful stop and `STAT_ILAT`'s write-one-to-clear only with `--gp-timer-hardware` (the board's
+`[strict] gp_timer_hardware = true`, which the record header names as `strict`). Without it the
+T4 and T6 request times are a period after the start and T6's graceful stop is immediate, and
+from T8 on each case fails to put `STAT_ILAT` back. `time` rules are compared between the sides
+only on the timed tier; on the others each side is still checked against the manual. The test
+(`crates/cli/tests/hw_sweep.rs`) runs the pass with `--gp-timer-hardware --timed`.
+
+T6's abrupt stop misses its tolerance of 150 counts on both sides (unit 162): the poll's first
+read saw the timer stopped, and the 162 counts are the cost of the op that wrote `RUN_CLR`
+(about 520 core cycles a case op on the unit) and the read. Widen it to 250 before the next unit
+run of the cases (changing it changes the plan's hash, so the fixture's plan would no longer
+match).
 
 From the design: `TIMER0_RUN` itself and `STOP_CFG` are not writable by a case (a write to either
 reaches every timer); the cases use the `_SET` and `_CLR` registers, so the design's T6(d) and
 the `RUN` write of T11 are left out. T12 (the SEC's pending bit) and the core timer cases are not
 written: both need writes the owner has not allowed (the SEC and core MMRs are denied).
 
-### At the unit (not yet run)
+### At the unit (run on 2026-12-19)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3:
 
@@ -597,8 +611,9 @@ With the test OS started from RAM as under "On a unit", steps 1 to 3:
 6. `sweep.py emu --pass case-timer ...` and `compare build/unit-master-p2-case-timer.tsv
    build/emu-master-p2-case-timer.tsv`: per case, the manual's prediction, the unit's result and
    emu-xy's, with whether each side matches the manual. A second emulator file with `--timed`
-   compares the `time` rules between the sides too. No known list exists yet: every model gap
-   shows as a difference until `known-case-timer.tsv` is written from this first unit file.
+   compares the `time` rules between the sides too, and `--gp-timer-hardware` gives the timers
+   the hardware-true rules. Give `--known known-case-timer.tsv` to `compare` to leave out the
+   differences it explains.
 
 Watch for:
 

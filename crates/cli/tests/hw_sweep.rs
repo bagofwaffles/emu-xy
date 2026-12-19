@@ -1,14 +1,18 @@
 //! The hardware sweep's passes (`tools/hw-sweep/`) against their fixtures, a unit's master MMR
 //! reads at the test OS's monitor masked by `tools/hw-sweep/reads.tsv`, and the tables made from
-//! them (`crates/bus/src/measured/`, `docs/devices/measured.md`). Four fixtures in `hw_sweep/`:
+//! them (`crates/bus/src/measured/`, `docs/devices/measured.md`). Five fixtures in `hw_sweep/`:
 //! the read pass (every register page, one word of each other page), the dense pass (every word
 //! of the pages whose one word read a value), the fault-status pass (what a refused read leaves
-//! behind) and the mask pass (the bits TIMER0's and six DMA channels' registers keep).
+//! behind), the mask pass (the bits TIMER0's and six DMA channels' registers keep) and the timer
+//! cases (`tools/hw-sweep/cases/timer.case`: timer 7 driven through starts, stops, requests and
+//! errors, with the core cycle of every record).
 //!
 //! - **The fixtures** are whole and masked: each header names its pass and the chain with the
 //!   images' SHA-256 prefixes, every row is a record, and no row a masked or skipped range of
 //!   reads.tsv touches holds a value. The dense fixture writes each run of equal words as one
-//!   `a-b` row; it reads back as one row a word.
+//!   `a-b` row; it reads back as one row a word. The case fixture holds only reads of the
+//!   registers the case routine may read (TIMER0, PORTA to PORTC, WDOG0, `TRU0_GCTL`, the SEC's
+//!   `FCTL` and source registers) and needs no mask.
 //! - **The measured tables** agree with them: every reset value is what the unit read, no
 //!   reset-value register faults, every measured constant is what the unit read, and (with
 //!   `python3`) `read_faults.tsv` is what `sweep.py read-faults` makes from the read and dense
@@ -20,7 +24,9 @@
 //!   unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the SHA-256
 //!   prefixes in the fixtures' headers, and runs `EMU_XY` (a release build; else this build's
 //!   `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise. The passes run
-//!   one at a time: they share `sweep.py`'s build directory.
+//!   one at a time: they share `sweep.py`'s build directory. The timer cases run with the GP
+//!   timers' hardware-true rules (`[strict] gp_timer_hardware`, `docs/board.md`) on the timed
+//!   tier, so their `time` rules are compared between the two sides too.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -295,8 +301,67 @@ fn scratch(name: &str) -> Option<PathBuf> {
     Some(d)
 }
 
+/// The timer cases: every case ran to its end on the unit and every register it put back held;
+/// every row is a read or write of a register the case routine may touch, or a row of its own
+/// (address 0: `sti`, a case's end).
+#[test]
+fn the_case_timer_fixture_is_whole() {
+    let f = records(&fixture_of("case-timer"));
+    for (k, v) in [("side", "unit"), ("core", "master"), ("pass", "case-timer")] {
+        assert_eq!(f.head.get(k).map(String::as_str), Some(v), "header {k}");
+    }
+    let chain = f.head.get("chain").expect("a chain header");
+    for image in ["waffle-boot", "testos"] {
+        assert!(chain_sha(chain, image).is_some(), "the chain names {image}");
+    }
+    assert!(!f.head.contains_key("unit"), "no unit label");
+    // TIMER0, PORTA to PORTC, WDOG0, TRU0_GCTL, SEC0_FCTL and the SEC's source registers
+    let allowed = [
+        (0x2004_3000, 0x2004_31ff),
+        (0x2004_0000, 0x2004_017f),
+        (0x2004_6000, 0x2004_60ff),
+        (0x2000_17f4, 0x2000_17f4),
+        (0x2000_4010, 0x2000_4010),
+        (0x2000_4800, 0x2000_4bff),
+    ];
+    let mut cases = std::collections::BTreeSet::new();
+    let mut held = 0;
+    for ((a, w, step), (res, val, _)) in &f.rows {
+        assert_eq!(*w, 32, "{step}");
+        let case = step.split('.').next().unwrap();
+        cases.insert(case.to_string());
+        assert!(
+            *a == 0 || allowed.iter().any(|&(lo, hi)| (lo..=hi).contains(a)),
+            "{a:08x} {step}"
+        );
+        assert!(
+            val.len() == 8 && u32::from_str_radix(val, 16).is_ok(),
+            "{step}: {val}"
+        );
+        match step.split('.').nth(1).unwrap_or("") {
+            "end" => assert_eq!(res, "done", "{step}"),
+            "restore" => {
+                assert_eq!(res, "held", "{a:08x} {step}");
+                held += 1;
+            }
+            "stop" => assert_eq!(res, "stopped", "{step}"),
+            _ => assert!(
+                matches!(res.as_str(), "ok" | "wrote" | "saved" | "held"),
+                "{a:08x} {step}: {res}"
+            ),
+        }
+    }
+    assert_eq!(cases.len(), 15, "T0 to T11 with T3a to T3d: {cases:?}");
+    assert!(held > 100, "{held} restores");
+}
+
 /// emu-xy's pass `pass` against the unit's fixture, apart from the pass's known list.
 fn emulator_pass_matches_the_unit(pass: &str) {
+    emulator_pass_matches_the_unit_with(pass, &[]);
+}
+
+/// The same, with `args` given to `sweep.py emu`.
+fn emulator_pass_matches_the_unit_with(pass: &str, args: &[&str]) {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let (Some(bootloader), Some(testos), Some(_)) = (
         env("HW_SWEEP_BOOTLOADER"),
@@ -318,7 +383,9 @@ fn emulator_pass_matches_the_unit(pass: &str) {
     let o = Command::new("python3")
         .arg("-I")
         .arg(&sweep)
-        .args(["emu", "--pass", pass, "--bootloader"])
+        .args(["emu", "--pass", pass])
+        .args(args)
+        .arg("--bootloader")
         .arg(&bootloader)
         .arg("--testos")
         .arg(&testos)
@@ -389,4 +456,10 @@ fn the_emulator_fault_status_pass_matches_the_unit() {
 #[test]
 fn the_emulator_mask_pass_matches_the_unit() {
     emulator_pass_matches_the_unit("mask");
+}
+
+/// The timer cases with the hardware-true timer rules, on the timed tier.
+#[test]
+fn the_emulator_case_timer_pass_matches_the_unit() {
+    emulator_pass_matches_the_unit_with("case-timer", &["--gp-timer-hardware", "--timed"]);
 }

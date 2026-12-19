@@ -1,0 +1,8 @@
+# hw-sweep known differences, case pass case-timer: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-timer.tsv against emu-xy's pass with the GP timers' hardware-true rules on the
+# timed tier (sweep.py emu --pass case-timer --gp-timer-hardware --timed, then compare --known).
+# One row a difference: the case, its step (`*` for the whole case), why it differs, and what
+# would remove it.
+case	step	reason	removes
+T0	35	SEC0_SCTL19 (TIMER0_STAT, not SSTAT): emu-xy's chain enables the source (5, SEN and IEN) where the unit's factory chain left it 0; the read pass lists the same word (known.tsv)	the factory chain
+T2	14	the counts the 400 samples happen to read: both sides stay within 1 to the period (the rule), and the sampling phase against the period differs by a few counts with the cost of each read	a range rule compared by its bounds

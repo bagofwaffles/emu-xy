@@ -162,6 +162,19 @@ class RamBoot(unittest.TestCase):
                       sweep.ram_boot_problem(self.frames(sweep.HL_NO_HOLD, hello=False)))
 
 
+class BoardFile(unittest.TestCase):
+    def test_strict_keys_reach_the_board_only_when_given(self):
+        self.assertNotIn('[strict]', sweep.board_file('b.ldr', 't.ldr', 1_000_000_000))
+        sweep.STRICT_KEYS.append('gp_timer_hardware = true')
+        try:
+            text = sweep.board_file('b.ldr', 't.ldr', 1_000_000_000)
+        finally:
+            sweep.STRICT_KEYS.clear()
+        lines = text.splitlines()
+        i = lines.index('[strict]')
+        self.assertEqual(lines[i + 1], 'gp_timer_hardware = true')
+
+
 class Records(unittest.TestCase):
     def test_runs_expand_over_the_blocks_probes(self):
         blocks = [('b0', [(0x100, 4, None, None), (0x104, 4, 'skip', {'reason': 'x'}),
