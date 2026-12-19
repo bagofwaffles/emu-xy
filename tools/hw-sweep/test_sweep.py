@@ -266,7 +266,13 @@ class Compare(unittest.TestCase):
             self.assertIn('20000014-20000020/c 32 value: gone', text)
 
     def test_the_committed_known_list_parses(self):
-        self.assertEqual(sweep.read_known(os.path.join(HERE, 'known.tsv')), [])
+        known = sweep.read_known(os.path.join(HERE, 'known.tsv'))
+        self.assertTrue(known)
+        for addrs, w, kind, _, reason, removes in known:
+            self.assertIn(kind, ('value', 'live', 'fault', 'reset value', 'chain value',
+                                 'coverage', 'missing'))
+            self.assertTrue(reason and removes, '%08x has a reason and a removal' % addrs[0])
+
 
 class Derived(unittest.TestCase):
     """mask, read-faults and reset-values: the files made from a unit's record file."""

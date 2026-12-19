@@ -9,6 +9,12 @@
 //! - **The measured tables** agree with it: every reset value is what the unit read, no
 //!   reset-value register faults, and (with `python3`) `read_faults.tsv` is what
 //!   `sweep.py read-faults` makes from the fixture.
+//! - **The emulator's read pass** matches it apart from `tools/hw-sweep/known.tsv`'s entries;
+//!   an unlisted difference or a stale entry fails. Needs `python3`, `BFIN_GNU_BIN` (the
+//!   Blackfin toolchain that builds the probe routine), `HW_SWEEP_BOOTLOADER` (the waffle-boot
+//!   image the unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the
+//!   SHA-256 prefixes in the fixture's header, and runs `EMU_XY` (a release build; else this
+//!   build's `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -174,4 +180,78 @@ fn scratch(name: &str) -> Option<PathBuf> {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).ok()?;
     Some(d)
+}
+
+#[test]
+fn the_emulator_read_pass_matches_the_unit() {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let (Some(bootloader), Some(testos), Some(_)) = (
+        env("HW_SWEEP_BOOTLOADER"),
+        env("HW_SWEEP_TESTOS"),
+        env("BFIN_GNU_BIN"),
+    ) else {
+        eprintln!("SKIPPED: needs HW_SWEEP_BOOTLOADER, HW_SWEEP_TESTOS and BFIN_GNU_BIN");
+        return;
+    };
+    if Command::new("python3").arg("-V").output().is_err() {
+        eprintln!("SKIPPED: needs python3");
+        return;
+    }
+    let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
+    let dir = scratch("pass").expect("a scratch directory");
+    let emu = dir.join("emu-master-p2-read.tsv");
+    let sweep = root().join("tools/hw-sweep/sweep.py");
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(&sweep)
+        .args(["emu", "--bootloader"])
+        .arg(&bootloader)
+        .arg("--testos")
+        .arg(&testos)
+        .arg("--out")
+        .arg(&emu)
+        .arg("--run-dir")
+        .arg(dir.join("run"))
+        .env("EMU_XY", &exe)
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "sweep.py emu: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let unit = records(&fixture());
+    let ours = records(&emu);
+    let (uc, ec) = (&unit.head["chain"], &ours.head["chain"]);
+    for image in ["waffle-boot", "testos"] {
+        if chain_sha(uc, image) != chain_sha(ec, image) {
+            eprintln!(
+                "SKIPPED: {image} is not the image the unit ran ({:?} against {:?})",
+                chain_sha(ec, image),
+                chain_sha(uc, image)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(&sweep)
+        .arg("compare")
+        .arg(fixture())
+        .arg(&emu)
+        .arg("--known")
+        .arg(root().join("tools/hw-sweep/known.tsv"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&o.stdout);
+    eprintln!("{}", report.lines().take(5).collect::<Vec<_>>().join("\n"));
+    assert!(
+        o.status.success(),
+        "differences known.tsv does not list, or entries that no longer differ:\n{report}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

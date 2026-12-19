@@ -6,12 +6,14 @@ compares the two record files register by register. What the unit gives back is 
 for the emulator's device models: values at a known point of the boot, which addresses fault, which
 hold storage nobody models, which move by themselves.
 
-The emulator side runs. The unit side (`sweep.py unit`) is written and tested against a stand-in
-monitor and against emu-xy, but **it has not been run on a unit yet**.
+Both sides have run. The first unit pass (a unit's master at the test OS's monitor, 2026-12-18)
+is the fixture `crates/cli/tests/hw_sweep/unit-master-p2-read.tsv`, masked by `reads.tsv`; emu-xy
+takes its faulting reads and its reset values from it (`docs/devices/measured.md`), and
+`crates/cli/tests/hw_sweep.rs` checks emu-xy's own pass against it.
 
 - `hrm_registers.tsv`: the BF70x system registers (3000 addresses in 77 instances) with their
-  widths, made from the hardware reference's Appendix A by `hrm_extract.py`. Facts only: the
-  address, width, where the width came from, instance and name.
+  widths and reset values, made from the hardware reference's Appendix A by `hrm_extract.py`.
+  Facts only: the address, width, where the width came from, instance, name and reset value.
 - `reads.tsv`: the addresses the read pass does not read plainly, each with its reason: `skip`
   (a read changes something: FIFOs, read-to-clear registers, the OTP and the flash), `labelled`
   (for a later pass of its own), `masked` (read, but the value is not written to the record file)
@@ -24,7 +26,8 @@ monitor and against emu-xy, but **it has not been run on a unit yet**.
 - `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
   a unit (or in emu-xy) request by request, writes the record file, compares two record files and
   checks a write list against the table.
-- `known.tsv`: the differences between the unit and emu-xy that are understood. Empty.
+- `known.tsv`: the differences between the fixture and emu-xy's pass, each with why it differs
+  (or "not yet explained" and what it would take) and what would remove it.
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -133,8 +136,23 @@ python3 -I tools/hw-sweep/sweep.py compare UNIT.tsv EMU.tsv --known tools/hw-swe
 writes a Markdown report: each difference with its kind (`missing`, `coverage`, `fault`, `live`,
 `reset value`, `chain value`, `value`) and the differing bits, grouped by instance. Each row of
 `known.tsv` (address, width, kind, the bits it covers or `*`, reason, what would remove it)
-covers one understood difference. The exit status is 1 when a difference is on no row, or a row
-covers no difference (a fix that has landed: take the row out).
+covers understood differences: the address is one word (`20000000`), every word of a range
+(`20000000-2000003c`) or every `s` bytes of one (`2004d07c-2004dffc/80`). The exit status is 1
+when a difference is on no row, or a row covers no difference (a fix that has landed: take the
+row out).
+
+```bash
+python3 -I tools/hw-sweep/sweep.py mask UNIT.tsv --out FIXTURE.tsv
+python3 -I tools/hw-sweep/sweep.py read-faults FIXTURE.tsv --out crates/bus/src/measured/read_faults.tsv
+python3 -I tools/hw-sweep/sweep.py emu --no-presets ... --out EMU-NP.tsv
+python3 -I tools/hw-sweep/sweep.py reset-values FIXTURE.tsv EMU-NP.tsv \
+    --out crates/bus/src/measured/reset_values.tsv
+```
+
+`mask` applies `reads.tsv` to a unit's record file as a pass would today, for a file whose
+values must not be committed as they are (the header gets `# masked reads.tsv <sha>`).
+`read-faults` and `reset-values` make emu-xy's two measured tables from the fixture
+(`docs/devices/measured.md`): `reset-values` needs an emulator pass with the presets off.
 
 ```bash
 python3 -I tools/hw-sweep/sweep.py check-writes LIST [--core master]
@@ -155,7 +173,9 @@ python3 -I tools/hw-sweep/hrm_extract.py HRM.txt --out tools/hw-sweep/hrm_regist
 
 `HRM.txt` is a plain-text copy of the ADSP-BF70x hardware reference (not in the repository).
 Widths come from each register's diagram in its chapter (`figure`); 3 have none and take the
-address's alignment (`align`).
+address's alignment (`align`). Reset values come from Appendix A's reset value column, which the
+text has apart from its addresses but in the same order: the extraction pairs them in order and
+refuses when the counts differ.
 
 ## The session driver
 
@@ -237,14 +257,14 @@ first emulator run gives each block's count and a second run sends exactly the d
 About two minutes. The record file (`build/emu-master-p2-session.tsv`) is byte for byte the one
 `emu` writes from the same images.
 
-## On a unit: not yet run
+## On a unit
 
 `sweep.py unit` reaches the unit through waffle-boot's `tools/testos_mon.py` (its port handling
 and its frames): set `WAFFLE_BOOT_DIR` to a waffle-boot checkout, or `TESTOS_MON` to that file.
 The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It also needs
 `BFIN_GNU_BIN` (it builds the routine and plan as `emu` does).
 
-**None of this has been run on a unit.** The first session, with the owner at the unit:
+The first session, with the owner at the unit (run on 2026-12-18 with waffle-boot 0.9.66):
 
 0. Before the unit: `export WAFFLE_BOOT_DIR=... BFIN_GNU_BIN=...`, and `sweep.py emu` with the
    same `waffle-boot.ldr` (the release on the unit) and `waffle-test-mon.ldr`, for the
@@ -295,8 +315,9 @@ The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It
    on again, do steps 1 to 3 again, and run step 7 again: `--resume` reads the run note the hang
    left (without clearing it; the next `RUN` replaces it), carries on after the hung block, which
    stays `hung` (its rows `hang` in the record file) until the plan splits it.
-9. When every block is done or hung it writes `build/unit-master-p2-read.tsv`; then
-   `sweep.py compare build/unit-master-p2-read.tsv build/emu-master-p2-read.tsv --known
+9. When every block is done or hung it writes `build/unit-master-p2-read.tsv`. It holds values
+   that identify the unit until masked: `sweep.py mask` it into the fixture (check `reads.tsv`
+   first), then `sweep.py compare FIXTURE build/emu-master-p2-read.tsv --known
    tools/hw-sweep/known.tsv` and fill `known.tsv` from the report.
 
 The slave core, the second measurement point (before the OS starts), the labelled pass and the
@@ -313,5 +334,4 @@ mask pass (`writes.tsv`) come after that, each its own session.
   `WAFFLE_BOOT_DIR` set, one test imports `testos_mon.py` and checks its frames are this file's.
 - `emu-session` runs the driver against emu-xy by replay, as above: two sessions give the same
   file, the same as `emu`'s.
-- The unit link (`UnitLink`) itself, the closed loop over a real serial port, and every timing on
-  a unit have not run anywhere yet.
+- The unit link (`UnitLink`) ran the first master pass on a unit, the fixture.

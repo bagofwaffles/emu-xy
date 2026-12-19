@@ -79,7 +79,16 @@ reads these registers in its first 30 s.
 
 ## The check
 
-`crates/cli/tests/hw_sweep.rs` checks that the fixture is whole and masked, and that both tables
-agree with it. For a new unit pass, mask it with `sweep.py mask`, replace the fixture, and
-regenerate both tables: `read-faults`, and `reset-values` against an emulator pass made with
-`sweep.py emu --no-presets` (with the presets on, every preset would read as written).
+`crates/cli/tests/hw_sweep.rs` has three tests:
+
+- the fixture is whole and masked;
+- both tables agree with the fixture;
+- with the images the unit ran and the Blackfin toolchain, emu-xy's own read pass differs from
+  the fixture only where `known.tsv` says why.
+
+A new unit pass is applied as follows:
+
+1. Mask it with `sweep.py mask` and replace the fixture.
+2. Regenerate both tables: `read-faults`, and `reset-values` against an emulator pass made
+   with `sweep.py emu --no-presets` (with the presets on, every preset would read as written).
+3. Update `known.tsv` until the test passes.
