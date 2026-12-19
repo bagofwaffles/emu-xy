@@ -27,7 +27,8 @@
 //!   (Table 35-16, p. 1867: the bits are sticky "since the last time a hardware reset occurred").
 //!   Bits 0–3 are write-one-to-clear (Table 35-16; the reboot path at `0x8c043304` and the
 //!   bootloader's `system_reset` write `STAT = 0xf`). RSTOUT (bit 5) and the error bits 16–18 are
-//!   not modelled and read 0.
+//!   not modelled and read 0; on the OS board's master the bus shows ADDRERR (bit 16) over this
+//!   value after a refused read of an RCU0 hole (`bus::AddrErrors`).
 //! - `MSG`/`MSG_SET`/`MSG_CLR` hold one register (`// observed:` the routine at `0x08010270` reads
 //!   bit 16, C0L1INIT in Table 35-10, and sets it with `MSG_SET = 0x10000`; the reboot clears it
 //!   with `MSG_CLR = 0xffffffff`). `MSG_SET` and `MSG_CLR` read `MSG` (Tables 35-11 and 35-12 have

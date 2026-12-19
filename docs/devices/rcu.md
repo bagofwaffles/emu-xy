@@ -13,7 +13,9 @@ reset scope, Table 35-4 (p. 1848): `CRCTL.CRn`, `STAT`, `BCODE` and the RTC are 
 **Modelled:** BMODE from configuration (1, SPI master boot, on the master); the power-on cause
 bits come from the chip configuration (none by default, so `STAT` reads `0x100` as in the
 reference runs; the OS board passes the HRM's HWRST, `rcu::POWER_ON_CAUSE`). RSTOUT and the error
-bits 16–18 are not modelled (read 0). `MSG` with its set/clear aliases (which read `MSG`, not 0
+bits 16–18 are not the model's (read 0), except that on the OS board's master the bus sets
+ADDRERR (bit 16) when a read of an RCU0 hole is refused and keeps it write-one-to-clear (from the
+HRM, not measured: [measured.md](measured.md), "What a refused read leaves"). `MSG` with its set/clear aliases (which read `MSG`, not 0
 as Tables 35-11/35-12 say), `SVECT0`, `BCODE`, `CRCTL` and the cause bits are registers. `CTL`
 reads back without its R0/W bits 0–2. `SISTAT` mirrors `SIDIS`.
 
