@@ -1,81 +1,80 @@
 # hw-sweep write table: deny by default. An address is written by the mask pass only when an
 # `allow` row covers it and no `deny` row does. A deny always wins; among allow rows the narrowest
 # wins, so a register's own `allow-masked` row overrides its block's `allow`. Byte ranges, both
-# ends included (hex); block bases from hrm_registers.tsv. No pass writes yet: the mask pass waits
-# for the read pass's unit measurements, and each tier is its own session with the owner's go.
+# ends included (hex); block bases from hrm_registers.tsv. The mask pass (sweep.py --pass mask)
+# writes the 32-bit HRM registers of one tier, and each tier is its own session with the owner's
+# go; the routine holds the list it may write, made from this table when it is built.
 #   deny            never written, with the reason
 #   allow           the mask pattern: save, all ones, read, zeros, read, restore, read
-#   allow-masked    as allow, but the "ones" word leaves the enable bits clear (masked-ones)
-# core: master, slave or both. tier: the allow list's tier; `-` for deny rows. Sources: the
-# emulator's models (crates/devices/src), the device notes (docs/devices/*.md) and waffle-boot's
-# drivers; [inference] where none shows it; [to confirm] for a check still to make.
-start	end	core	rule	tier	reason
+#   allow-masked    as allow, but the "ones" word leaves the `clear` bits clear (masked-ones),
+#                   and a register that holds any of them set already is not written (busy)
+# core: master, slave or both. tier: the allow list's tier; `-` for deny rows. clear: the bits
+# the "ones" word leaves clear (hex), `-` for none. Sources: the emulator's models
+# (crates/devices/src), the device notes (docs/devices/*.md) and waffle-boot's drivers;
+# [inference] where none shows it.
+start	end	core	rule	tier	clear	reason
 # Irreversible, or reaching the flash
-20075000	20075fff	both	deny	-	OTPC0: OTP programming is irreversible; never read either
-20057000	20057fff	master	deny	-	SPI2 (master): the flash controller; TFIFO words are flash commands (spi2.rs)
-40000000	4fffffff	both	deny	-	SPI2's memory window: the flash
+20075000	20075fff	both	deny	-	-	OTPC0: OTP programming is irreversible; never read either
+20057000	20057fff	master	deny	-	-	SPI2 (master): the flash controller; TFIFO words are flash commands (spi2.rs)
+40000000	4fffffff	both	deny	-	-	SPI2's memory window: the flash
 # Clocks, memory, reset, power
-20000000	20000fff	both	deny	-	RCU0: system and core reset, boot vectors, BCODE, MSG (rcu.rs; docs/devices/rcu.md)
-20002000	20002fff	both	deny	-	CGU0: PLL and dividers; a wrong value stops the core or the DDR clock (cgu.rs)
-20003000	20003fff	both	deny	-	DPM0: power modes (hibernate, deep sleep)
-20008000	20008fff	both	deny	-	L2CTL0: L2 ECC and parity control
-200c0000	200c1fff	both	deny	-	DMC0: the DDR controller; the test OS and the routine run from DDR (dmc.rs)
-20046000	20046fff	both	deny	-	WDOG0: the monitor's own way out of a hang (wdog.rs)
+20000000	20000fff	both	deny	-	-	RCU0: system and core reset, boot vectors, BCODE, MSG (rcu.rs; docs/devices/rcu.md)
+20002000	20002fff	both	deny	-	-	CGU0: PLL and dividers; a wrong value stops the core or the DDR clock (cgu.rs)
+20003000	20003fff	both	deny	-	-	DPM0: power modes (hibernate, deep sleep)
+20008000	20008fff	both	deny	-	-	L2CTL0: L2 ECC and parity control
+200c0000	200c1fff	both	deny	-	-	DMC0: the DDR controller; the test OS and the routine run from DDR (dmc.rs)
+20046000	20046fff	both	deny	-	-	WDOG0: the monitor's own way out of a hang (wdog.rs)
 # Interrupts, protection, interconnect, triggers, watchpoints
-20004000	20004fff	both	deny	-	SEC0: the test OS's interrupts and the fault-to-reset path (sec.rs)
-20005000	20005fff	both	deny	-	SPU0: protection; lock bits are write-once until reset
-20006000	20006fff	both	deny	-	SMPU0: memory protection; lock bits
-200c8000	200c8fff	both	deny	-	SMPU1: memory protection; lock bits
-20001000	20001fff	both	deny	-	TRU0: triggers can start DMA and other masters
-20200000	202fffff	both	deny	-	SCB0: interconnect configuration
-2000c000	2000ffff	both	deny	-	SWU0-3: watchpoints raise SEC faults
-200cc000	200ccfff	both	deny	-	SWU4: watchpoints
-20077000	20079fff	both	deny	-	SWU5-7: watchpoints
+20004000	20004fff	both	deny	-	-	SEC0: the test OS's interrupts and the fault-to-reset path (sec.rs)
+20005000	20005fff	both	deny	-	-	SPU0: protection; lock bits are write-once until reset
+20006000	20006fff	both	deny	-	-	SMPU0: memory protection; lock bits
+200c8000	200c8fff	both	deny	-	-	SMPU1: memory protection; lock bits
+20001000	20001fff	both	deny	-	-	TRU0: triggers can start DMA and other masters
+20200000	202fffff	both	deny	-	-	SCB0: interconnect configuration
+2000c000	2000ffff	both	deny	-	-	SWU0-3: watchpoints raise SEC faults
+200cc000	200ccfff	both	deny	-	-	SWU4: watchpoints
+20077000	20079fff	both	deny	-	-	SWU5-7: watchpoints
 # Pins and links
-20040000	20040fff	both	deny	-	PORTA-C, PADS0: pins drive the panel, the role strap, the bridge's select and ready lines, the PSoC and Nordic (gpio.rs; docs/devices/gpio.md)
-20041000	20041fff	both	deny	-	PINT0-2: can raise interrupts (pint.rs); tier 2 at the earliest
-200d0000	200d0fff	master	deny	-	USB0 (master): the transport
-2005f000	2005ffff	both	deny	-	UART0/1: PSoC and Nordic links on the master, MIDI on the slave (uart.rs)
-20055000	20055fff	master	deny	-	SPI0 (master): the bridge (spi0.rs; docs/devices/bridge.md)
-20057000	20057fff	slave	deny	-	SPI2 (slave): the bridge
-2004e000	2004efff	master	deny	-	SPORT1 (master): the inter-core and codec TDM link (sport.rs)
-2004d000	2004dfff	slave	deny	-	SPORT0 (slave): the codec link (sport.rs)
-2004a000	2004afff	slave	deny	-	TWI0 (slave): codec, amplifier, regulator and CV DAC on I2C (twi.rs)
-2005d000	2005dfff	master	deny	-	SMC0 (master): the panel bus (display.rs)
-20076000	20076fff	slave	deny	-	MSI0 (slave): the eMMC; a CMD write with START issues card commands (rsi.rs)
+20040000	20040fff	both	deny	-	-	PORTA-C, PADS0: pins drive the panel, the role strap, the bridge's select and ready lines, the PSoC and Nordic (gpio.rs; docs/devices/gpio.md)
+20041000	20041fff	both	deny	-	-	PINT0-2: can raise interrupts (pint.rs); tier 2 at the earliest
+200d0000	200d0fff	master	deny	-	-	USB0 (master): the transport
+2005f000	2005ffff	both	deny	-	-	UART0/1: PSoC and Nordic links on the master, MIDI on the slave (uart.rs)
+20055000	20055fff	master	deny	-	-	SPI0 (master): the bridge (spi0.rs; docs/devices/bridge.md)
+20057000	20057fff	slave	deny	-	-	SPI2 (slave): the bridge
+2004e000	2004efff	master	deny	-	-	SPORT1 (master): the inter-core and codec TDM link (sport.rs)
+2004d000	2004dfff	slave	deny	-	-	SPORT0 (slave): the codec link (sport.rs)
+2004a000	2004afff	slave	deny	-	-	TWI0 (slave): codec, amplifier, regulator and CV DAC on I2C (twi.rs)
+2005d000	2005dfff	master	deny	-	-	SMC0 (master): the panel bus (display.rs)
+20076000	20076fff	slave	deny	-	-	MSI0 (slave): the eMMC; a CMD write with START issues card commands (rsi.rs)
 # DMA channels the boot chain runs (waffle-boot dma.h, lcd.c, the test OS's paint.c)
-20080000	20081fff	both	deny	-	DMA4/5: the bridge (SPI0)
-20084000	20085fff	both	deny	-	DMA8/9: SPI2; DMA9 also carries the first stage's handshake
-20086000	20089fff	both	deny	-	DMA10-13: the UARTs
-2008c000	2008dfff	both	deny	-	DMA16/17: MDMA0, which the display driver may take (lcd.c picks a stream by configuration) [to confirm]
-200a0000	200a3fff	both	deny	-	DMA18-21: MDMA1 [to confirm] and MDMA2, the display's
+20080000	20081fff	both	deny	-	-	DMA4/5: the bridge (SPI0)
+20084000	20085fff	both	deny	-	-	DMA8/9: SPI2; DMA9 also carries the first stage's handshake
+20086000	20089fff	both	deny	-	-	DMA10-13: the UARTs
+2008c000	2008dfff	both	deny	-	-	DMA16/17: MDMA0, which the display driver may take (lcd.c picks a stream by configuration)
+200a0000	200a3fff	both	deny	-	-	DMA18-21: MDMA1, CRC0's stream (waffle-boot crc.h WB_CRC_DMA), and MDMA2, the display's (paint.c)
+200b0000	200b0fff	both	deny	-	-	CRC0: the test OS runs it with MDMA1 (DMA18) for its flash and eMMC checks and the installer (waffle-boot src/board/install/crc.c opxy_crc32_fast, src/board/boot/ops.c, src/drivers/bf70x/crc.c); out of tier 1 since it may be in use while the monitor runs
+200b1000	200b1fff	both	deny	-	-	CRC1: in line with MDMA2, the display's stream (DMA20/21), which the test OS paints through; a CRC1 left on stops DMA21 (waffle-boot src/board/ui/display.c opxy_display_dma_take, src/testos/paint.c)
 # Crypto, debug, the clock
-200e0000	200e0fff	both	deny	-	PKTE0: crypto engine; may hold or receive key material
-200f0000	200f8fff	both	deny	-	TRNG0, PKA0, PKIC0: crypto engines
-20048000	20048fff	both	deny	-	TAPC0: debug and secure debug
-20012000	20012fff	both	deny	-	CSPFT0: secure debug and part features
-200d1000	200d1fff	both	deny	-	RTC0: the unit's clock (rtc.rs); IEN is a tier 2 candidate
+200e0000	200e0fff	both	deny	-	-	PKTE0: crypto engine; may hold or receive key material
+200f0000	200f8fff	both	deny	-	-	TRNG0, PKA0, PKIC0: crypto engines
+20048000	20048fff	both	deny	-	-	TAPC0: debug and secure debug
+20012000	20012fff	both	deny	-	-	CSPFT0: secure debug and part features
+200d1000	200d1fff	both	deny	-	-	RTC0: the unit's clock (rtc.rs); IEN is a tier 2 candidate
 # Core MMRs
-1fc00000	1fffffff	both	deny	-	core MMRs: EVT and IMASK (the routine's own handlers), L1 and CPLB control, core timer, BP_CFG, debug and trace
+1fc00000	1fffffff	both	deny	-	-	core MMRs: EVT and IMASK (the routine's own handlers), L1 and CPLB control, core timer, BP_CFG, debug and trace
 # The routine's own memory: not MMRs, listed so an address list can never hold them
-89f00000	89ffffff	both	deny	-	the monitor's load region: the routine and its results
+89f00000	89ffffff	both	deny	-	-	the monitor's load region: the routine and its results
 # Tier 1 (master): engines that are idle and that the test OS does not use
-20043060	2004315f	master	allow	1	TIMER0 TMR0-7 CFG, CNT, PER, WID, DLY with every timer stopped; the test OS uses CYCLES, not GP timers [inference; waffle-boot's handover.c and devtime.c touch timers: to confirm that the test OS leaves them stopped]
-2004301c	20043027	master	allow	1	TIMER0 DATA_IMSK, STAT_IMSK, TRG_MSK (not RUN, RUN_SET, the TRG actions or the broadcast registers)
-200b0004	200b001b	master	allow	1	CRC0 registers but CTL, INEN_SET and DFIFO [to confirm: waffle-boot has a CRC driver (crc.c); the test OS must leave CRC0 idle]
-200b0020	200b0050	master	allow	1	CRC0 registers past DFIFO
-200b0000	200b0003	master	allow-masked	1	CRC0 CTL: ones without the enable bit
-200b1004	200b101b	master	allow	1	CRC1 likewise
-200b1020	200b1050	master	allow	1	CRC1 likewise
-200b1000	200b1003	master	allow-masked	1	CRC1 CTL: ones without the enable bit
-2007c000	2007ffff	master	allow	1	DMA0-3: idle, not used by the boot chain [inference]; CFG only by its masked row
-20082000	20083fff	master	allow	1	DMA6/7: idle [inference]
-2008a000	2008bfff	master	allow	1	DMA14/15: idle [inference]
-2007c008	2007c00b	master	allow-masked	1	DMA0 CFG with EN clear
-2007d008	2007d00b	master	allow-masked	1	DMA1 CFG with EN clear
-2007e008	2007e00b	master	allow-masked	1	DMA2 CFG with EN clear
-2007f008	2007f00b	master	allow-masked	1	DMA3 CFG with EN clear
-20082008	2008200b	master	allow-masked	1	DMA6 CFG with EN clear
-20083008	2008300b	master	allow-masked	1	DMA7 CFG with EN clear
-2008a008	2008a00b	master	allow-masked	1	DMA14 CFG with EN clear
-2008b008	2008b00b	master	allow-masked	1	DMA15 CFG with EN clear
+20043060	2004315f	master	allow	1	-	TIMER0 TMR0-7 CFG, CNT, PER, WID, DLY with every timer stopped (TIMER0_RUN read 0 on the unit): the test OS uses the cycle counter, not GP timers; only the bootloader's hand-over touches TIMER0, to stop every timer (waffle-boot src/drivers/bf70x/timer.h, timer.c, src/board/boot/handover.c)
+2004301c	20043027	master	allow	1	-	TIMER0 DATA_IMSK, STAT_IMSK, TRG_MSK (not RUN, RUN_SET, the TRG actions or the broadcast registers)
+2007c000	2007ffff	master	allow	1	-	DMA0-3 (SPORT0 and SPORT1): waffle-boot never starts a SPORT or these channels; CFG only by its masked row
+20082000	20083fff	master	allow	1	-	DMA6/7 (SPI1): SPI1 is unused (OPXY_SPI_FLASH 2, OPXY_SPI_LINK 0 in waffle-boot src/include/waffle/board/values.h)
+2008a000	2008bfff	master	allow	1	-	DMA14/15 (EPPI0): waffle-boot has no EPPI driver
+2007c008	2007c00b	master	allow-masked	1	00000001	DMA0 CFG with EN clear
+2007d008	2007d00b	master	allow-masked	1	00000001	DMA1 CFG with EN clear
+2007e008	2007e00b	master	allow-masked	1	00000001	DMA2 CFG with EN clear
+2007f008	2007f00b	master	allow-masked	1	00000001	DMA3 CFG with EN clear
+20082008	2008200b	master	allow-masked	1	00000001	DMA6 CFG with EN clear
+20083008	2008300b	master	allow-masked	1	00000001	DMA7 CFG with EN clear
+2008a008	2008a00b	master	allow-masked	1	00000001	DMA14 CFG with EN clear
+2008b008	2008b00b	master	allow-masked	1	00000001	DMA15 CFG with EN clear
