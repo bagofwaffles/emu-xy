@@ -231,6 +231,7 @@ real firmware chains above.
 | Register | The unit | emu-xy before | emu-xy now | Manual |
 | --- | --- | --- | --- | --- |
 | SEC0 `SSTAT<n>` | 0 at rest, after the test OS's write of `0x100` to each | what was written (`0x100`) | `PND`/`ACT` from the model, write-one-to-clear, `ERR`/`ERRC` with `ERREN` ([sec.md](sec.md)) | HRM Table 8-27, pp. 310-311 |
+| SPI0/SPI2 `IMSK_SET`, `IMSK_CLR`; SPI0 `ILAT_CLR` | read as `IMSK` and `ILAT` read (0 at rest) | what was written | `IMSK` and `ILAT` ([spi.md](spi.md), [spi2.md](spi2.md)) | HRM Tables 29-20, 29-22, 29-23 (R/W1C and R/W1S bits of those registers) |
 
 ## The check
 

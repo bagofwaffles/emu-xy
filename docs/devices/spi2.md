@@ -29,6 +29,9 @@ and a word waiting; both re-evaluated after every SPI2 access and at the source'
   `RXCTL` `0x3d`/`0x38`, `IMSK_SET` of TF/RF, the TX handler clears TEN when done; TF/RF
   must not raise the status source by themselves or the handlers storm.
 - `// observed:` the flash is on SSEL1, pins PB10/11/12/15.
+- `IMSK_SET` and `IMSK_CLR` read `IMSK` (their fields are R/W1S and R/W1C bits of `IMSK`,
+  Tables 29-22 and 29-23, pp. 29-50 to 29-56; a unit reads them as `IMSK` reads,
+  [measured.md](measured.md)). `ILAT` and `ILAT_CLR` are storage here.
 
 **Not modelled:** the status source (errors, DMA mode), TX FIFO occupancy (drained at once: TFS
 reads 4 and TFF 0 even where TEN is off and the FIFO holds words, as in ADI's interrupt-mode

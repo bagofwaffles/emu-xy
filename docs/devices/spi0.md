@@ -16,7 +16,8 @@ latched answer is the RX FIFO's one word from the `TFIFO` write until an `RFIFO`
 before `RFIFO`. The peer is a `Spi0Peer`: `FirstByteAnswer` (the reference emulator's rule: the
 first byte of a selection answered with `spi0_answer`, `ff` otherwise) or `Scripted` (bytes in
 order). Every byte sent can be captured. The bridge's status path: TF latches when DMA4
-completes (the DMA model notifies), `ILAT` reads the latch, `IMSK_SET`/`CLR`, `STAT` W1C; latch
+completes (the DMA model notifies), `ILAT` and `ILAT_CLR` read the latch, `IMSK` and
+`IMSK_SET`/`CLR` the mask (Tables 29-19 to 29-23), `STAT` and `ILAT_CLR` W1C; latch
 & mask raises `0x25`, re-evaluated after those writes and at the source's `SEC0_END`. Always
 on (the reference emulator has it only with its `[bridge]` model; the one observable
 difference is `ILAT` reading the latch instead of memory).

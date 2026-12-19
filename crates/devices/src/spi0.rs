@@ -19,8 +19,9 @@
 //!   first byte of a selection with `spi0_answer` (`ff`, the slave acknowledging the boot
 //!   command) and `ff` after it, and records every byte (the reference's `spi0_tx.bin`).
 //! - The **bridge's status interrupt**: TF latches when the TX DMA channel (DMA4) completes
-//!   (the DMA model notifies this device); `ILAT` (`0x44`) reads the latch, `IMSK_SET`/`CLR`
-//!   (`0x38`/`0x34`) the mask, `STAT` is write-one-to-clear for it. Latch & mask raises the
+//!   (the DMA model notifies this device); `ILAT` (`0x44`) and `ILAT_CLR` (`0x48`) read the
+//!   latch, `IMSK` (`0x30`) and `IMSK_SET`/`CLR` (`0x38`/`0x34`) the mask they change (Tables
+//!   29-19 to 29-23), `STAT` and `ILAT_CLR` are write-one-to-clear for it. Latch & mask raises the
 //!   status source, re-evaluated after each of those accesses and at the source's `SEC0_END`.
 //!   The reference models this only with `[bridge]`; the emulator always has a slave, so it is
 //!   always on (the only difference is `ILAT` reading the latch instead of memory).
@@ -51,6 +52,8 @@ use std::rc::Rc;
 pub const SPI0_BASE: u32 = 0x2005_5000;
 /// `SPI0_SLVSEL`.
 pub const SLVSEL: u32 = SPI0_BASE + 0x18;
+/// `SPI0_IMSK`.
+pub const IMSK: u32 = SPI0_BASE + 0x30;
 /// `SPI0_IMSK_CLR`.
 pub const IMSK_CLR: u32 = SPI0_BASE + 0x34;
 /// `SPI0_IMSK_SET`.
@@ -59,6 +62,8 @@ pub const IMSK_SET: u32 = SPI0_BASE + 0x38;
 pub const STAT: u32 = SPI0_BASE + 0x40;
 /// `SPI0_ILAT`.
 pub const ILAT: u32 = SPI0_BASE + 0x44;
+/// `SPI0_ILAT_CLR`.
+pub const ILAT_CLR: u32 = SPI0_BASE + 0x48;
 /// `SPI0_RFIFO`.
 pub const RFIFO: u32 = SPI0_BASE + 0x50;
 /// `SPI0_TFIFO`.
@@ -224,7 +229,9 @@ impl Device for Spi0 {
                 self.rx_full = false;
                 MmrRead::Value(u64::from(self.resp))
             }
-            ILAT => MmrRead::Value(u64::from(self.lat)),
+            ILAT | ILAT_CLR => MmrRead::Value(u64::from(self.lat)),
+            // HRM Tables 29-21 to 29-23: the set and clear ports read the mask they change
+            IMSK | IMSK_SET | IMSK_CLR => MmrRead::Value(u64::from(self.imsk)),
             _ => MmrRead::Backing,
         }
     }
@@ -261,7 +268,8 @@ impl Device for Spi0 {
                 self.imsk &= !v;
                 self.irq(ctx);
             }
-            STAT => {
+            // HRM Table 29-20: `ILAT_CLR` is write-one-to-clear on `ILAT`, as `STAT` is
+            STAT | ILAT_CLR => {
                 self.lat &= !v;
                 self.irq(ctx);
             }
@@ -476,9 +484,16 @@ mod tests {
         assert_eq!(model_lines(&log), Vec::<String>::new(), "not masked in");
         w32(&mut b, IMSK_SET, STAT_TF);
         assert_eq!(model_lines(&log), ["sec raise 25"]);
+        // HRM Tables 29-20 to 29-23: the set and clear ports read the registers they change
+        for port in [IMSK, IMSK_SET, IMSK_CLR] {
+            assert_eq!(r32(&mut b, port), STAT_TF);
+        }
+        assert_eq!(r32(&mut b, ILAT_CLR), STAT_TF);
         w32(&mut b, IMSK_CLR, STAT_TF);
-        w32(&mut b, STAT, STAT_TF);
-        assert_eq!(r32(&mut b, ILAT), 0);
+        assert_eq!(r32(&mut b, IMSK_SET), 0);
+        w32(&mut b, ILAT_CLR, STAT_TF);
+        assert_eq!(r32(&mut b, ILAT), 0, "ILAT_CLR is write-one-to-clear");
+        assert_eq!(r32(&mut b, ILAT_CLR), 0);
         w32(&mut b, sec::END, STATUS_SID);
         assert_eq!(model_lines(&log), Vec::<String>::new());
         // a latch that stays while masked raises again at the retire

@@ -119,7 +119,9 @@
 //!   never raise the status source. Logged `spi2 tx underrun <n>`, `spi2 tx collision`.
 //! - **Interrupt**: the status source (`0x25` / `0x2d`) is a level, `ILAT & IMSK`, re-evaluated
 //!   after each `IMSK`/`STAT`/`ILAT_CLR` write and at the source's retire; the DMA channels'
-//!   own sources are the `dma` device's.
+//!   own sources are the `dma` device's. `IMSK_SET`/`IMSK_CLR` read `IMSK` and `ILAT_CLR` reads
+//!   `ILAT` (their fields are R/W1S and R/W1C bits of those registers, Tables 29-20, 29-22,
+//!   29-23).
 //!
 //! Not modelled: the chip-select signals' effect on the data path (the firmware's PA6/PB15
 //! handshake orders the transfers; the GPIO pins are mirrored by `bridge::PinMirror`), the
@@ -970,8 +972,11 @@ impl Device for Spi {
     fn read(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width) -> MmrRead {
         match addr - self.cfg.base {
             STAT => MmrRead::Value(u64::from(self.stat(ctx))),
-            ILAT => MmrRead::Value(u64::from(self.lat)),
-            IMSK => MmrRead::Value(u64::from(self.imsk)),
+            // HRM Tables 29-20, 29-22, 29-23: the clear and set ports' fields are R/W1C and
+            // R/W1S, the bits of `ILAT` and `IMSK`, so they read those registers (a unit reads
+            // them as `IMSK` and `ILAT` read, measured.md); a write is still stored, unread
+            ILAT | ILAT_CLR => MmrRead::Value(u64::from(self.lat)),
+            IMSK | IMSK_SET | IMSK_CLR => MmrRead::Value(u64::from(self.imsk)),
             TWCR => MmrRead::Value(u64::from(self.twcr)),
             TWC => MmrRead::Value(u64::from(self.twc_remaining())),
             RWCR => MmrRead::Value(u64::from(self.rwcr)),
@@ -1467,8 +1472,19 @@ mod tests {
         // write-one-to-clear, each on its own
         w32(&mut b, SPI2_BASE + STAT, STAT_TC);
         assert_eq!(stat(&mut b), STAT_TUR);
+        // HRM Tables 29-20, 29-22, 29-23: the clear and set ports read the registers they
+        // change, not what was written to them
+        let ilat = r32(&mut b, SPI2_BASE + ILAT);
+        assert_eq!(ilat & STAT_TUR, STAT_TUR);
+        assert_eq!(r32(&mut b, SPI2_BASE + ILAT_CLR), ilat);
+        for port in [IMSK, IMSK_SET, IMSK_CLR] {
+            assert_eq!(r32(&mut b, SPI2_BASE + port), STAT_TUR | STAT_TC);
+        }
         w32(&mut b, SPI2_BASE + ILAT_CLR, STAT_TUR);
         assert_eq!(stat(&mut b), 0);
+        assert_eq!(r32(&mut b, SPI2_BASE + ILAT_CLR) & STAT_TUR, 0);
+        w32(&mut b, SPI2_BASE + IMSK_CLR, STAT_TC);
+        assert_eq!(r32(&mut b, SPI2_BASE + IMSK_CLR), STAT_TUR);
         // TF (latched after every transfer with no count) still raises the status source
         w32(&mut b, SPI2_BASE + IMSK_SET, STAT_TF);
         assert!(model_lines(&log).iter().any(|l| l.starts_with("notified")));

@@ -14,7 +14,10 @@ assumptions are in [bridge.md](bridge.md).
 clocked; `STAT` (`ILAT` | RFS | TFS | RFE | TFF, write-one-to-clear; RFE while the RX
 FIFO is empty, TFF while the TX FIFO holds 8 words, which on the slave counts the words queued
 on the link that the master has not clocked yet; HRM Table 29-31, p. 29-11; SPIF, bit 0, below), `ILAT`, `ILAT_CLR`, `IMSK`,
-`IMSK_SET`/`CLR`; `TFIFO`/`RFIFO` (8 words); `SLVSEL` select/deselect logging as `spi0`
+`IMSK_SET`/`CLR` (the set and clear ports read `IMSK` and `ILAT_CLR` reads `ILAT`: their
+fields are R/W1S and R/W1C bits of those registers, Tables 29-20, 29-22, 29-23, pp. 29-46 to
+29-56; a unit reads them as `IMSK` and `ILAT` read, [measured.md](measured.md); a write is still
+stored, never read); `TFIFO`/`RFIFO` (8 words); `SLVSEL` select/deselect logging as `spi0`
 (`spi0 select`, `spi0 deselect <n>`); master bursts at the `CLK` rate (polled words at once; a receive-initiated master with no RX DMA
 clocks only what its RX FIFO has room for, HRM p. 29-12);
 slave word supply ahead of the master's clocks, TF after `TWC` words; the paced TX and RX

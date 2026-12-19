@@ -249,7 +249,9 @@ impl Device for Spi2 {
                 self.pump(ctx);
                 MmrRead::Value(u64::from(self.last))
             }
-            IMSK => MmrRead::Value(u64::from(self.imsk)),
+            // HRM Tables 29-22, 29-23: the set and clear ports' fields are R/W1S and R/W1C bits
+            // of `IMSK`, so they read it
+            IMSK | IMSK_SET | IMSK_CLR => MmrRead::Value(u64::from(self.imsk)),
             _ => MmrRead::Backing,
         }
     }
@@ -503,6 +505,9 @@ mod tests {
         w32(&mut b, IMSK_CLR, 0x400);
         assert_eq!(r32(&mut b, SPI2_BASE + 0x30), 0x800);
         assert_eq!(r32(&mut b, SPI2_BASE + 0x2c), 0, "0x2c is not IMSK");
+        // HRM Tables 29-22, 29-23: the set and clear ports read the mask, not what was written
+        assert_eq!(r32(&mut b, IMSK_SET), 0x800);
+        assert_eq!(r32(&mut b, IMSK_CLR), 0x800);
     }
 
     /// ADI's interrupt-mode driver as observed on the firmware: TEN with a
