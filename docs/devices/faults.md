@@ -9,7 +9,7 @@ codes. The CPLBs, their checks and the exception sequencing are core state
 | --- | --- | --- | --- |
 | bus: no region, a hole, an unclaimed window address | `Unmapped` | 0x23 data / 0x29 fetch | `ILLADDR` (bit 19) in `L1DM_DSTAT` / `L1IM_ISTAT`, address in `*_FAULT_ADDR` |
 | bus: an unclaimed MMR under the `Fault` policy | `UnmappedMmr` | 0x23 | `ILLADDR` (PRM: "accesses to non-existent MMRs generate an Illegal Access exception") |
-| bus: a master read of an MMR address that faulted on a unit (the OS board, default on; [measured.md](measured.md)) | `ReadRefused` | 0x2e | — (the read pass recorded `EXCAUSE` only) |
+| bus: a master read of an MMR address that faulted on a unit (the OS board, default on; [measured.md](measured.md)) | `ReadRefused` | 0x2e | `L1DM_DSTAT` = `0x00020000` (MODE, supervisor; RW 0, a read), the address in `L1DM_DCPLB_FAULT_ADDR`, as the fault-status pass measured; the owning block's address error bit ([measured.md](measured.md)) |
 | bus: MMR access not aligned to its width | `Misaligned` | 0x24 (0x2a fetch) | — |
 | bus: write to the boot ROM | `ReadOnly` | 0x23 | — |
 | core: CPLB miss / multiple hits / protection | — | 0x26 / 0x27 / 0x23 data; 0x2c / 0x2d / 0x2b fetch | `DSTAT`/`ISTAT` FAULT bits (the entry), RW, MODE, DAG |

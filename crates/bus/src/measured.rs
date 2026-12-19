@@ -16,6 +16,9 @@
 //!   ([`crate::SystemBus::set_measured_reads`]) answers a faulting read with
 //!   [`cpu_api::BusFault::ReadRefused`] and a constant's read with its value, before any device
 //!   sees either. Writes are not in it: the passes have not measured them.
+//! - `addr_errors.tsv` (edited by hand): the address error status bit each block sets when one
+//!   of its addresses refuses a read ([`AddrErrors`]), measured for some blocks and taken from
+//!   the HRM for others, each row saying which.
 //! - `reset_values.tsv` (`sweep.py reset-values`): registers whose unit value is the HRM's reset
 //!   value where the emulator read 0 from plain storage ([`reset_values`]); a board presets the
 //!   backing store with them ([`crate::SystemBus::mmr_init`]).
@@ -270,6 +273,106 @@ fn parse_constants(text: &str) -> Result<Vec<(u32, u32)>, String> {
     Ok(out)
 }
 
+/// One block's address error status (`addr_errors.tsv`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddrError {
+    /// The block's first address.
+    pub start: u32,
+    /// The block's last address.
+    pub end: u32,
+    /// The status register (word-aligned, inside the block).
+    pub status: u32,
+    /// The bit a refused read sets.
+    pub set: u32,
+    /// The status register's write-one-to-clear bits that are kept here (`set` among them).
+    pub w1c: u32,
+    /// The register that takes the refused address's offset in the block, when none of `w1c`
+    /// was set before (`TRU_ERRADDR`).
+    pub erraddr: Option<u32>,
+}
+
+/// What a refused read leaves in the block it was refused in ([`AddrError`]): a bus with the
+/// table ([`crate::SystemBus::set_addr_errors`]) sets the block's status bit, keeps the kept bits
+/// write-one-to-clear and shows them in reads of the status register whoever serves the rest.
+#[derive(Debug)]
+pub struct AddrErrors {
+    blocks: Vec<AddrError>,
+}
+
+impl AddrErrors {
+    /// `block start end status set w1c erraddr from source` rows, hex, `-` for no `erraddr`;
+    /// `#` comments and the header line skipped. Blocks must not overlap, the status register
+    /// must be in its block and `set` among `w1c`.
+    pub fn parse(text: &str) -> Result<AddrErrors, String> {
+        let mut blocks: Vec<AddrError> = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("block\t") {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 9 {
+                return Err(format!("line {}: 9 columns", n + 1));
+            }
+            let hex = |s: &str| {
+                u32::from_str_radix(s, 16).map_err(|_| format!("line {}: bad hex {s:?}", n + 1))
+            };
+            let b = AddrError {
+                start: hex(f[1])?,
+                end: hex(f[2])?,
+                status: hex(f[3])?,
+                set: hex(f[4])?,
+                w1c: hex(f[5])?,
+                erraddr: if f[6] == "-" { None } else { Some(hex(f[6])?) },
+            };
+            if !matches!(f[7], "measured" | "manual") {
+                return Err(format!("line {}: from is measured or manual", n + 1));
+            }
+            let inside = |a: u32| (b.start..=b.end).contains(&a) && a.is_multiple_of(4);
+            if b.start > b.end
+                || !inside(b.status)
+                || b.set == 0
+                || b.set & !b.w1c != 0
+                || b.erraddr.is_some_and(|a| !inside(a) || a == b.status)
+            {
+                return Err(format!("line {}: bad block", n + 1));
+            }
+            if blocks.iter().any(|o| o.start <= b.end && b.start <= o.end) {
+                return Err(format!("line {}: overlaps another block", n + 1));
+            }
+            blocks.push(b);
+        }
+        Ok(AddrErrors { blocks })
+    }
+
+    /// The table for the BF703's master (`measured/addr_errors.tsv`), parsed once.
+    pub fn bf703_master() -> &'static AddrErrors {
+        static T: OnceLock<AddrErrors> = OnceLock::new();
+        T.get_or_init(|| {
+            AddrErrors::parse(include_str!("measured/addr_errors.tsv")).expect("addr_errors.tsv")
+        })
+    }
+
+    /// The block `addr` is in, if any.
+    pub fn block(&self, addr: u32) -> Option<&AddrError> {
+        self.blocks
+            .iter()
+            .find(|b| (b.start..=b.end).contains(&addr))
+    }
+
+    /// The block whose status register holds `addr` (any byte of the word), if any.
+    #[inline]
+    pub fn status(&self, addr: u32) -> Option<&AddrError> {
+        let w = addr & !3;
+        self.blocks.iter().find(|b| b.status == w)
+    }
+
+    /// The blocks, in the file's order.
+    pub fn blocks(&self) -> &[AddrError] {
+        &self.blocks
+    }
+}
+
 /// The BF703 master's reset values (`measured/reset_values.tsv`): `(address, value)` of 32-bit
 /// registers, parsed on first use.
 pub fn reset_values() -> &'static [(u32, u32)] {
@@ -349,6 +452,32 @@ mod tests {
             let e = MeasuredReads::parse(text).err().unwrap_or_default();
             assert!(e.contains(want), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn the_addr_error_table_parses() {
+        let t = AddrErrors::bf703_master();
+        let tru = t.block(0x2000_11a0).unwrap();
+        assert_eq!(
+            (tru.status, tru.set, tru.erraddr),
+            (0x2000_17ec, 2, Some(0x2000_17e8))
+        );
+        assert_eq!(t.status(0x2000_200a).unwrap().set, 1 << 16);
+        assert!(t.block(0x2004_3044).is_none() && t.status(0x2000_2000).is_none());
+        // each status register is one the HRM lists
+        assert!(t.blocks().len() >= 9);
+        for bad in [
+            "x	20000000	20000fff	20001004	1	1	-	manual	s", // status outside
+            "x	20000000	20000fff	20000004	3	1	-	manual	s", // set not w1c
+            "x	20000000	20000fff	20000004	1	1	-	guess	s",  // from
+            "x	20000000	20000fff	20000004	1	1	-	manual",   // columns
+        ] {
+            assert!(AddrErrors::parse(bad).is_err(), "{bad}");
+        }
+        let two = "a	20000000	20000fff	20000004	1	1	-	manual	s
+                   b	20000800	20001fff	20001004	1	1	-	manual	s
+";
+        assert!(AddrErrors::parse(two).is_err());
     }
 
     #[test]

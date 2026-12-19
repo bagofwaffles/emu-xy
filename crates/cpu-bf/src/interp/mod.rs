@@ -863,11 +863,19 @@ impl Interp {
                 return Ok(u64::from(v));
             }
             self.report_progress(bus);
-            let v = bus.read(addr, width).map_err(|f| Exception {
-                cause: f.excause(false),
-                pc,
-                addr: Some(addr),
-            })?;
+            let v = match bus.read(addr, width) {
+                Ok(v) => v,
+                Err(f) => {
+                    if let cpu_api::BusFault::ReadRefused { .. } = f {
+                        self.mmu.note_refused_read(addr);
+                    }
+                    return Err(Exception {
+                        cause: f.excause(false),
+                        pc,
+                        addr: Some(addr),
+                    });
+                }
+            };
             if let Some(w) = self.wit.as_deref_mut() {
                 w.bus_read(addr);
             }

@@ -562,7 +562,8 @@ pub struct OsSection {
     /// `read_faults = false` (this field `true`): the master's reads of the MMR addresses that
     /// faulted on a unit read storage, as before the measurement. The default (no key, or
     /// `true`, this field `false`): they raise EXCAUSE 0x2E as on the unit
-    /// (`bus::MeasuredReads::bf703_master`, `docs/devices/measured.md`). The slave is not
+    /// (`bus::MeasuredReads::bf703_master`, `docs/devices/measured.md`), and leave the owning
+    /// block's address error status (`bus::AddrErrors::bf703_master`). The slave is not
     /// measured and keeps storage either way.
     pub no_read_faults: bool,
     /// `id_registers = false` (this field `true`): the master's measured read-only constants
@@ -1738,6 +1739,9 @@ impl OsBoard {
                 !os.no_read_faults,
                 !os.no_id_registers,
             )));
+        }
+        if !os.no_read_faults {
+            mb.set_addr_errors(Some(bus::AddrErrors::bf703_master()));
         }
         if !os.no_reset_values {
             for &(a, v) in bus::measured::reset_values() {

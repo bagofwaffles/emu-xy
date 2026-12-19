@@ -52,10 +52,7 @@ What it does not cover:
 
 - **Writes.** They keep today's behaviour: a device's model, or the backing store for an
   address no device claims. The read pass did not write.
-- **Status.** The core's `DSTAT` and the fault address are left as they are: the pass recorded
-  only `EXCAUSE`. On the unit, the peripheral's own address-error status is also set (for
-  example `TRU0_STAT` and `TRU0_ERRADDR` after the pass's read of a TRU hole); the model does
-  not set it.
+- **Status.** What a refused read leaves behind is the next section's.
 - **Addresses the pass did not read**: OTP, the skipped and masked ranges of
   `tools/hw-sweep/reads.tsv`, and anything past `0x30000000`. They keep today's behaviour.
 
@@ -65,6 +62,61 @@ model on and off.
 
 `[os] read_faults = false` turns it off: those reads return the backing store again, as before
 the measurement.
+
+## What a refused read leaves (`addr_errors.tsv`, `[os] read_faults`)
+
+The fault-status pass read ten addresses one at a time, each in its own run, and read 22 status
+registers before and after (and the core's fault registers in the exception handler). Nine of the
+reads were refused. What they left on the unit:
+
+- **The core**: `SEQSTAT.EXCAUSE` 0x2E; `L1DM_DCPLB_FAULT_ADDR` the address read; `L1DM_DSTAT`
+  `0x00020000`, which is MODE (bit 17, supervisor) with RW 0 (a read) and no other bit (PRM
+  Table 7-26). emu-xy now does the same (`Mmu::note_refused_read` in `cpu-bf`); before, it left
+  both registers as they were. Only a supervisor reaches an MMR, so MODE is always set.
+- **The owning block**, for four of the nine: `CGU0_STAT.ADDRERR` (bit 16) after a CGU0 hole,
+  `SEC0_GSTAT.ADRERR` (bit 30) after a SEC0 hole, `SMPU0_STAT.ADRERR` (bit 16) after an SMPU0
+  hole, `TRU0_STAT.ADDRERR` (bit 1) with `TRU0_ERRADDR` = `0x1A0`, the hole's offset in the
+  block, after a TRU0 hole. The bits stayed set through the later cases: nothing clears them
+  but a write of 1.
+- **Nothing** for a hole in a core page, in L1DM's page, in an empty page, in TIMER0's page,
+  or for `DMC0_CPHY_CTL`.
+
+`addr_errors.tsv` (edited by hand) lists, per block, the status register, the bit a refused
+read sets, its write-one-to-clear bits and the ERRADDR register when there is one. Each row is
+marked `measured` (the four above) or `manual`: blocks whose address error bit the HRM documents
+but no pass has measured.
+
+| Block | Register, bit | From | HRM |
+| --- | --- | --- | --- |
+| TRU0 | `TRU0_STAT` bit 1, `TRU0_ERRADDR` | measured | Tables 9-10, 9-6 (pp. 9-17, 9-12) |
+| CGU0 | `CGU0_STAT` bit 16 | measured | Table 3-16 (p. 3-31), p. 3-7 |
+| SEC0 | `SEC0_GSTAT` bit 30 | measured | Table 8-24 (p. 8-41) |
+| SMPU0 | `SMPU0_STAT` bit 16 | measured | Table 5-19 (p. 5-29) |
+| RCU0 | `RCU0_STAT` bit 16 | manual | Table 35-16 (p. 35-22) |
+| DPM0 | `DPM0_STAT` bit 16 | manual | Table 7-12 (p. 7-15), p. 7-5 |
+| SPU0 | `SPU0_STAT` bit 30 | manual | Table 4-9 (p. 4-16) |
+| SMPU1 | `SMPU1_STAT` bit 16 | manual | Table 5-19, as SMPU0 |
+| SWU0 to SWU7 | `SWUn_GSTAT` bit 30 | manual | Table 38-10 (p. 38-17), p. 38-6 |
+
+What the bus does (`bus::AddrErrors`, `SystemBus::set_addr_errors`), on the master of the OS
+board while `[os] read_faults` is on:
+
+- a core read the bus refuses inside a listed block sets the block's bit; a block with an
+  ERRADDR register takes the address's offset there when none of its kept bits was set (the
+  TRU keeps the first error until LWERR and ADDRERR are both clear, Table 9-6);
+- a write to the status register clears the kept bits written 1 and never sets one, whether a
+  device model or the backing store serves the rest of the register;
+- a read of the status register shows the kept bits over the device model's value;
+- the bits live in the backing store at the status register, so snapshots keep them and the
+  snapshot format did not change;
+- a debugger's read (`Bus::read_untraced`) is refused the same way but leaves nothing.
+
+Not modelled: the SMPU's interrupt address and details registers (`SMPU0_IADDR`, `IDTLS`) read
+0 on the unit after the refused read, as emu-xy's storage does; the TRU's lock write error; OTP's
+read-only ADDRERR. The pass's fresh unit also had `DSTAT` `0x00020000` and the fault address
+`0x508` before its first case, and the fault address back at `0x508` before every case: some
+access between cases records a fault that emu-xy does not, not yet explained
+(`tools/hw-sweep/known-fault-status.tsv`).
 
 ## Read-only constants (`constants.tsv`, `[os] id_registers`)
 
@@ -136,12 +188,14 @@ reads these registers in its first 30 s.
 
 ## The check
 
-`crates/cli/tests/hw_sweep.rs` has three tests:
+`crates/cli/tests/hw_sweep.rs` checks:
 
-- the fixture is whole and masked;
-- both tables agree with the fixture;
-- with the images the unit ran and the Blackfin toolchain, emu-xy's own read pass differs from
-  the fixture only where `known.tsv` says why.
+- each pass's fixture is whole and masked;
+- the fault table agrees with the read and dense fixtures, each constant with the dense
+  fixture and each reset value with the read fixture;
+- with the images the unit ran and the Blackfin toolchain, emu-xy's own pass of each kind
+  differs from that pass's fixture only where its known list says why (`known.tsv` for the
+  read pass, `known-PASS.tsv` for the others).
 
 A new unit pass is applied as follows:
 

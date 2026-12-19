@@ -15,7 +15,7 @@ fields, and the value it writes decodes to CSEL 2, S0SEL 2, SYSSEL 4, S1SEL 1, D
 field's maximum. `Cgu::power_on()` and `POWER_ON_CTL`/`POWER_ON_DIV` give the HRM's reset values;
 the chip's default (no `cgu_reset`) still leaves `CTL`/`DIV` to the backing store.
 
-**Modelled:** succeed-instantly. `STAT` always reads PLLEN | PLOCK (`0x5`, the HRM's reset value); writes to it are ignored (its W1C error bits are never set).
+**Modelled:** succeed-instantly. `STAT` always reads PLLEN | PLOCK (`0x5`, the HRM's reset value); writes to it are ignored. Its W1C error bits are not the model's, except ADDRERR (bit 16): on the OS board's master a refused read in the CGU's page sets it, and a write of 1 clears it (the bus keeps it, `docs/devices/measured.md`; measured on a unit: `0x00010005` after one refused read of `0x20002044`).
 `CTL`, `DIV` and the rest are backing-store storage, so the post-INIT state and the OS's
 reconfiguration writes are accepted as written; `DIV.ALGN` reads 0. `cgu::clocks(ctl, div, clkin)` gives the tree (CLKIN
 25 MHz: VCO 800, CCLK 400, SYSCLK 200, SCLK0 100, SCLK1 200, DCLK 200, OCLK 50 MHz);

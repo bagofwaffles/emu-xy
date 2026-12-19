@@ -258,6 +258,18 @@ impl Mmu {
         }
     }
 
+    /// A supervisor-mode MMR read the bus refused (`BusFault::ReadRefused`, EXCAUSE 0x2E):
+    /// `L1DM_DCPLB_FAULT_ADDR` takes the address and `L1DM_DSTAT` reads `MODE` (bit 17,
+    /// supervisor) with `RW` 0 (a read), no DCPLB entry and `ILLADDR` 0 (Table 7-26). `// observed:`
+    /// a unit's master after one refused read of each of nine holes (the hardware sweep's
+    /// fault-status pass, `docs/devices/measured.md`): the fault address was the address read and
+    /// `DSTAT` read `0x00020000`. Only a supervisor reaches an MMR (a user-mode access raises
+    /// 0x23 before the bus sees it), so `MODE` is always set here.
+    pub fn note_refused_read(&mut self, addr: u32) {
+        self.dstat = 1 << 17;
+        self.dfault = addr;
+    }
+
     /// Forget every remembered grant; call after changing the registers directly.
     pub fn flush_memo(&mut self) {
         let epoch = self.memo.epoch.wrapping_add(1);
@@ -487,6 +499,14 @@ mod tests {
     use super::*;
 
     /// A unit reads `0x207` from both control registers after the firmware wrote `0x206`.
+    #[test]
+    fn a_refused_read_leaves_its_address_and_supervisor_read() {
+        let mut m = Mmu::default();
+        m.note_refused_read(0x2000_2044);
+        assert_eq!(m.read(DSTAT), 0x0002_0000);
+        assert_eq!(m.read(DCPLB_FAULT_ADDR), 0x2000_2044);
+    }
+
     #[test]
     fn control_registers_read_bit_0_set() {
         let mut m = Mmu::default();

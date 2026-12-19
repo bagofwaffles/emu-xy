@@ -77,7 +77,9 @@ would: the same enables, the same `sec raise <sid>` line.
 (stored), `SSTAT`, nesting against the active source's priority, `CSTAT`'s R/NW and W1C bits
 (`CCTL.NMIEN`, `CSTAT.NMI` are stored values), the rest of the fault interface (above), `LOCK`,
 reset values (the diagrams show 0; the PDF tables were not rendered). The bootloader only
-reads `CCTL0`/`CSTAT0`/`GCTL`/`SCTL` back.
+reads `CCTL0`/`CSTAT0`/`GCTL`/`SCTL` back. `GSTAT` is storage except ADRERR (bit 30,
+Table 8-24): on the OS board's master the bus sets it when a read of a SEC0 hole is refused and
+keeps it write-one-to-clear (measured on a unit, [measured.md](measured.md)).
 
 **Tests:** `sec::tests` (latch, the software raise, lowest SID, retire, re-raise on/off, conditional raise,
 listeners, snapshot; `csid0_reads_the_issued_source_and_a_write_only_acknowledges`, a dispatcher

@@ -130,6 +130,9 @@ impl SystemBus {
             }
         };
         self.steady = Some(s);
+        if let Err(e) = &out {
+            self.refused(e);
+        }
         out
     }
 }

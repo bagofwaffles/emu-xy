@@ -3,7 +3,7 @@
 
 use crate::backing::Backing;
 use crate::device::{Device, DeviceCtx, DeviceId, MmrRead, MmrWrite, Range};
-use crate::measured::{MeasuredRead, MeasuredReads};
+use crate::measured::{AddrError, AddrErrors, MeasuredRead, MeasuredReads};
 use crate::memmap::{MemoryMap, Region, RegionKind};
 use crate::ram::RamBuf;
 use crate::timeline::Timeline;
@@ -403,6 +403,9 @@ pub struct SystemBus {
     /// read-only constants ([`SystemBus::set_measured_reads`]); `None`: none. Configuration,
     /// not state.
     measured: Option<&'static MeasuredReads>,
+    /// The address error status a refused read leaves ([`SystemBus::set_addr_errors`]);
+    /// `None`: nothing. Configuration, not state: the latched bits are in the backing store.
+    addr_errors: Option<&'static AddrErrors>,
     shared: Shared,
     /// The backing-store audit ([`SystemBus::set_backing_audit`]): address -> (reads,
     /// writes) that took the backing path; `None` when off.
@@ -443,6 +446,7 @@ impl SystemBus {
             claims: Vec::new(),
             policy: UnmappedMmr::default(),
             measured: None,
+            addr_errors: None,
             audit: None,
             yield_before: None,
             yield_edge: None,
@@ -602,6 +606,16 @@ impl SystemBus {
     /// it (`docs/devices/measured.md`); `None`: no such reads. Writes are not affected.
     pub fn set_measured_reads(&mut self, table: Option<&'static MeasuredReads>) {
         self.measured = table;
+    }
+
+    /// What a refused read leaves in the block it was refused in (`docs/devices/measured.md`,
+    /// [`AddrErrors`]): a core read the bus refuses ([`BusFault::ReadRefused`]) in a listed block
+    /// sets the block's address error bit, and its ERRADDR register when it has one. The kept
+    /// bits are write-one-to-clear, are never set by a write and show in reads of the status
+    /// register whoever serves the rest of it. They live in the backing store at the status
+    /// register, so snapshots keep them. `None`: nothing is left.
+    pub fn set_addr_errors(&mut self, table: Option<&'static AddrErrors>) {
+        self.addr_errors = table;
     }
 
     /// The table [`SystemBus::set_measured_reads`] gave, if any.
@@ -1004,9 +1018,42 @@ impl SystemBus {
         if self.steady.as_ref().is_some_and(|s| s.open) {
             return self.mmr_read_steady(addr, width);
         }
-        let value = self.mmr_read_quiet(addr, width)?;
+        let value = self
+            .mmr_read_quiet(addr, width)
+            .inspect_err(|f| self.refused(f))?;
         self.emit(MmrEvent::Read { addr, width, value });
         Ok(value)
+    }
+
+    /// A core read the bus refused: the address error the block keeps
+    /// ([`SystemBus::set_addr_errors`]).
+    #[cold]
+    pub(super) fn refused(&mut self, fault: &BusFault) {
+        let (BusFault::ReadRefused { addr }, Some(t)) = (*fault, self.addr_errors) else {
+            return;
+        };
+        let Some(b) = t.block(addr).copied() else {
+            return;
+        };
+        self.shared.touch();
+        let stat = self.shared.backing.read_le(b.status, 4) as u32;
+        if let Some(e) = b.erraddr {
+            if stat & b.w1c == 0 {
+                self.shared
+                    .backing
+                    .write_le(e, 4, u64::from(addr - b.start));
+            }
+        }
+        self.shared
+            .backing
+            .write_le(b.status, 4, u64::from(stat | b.set));
+    }
+
+    /// The kept bits of a status register ([`SystemBus::set_addr_errors`]), as a read of
+    /// `width` at `addr` sees them.
+    fn kept(&self, b: &AddrError, addr: u32, width: Width) -> u64 {
+        let kept = self.shared.backing.read_le(b.status, 4) as u32 & b.w1c;
+        (u64::from(kept) >> (8 * (addr & 3))) & width.mask()
     }
 
     /// An MMR read dispatched as usual but not reported to the hook (`Bus::read_untraced`).
@@ -1028,7 +1075,13 @@ impl SystemBus {
         }
         let value = match self.claim_for(addr) {
             Some(id) => match self.with_device(id, |d, ctx| d.read(ctx, addr, width)) {
-                MmrRead::Value(v) => (v & width.mask(), false),
+                MmrRead::Value(v) => {
+                    let mut v = v & width.mask();
+                    if let Some(b) = self.addr_errors.and_then(|t| t.status(addr)) {
+                        v |= self.kept(b, addr, width);
+                    }
+                    (v, false)
+                }
                 MmrRead::Backing => {
                     self.audit(addr, false);
                     (self.shared.backing_read(addr, width), true)
@@ -1085,6 +1138,11 @@ impl SystemBus {
         if trace {
             self.emit(MmrEvent::Write { addr, width, value });
         }
+        // the kept address error bits: write-one-to-clear, never set by a write
+        let kept = self
+            .addr_errors
+            .and_then(|t| t.status(addr))
+            .map(|b| (*b, self.shared.backing.read_le(b.status, 4) as u32 & b.w1c));
         match claim {
             Some(id) => {
                 if self.with_device(id, |d, ctx| d.write(ctx, addr, width, value))
@@ -1103,6 +1161,13 @@ impl SystemBus {
                     self.shared.backing_write(addr, width, value)
                 }
             },
+        }
+        if let Some((b, was)) = kept {
+            let shift = 8 * (addr & 3);
+            let ones = ((value & width.mask()) << shift) as u32;
+            let word = self.shared.backing.read_le(b.status, 4) as u32;
+            let now = (word & !b.w1c) | (was & !ones);
+            self.shared.backing.write_le(b.status, 4, u64::from(now));
         }
         Ok(())
     }
@@ -1818,6 +1883,72 @@ mod tests {
         assert_eq!(b.read(0x2001_0FF6, Width::B2).unwrap(), 0x1122);
         assert_eq!(b.read(0x2001_0FF5, Width::B1).unwrap(), 0x33);
         assert_eq!(b.read(0x2001_0FF8, Width::B4).unwrap(), 9);
+    }
+
+    /// A refused read leaves its block's address error: the status bit, ERRADDR the first time
+    /// (until the kept bits are cleared), write-one-to-clear, never set by a write, and shown
+    /// over a device's value. A read outside any block, or an untraced one, leaves nothing.
+    #[test]
+    fn refused_reads_leave_the_blocks_address_error() {
+        let faults: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::parse(
+                "start\tend\n200011a0\t200011a3\n20043040\t20043047\n200430f0\t200430f3\n",
+            )
+            .unwrap(),
+        ));
+        let errs: &'static AddrErrors = Box::leak(Box::new(
+            AddrErrors::parse(
+                "tru\t20001000\t20001fff\t200017ec\t2\t3\t200017e8\tmeasured\ts\n\
+                 echo\t20043000\t200430ff\t20043000\t10000\t10000\t-\tmanual\ts\n",
+            )
+            .unwrap(),
+        ));
+        let (mut b, _) = bus();
+        b.add_device(Box::new(Echo {
+            base: 0x2004_3000,
+            last: 0,
+        }))
+        .unwrap();
+        b.set_measured_reads(Some(faults));
+        b.set_addr_errors(Some(errs));
+        // a write never sets a kept bit
+        b.write(0x2000_17EC, Width::B4, 0xffff_fff3).unwrap();
+        assert_eq!(b.read(0x2000_17EC, Width::B4).unwrap(), 0xffff_fff0);
+        b.write(0x2000_17EC, Width::B4, 0).unwrap();
+        assert!(b.read(0x2000_11A0, Width::B4).is_err());
+        assert_eq!(b.read(0x2000_17EC, Width::B4).unwrap(), 2);
+        assert_eq!(b.read(0x2000_17E8, Width::B4).unwrap(), 0x1a0);
+        // ERRADDR holds the first until the kept bits are cleared; a 0 write keeps them
+        b.write(0x2000_17E8, Width::B4, 0x55).unwrap();
+        assert!(b.read(0x2000_11A0, Width::B4).is_err());
+        assert_eq!(b.read(0x2000_17E8, Width::B4).unwrap(), 0x55);
+        b.write(0x2000_17EC, Width::B4, 0x8).unwrap();
+        assert_eq!(b.read(0x2000_17EC, Width::B4).unwrap(), 0xa);
+        b.write(0x2000_17EC, Width::B1, 0xa).unwrap();
+        assert_eq!(b.read(0x2000_17EC, Width::B4).unwrap(), 0x8);
+        assert!(b.read(0x2000_11A0, Width::B4).is_err());
+        assert_eq!(b.read(0x2000_17E8, Width::B4).unwrap(), 0x1a0);
+        // over a device's value; the device still gets the write
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 1);
+        assert!(b.read(0x2004_3044, Width::B4).is_err());
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0001);
+        assert_eq!(b.read(0x2004_3002, Width::B2).unwrap(), 1);
+        b.write(0x2004_3000, Width::B4, 4).unwrap();
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0005);
+        b.write(0x2004_3000, Width::B4, 0x1_0000).unwrap();
+        b.write(0x2004_3000, Width::B4, 4).unwrap();
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 5);
+        // an untraced read is refused but leaves nothing
+        assert!(b.read_untraced(0x2004_3044, Width::B4).is_err());
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 5);
+        // the kept bits are in the snapshot (the backing store)
+        assert!(b.read(0x2004_30F0, Width::B4).is_err());
+        let mut snap = Vec::new();
+        b.snapshot(&mut snap).unwrap();
+        b.write(0x2004_3000, Width::B4, 0x1_0004).unwrap();
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0005);
+        b.restore(&mut snap.as_slice()).unwrap();
+        assert_eq!(b.read(0x2004_3000, Width::B4).unwrap(), 0x1_0005);
     }
 
     /// `BusError`: an unclaimed system MMR reads 0, keeps no write, and each access notifies
