@@ -1122,6 +1122,11 @@ ROUTINE_ERRORS = {
     4: 'the results area is full',
     5: "the block's marker did not fit in the results area"}
 SESSION_FORMAT = 1
+ATTEMPTS = 3                    # tries of a request that is safe to send again (Session.req)
+DRAIN_QUIET_S = 0.3             # before a retry: the port quiet this long, at most DRAIN_LIMIT_S
+DRAIN_LIMIT_S = 3.0
+PING_REPLY = b'\0' + struct.pack('<I', MON_MAGIC)
+NOT_READ_BACK = 'its records were not read back'
 
 
 class LinkError(Exception):
@@ -1146,6 +1151,10 @@ class Stop(Exception):
     def __init__(self, text, code=1):
         super().__init__(text)
         self.code = code
+
+
+class BadResults(Stop):
+    """The results area does not hold what was expected (not a link failure)."""
 
 
 def testos_mon():
@@ -1182,12 +1191,39 @@ class UnitLink:
         self.tm = testos_mon()
         self.mon = self.tm.Monitor(port or self.tm.find_port())
 
+    retry = True
+
     def call(self, payload, timeout):
+        self.send(payload)
+        return self.recv(timeout)
+
+    def send(self, payload):
+        mon = self.mon
+        mon.seq += 1
+        os.write(mon.fd, self.tm.frame(payload, mon.seq))
+
+    def drain(self, quiet=DRAIN_QUIET_S, limit=DRAIN_LIMIT_S):
+        """Throw away whatever has come in, and whatever comes until the port has been quiet for
+        `quiet` seconds (at most `limit`)."""
+        import select
+        import time
+        mon = self.mon
+        mon.rx = bytearray()
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            ready, _, _ = select.select([mon.fd], [], [], quiet)
+            if not ready:
+                return
+            try:
+                if not os.read(mon.fd, 4096):
+                    return
+            except OSError:
+                return
+
+    def recv(self, timeout):
         import select
         import time
         tm, mon = self.tm, self.mon
-        mon.seq += 1
-        os.write(mon.fd, tm.frame(payload, mon.seq))
         end = time.monotonic() + timeout
         while True:
             while b'\0' in mon.rx:
@@ -1221,6 +1257,7 @@ class ReplayLink:
     """A finished emu-xy run's requests and replies (`replies(cdc.log)`), in order."""
 
     name = 'emu-xy replay'
+    retry = False               # the emulator run sent each request once
 
     def __init__(self, pairs, audit_dir=None):
         self.pairs, self.pos, self.audit_dir = pairs, 0, audit_dir
@@ -1251,9 +1288,21 @@ class ChannelLink:
     def __init__(self, chan, name='fake monitor'):
         self.chan, self.name, self.seq, self.rx = chan, name, 0, bytearray()
 
+    retry = True
+
     def call(self, payload, timeout):
+        self.send(payload)
+        return self.recv(timeout)
+
+    def send(self, payload):
         self.seq += 1
         self.chan.write(frame(payload, self.seq))
+
+    def drain(self):
+        self.rx.clear()
+        self.chan.read()
+
+    def recv(self, timeout):
         while True:
             while b'\0' in self.rx:
                 wire, _, rest = bytes(self.rx).partition(b'\0')
@@ -1289,6 +1338,8 @@ class FakeMonitor:
     `regs[addr]`, or a value made from the address. Switches:
       drop      request numbers (from 1) whose reply never comes
       corrupt   request numbers whose reply comes with a byte changed
+      late      request numbers whose reply comes late: only when the next request arrives,
+                before that request's own reply (the monitor answers in order)
       hang      a block whose RUN never returns: nothing answers after it, and the run's note
                 stays (as after the power switch)
       fault_reset  SEC0_FCTL and SEC0_SCTL7 read as a fault path that resets on a bus error
@@ -1298,13 +1349,14 @@ class FakeMonitor:
     `ops` lists the opcodes received, `log` the frames as cdc.log lines."""
 
     def __init__(self, regs=None, drop=(), corrupt=(), hang=None, fault_reset=False,
-                 runs=None, note=None, deny=None):
+                 runs=None, note=None, deny=None, late=()):
         self.mem = bytearray(LOAD_END - BASE)
         self.regs = dict(regs or {})
         if fault_reset:
             self.regs[SEC_FCTL] = FCTL_EN | FCTL_SREN
             self.regs[SEC_SCTL7] = SCTL_FEN
         self.drop, self.corrupt, self.hang = set(drop), set(corrupt), hang
+        self.late, self.held = set(late), b''
         self.runs, self.note = runs, note
         self.deny = deny if deny is not None else deny_ranges()
         self.rx, self.out = bytearray(), bytearray()
@@ -1335,6 +1387,8 @@ class FakeMonitor:
     def request(self, seq, p):
         self.n += 1
         self.ops.append(p[0])
+        self.out += self.held
+        self.held = b''
         if self.dead:
             return
         reply = self.answer(p)
@@ -1346,6 +1400,9 @@ class FakeMonitor:
             wire = wire[:k] + bytes([wire[k] ^ 0x40 or 1]) + wire[k + 1:]
         self.t += 1000
         self.log.append('%d rx cdc %s' % (self.t, wire.hex()))
+        if self.n in self.late:
+            self.held = wire
+            return
         self.out += wire
 
     def word(self, addr):
@@ -1393,6 +1450,7 @@ class FakeMonitor:
             if ret is None:
                 self.dead = True
                 return None
+            self.put(RES_ADDR + 20, ret)        # R_RESULT, as the routine's way out writes it
             self.note = None
             return b'\0' + struct.pack('<I', ret)
         if op == MON_LAST:
@@ -1471,6 +1529,14 @@ class FakeMonitor:
         return len(recs)
 
 
+def describe(p):
+    """A request in words, for the session log."""
+    if p[0] == MON_READ:
+        a, k = struct.unpack('<IB', p[1:6])
+        return 'READ %08x x%d' % (a, k)
+    return MON_NAMES.get(p[0], 'request %d' % p[0])
+
+
 def block_span(lst):
     """The lowest and highest address a block's routine reads, or None."""
     read = [(a, n) for a, n, c, _ in lst if c not in ('skip', 'labelled')]
@@ -1499,6 +1565,9 @@ class Session:
         self.core = core
         self.sent = []
         self.count = None           # records in the unit's results area, once known
+        self.cur = None             # the block under way, for the log's retry events
+        self.repeats = 0            # requests sent again in the block under way
+        self.note = None            # the monitor's note, as start() read it
         self.log_path = os.path.join(sdir, 'session.json')
         self.rec_path = os.path.join(sdir, 'records.tsv')
         self.log = None
@@ -1535,12 +1604,87 @@ class Session:
             if p != bytes([MON_LAST, 0]):
                 raise Stop('refused to clear the run note: that is a write to the drive')
 
-    def req(self, what, payload, timeout=REPLY_S):
+    def send(self, what, payload):
         self.guard(payload)
         self.sent.append((what, payload))
         if self.echo:
             self.echo(what, payload)
-        return self.link.call(payload, timeout)
+
+    def req(self, what, payload, timeout=REPLY_S):
+        """Send a request and wait for its reply. PING, READ and LAST without clearing are safe
+        to send again: they change nothing in the unit, and between two tries nothing else runs,
+        so every try of one request gets the same answer. On no reply or a damaged frame such a
+        request is tried again, ATTEMPTS times in all; RUN and LOAD never are.
+
+        Keeping requests and replies in step: the monitor's replies carry its own sequence
+        number, not the request's, so the driver pairs them by order. The monitor serves one
+        request at a time over one USB stream, so its replies come in the order of the requests,
+        each at most once (a lost one never comes). Before a retry the input is drained (thrown
+        away until the port is quiet). A reply to an earlier try may still come after that: it
+        comes before the retry's own reply and has the same bytes, so whichever is taken as the
+        answer, the answer is right; what is left is at most one surplus copy per failed try,
+        waiting in the stream. So after a retried request answers, a probe whose reply cannot
+        equal that answer is sent (PING; LAST if the answer is PING's own MON1): replies equal to
+        the answer are surplus copies and are thrown away (at most one per failed try), and the
+        probe's reply is the last thing the monitor sent. Anything else stops the session."""
+        retry = (getattr(self.link, 'retry', False)
+                 and (payload[0] in (MON_PING, MON_READ)
+                      or payload == bytes([MON_LAST, 0])))
+        tries = ATTEMPTS if retry else 1
+        for n in range(1, tries + 1):
+            self.send(what, payload)
+            try:
+                r = self.link.call(payload, timeout)
+            except Mismatch:
+                raise
+            except LinkError as e:
+                if n == tries:
+                    if n > 1:
+                        raise type(e)('%s; %d tries' % (e, n))
+                    raise
+                self.repeats += 1
+                self.log_retry('%s: try %d of %d (try %d: %s)'
+                               % (describe(payload), n + 1, tries, n, e))
+                self.link.drain()
+                continue
+            if n > 1:
+                self.resync(r, n - 1)
+            return r
+
+    def resync(self, answer, failed):
+        """After a retried request answered `answer`: the stream back in step (see req)."""
+        if answer == PING_REPLY:
+            what, probe = 'last', bytes([MON_LAST, 0])
+
+            def own(r):
+                return r[:1] == b'\0' and len(r) in (1, 13)
+        else:
+            what, probe = 'ping', bytes([MON_PING])
+
+            def own(r):
+                return r == PING_REPLY
+        self.send(what + ' (in step?)', probe)
+        surplus = 0
+        try:
+            r = self.link.call(probe, REPLY_S)
+            while not own(r):
+                if r != answer or surplus == failed:
+                    raise Stop('after a request was sent again, the monitor\'s replies are out of '
+                               'step (%s came back): the session stops; --resume goes on'
+                               % (r.hex() or 'an empty reply'))
+                surplus += 1
+                r = self.link.recv(REPLY_S)
+        except LinkError as e:
+            raise Stop('after a request was sent again, the monitor did not answer %s (%s): the '
+                       'session stops; --resume goes on' % (what, e))
+        self.log_retry('in step again: %s answered%s' % (
+            what.upper(), ', %d late copies thrown away' % surplus if surplus else ''))
+
+    def log_retry(self, note):
+        if self.log is None:
+            return
+        self.log['events'].append([self.cur, 'retry', note])
+        self.save_log()
 
     def checked(self, what, payload, timeout=REPLY_S):
         try:
@@ -1740,15 +1884,15 @@ class Session:
             return self.read_block(i, 0 if first else self.count, ret, probes_n)
         except Stop as e:
             if self.states().get(i) == 'running':
-                self.mark(i, 'failed', 'its records were not read back: %s' % e)
+                self.mark(i, 'failed', '%s (RUN returned %d): %s' % (NOT_READ_BACK, ret, e))
             raise
 
-    def read_block(self, i, base, ret, probes_n):
+    def read_block(self, i, base, ret, probes_n, readback=False):
         """The results header and block i's `ret` records from record `base`; checked, written
         to records.tsv and the block logged done."""
         hdr = self.read(RES_ADDR, RES_HDR // 4)
         if hdr[0] != RES_MAGIC or hdr[1] != VERSION or hdr[2] != base + ret or hdr[3] != i:
-            raise Stop('block %d: the results header (%s) is not that of this run: %d records '
+            raise BadResults('block %d: the results header (%s) is not that of this run: %d records '
                        'expected' % (i, ' '.join('%08x' % w for w in hdr[:4]), base + ret))
         words = []
         addr = RES_ADDR + RES_HDR + 16 * base
@@ -1764,18 +1908,63 @@ class Session:
               and recs[-1][1] == probes_n and all(r[3] != ST_BLOCK for r in body)
               and sum(r[1] for r in body) == probes_n)
         if not ok:
-            raise Stop('block %d: its %d records do not end with its marker or do not cover its '
+            raise BadResults('block %d: its %d records do not end with its marker or do not cover its '
                        '%d probes' % (i, ret, probes_n))
         self.count = base + ret
         self.append_records(i, recs)
         self.log['next'] = i + 1
-        self.mark(i, 'done', '%d records' % ret)
+        self.mark(i, 'done', '%d records%s' % (ret, ', read back' if readback else ''))
         return recs
+
+    def read_back_candidate(self):
+        """The block whose RUN an earlier session saw answered but whose records it could not
+        read back, if it was the last block run: (block, the record its results start at, RUN's
+        return value or None when the log does not say). Else None. The start is worked out
+        from the log: a RUN that empties the results area starts at 0, any other where the
+        records of the blocks before it ended."""
+        cur, start, last = 0, {}, None
+        for b, state, note in self.log['events']:
+            if state == 'running':
+                m = re.match(r'RUN [0-9a-f]{8}\(([0-9a-f]{8})\)$', note)
+                if not m:
+                    return None
+                arg = int(m.group(1), 16)
+                start[b] = 0 if arg & ARG_EMPTY else cur
+                last = b
+            elif state == 'done':
+                m = re.match(r'(\d+) records', note)
+                if b in start and m:
+                    cur = start[b] + int(m.group(1))
+        if last is None or self.states().get(last) != 'failed':
+            return None
+        final = [e for e in self.log['events'] if e[0] == last and e[1] != 'retry'][-1]
+        if final[1] != 'failed' or not final[2].startswith(NOT_READ_BACK):
+            return None
+        m = re.match(re.escape(NOT_READ_BACK) + r' \(RUN returned (\d+)\)', final[2])
+        return last, start[last], int(m.group(1)) if m else None
+
+    def read_back(self, i, cand):
+        """Block i's records from the results area, where its RUN in an earlier session left
+        them; None when the area does not show that they are still there."""
+        _, base, ret = cand
+        name, lst = self.blocks[i]
+        probes_n = sum(1 for _, _, c, _ in lst if c not in ('skip', 'labelled'))
+        if self.note is not None:
+            return None             # a routine ran since and never returned
+        hdr = self.read(RES_ADDR, RES_HDR // 4)
+        got = hdr[5]                # R_RESULT: what the last run returned
+        if (hdr[0] != RES_MAGIC or hdr[1] != VERSION or hdr[3] != i or got >= ERR_BASE
+                or got < 1 or hdr[2] != base + got or (ret is not None and got != ret)):
+            return None
+        try:
+            return self.read_block(i, base, got, probes_n, readback=True)
+        except BadResults:
+            return None
 
     def start(self):
         """PING, the note, the pre-flight reads, the routine and the plan."""
         self.ping()
-        note = self.last()
+        note = self.note = self.last()
         if note:
             addr, arg = note
             b = arg & 0xFFFF
@@ -1802,13 +1991,30 @@ class Session:
             todo = [0]
         if not todo:
             return self.finish()
+        cand = self.read_back_candidate() if resume else None
         self.start()
         for i in todo:
             if self.states().get(i) == 'hung':
                 continue
             name = self.blocks[i][0]
-            recs = self.run_block(i)
-            self.say('block %3d %-24s %5d records' % (i, name, len(recs)))
+            self.cur, self.repeats = i, 0
+            recs, how = None, ''
+            if cand and cand[0] == i and self.states().get(i) == 'failed':
+                recs = self.read_back(i, cand)
+                if recs is not None:
+                    how = 'read back: its RUN was answered in an earlier session'
+                else:
+                    self.say('block %d: the results area no longer holds its records: run again'
+                             % i)
+            cand = None
+            if recs is None:
+                recs = self.run_block(i)
+            notes = [how] if how else []
+            if self.repeats:
+                notes.append('%d request%s repeated' % (self.repeats,
+                                                         '' if self.repeats == 1 else 's'))
+            self.say('block %3d %-24s %5d records%s' % (
+                i, name, len(recs), ' (%s)' % '; '.join(notes) if notes else ''))
         if first_only:
             return None
         return self.finish()

@@ -187,8 +187,16 @@ code, not only here:
   `mon_run`). The design accepted it; the monitor offers no `RUN` without it.
 - One block per `RUN`. A block that does not answer stops the session: it says which block and
   which addresses, that the power switch is the way back, and logs the block `hung`.
-- A damaged frame or a missing answer to any other request stops the session too; the block it
-  happened in is logged `failed` (it is run again).
+- `PING`, `READ` and `LAST` (never clearing) change nothing in the unit, so on a missing answer
+  or a damaged frame they are sent again, 3 tries in all. The input is drained before each
+  retry; after a retried request answers, a `PING` (a `LAST` if the answer was `MON1`) must come
+  back next, with at most one late copy of the retried request's answer per failed try thrown
+  away before it, or the session stops: replies are paired with requests by order, so this
+  keeps them in step (the reasoning is at `Session.req`). Each retry is a `retry` event in
+  `session.json`, and the block's line says how many requests were repeated. `LOAD` and `RUN`
+  are never repeated; a `RUN` with no answer is a hung block as above.
+- A damaged frame or a missing answer after those tries stops the session too; the block it
+  happened in is logged `failed`.
 - The record file is written when every block is `done` or `hung`; hung blocks' rows are
   `hang`.
 
@@ -197,7 +205,11 @@ The session's directory (`--session`, default `build/unit-session`) keeps `sessi
 
 - `--resume`: carry on after the last block the session ran. Blocks logged `hung` are not run
   again; `failed` ones are. A block an earlier session left running is `hung` if the monitor's
-  note names it, else `failed`.
+  note names it, else `failed`. The exception: when the last block run was answered but its
+  records were not read back, and the monitor holds no note, the results area is checked first
+  (its magic, version, block number, the run's return value and the record count the log
+  expects); if it still holds that block's records they are read back and the block is not run
+  again. Otherwise it is run again.
 - `--skip-hung`: the pass again from the start, leaving out the blocks logged `hung`. The old log
   and records are kept as `session-N.json` and `records-N.tsv`.
 

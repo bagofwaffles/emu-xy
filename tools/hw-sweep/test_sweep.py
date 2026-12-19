@@ -350,8 +350,9 @@ class SessionClean(SessionCase):
 
 class SessionFailures(SessionCase):
     def test_no_answer_to_ping(self):
-        e = self.stop(self.session(sweep.FakeMonitor(drop={1})))
+        e = self.stop(self.session(sweep.FakeMonitor(drop={1, 2, 3})))
         self.assertIn('did not answer ping', str(e))
+        self.assertIn('3 tries', str(e))
         self.assertIn('power switch', str(e))
 
     def test_no_answer_while_reading_a_block_back(self):
@@ -360,17 +361,24 @@ class SessionFailures(SessionCase):
         # requests: PING, LAST, two pre-flight READs, LOADs, then block 0's RUN and its READs
         loads = -(-len(IMAGE) // sweep.LOAD_CHUNK) - (-len(s.plan_data) // sweep.LOAD_CHUNK)
         run0 = 4 + loads + 1
-        fake.drop = {run0 + 1}                  # the results header's READ
+        fake.drop = {run0 + 1, run0 + 2, run0 + 3}     # the results header's READ, 3 tries
         e = self.stop(s)
         self.assertIn('did not answer read', str(e))
+        self.assertIn('3 tries', str(e))
         self.assertEqual(self.states(s), {0: 'failed'})
-        # --resume runs it again
+        self.assertEqual(fake.ops[run0 - 1:], [sweep.MON_RUN] + [sweep.MON_READ] * 3)
+        retries = [e for e in s.load_log()['events'] if e[1] == 'retry']
+        self.assertEqual([e[0] for e in retries], [0, 0])
+        self.assertIn('READ 89f10000 x8: try 2 of 3', retries[0][2])
+        # --resume: a monitor whose results area is empty (as after the power switch) shows
+        # nothing to read back, so the block is run again
         s2 = self.session(sweep.FakeMonitor())
         self.assertTrue(s2.run(resume=True))
         self.assertEqual(set(self.states(s2).values()), {'done'})
+        self.assertIn('run 0', [w for w, _ in s2.sent])
 
     def test_a_damaged_frame(self):
-        fake = sweep.FakeMonitor(corrupt={1})
+        fake = sweep.FakeMonitor(corrupt={1, 2, 3})
         e = self.stop(self.session(fake))
         self.assertIn('fails its check', str(e))
 
@@ -501,6 +509,122 @@ class SessionFailures(SessionCase):
         self.assertEqual(len(self.read(os.path.join(s.sdir, 'block-0.txt')).splitlines()), 17)
         s2 = self.session(sweep.FakeMonitor())
         self.assertEqual(self.read(s2.run(resume=True)), self.read(whole))
+
+
+class SessionRetries(SessionCase):
+    """Requests safe to send again are tried again; the stream stays in step."""
+
+    def run0(self, s):
+        loads = -(-len(IMAGE) // sweep.LOAD_CHUNK) - (-len(s.plan_data) // sweep.LOAD_CHUNK)
+        return 4 + loads + 1                    # block 0's RUN, as a request number
+
+    def clean(self):
+        return self.read(self.session(sweep.FakeMonitor(), name='clean').run())
+
+    def test_a_dropped_read_is_tried_again(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        run0 = self.run0(s)
+        fake.drop = {run0 + 1}
+        out = s.run()
+        self.assertEqual(self.read(out), self.clean())
+        self.assertEqual(fake.ops[run0 - 1:run0 + 4],
+                         [sweep.MON_RUN, sweep.MON_READ, sweep.MON_READ, sweep.MON_PING,
+                          sweep.MON_READ])
+        ev = [e for e in s.load_log()['events'] if e[1] == 'retry']
+        self.assertEqual(len(ev), 2)
+        self.assertIn('try 2 of 3', ev[0][2])
+        self.assertEqual(ev[1][0], 0)
+        self.assertIn('block   0 page 20001000                2 records (1 request repeated)',
+                      self.said)
+
+    def test_a_damaged_frame_on_read_is_tried_again(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        fake.corrupt = {self.run0(s) + 2}       # the first READ of the records
+        out = s.run()
+        self.assertEqual(self.read(out), self.clean())
+        self.assertTrue(any('fails its check' in e[2] for e in s.load_log()['events']
+                            if e[1] == 'retry'))
+
+    def test_a_late_reply_does_not_put_the_stream_out_of_step(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        run0 = self.run0(s)
+        # the header READ's reply comes only once its retry has gone out, before the retry's
+        fake.late = {run0 + 1}
+        out = s.run()
+        self.assertEqual(self.read(out), self.clean())
+        ev = [e[2] for e in s.load_log()['events'] if e[1] == 'retry']
+        self.assertIn('1 late copies thrown away', ev[-1])
+
+    def test_a_late_ping_reply_is_checked_with_last(self):
+        fake = sweep.FakeMonitor(late={1})
+        s = self.session(fake)
+        out = s.run()
+        self.assertEqual(self.read(out), self.clean())
+        self.assertEqual(fake.ops[:4], [sweep.MON_PING, sweep.MON_PING, sweep.MON_LAST,
+                                        sweep.MON_LAST])
+
+    def test_a_run_without_reply_is_not_tried_again(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        run0 = self.run0(s)
+        fake.drop = {run0}
+        e = self.stop(s)
+        self.assertEqual(e.code, 2)
+        self.assertIn('BLOCK 0 DID NOT ANSWER', str(e))
+        self.assertEqual(fake.ops.count(sweep.MON_RUN), 1)
+        self.assertEqual(self.states(s), {0: 'hung'})
+
+    def test_resume_reads_back_a_block_whose_run_was_answered(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        s.run(first_only=True)
+        run1 = len(fake.ops) + 4 + 1            # PING, LAST, two pre-flight READs, then RUN
+        loads = -(-len(IMAGE) // sweep.LOAD_CHUNK) - (-len(s.plan_data) // sweep.LOAD_CHUNK)
+        run1 += loads
+        fake.drop = {run1 + 1, run1 + 2, run1 + 3}
+        s1 = self.session(fake)
+        self.stop(s1, resume=True)
+        self.assertEqual(self.states(s1), {0: 'done', 1: 'failed'})
+        # the same unit, still up: --resume reads block 1 back instead of running it again
+        fake.drop = set()
+        s2 = self.session(fake)
+        out = s2.run(resume=True)
+        runs = [struct.unpack('<I', p[5:9])[0] & 0xFFFF for w, p in s2.sent if w.startswith('run')]
+        self.assertEqual(runs, [2, 3])
+        self.assertEqual(self.read(out), self.clean())
+        self.assertTrue(any('read back' in x and x.startswith('block   1') for x in self.said))
+        self.assertEqual(self.states(s2), {0: 'done', 1: 'done', 2: 'done', 3: 'done'})
+
+    def test_resume_runs_again_when_the_area_holds_another_block(self):
+        fake = sweep.FakeMonitor()
+        s = self.session(fake)
+        s.run(first_only=True)
+        n = len(fake.ops) + 4 + 1 - (-len(IMAGE) // sweep.LOAD_CHUNK) \
+            - (-len(s.plan_data) // sweep.LOAD_CHUNK)
+        fake.drop = {n + 1, n + 2, n + 3}
+        self.stop(self.session(fake), resume=True)
+        fake.drop = set()
+        fake.routine(sweep.ARG_EMPTY | 3)       # something else ran since
+        s2 = self.session(fake)
+        s2.run(resume=True)
+        runs = [struct.unpack('<I', p[5:9])[0] & 0xFFFF for w, p in s2.sent if w.startswith('run')]
+        self.assertEqual(runs, [1, 2, 3])
+
+    def test_the_real_sessions_log_shape(self):
+        # a log like the first unit session's: block 1 failed before the RUN's value was logged
+        s = self.session(sweep.FakeMonitor())
+        s.open_log()
+        s.log['events'] = [[0, 'running', 'RUN %08x(00020000)' % ENTRY], [0, 'done', '9 records'],
+                           [1, 'running', 'RUN %08x(00000001)' % ENTRY],
+                           [1, 'failed', sweep.NOT_READ_BACK + ': the monitor did not answer '
+                            'read (no reply within 3.0 s): ...']]
+        s.log['state'] = {'0': 'done', '1': 'failed'}
+        self.assertEqual(s.read_back_candidate(), (1, 9, None))
+        s.log['events'][-1][2] = 'the answer to RUN was damaged (x)'
+        self.assertIsNone(s.read_back_candidate())
 
 
 class SessionLinks(unittest.TestCase):
