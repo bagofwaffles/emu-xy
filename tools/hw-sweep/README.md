@@ -73,10 +73,20 @@ python3 -I tools/hw-sweep/sweep.py emu --bootloader waffle-boot.ldr --testos waf
 `waffle-boot.ldr` is a waffle-boot release's image and `waffle-test-mon.ldr` the test OS with its
 monitor (waffle-boot's `build/bf703-testos/`). The board is emu-xy's own first stage with
 `waffle-boot.ldr` in flash and a USB host. By default (`--start ram-boot`) the test OS is started
-as at the unit: a key held at power-on, the boot menu's Settings, Developer mode on, Developer
-menu, Host link without hold, then the host link's `RAM_OPEN`, `RAM_DATA` and `RAM_END` and
-`RUN` 07, which starts it from RAM. `--start os` boots it as the card's OS instead, which is
-quicker to reach and gives the same records.
+as at the unit: a key held at power-on, then the number keys (sound keys 1 to 8) 2 Settings,
+1 Developer mode on, 8 back, 3 Developer menu, 4 Host link without hold, then the host link's
+`HELLO`, `APPROVE`, `RAM_OPEN`, `RAM_DATA` and `RAM_END` and `RUN` 07, which starts it from RAM.
+`--start os` boots it as the card's OS instead, which is quicker to reach and gives the same
+records.
+
+The number keys choose a menu item by its digit in every waffle-boot release; M1 to M4 did too up
+to 0.9.59, but from 0.9.60 the menu's view takes them as its tabs (M2 opens Install, M4 System),
+so the script does not use them. It works with 0.9.59 and 0.9.66. The keys and the host link calls
+are sent at fixed times, so after the run the script reads the bootloader's replies in `cdc.log`:
+if `APPROVE` did not answer "approved, no hold" or a call was refused, it stops with that reason
+(`the ram-boot did not start the test OS: ...`) instead of reading an empty results area. To see
+where the keys went, add `screenshots = "8300ms 8800ms 9300ms 9800ms 10300ms"` to the run's
+`[io]` table in `build/emu-run/board.toml` and run `emu-xy run` on it with `script.txt`.
 
 The input script sends every monitor request at a fixed guest time: the routine and the plan
 (`LOAD`), one `RUN` a block, then `READ`s of the results area. The run's `cdc.log` holds the
@@ -227,26 +237,53 @@ The port is `--port`, else `TESTOS_PORT`, else the first `/dev/cu.usbmodem*`. It
 0. Before the unit: `export WAFFLE_BOOT_DIR=... BFIN_GNU_BIN=...`, and `sweep.py emu` with the
    same `waffle-boot.ldr` (the release on the unit) and `waffle-test-mon.ldr`, for the
    emulator's record file.
-1. Connect the unit by USB. Hold a key while switching it on to open the boot menu; there press
-   2 (Settings), 1 (Developer mode on), 8 (back), 3 (Developer menu), 4 (Host link without hold):
-   the keys the emulator's script presses (waffle-boot's wiki, "Developer Host Link").
-2. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py ram-boot waffle-test-mon.ldr`: the test OS
-   starts from RAM. The ram-boot writes nothing to the unit; switching it off and on brings back
-   its normal start. (Each `RUN` later writes and deletes the monitor's run note, above.)
-3. `python3 -I tools/hw-sweep/sweep.py unit --dry-run --first-block-only` (no device opened):
+1. Connect the unit by USB. Hold com, or press and hold the white knob (knob 4), while switching
+   it on, and let go when `Loading boot menu...` shows under the logo; the menu opens a few
+   seconds later on its Boot tab. The steps below use the number keys, sound keys 1 to 8, as the
+   emulator's script does (waffle-boot 0.9.66's wiki, "Boot Menu", "Keys"). Not M1 to M4: from
+   0.9.60 they switch the tabs. Shift or tempo shows each row's digit in place of its icon.
+   1. 2: the Settings tab. Read the Developer mode row first: if it says On already, skip the
+      next press, since 1 switches it and would turn it off.
+   2. 1: Developer mode On (saved in the running slot's settings, as any key on the unit saves
+      it).
+   3. 8: back to the Boot tab, which now lists Developer menu.
+   4. 3: the Developer screen.
+   5. 4: Host link without hold On. It is not saved: every start begins with it off. Settings'
+      Host link row says `On, no hold` in red while it is on.
+
+   With the knobs instead (the wiki's way): M3 for Settings, knob 1 to Developer mode, knob 2
+   clockwise (or a knob click) to switch it on, M1 for Boot, knob 1 to Developer menu and a knob
+   click, knob 1 to Host link without hold and a knob click or knob 2 clockwise.
+2. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py approve`: it prints `approved, no hold` at once,
+   and the unit shows no screen. `ram-boot` does not ask for the approval itself; without this
+   step it stops with `hostlink: call 0x21: not approved: hold 1 on the unit`. The session lasts
+   until the unit restarts, so the next command needs no second approval. (A computer that holds
+   the unit's trusted key gets a trusted session instead with `--key` or `WB_HOST_KEY` in the
+   environment, and needs neither Host link without hold nor this step.)
+3. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py ram-boot waffle-test-mon.ldr`: it prints
+   `388388 bytes in RAM, sha256 ...: checked`, `job N: queued` or `running`, then the job's
+   lines, `to the second processor` with its percent and at the end `starting`. The boot menu's
+   port goes away, and a few seconds later the test OS draws its own screen: the older boot menu's
+   style, `Main Menu` with `waffle-boot v0.9.57` at the bottom right (the version the test OS was
+   built from), as in emu-xy. The tool then returns status 1, because it stops on `starting`
+   before the job says done: that is the success, not a failure. A refusal prints `the unit
+   refused the image: ...`, a failed start a job line with the reason, and the boot menu comes
+   back. The ram-boot writes nothing to the unit; switching it off and on brings
+   back its normal start. (Each `RUN` later writes and deletes the monitor's run note, above.)
+4. `python3 -I tools/hw-sweep/sweep.py unit --dry-run --first-block-only` (no device opened):
    check the frames look right.
-4. `python3 -I tools/hw-sweep/sweep.py unit --first-block-only --bootloader waffle-boot.ldr --testos
+5. `python3 -I tools/hw-sweep/sweep.py unit --first-block-only --bootloader waffle-boot.ldr --testos
    waffle-test-mon.ldr`. Expect `pre-flight: ... a bus error would not reset the unit`, then
    `block 0 page 20000000 ... records`, then block 0's rows that differ from the emulator's and
    `stopped after block 0`. If it stops at the pre-flight check, nothing was run: stop there.
-5. Look at `build/unit-session/block-0.txt` by hand against the emulator's values.
-6. `python3 -I tools/hw-sweep/sweep.py unit --resume ...` (the same options): the remaining 147
+6. Look at `build/unit-session/block-0.txt` by hand against the emulator's values.
+7. `python3 -I tools/hw-sweep/sweep.py unit --resume ...` (the same options): the remaining 147
    blocks, one line each.
-7. If it says `BLOCK N DID NOT ANSWER`: the unit is stuck. Switch it off with the power switch and
-   on again, go back to step 1, and run step 6 again: `--resume` reads the run note the hang left
-   (without clearing it; the next `RUN` replaces it), carries on after the hung block, which stays
-   `hung` (its rows `hang` in the record file) until the plan splits it.
-8. When every block is done or hung it writes `build/unit-master-p2-read.tsv`; then
+8. If it says `BLOCK N DID NOT ANSWER`: the unit is stuck. Switch it off with the power switch and
+   on again, do steps 1 to 3 again, and run step 7 again: `--resume` reads the run note the hang
+   left (without clearing it; the next `RUN` replaces it), carries on after the hung block, which
+   stays `hung` (its rows `hang` in the record file) until the plan splits it.
+9. When every block is done or hung it writes `build/unit-master-p2-read.tsv`; then
    `sweep.py compare build/unit-master-p2-read.tsv build/emu-master-p2-read.tsv --known
    tools/hw-sweep/known.tsv` and fill `known.tsv` from the report.
 
