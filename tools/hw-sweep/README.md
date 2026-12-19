@@ -149,7 +149,8 @@ row out).
 
 ```bash
 python3 -I tools/hw-sweep/sweep.py mask UNIT.tsv --out FIXTURE.tsv
-python3 -I tools/hw-sweep/sweep.py read-faults FIXTURE.tsv --out crates/bus/src/measured/read_faults.tsv
+python3 -I tools/hw-sweep/sweep.py read-faults READ-FIXTURE.tsv DENSE-FIXTURE.tsv \
+    --out crates/bus/src/measured/read_faults.tsv
 python3 -I tools/hw-sweep/sweep.py emu --no-presets ... --out EMU-NP.tsv
 python3 -I tools/hw-sweep/sweep.py reset-values FIXTURE.tsv EMU-NP.tsv \
     --out crates/bus/src/measured/reset_values.tsv
@@ -161,8 +162,12 @@ values must not be committed as they are (the header gets `# masked reads.tsv <s
 value and class as one row whose address is `first-last` (`20200000-20200ffc 32 r ok 00000000 -`);
 every reader of a record file expands it back to one row a word, so the comparison is the same.
 The dense fixture is written so: 256000 rows, 220 pages of them all zero, in 323 lines.
-`read-faults` and `reset-values` make emu-xy's two measured tables from the fixture
-(`docs/devices/measured.md`): `reset-values` needs an emulator pass with the presets off.
+`read-faults` and `reset-values` make two of emu-xy's measured tables (`docs/devices/
+measured.md`): `read-faults` from the read and the dense fixtures together (a word that faults in
+one and reads in the other is an error), `reset-values` from the read fixture and an emulator pass
+with the presets off. The other two, `constants.tsv` (the dense pass's read-only constants) and
+`addr_errors.tsv` (what the fault-status pass showed a refused read leaves), are edited by hand;
+`crates/cli/tests/hw_sweep.rs` checks each constant against the dense fixture.
 
 ```bash
 python3 -I tools/hw-sweep/sweep.py check-writes LIST [--core master]
@@ -375,8 +380,10 @@ error bits. Both addresses are denied in `writes.tsv`; the clear is its own opt-
 into the routine, which writes no other address. Without the option the session's guard refuses
 to send the clear bit.
 
-In emu-xy the nine reads raise exception `0x2E`, and DSTAT and the fault address stay 0; the
-unit's read pass left DSTAT `0x00020000`. The probe measures which status a refused read sets.
+On the unit (the fixture) each of the nine reads set the fault address to the address read and
+DSTAT to `0x00020000`; the CGU0, SEC0, SMPU0 and TRU0 holes also set their block's address error
+bit (TRU0 its ERRADDR too); the other five left no block status. emu-xy does all of this since
+the fixture (`docs/devices/measured.md`); what still differs is in `known-fault-status.tsv`.
 
 ### Write mask (`--pass mask`)
 

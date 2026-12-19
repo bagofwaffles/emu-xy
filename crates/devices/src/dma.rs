@@ -39,7 +39,10 @@
 //!   unit asked for an interrupt and the board gave the channel a source (`dma_sid`).
 //!   Registered listeners (SPI0 for its TX channel) are notified.
 //! - `STAT` reads the model; writing it clears bits 0–2. `CFG` without EN stops the channel
-//!   (`STAT` loses RUN). Every other register, `XMOD`/`YMOD` included, reads back what was
+//!   (`STAT` loses RUN). `CFG` keeps only its fields and `DSCPTR_PRV`, `XCNT_CUR` and
+//!   `YCNT_CUR` ignore writes ([`write_keeps`], Tables 19-26 to 19-35; `// observed:` the
+//!   hardware sweep's mask pass on DMA0-3, 14 and 15, applied to every channel). Every other
+//!   register, `XMOD`/`YMOD` included, reads back what was
 //!   written and is never touched by a transfer (`// observed:` spiboot leaves the display's
 //!   reset timestamp in `DMA9_XMOD`/`YMOD` for the bootloader to read).
 //! - The data of a memory-read transfer goes to the channel's [`DmaEndpoint`]; a UART's peer
@@ -158,6 +161,26 @@ pub const ADDR_CUR: u32 = 0x2c;
 pub const STAT: u32 = 0x30;
 /// `DMA_XCNT_CUR`.
 pub const XCNT_CUR: u32 = 0x34;
+/// `DMA_DSCPTR_PRV`.
+pub const DSCPTR_PRV: u32 = 0x28;
+/// `DMA_YCNT_CUR`.
+pub const YCNT_CUR: u32 = 0x38;
+/// The bits `CFG` keeps: the fields of Table 19-26 (bits 7, 11, 19, 27 and 29 are reserved).
+/// `// observed:` a unit's master kept exactly these (but EN, which the pass did not write) in
+/// DMA0-3, 14 and 15 (the hardware sweep's mask pass).
+pub const CFG_BITS: u32 = 0xd7f7_f77f;
+
+/// What a write to channel register `reg` (its offset, any byte) keeps, as Table 19-26 to 19-35
+/// give it and a unit's mask pass showed: `CFG` its fields ([`CFG_BITS`]); `DSCPTR_PRV`,
+/// `XCNT_CUR` and `YCNT_CUR` nothing (R/NW, Tables 19-29, 19-32, 19-35); `None` for the rest,
+/// which keep every bit (`STAT` is the model's).
+pub fn write_keeps(reg: u32) -> Option<u32> {
+    match reg & !3 {
+        CFG => Some(CFG_BITS),
+        DSCPTR_PRV | XCNT_CUR | YCNT_CUR => Some(0),
+        _ => None,
+    }
+}
 
 /// `STAT.RUN` as a running channel reads. observed: 1 (mmr.log line 5150442, DMA11
 /// `STAT` = 0x100); HRM Table 19-30 would give 2, data transfer, for a running ring.
@@ -922,6 +945,15 @@ impl Device for Dma {
 
     fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width, value: u64) -> MmrWrite {
         let ch = ((addr - DMA_BASE) / CH_STRIDE) as usize;
+        let keeps = write_keeps(addr & (CH_STRIDE - 1));
+        let value = match keeps {
+            Some(0) => return MmrWrite::Handled,
+            Some(k) => value & (u64::from(k) >> (8 * (addr & 3))),
+            None => value,
+        };
+        if keeps.is_some() {
+            crate::util::store_backing(ctx, addr, width, value);
+        }
         let v = value as u32;
         match addr & (CH_STRIDE - 1) {
             STAT => self.stat[ch] &= !(v & 7),
@@ -957,7 +989,11 @@ impl Device for Dma {
             }
             _ => {}
         }
-        MmrWrite::Backing
+        if keeps.is_some() {
+            MmrWrite::Handled
+        } else {
+            MmrWrite::Backing
+        }
     }
 
     fn event(&mut self, ctx: &mut DeviceCtx<'_>, token: u64) {
@@ -1090,6 +1126,41 @@ mod tests {
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * 0x31, SCTL_SEN_IEN);
         (b, log, dma, sink)
+    }
+
+    /// What the registers keep of a write, as a unit's mask pass showed (and Tables 19-26 to
+    /// 19-35): `CFG` its fields, `DSCPTR_PRV`/`XCNT_CUR`/`YCNT_CUR` nothing, the rest every bit;
+    /// on every channel, MDMA's included.
+    #[test]
+    fn the_registers_keep_what_a_unit_keeps() {
+        let (mut b, _log, _dma, _sink) = setup();
+        add(&mut b, crate::mdma::Mdma::new(DeviceId(0)));
+        let mut chans: Vec<u32> = (0..CLAIMED_CHANNELS as u8).map(|c| reg(c, 0)).collect();
+        chans.extend((18..22u8).map(|c| crate::mdma::reg(c, 0)));
+        for base in chans {
+            for (off, keeps) in [
+                (DSCPTR_NXT, !0),
+                (ADDRSTART, !0),
+                (XCNT, !0),
+                (XMOD, !0),
+                (DSCPTR_CUR, !0),
+                (DSCPTR_PRV, 0),
+                (ADDR_CUR, !0),
+                (XCNT_CUR, 0),
+                (YCNT_CUR, 0),
+            ] {
+                w32(&mut b, base + off, 0xffff_ffff);
+                assert_eq!(r32(&mut b, base + off), keeps, "{:08x}", base + off);
+                w32(&mut b, base + off, 0);
+            }
+            // CFG without EN: the fields, and a byte write keeps the fields of its lane
+            w32(&mut b, base + CFG, 0xffff_fffe);
+            assert_eq!(r32(&mut b, base + CFG), 0xd7f7_f77e, "{base:08x}");
+            w32(&mut b, base + CFG, 0);
+            b.write(base + CFG + 3, cpu_api::Width::B1, 0xff).unwrap();
+            assert_eq!(r32(&mut b, base + CFG), 0xd700_0000, "{base:08x}");
+            w32(&mut b, base + CFG, 0);
+        }
     }
 
     /// `[strict] uart_baud`: a UART transmit completes when its bytes have left at the line rate.

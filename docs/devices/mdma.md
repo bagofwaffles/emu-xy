@@ -34,7 +34,9 @@ core cycles) later. A destination takes bytes as they come — the source's (aft
 fill words on demand — may start first, writes RAM or SMC0 bank 0 (the panel), and completes
 `done_cycles` after its last byte: RUN cleared, and if `CFG.INT` asked, IRQDONE set and the SEC
 source raised (SIDs 56–59 by default). `STAT` bits 0–2 W1C, RUN 2 (`0x200`); `CFG` without EN
-stops and drops pending bytes. Lines `dma<n> r…`/`w…`/`done` as the subset's.
+stops and drops pending bytes. Lines `dma<n> r…`/`w…`/`done` as the subset's. A write keeps what DMA0-17's
+keep ([dma.md](dma.md), "What a write keeps": `CFG` its fields, `DSCPTR_PRV`, `XCNT_CUR` and
+`YCNT_CUR` nothing); the MDMA channels were not in the unit's mask pass.
 
 **Pacing.** With `set_pacing(Some(DmaPacing))` (the OS board's exact-timing build only, as
 `dma.md`) a channel completes after its bytes at its stream's rate, or `done_cycles` if that

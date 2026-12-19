@@ -186,6 +186,40 @@ reads these registers in its first 30 s.
 
 `[os] reset_values = false` leaves them at 0 from power-on, as before.
 
+## What a write keeps (the mask pass)
+
+The mask pass wrote all ones, then all zeros, to each register of TIMER0 and of DMA0-3, 14 and
+15 (the channels no SPI uses), read each back, and restored it. What the unit kept, and what
+emu-xy does now (in the device models, not in a table: [timer.md](timer.md), [dma.md](dma.md)):
+
+| Registers | The unit | emu-xy | HRM |
+| --- | --- | --- | --- |
+| `TIMER0_DATA_IMSK`, `STAT_IMSK`, `TRG_MSK` | bits 7:0 | the same | Tables 21-26, 21-32, 21-42 |
+| `TMRn_CFG` | bits 16:0 | the same | Table 21-36 |
+| `TMRn_CNT` | reads 1, ignores writes | the same (the model does not count) | Table 21-37 (R/NW) |
+| `TMRn_PER`, `WID`, `DLY` | read 0 after ones while stopped and idle | **not changed**: read back what was written | p. 21-5, Table 21-6 |
+| DMA `CFG` | `0xD7F7F77E` (EN not written) | `0xD7F7F77F` | Table 19-26 |
+| DMA `DSCPTR_PRV`, `XCNT_CUR`, `YCNT_CUR` | ignore writes | the same | Tables 19-29, 19-32, 19-35 (R/NW) |
+| DMA `STAT` | reads `0x6000`, ignores writes but the W1C bits | **not changed**: reads 0 when idle | Table 19-30 |
+| the other DMA registers | every bit | the same | |
+
+Only TIMER0 (the BF703 has one timer block) and those six channels were measured. The other
+channels, MDMA's included, follow the same rules because the HRM gives every channel one
+register set. Two differences are kept because the reference boot emulator's replay
+(`crates/devices/tests/refboot_replay.rs`) compares reads that the change would alter:
+
+- `TMR7_PER` is read back right after being written, before the timer starts (the hold run's
+  `mmr.log` line 229); on the unit it would read the active value, 0.
+- Every DMA `STAT` read: the unit reads the bus-width fields, MBWID 1 and PBWID 2 (`0x6000`, four
+  bytes each side), on every channel; the reference has 0 there. With them set, the replay
+  finds 51,384 read mismatches (DMA4, 5, 10, 11, 12, 13's `STAT`, from line 5149953 on). Both
+  real firmware chains ran the same with them set: the same screens, audio, MMR accesses and
+  stdout, and only the end-of-run state hashes changed (the firmware keeps a copy of a `STAT`
+  value in RAM). The bootloader's interrupt handlers read `STAT` and write the value back to
+  clear it (`w 20080030/4=1`), and its UART receive loop polls `STAT` with `XCNT_CUR`; the OS's
+  SPORT handler does the same on DMA2. The unit also reads RUN 2 (data transfer, `0x6200`)
+  from the running UART receive ring, where the reference and emu-xy read 1.
+
 ## The check
 
 `crates/cli/tests/hw_sweep.rs` checks:
@@ -199,7 +233,8 @@ reads these registers in its first 30 s.
 
 A new unit pass is applied as follows:
 
-1. Mask it with `sweep.py mask` and replace the fixture.
-2. Regenerate both tables: `read-faults`, and `reset-values` against an emulator pass made
-   with `sweep.py emu --no-presets` (with the presets on, every preset would read as written).
-3. Update `known.tsv` until the test passes.
+1. Mask it with `sweep.py mask --compact` and replace the fixture.
+2. Regenerate the tables: `read-faults` from the read and dense fixtures, and `reset-values`
+   against an emulator pass made with `sweep.py emu --no-presets` (with the presets on, every
+   preset would read as written). Check `constants.tsv` and `addr_errors.tsv` by hand.
+3. Update the pass's known list until the test passes.

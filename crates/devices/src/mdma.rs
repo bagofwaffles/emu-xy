@@ -714,6 +714,18 @@ impl Device for Mdma {
             return MmrWrite::Handled;
         }
         let i = ((addr - MDMA_BASE) / 0x1000) as usize;
+        // the channel registers keep what DMA0-17's keep (`dma::write_keeps`)
+        let value = match crate::dma::write_keeps(addr & 0xfff) {
+            Some(0) => return MmrWrite::Handled,
+            Some(k) if addr & 0xfff != CFG => {
+                let lane = u64::from(k) >> (8 * (addr & 3));
+                crate::util::store_backing(ctx, addr, width, value & lane);
+                return MmrWrite::Handled;
+            }
+            Some(k) => value & (u64::from(k) >> (8 * (addr & 3))),
+            None => value,
+        };
+        let v = value as u32;
         match addr & 0xfff {
             STAT => {
                 self.stat[i] &= !(v & 7);

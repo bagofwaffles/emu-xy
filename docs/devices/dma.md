@@ -10,6 +10,10 @@ list, 5 array, 6/7 on-demand), NDSIZE bits 16–18, INT bits 20–21, TWOD bit 2
 only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2. **Kept as
 observed:** a running channel reads RUN = 1 (`0x100`; HRM: 2 for a data transfer; the bootloader's
 reads of DMA11) and the bus widths read 0 (HRM: 32-bit both sides, `0x6000`; DMA4 reads 1).
+A unit's master reads `0x6000` from every idle channel 0-17 and `0x6200` (RUN 2) from the
+running UART receive ring (the hardware sweep's read pass); the replay test compares every
+`STAT` read with the reference's, so the change waits on a decision ([measured.md](measured.md),
+"What a write keeps").
 
 **Modelled:** `CFG` with EN starts a transfer. Autobuffer: `STAT` = RUN, `XCNT_CUR`/`ADDR_CUR`
 reset, line `dma<n> autobuffer <addr>+<count>`, nothing arrives by itself. Other flows run at
@@ -22,6 +26,15 @@ the channel's source raised if any unit had INT and the board gave the channel a
 (`dma_sid`: SPI0 TX/RX `0x26`/`0x27`, UART0 TX/RX `0x31`/`0x32`, UART1 TX/RX `0x34`/`0x35`),
 listeners notified (SPI0 for channel 4). `STAT` W1C of bits 0–2; `CFG` without EN drops RUN.
 Everything else is backing: `XMOD`/`YMOD` are never touched by a transfer.
+
+**What a write keeps** (`dma::write_keeps`; measured on a unit's master by the hardware sweep's
+mask pass on DMA0-3, 14 and 15, [measured.md](measured.md), and each the HRM's): `CFG` keeps its
+fields, `0xD7F7F77F` (Table 19-26; bits 7, 11, 19, 27 and 29 are reserved; the pass did not
+write EN); `DSCPTR_PRV`, `XCNT_CUR` and `YCNT_CUR` ignore writes (R/NW, Tables 19-29, 19-32,
+19-35); `DSCPTR_NXT`, `ADDRSTART`, `XCNT`, `XMOD`, `YCNT`, `YMOD`, `DSCPTR_CUR` and `ADDR_CUR`
+keep every bit. The other channels, MDMA's included ([mdma.md](mdma.md)), were not measured and
+follow the same table, as the HRM gives one register set for every channel. A transfer still
+moves `XCNT_CUR` and `ADDR_CUR` itself.
 
 **Pacing.** With `set_pacing(Some(DmaPacing))` (the OS board sets it when both cores keep exact
 memory time, `Cpu::exact_memory_timing`; never in the default build) MDMA0 completes after its

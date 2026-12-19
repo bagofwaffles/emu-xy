@@ -19,6 +19,13 @@ newly started timer makes a periodic event every `max(PER, 1000)` SCLK0 cycles Ã
 masked. A stopped timer's pending tick is silent and ends its train. `PER` is re-read at every
 tick. `STOP_CFG_SET`/`_CLR` set and clear `STOP_CFG` and read 0.
 
+**What a write keeps** (measured: the hardware sweep's mask pass on a unit's master, TIMER0,
+[measured.md](measured.md); each also the HRM's field table): `DATA_IMSK`, `STAT_IMSK` and
+`TRG_MSK` keep bits 7:0 (Tables 21-26, 21-32, 21-42); `TMR_CFG` keeps bits 16:0 (Table 21-36);
+`TMR_CNT` is read-only (R/NW, Table 21-37) and reads 1, before and after a write, on every
+stopped timer of the unit. The model does not count, so a running timer's `CNT` reads 1 as well.
+`TRG_IE` was not in the pass and keeps every bit.
+
 **Single pulse** (`TMODE` 13; "Single-Pulse PWMOUT Mode", p. 21-6/21-7): a start reads `CFG`,
 `DLY` and `WID` (`PER` is unused). The pulse ends `DLY + WID` SCLK0 cycles after the start; there
 the timer stops itself and its `RUN` bit clears. `IRQMODE` 2 requests at the end, `IRQMODE` 1 at
@@ -39,7 +46,14 @@ which timers are mid-pulse and their `IRQMODE`; a `TMR1`/`TMR2` snapshot restore
   the firmware's read-modify-write is logged and the replay compares it.
 - The 1000 floor is the reference emulator's guard, not a hardware property.
 
-**Not modelled:** counting (`CNT`, read-only in the HRM, stores writes here); every `TMODE` but
+**Not modelled:** counting (`CNT` reads 1, above); the buffering of `PER`, `WID` and `DLY`
+(HRM "Period, Width and Delay Register Interaction", p. 21-5: a write goes to a buffer that
+becomes active at the start or at the end of a period, a read returns the active value, and
+Table 21-6 makes all three unwritable in IDLE mode). The unit agrees: its mask pass read 0 from
+all three after writing ones while the timers were stopped and idle. The model reads back what
+was written, as the reference boot emulator does: its hold run reads `TMR7_PER` = `0x186a0`
+right after writing it and before the start (`mmr.log` line 229), and the replay compares that
+read. Every `TMODE` but
 13 runs the periodic train, so continuous PWMOUT's own timing (the hardware's first interrupt is
 `WID + DLY` after start, the model's one period, as the reference emulator has it) and IRQMODE
 are not followed, nor are WIDCAP, WATCHDOG, EXTCLK and PININT; `STOP_CFG`'s effect (a graceful

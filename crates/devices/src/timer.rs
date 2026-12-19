@@ -40,8 +40,22 @@
 //!   new train whose first tick is a period after it: a tick left from an earlier train is
 //!   silent too (a timer stopped and started again within a period does not tick early). The
 //!   timer is not
-//!   counted (`CNT`, read-only per Table 21-37, reads back what was written): the bootloader
-//!   only uses the 1 ms tick of timer 7 (`// observed:` `usb_os_delay_busy`).
+//!   counted: the bootloader only uses the 1 ms tick of timer 7 (`// observed:`
+//!   `usb_os_delay_busy`). `CNT` is read-only (R/NW, Table 21-37) and reads 1, the count a
+//!   timer starts from (p. 21-4; the diagrams count from 01): `// observed:` a unit's master
+//!   read 1 from every stopped timer's `CNT`, before and after writing ones and zeros to it (the
+//!   hardware sweep's mask pass, `docs/devices/measured.md`). A running timer's count is not
+//!   modelled and reads 1 too.
+//! - The registers keep only the bits the HRM defines, as the unit's mask pass showed for
+//!   TIMER0: `DATA_IMSK`, `STAT_IMSK` and `TRG_MSK` bits 7:0 (Tables 21-26, 21-32, 21-42),
+//!   `TMR_CFG` bits 16:0 (Table 21-36). `TRG_IE` was not measured and keeps every bit.
+//! - Not modelled, `// observed:` on the unit: `PER`, `WID` and `DLY` read the active value and
+//!   a write goes to a buffer that becomes active when the timer starts or at the end of a
+//!   period (HRM "Period, Width and Delay Register Interaction", p. 21-5; Table 21-6 has them
+//!   not writable in IDLE mode); the mask pass read 0 from them after writing ones while the
+//!   timers were stopped and idle. The model stores what is written and reads it back, because
+//!   the reference boot emulator does: its hold run reads back `TMR7_PER` = `0x186a0` right after
+//!   writing it, before the start (`mmr.log` line 229), and the replay test compares that read.
 //! - `// observed:` `DATA_IMSK`, `STAT_IMSK`, `TRG_MSK` and `TRG_IE` read 0 before the firmware's
 //!   first write (hold run `mmr.log` lines 204-220); the HRM's reset value is `0xFFFF` (p. 957,
 //!   964, and the TRG_IE/TRG_MSK descriptions). The model keeps the observed 0.
@@ -69,6 +83,18 @@ pub const STOP_CFG_SET: u32 = TIMER_BASE + 0x14;
 pub const STOP_CFG_CLR: u32 = TIMER_BASE + 0x18;
 /// `TIMER0_DATA_IMSK`.
 pub const DATA_IMSK: u32 = TIMER_BASE + 0x1c;
+/// `TIMER0_STAT_IMSK`.
+pub const STAT_IMSK: u32 = TIMER_BASE + 0x20;
+/// `TIMER0_TRG_MSK`.
+pub const TRG_MSK: u32 = TIMER_BASE + 0x24;
+/// The bits `DATA_IMSK`, `STAT_IMSK` and `TRG_MSK` keep (one per timer).
+pub const TIMER_BITS: u32 = 0xff;
+/// The bits `TMR_CFG` keeps (Table 21-36: bits 16:0).
+pub const CFG_BITS: u32 = 0x1_ffff;
+/// `TMR_CNT` relative to `TMR_CFG`.
+pub const CNT_OFFSET: u32 = 4;
+/// What `TMR_CNT` reads.
+pub const CNT_VALUE: u32 = 1;
 /// `TIMER0_DATA_ILAT`.
 pub const DATA_ILAT: u32 = TIMER_BASE + 0x2c;
 /// Timer 0's `TMR_CFG`; timer `n`'s registers are `0x20 n` further.
@@ -219,6 +245,12 @@ impl Timer {
         ctx.schedule_at(end, Timer::tick_token(t, end));
     }
 
+    /// The offset of `addr`'s word in its timer's `TMR_CFG`..`TMR_DLY` group, if it is in one.
+    fn tmr_reg(addr: u32) -> Option<u32> {
+        let off = addr.checked_sub(TMR0_CFG)?;
+        (off < 0x20 * TIMERS && off & 0x1f <= DLY_OFFSET + 3).then_some(off & 0x1c)
+    }
+
     /// An unmasked data request latches `DATA_ILAT` bit `t` and raises the timer's source.
     fn request(&mut self, ctx: &mut DeviceCtx<'_>, t: u32) {
         if ctx.backing_u32(DATA_IMSK) & (1 << t) == 0 {
@@ -237,17 +269,31 @@ impl Device for Timer {
         vec![Range::new(TIMER_BASE, 0x200)]
     }
 
-    fn read(&mut self, _ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width) -> MmrRead {
+    fn read(&mut self, _ctx: &mut DeviceCtx<'_>, addr: u32, width: Width) -> MmrRead {
         match addr {
             RUN => MmrRead::Value(u64::from(self.run)),
             DATA_ILAT => MmrRead::Value(u64::from(self.ilat)),
             RUN_SET | RUN_CLR | STOP_CFG_SET | STOP_CFG_CLR => MmrRead::Value(0),
+            _ if Timer::tmr_reg(addr) == Some(CNT_OFFSET) => {
+                MmrRead::Value((u64::from(CNT_VALUE) >> (8 * (addr & 3))) & width.mask())
+            }
             _ => MmrRead::Backing,
         }
     }
 
-    fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width, value: u64) -> MmrWrite {
+    fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width, value: u64) -> MmrWrite {
         let v = value as u32 & 0xff;
+        let keep = match (addr & !3, Timer::tmr_reg(addr)) {
+            (DATA_IMSK | STAT_IMSK | TRG_MSK, _) => Some(TIMER_BITS),
+            (_, Some(0)) => Some(CFG_BITS),
+            (_, Some(CNT_OFFSET)) => return MmrWrite::Handled,
+            _ => None,
+        };
+        if let Some(keep) = keep {
+            let lane = u64::from(keep) >> (8 * (addr & 3));
+            crate::util::store_backing(ctx, addr, width, value & lane);
+            return MmrWrite::Handled;
+        }
         match addr {
             RUN => self.set_run(ctx, v),
             RUN_SET => self.set_run(ctx, self.run | v),
@@ -633,6 +679,41 @@ mod tests {
 
     /// Continuous PWMOUT (`TMODE` 12) with IRQMODE period-expired, and an idle `TMODE`, keep
     /// the periodic train: a tick every period, without drift, until stopped.
+    /// What the registers keep of a write, as a unit's mask pass showed: the mask registers
+    /// bits 7:0, `TMR_CFG` bits 16:0, `TMR_CNT` nothing (it reads 1); `PER`, `WID`, `DLY` still
+    /// read back what was written (the reference replay reads `PER` back, module doc).
+    #[test]
+    fn the_registers_keep_what_a_unit_keeps() {
+        use cpu_api::Bus;
+        let (mut b, _log) = bus();
+        add(&mut b, Timer::with_default_clock(DeviceId(0)));
+        for r in [DATA_IMSK, STAT_IMSK, TRG_MSK] {
+            w32(&mut b, r, 0xffff_ffff);
+            assert_eq!(r32(&mut b, r), 0xff, "{r:08x}");
+            b.write(r + 1, Width::B1, 0xff).unwrap();
+            assert_eq!(r32(&mut b, r), 0xff, "{r:08x}");
+        }
+        w32(&mut b, TIMER_BASE + 0x28, 0xffff_ffff);
+        assert_eq!(
+            r32(&mut b, TIMER_BASE + 0x28),
+            0xffff_ffff,
+            "TRG_IE, not measured"
+        );
+        for t in 0..TIMERS {
+            w32(&mut b, cfg(t), 0xffff_ffff);
+            assert_eq!(r32(&mut b, cfg(t)), 0x1_ffff);
+            w32(&mut b, cfg(t), 0);
+            assert_eq!(r32(&mut b, cfg(t) + CNT_OFFSET), 1);
+            w32(&mut b, cfg(t) + CNT_OFFSET, 0xffff_ffff);
+            assert_eq!(r32(&mut b, cfg(t) + CNT_OFFSET), 1);
+            assert_eq!(b.read(cfg(t) + CNT_OFFSET, Width::B1).unwrap(), 1);
+            for r in [per(t), wid(t), dly(t)] {
+                w32(&mut b, r, 0xffff_ffff);
+                assert_eq!(r32(&mut b, r), 0xffff_ffff);
+            }
+        }
+    }
+
     #[test]
     fn continuous_modes_still_repeat() {
         for c in [3 << 4 | TMODE_CONTINUOUS, 0x2c, 0] {
