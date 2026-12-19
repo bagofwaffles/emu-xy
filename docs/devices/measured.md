@@ -4,12 +4,11 @@
 system MMR page and the core MMR pages of a unit's master core at the test OS's monitor, after
 the chain the fixture's header names (the factory first stage, waffle-boot, the test OS started
 from RAM). The masked record file is the fixture `crates/cli/tests/hw_sweep/
-unit-master-p2-read.tsv`. A table is made from it by `tools/hw-sweep/sweep.py` and compiled
-into the bus crate (`crates/bus/src/measured/`) and not edited by hand: today the reads that
-fault.
+unit-master-p2-read.tsv`. Two tables are made from it by `tools/hw-sweep/sweep.py` and compiled
+into the bus crate (`crates/bus/src/measured/`); neither is edited by hand.
 
-It applies to the **master only**, on the OS board, and is on by default. The slave has not
-been measured, and keeps today's behaviour.
+Both apply to the **master only**, on the OS board, and both are on by default. The slave has
+not been measured, and keeps today's behaviour.
 
 ## Reads that fault (`read_faults.tsv`, `[os] read_faults`)
 
@@ -50,8 +49,37 @@ model on and off.
 `[os] read_faults = false` turns it off: those reads return the backing store again, as before
 the measurement.
 
+## Reset values (`reset_values.tsv`, `[os] reset_values`)
+
+Some registers come out of reset with a value that is not 0, and no device model gives it:
+revision IDs, the L2 controller's error address registers, the SCB's quality-of-service
+defaults, SPU0's control word, the reset values of peripherals emu-xy does not model on the
+master. Before the measurement, the backing store gave 0 for all of them.
+
+`sweep.py reset-values` takes a register only when all of these hold:
+
+- the hardware reference's register list (`tools/hw-sweep/hrm_registers.tsv`, Appendix A's
+  reset value column) gives it a reset value that is not 0;
+- the unit read exactly that value;
+- emu-xy read 0 from plain storage after the same boot (no device gives the register a value);
+- the register does not move.
+
+A register for which the unit and the manual agree, while the emulator never wrote it, keeps its
+reset value through the boot. 114 registers qualify. The OS board writes them into the
+master's backing store at power-on (`SystemBus::mmr_init`), so a firmware write still replaces
+one, and a reset restores it. A register the unit read with a value the manual does not give
+is never preset. Those differences are listed in `tools/hw-sweep/known.tsv` with what would
+explain them.
+
+The two real firmware chains above ran byte-identical with the presets on and off, apart from
+the state hashes in `os_report.txt` (the master's backing store now holds the presets): neither
+reads these registers in its first 30 s.
+
+`[os] reset_values = false` leaves them at 0 from power-on, as before.
+
 ## The check
 
-`crates/cli/tests/hw_sweep.rs` checks that the fixture is whole and masked, and that a 32-bit
-read faults in the table exactly where it faulted on the unit. For a new unit pass, mask it
-with `sweep.py mask`, replace the fixture, and regenerate the table with `sweep.py read-faults`.
+`crates/cli/tests/hw_sweep.rs` checks that the fixture is whole and masked, and that both tables
+agree with it. For a new unit pass, mask it with `sweep.py mask`, replace the fixture, and
+regenerate both tables: `read-faults`, and `reset-values` against an emulator pass made with
+`sweep.py emu --no-presets` (with the presets on, every preset would read as written).

@@ -6,9 +6,9 @@
 //! - **The fixture** is whole and masked: its header names the chain and the images' SHA-256
 //!   prefixes, every row is a record, and no row a masked or skipped range of reads.tsv touches
 //!   holds a value.
-//! - **The measured table** agrees with it: a 32-bit read faults exactly where the unit's
-//!   did, and (with `python3`) `read_faults.tsv` is what `sweep.py read-faults` makes from the
-//!   fixture.
+//! - **The measured tables** agree with it: every reset value is what the unit read, no
+//!   reset-value register faults, and (with `python3`) `read_faults.tsv` is what
+//!   `sweep.py read-faults` makes from the fixture.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,11 @@ fn the_measured_tables_agree_with_the_fixture() {
         faulted += usize::from(res == "exc2e");
     }
     assert!(faulted > 50_000, "{faulted} faults");
+    for &(a, v) in bus::measured::reset_values() {
+        let (res, val, _) = &f.rows[&(a, 32, "r".to_string())];
+        assert_eq!(res, "ok", "{a:08x}");
+        assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
+    }
     let Some(dir) = scratch("measured") else {
         return;
     };

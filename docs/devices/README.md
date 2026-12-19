@@ -61,7 +61,7 @@ cite the Blackfin+ Programming Reference.
 | `script` | The input script (record/replay format) | [input_script.md](input_script.md) |
 | `chip` | The installer for the above, the peers' attachment, the board's handles | [chip.md](chip.md) |
 | — | What the bus and devices contribute to CPLB and protection faults | [faults.md](faults.md) |
-| (bus) | `bus::measured`: the master's MMR reads that fault, measured on a unit by the hardware read pass | [measured.md](measured.md) |
+| (bus) | `bus::measured`: the master's MMR reads that fault and the reset values of registers no model gives a value, measured on a unit by the hardware read pass | [measured.md](measured.md) |
 
 These models also use a few hooks in the subset and the interfaces: the GPIO's listener and
 input hooks (one listener API shared with the bridge's pin mirror: `gpio::add_listener`,

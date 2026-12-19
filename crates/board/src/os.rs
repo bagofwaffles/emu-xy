@@ -565,6 +565,11 @@ pub struct OsSection {
     /// (`bus::ReadFaults::bf703_master`, `docs/devices/measured.md`). The slave is not
     /// measured and keeps storage either way.
     pub no_read_faults: bool,
+    /// `reset_values = false` (this field `true`): the master's MMRs that no device model gives
+    /// a value come out of power-on as 0, as before the measurement. The default: those whose
+    /// reset value the HRM gives and a unit showed start with it (`bus::measured::reset_values`,
+    /// `docs/devices/measured.md`). The slave keeps 0 either way.
+    pub no_reset_values: bool,
 }
 
 /// Build the card `opxy-mkemmc --os <os> [--content <dir>]` builds, with its default
@@ -1725,6 +1730,11 @@ impl OsBoard {
         // measured on the master only: the slave keeps storage
         if !os.no_read_faults {
             mb.set_read_faults(Some(bus::ReadFaults::bf703_master()));
+        }
+        if !os.no_reset_values {
+            for &(a, v) in bus::measured::reset_values() {
+                mb.mmr_init(a, v);
+            }
         }
         mb.set_dcache(file.dcache.for_core(0));
         sb.set_dcache(file.dcache.for_core(1));

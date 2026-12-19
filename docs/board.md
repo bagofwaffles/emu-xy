@@ -667,16 +667,18 @@ output directory writes `emmc.log` when the card took a CMD6 ([cli.md](cli.md) "
 
 ## Measured MMR behaviour (`bus::measured`)
 
-An `[os]` key turns off what the hardware read pass measured on a unit's master
-([devices/measured.md](devices/measured.md), which has the rules and their sources). It is on
-by default and applies to the master only; the slave keeps storage either way.
+Two `[os]` keys turn off what the hardware read pass measured on a unit's master
+([devices/measured.md](devices/measured.md), which has the rules and their sources). Both are on
+by default and apply to the master only; the slave keeps storage either way.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `read_faults` | `true` | a master read of an MMR address whose read faulted on the unit raises `EXCAUSE` 0x2E, as on the unit, before any device sees it. Writes keep today's behaviour. `false`: such reads return the backing store, as before the measurement |
+| `reset_values` | `true` | at power-on the master's backing store holds the reset values the unit and the HRM agree on, for 114 registers no device model gives a value (revision IDs, the L2 controller's error address registers, the SCB's defaults and others). `false`: they read 0 until written |
 
-The key enters the config hash only when `false`, so a file without it keeps its hash and its
-snapshots.
+Each key enters the config hash only when `false`, so a file without them keeps its hash and its
+snapshots. A snapshot holds the backing store, so a restored run keeps the reset values it was
+made with.
 
 ## The Nordic (`devices::nordic`)
 

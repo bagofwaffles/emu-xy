@@ -310,6 +310,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "emmc_cache",
             "user_area",
             "read_faults",
+            "reset_values",
         ],
     ),
     ("io", os_io::IO_KEYS),
@@ -642,6 +643,14 @@ impl BoardFile {
                     (Some(b), _) => !b,
                     (None, false) => false,
                     (None, true) => return Err("[os] read_faults is `true` or `false`".into()),
+                },
+                no_reset_values: match (
+                    t.bool("os", "reset_values"),
+                    t.keys("os").contains(&"reset_values"),
+                ) {
+                    (Some(b), _) => !b,
+                    (None, false) => false,
+                    (None, true) => return Err("[os] reset_values is `true` or `false`".into()),
                 },
             })
         };

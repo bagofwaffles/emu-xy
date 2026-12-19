@@ -148,6 +148,12 @@ pub fn config_hash(file: &BoardFile) -> u64 {
     } else {
         h
     };
+    // `[os] reset_values = false` leaves the master's unmodelled MMRs at 0 from power-on
+    let h = if os.no_reset_values {
+        fnv64(h, b"reset_values off")
+    } else {
+        h
+    };
     // `[nordic]` changes the Nordic peer's replies and its snapshot; a file without it
     // (or with `silent`) hashes as one from before the key existed
     // (`silent` reads none of the other keys, so it hashes as no table does)
@@ -1726,8 +1732,9 @@ mod tests {
         }
     }
 
-    /// `[os] read_faults`: on when absent or `true` (hashing as no key, the pinned hash of the
-    /// `[os] crc` test), off with `false` (its own hash), refused when not a bool.
+    /// `[os] read_faults`, `reset_values`: on when absent or `true` (hashing as no key, the
+    /// pinned hash of the `[os] crc` test), off with `false` (each its own hash), refused when
+    /// not a bool.
     #[test]
     fn the_measured_keys_parse_and_enter_the_hash() {
         let parse = |s: &str| BoardFile::parse(s, Path::new("/"));
@@ -1737,13 +1744,16 @@ mod tests {
         assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let base = parse("[os]\nos = \"a.ldr\"\n").unwrap();
         let os = base.os.as_ref().unwrap();
-        assert!(!os.no_read_faults);
-        let on = parse("[os]\nos = \"a.ldr\"\nread_faults = true\n").unwrap();
+        assert!(!os.no_read_faults && !os.no_reset_values);
+        let on = parse("[os]\nos = \"a.ldr\"\nread_faults = true\nreset_values = true\n").unwrap();
         assert_eq!(config_hash(&on), config_hash(&base), "true: as no key");
         let rf = parse("[os]\nos = \"a.ldr\"\nread_faults = false\n").unwrap();
         assert!(rf.os.as_ref().unwrap().no_read_faults);
-        assert_ne!(config_hash(&base), config_hash(&rf));
-        for bad in ["read_faults = 0", "read_faults = \"no\""] {
+        let rv = parse("[os]\nos = \"a.ldr\"\nreset_values = false\n").unwrap();
+        assert!(rv.os.as_ref().unwrap().no_reset_values);
+        let h = [config_hash(&base), config_hash(&rf), config_hash(&rv)];
+        assert!(h[0] != h[1] && h[0] != h[2] && h[1] != h[2]);
+        for bad in ["read_faults = 0", "reset_values = \"no\""] {
             let e = parse(&format!("[os]\n{bad}\n")).unwrap_err();
             assert!(e.contains("is `true` or `false`"), "{bad}: {e}");
         }

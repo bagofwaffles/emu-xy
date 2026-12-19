@@ -1,14 +1,19 @@
-//! The MMR addresses whose reads the BF703's master core answers with an error, as a unit
-//! answered them in the hardware read pass (`docs/devices/measured.md`).
+//! What a unit's master core showed of its MMRs in the hardware read pass, as data
+//! (`docs/devices/measured.md`): the addresses whose reads fault, and the reset values of
+//! registers no device model gives a value.
 //!
-//! The table is data: `measured/read_faults.tsv` beside this file, made by
-//! `tools/hw-sweep/sweep.py read-faults` from the read pass's fixture
-//! (`crates/cli/tests/hw_sweep/`): byte ranges whose reads raised EXCAUSE 0x2E on the unit.
-//! [`ReadFaults`] parses it once per process into a page table: per 4 KiB page of
-//! `0x1FC00000..0x30000000` none, all, or a bitmap of its words, so the question a read asks
-//! is two indexed loads. A bus with the table ([`crate::SystemBus::set_read_faults`]) answers
-//! such a read with [`cpu_api::BusFault::ReadRefused`] before any device sees it. Writes are
-//! not in it: the pass has not measured them.
+//! Both tables are files under `measured/` beside this one, made by `tools/hw-sweep/sweep.py`
+//! from the read pass's fixture (`crates/cli/tests/hw_sweep/`) and compiled in:
+//!
+//! - `read_faults.tsv` (`sweep.py read-faults`): byte ranges whose reads raised EXCAUSE 0x2E on
+//!   the unit. [`ReadFaults`] parses it once per process into a page table: per 4 KiB page of
+//!   `0x1FC00000..0x30000000` none, all, or a bitmap of its words, so the question a read asks
+//!   is two indexed loads. A bus with the table ([`crate::SystemBus::set_read_faults`]) answers
+//!   such a read with [`cpu_api::BusFault::ReadRefused`] before any device sees it. Writes are
+//!   not in it: the pass has not measured them.
+//! - `reset_values.tsv` (`sweep.py reset-values`): registers whose unit value is the HRM's reset
+//!   value where the emulator read 0 from plain storage ([`reset_values`]); a board presets the
+//!   backing store with them ([`crate::SystemBus::mmr_init`]).
 
 use std::sync::OnceLock;
 
@@ -139,6 +144,49 @@ impl ReadFaults {
     }
 }
 
+/// The BF703 master's reset values (`measured/reset_values.tsv`): `(address, value)` of 32-bit
+/// registers, parsed on first use.
+pub fn reset_values() -> &'static [(u32, u32)] {
+    static T: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    T.get_or_init(|| {
+        parse_reset_values(include_str!("measured/reset_values.tsv")).expect("reset_values.tsv")
+    })
+}
+
+/// `addr<TAB>width<TAB>value<TAB>name` rows after that header; `#` lines are comments. Only
+/// 32-bit registers at word addresses (the presets are whole words of the backing store).
+pub fn parse_reset_values(text: &str) -> Result<Vec<(u32, u32)>, String> {
+    let mut out = Vec::new();
+    let mut head = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if !head {
+            if f != ["addr", "width", "value", "name"] {
+                return Err(format!(
+                    "line {}: the header is `addr width value name`",
+                    n + 1
+                ));
+            }
+            head = true;
+            continue;
+        }
+        let bad = || format!("line {}: `{line}` is not `addr 32 value name`", n + 1);
+        let [a, w, v, _] = f[..] else {
+            return Err(bad());
+        };
+        let a = u32::from_str_radix(a, 16).map_err(|_| bad())?;
+        let v = u32::from_str_radix(v, 16).map_err(|_| bad())?;
+        if w != "32" || a % 4 != 0 {
+            return Err(bad());
+        }
+        out.push((a, v));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +223,20 @@ mod tests {
             let e = ReadFaults::parse(text).err().unwrap_or_default();
             assert!(e.contains(want), "{text:?}: {e}");
         }
+    }
+
+    #[test]
+    fn reset_values_parse() {
+        let v = parse_reset_values(
+            "# c\naddr\twidth\tvalue\tname\n20000070\t32\t00000020\tRCU0_REVID\n",
+        );
+        assert_eq!(v.unwrap(), [(0x2000_0070, 0x20)]);
+        let e = parse_reset_values("addr\twidth\tvalue\tname\n20000072\t16\t0020\tX\n");
+        assert!(e.unwrap_err().contains("not `addr 32"));
+        assert!(!reset_values().is_empty());
+        // none is a measured fault: a register that reads cannot fault
+        let f = ReadFaults::bf703_master();
+        assert!(reset_values().iter().all(|&(a, _)| !f.faults(a)));
     }
 
     #[test]
