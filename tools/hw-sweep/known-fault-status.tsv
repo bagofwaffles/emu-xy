@@ -1,0 +1,13 @@
+# hw-sweep known differences, fault-status pass: crates/cli/tests/hw_sweep/
+# unit-master-p2-fault-status.tsv against emu-xy's pass (sweep.py compare --known). Format and
+# rules as known.tsv.
+addr	width	kind	mask	reason	removes
+00000000	32	value	80000	SEQSTAT bit 19 (NSPECABT, write-1-to-clear) is set on the unit before the first case: a chain value; emu-xy has it clear	not yet explained: which access of the chain aborts
+1fc00008-1fc0000c	32	value	3fcef7fc	L1DM_DSTAT and L1DM_DCPLB_FAULT_ADDR: emu-xy's refused read leaves them as they were; on the unit the fault address is the refused address and DSTAT reads 00020000	the refused read recording them
+20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (as in the read pass, known.tsv)	-
+200017e8-200017ec	32	value	1a2	TRU0_ERRADDR and TRU0_STAT.ADDRERR: set by the refused read of a TRU0 hole on the unit; emu-xy does not set them	the address error status modelled
+20002008	32	value	10000	CGU0_STAT.ADDRERR: set by the refused read of a CGU0 hole on the unit	the address error status modelled
+20004004	32	value	40000000	SEC0_GSTAT.ADRERR: set by the refused read of a SEC0 hole on the unit	the address error status modelled
+20004018	32	value	10000	SEC0_FSID holds the fault of the unit's run (a run value, as in the read pass)	-
+2000483c	32	value	100	SEC0_SSTAT7: emu-xy keeps SSTAT as storage, so the firmware's write-1-to-clear of PND (bit 8) reads back (as in the read pass)	SEC SSTAT modelled with its write-1-to-clear bits
+20006004	32	value	10000	SMPU0_STAT.ADRERR: set by the refused read of an SMPU0 hole on the unit	the address error status modelled

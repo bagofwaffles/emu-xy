@@ -265,13 +265,15 @@ class Compare(unittest.TestCase):
             self.assertFalse(ok, 'a range that covers nothing is stale')
             self.assertIn('20000014-20000020/c 32 value: gone', text)
 
-    def test_the_committed_known_list_parses(self):
-        known = sweep.read_known(os.path.join(HERE, 'known.tsv'))
-        self.assertTrue(known)
-        for addrs, w, kind, _, reason, removes in known:
-            self.assertIn(kind, ('value', 'live', 'fault', 'reset value', 'chain value',
-                                 'coverage', 'missing'))
-            self.assertTrue(reason and removes, '%08x has a reason and a removal' % addrs[0])
+    def test_the_committed_known_lists_parse(self):
+        for name in ('known.tsv', 'known-dense.tsv', 'known-fault-status.tsv', 'known-mask.tsv'):
+            known = sweep.read_known(os.path.join(HERE, name))
+            self.assertTrue(known, name)
+            for addrs, w, kind, _, reason, removes in known:
+                self.assertIn(kind, ('value', 'live', 'fault', 'reset value', 'chain value',
+                                     'coverage', 'missing'))
+                self.assertTrue(reason and removes,
+                                '%s %08x has a reason and a removal' % (name, addrs[0]))
 
 
 class Derived(unittest.TestCase):
@@ -327,6 +329,31 @@ class Derived(unittest.TestCase):
         self.assertIn('20000010\t32\tr\tmasked\t-\t', text)
         self.assertIn('20000004\t32\tr\texc2e', text, 'faults are kept')
         self.assertIn('# masked reads.tsv ', text)
+
+    def test_compact_runs_read_back_as_the_same_rows(self):
+        unit = self.UNIT + ''.join('2000200%x\t32\tr\tok\t00000000\t-\n' % (4 * k)
+                                   for k in range(4))
+        with tempfile.TemporaryDirectory() as d:
+            up = write(d, 'unit.tsv', unit)
+            rp = write(d, 'reads.tsv', 'start\tend\tcore\tclass\treason\n')
+            out = os.path.join(d, 'out.tsv')
+            sweep.mask_records(up, out, rp, compact=True)
+            with open(out) as f:
+                text = f.read()
+            self.assertIn('20000004-20000008\t32\tr\texc2e\t-\t-\n', text)
+            self.assertIn('20002000-2000200c\t32\tr\tok\t00000000\t-\n', text)
+            self.assertIn('20000010\t32\tr\tok\t12345678\t-\n', text, 'a lone row stays')
+            self.assertEqual(sweep.read_records(out)[1], sweep.read_records(up)[1])
+            again = os.path.join(d, 'again.tsv')
+            sweep.mask_records(out, again, rp)
+            self.assertEqual(sweep.read_records(again)[1], sweep.read_records(up)[1])
+
+    def test_a_run_row_is_whole_words(self):
+        for bad in ('20000002-2000000c', '20000010-20000000'):
+            with self.assertRaises(ValueError):
+                sweep.row_addrs(bad, 32)
+        with self.assertRaises(ValueError):
+            sweep.row_addrs('20000000-20000004', 16)
 
 
 ENTRY = sweep.BASE
@@ -761,7 +788,9 @@ class Dense(unittest.TestCase):
         self.assertIn('dense 1fc05000', tail)
         by = dict(blocks)
         self.assertEqual({c for _, _, c, _ in by['dense 200f2000']}, {'masked'})
-        self.assertEqual({c for _, _, c, _ in by['dense 20007000']}, {None})
+        # page 20007000: plain reads but the words reads.tsv masks after the unit's pass
+        self.assertEqual({(a, c) for a, _, c, _ in by['dense 20007000'] if c},
+                         {(0x20007100 + 4 * k, 'masked') for k in range(9)})
         data = sweep.plan_bytes(blocks)
         self.assertNotEqual(sweep.hashlib.sha256(data).hexdigest()[:16], 'bca0d108668b0df8')
 

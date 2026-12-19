@@ -1,20 +1,26 @@
-//! The hardware read pass (`tools/hw-sweep/`) against its fixture, a unit's master MMR reads at
-//! the test OS's monitor (`hw_sweep/unit-master-p2-read.tsv`, masked by `tools/hw-sweep/
-//! reads.tsv`), and the tables made from it (`crates/bus/src/measured/`,
-//! `docs/devices/measured.md`).
+//! The hardware sweep's passes (`tools/hw-sweep/`) against their fixtures, a unit's master MMR
+//! reads at the test OS's monitor masked by `tools/hw-sweep/reads.tsv`, and the tables made from
+//! them (`crates/bus/src/measured/`, `docs/devices/measured.md`). Four fixtures in `hw_sweep/`:
+//! the read pass (every register page, one word of each other page), the dense pass (every word
+//! of the pages whose one word read a value), the fault-status pass (what a refused read leaves
+//! behind) and the mask pass (the bits TIMER0's and six DMA channels' registers keep).
 //!
-//! - **The fixture** is whole and masked: its header names the chain and the images' SHA-256
-//!   prefixes, every row is a record, and no row a masked or skipped range of reads.tsv touches
-//!   holds a value.
-//! - **The measured tables** agree with it: every reset value is what the unit read, no
-//!   reset-value register faults, and (with `python3`) `read_faults.tsv` is what
-//!   `sweep.py read-faults` makes from the fixture.
-//! - **The emulator's read pass** matches it apart from `tools/hw-sweep/known.tsv`'s entries;
-//!   an unlisted difference or a stale entry fails. Needs `python3`, `BFIN_GNU_BIN` (the
-//!   Blackfin toolchain that builds the probe routine), `HW_SWEEP_BOOTLOADER` (the waffle-boot
-//!   image the unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the
-//!   SHA-256 prefixes in the fixture's header, and runs `EMU_XY` (a release build; else this
-//!   build's `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise.
+//! - **The fixtures** are whole and masked: each header names its pass and the chain with the
+//!   images' SHA-256 prefixes, every row is a record, and no row a masked or skipped range of
+//!   reads.tsv touches holds a value. The dense fixture writes each run of equal words as one
+//!   `a-b` row; it reads back as one row a word.
+//! - **The measured tables** agree with them: every reset value is what the unit read, no
+//!   reset-value register faults, every measured constant is what the unit read, and (with
+//!   `python3`) `read_faults.tsv` is what `sweep.py read-faults` makes from the read and dense
+//!   fixtures.
+//! - **The emulator's passes** match them apart from the known lists' entries
+//!   (`tools/hw-sweep/known.tsv` for the read pass, `known-PASS.tsv` for the others); an
+//!   unlisted difference or a stale entry fails. Needs `python3`, `BFIN_GNU_BIN` (the Blackfin
+//!   toolchain that builds the probe routines), `HW_SWEEP_BOOTLOADER` (the waffle-boot image the
+//!   unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the SHA-256
+//!   prefixes in the fixtures' headers, and runs `EMU_XY` (a release build; else this build's
+//!   `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise. The passes run
+//!   one at a time: they share `sweep.py`'s build directory.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,11 +31,29 @@ fn root() -> PathBuf {
 }
 
 fn fixture() -> PathBuf {
-    root().join("crates/cli/tests/hw_sweep/unit-master-p2-read.tsv")
+    fixture_of("read")
 }
 
+/// The unit's masked record file of a pass.
+fn fixture_of(pass: &str) -> PathBuf {
+    root().join(format!(
+        "crates/cli/tests/hw_sweep/unit-master-p2-{pass}.tsv"
+    ))
+}
+
+/// The known list of a pass.
+fn known_of(pass: &str) -> PathBuf {
+    root().join(match pass {
+        "read" => "tools/hw-sweep/known.tsv".to_string(),
+        p => format!("tools/hw-sweep/known-{p}.tsv"),
+    })
+}
+
+/// The passes whose emulator runs share `sweep.py`'s build directory: one at a time.
+static SWEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A record file: its `# key value` header lines and its rows by (address, width, step), as
-/// (result, value, class).
+/// (result, value, class). A run row (`a-b`, 32-bit) is one row a word from `a` to `b`.
 struct Records {
     head: BTreeMap<String, String>,
     rows: BTreeMap<(u32, u32, String), (String, String, String)>,
@@ -58,12 +82,31 @@ fn records(path: &Path) -> Records {
         }
         let f: Vec<&str> = line.split('\t').collect();
         assert_eq!(f.len(), 6, "line {}: {line}", n + 1);
-        let addr = u32::from_str_radix(f[0], 16).unwrap();
         let width: u32 = f[1].parse().unwrap();
         assert!(matches!(width, 8 | 16 | 32), "line {}", n + 1);
-        let key = (addr, width, f[2].to_string());
-        let old = rows.insert(key, (f[3].to_string(), f[4].to_string(), f[5].to_string()));
-        assert!(old.is_none(), "line {}: a second row", n + 1);
+        let (lo, hi) = match f[0].split_once('-') {
+            Some((lo, hi)) => {
+                let (lo, hi) = (
+                    u32::from_str_radix(lo, 16).unwrap(),
+                    u32::from_str_radix(hi, 16).unwrap(),
+                );
+                assert!(
+                    width == 32 && lo % 4 == 0 && hi % 4 == 0 && hi > lo,
+                    "line {}: a run is of whole words",
+                    n + 1
+                );
+                (lo, hi)
+            }
+            None => {
+                let a = u32::from_str_radix(f[0], 16).unwrap();
+                (a, a)
+            }
+        };
+        for addr in (lo..=hi).step_by(if lo == hi { 1 } else { 4 }) {
+            let key = (addr, width, f[2].to_string());
+            let old = rows.insert(key, (f[3].to_string(), f[4].to_string(), f[5].to_string()));
+            assert!(old.is_none(), "line {}: a second row", n + 1);
+        }
     }
     Records { head, rows }
 }
@@ -76,35 +119,40 @@ fn chain_sha<'a>(chain: &'a str, name: &str) -> Option<&'a str> {
         .filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-#[test]
-fn the_fixture_is_whole_and_masked() {
-    let f = records(&fixture());
-    for (k, v) in [("side", "unit"), ("core", "master"), ("pass", "read")] {
-        assert_eq!(f.head.get(k).map(String::as_str), Some(v), "header {k}");
+/// A pass's fixture, checked whole and masked: its header (side, core, pass, the chain's image
+/// hashes, the mask), each row's result and value, and no value where reads.tsv masks or skips
+/// for the master. Returns it and the number of rows with a value.
+fn whole_and_masked(pass: &str, results: &[&str]) -> (Records, usize) {
+    let f = records(&fixture_of(pass));
+    for (k, v) in [("side", "unit"), ("core", "master"), ("pass", pass)] {
+        assert_eq!(
+            f.head.get(k).map(String::as_str),
+            Some(v),
+            "{pass}: header {k}"
+        );
     }
     let chain = f.head.get("chain").expect("a chain header");
     for image in ["waffle-boot", "testos"] {
         assert!(
             chain_sha(chain, image).is_some(),
-            "the chain names {image}'s SHA-256"
+            "{pass}: the chain names {image}'s SHA-256"
         );
     }
-    assert!(f.head.contains_key("masked"), "masked by reads.tsv");
+    assert!(f.head.contains_key("masked"), "{pass}: masked by reads.tsv");
     let mut ok = 0;
-    for ((a, _, _), (res, val, _)) in &f.rows {
+    for ((a, _, step), (res, val, _)) in &f.rows {
         match res.as_str() {
             "ok" => {
                 assert!(
                     val.len() <= 8 && u32::from_str_radix(val, 16).is_ok(),
-                    "{a:08x}: {val}"
+                    "{pass} {a:08x} {step}: {val}"
                 );
                 ok += 1;
             }
-            "exc2e" | "masked" | "skipped" => assert_eq!(val, "-", "{a:08x}"),
-            other => panic!("{a:08x}: result {other}"),
+            r if results.contains(&r) => assert_eq!(val, "-", "{pass} {a:08x} {step}"),
+            other => panic!("{pass} {a:08x} {step}: result {other}"),
         }
     }
-    assert!(ok > 30_000, "{ok} values");
     // no value inside a range reads.tsv masks or skips for the master
     let reads = std::fs::read_to_string(root().join("tools/hw-sweep/reads.tsv")).unwrap();
     let mut hidden = Vec::new();
@@ -123,10 +171,65 @@ fn the_fixture_is_whole_and_masked() {
         if hidden.iter().any(|&(s, e)| *a <= e && end >= s) {
             assert!(
                 res == "masked" || res == "skipped" || res == "exc2e",
-                "{a:08x} holds a value reads.tsv hides"
+                "{pass}: {a:08x} holds a value reads.tsv hides"
             );
         }
     }
+    (f, ok)
+}
+
+#[test]
+fn the_fixture_is_whole_and_masked() {
+    let (_, ok) = whole_and_masked("read", &["exc2e", "masked", "skipped"]);
+    assert!(ok > 30_000, "{ok} values");
+}
+
+/// The dense pass: 250 pages of 1024 words each, each word read once (step `r`).
+#[test]
+fn the_dense_fixture_is_whole_and_masked() {
+    let (f, ok) = whole_and_masked("dense", &["exc2e", "masked", "skipped"]);
+    assert_eq!(f.rows.len(), 250 * 1024);
+    let mut pages = std::collections::BTreeSet::new();
+    for (a, w, step) in f.rows.keys() {
+        assert!(*w == 32 && step == "r" && a % 4 == 0, "{a:08x} {w} {step}");
+        pages.insert(a & !0xfff);
+    }
+    assert_eq!(pages.len(), 250);
+    assert!(ok > 200_000, "{ok} values");
+}
+
+/// The fault-status pass: ten cases, each the status set before and after one read, and what
+/// the exception handler saw; every case but the control's read was refused with 0x2E.
+#[test]
+fn the_fault_status_fixture_is_whole_and_masked() {
+    let (f, _) = whole_and_masked("fault-status", &["exc2e", "noexc"]);
+    let reads: Vec<_> = f
+        .rows
+        .iter()
+        .filter(|((_, _, step), _)| step.ends_with("-read"))
+        .collect();
+    assert_eq!(reads.len(), 10);
+    for ((a, _, step), (res, _, _)) in reads {
+        let want = if step == "c0-read" { "ok" } else { "exc2e" };
+        assert_eq!(res, want, "{a:08x} {step}");
+    }
+}
+
+/// The mask pass: each register saved, written with ones and zeros, restored, and the restore
+/// held.
+#[test]
+fn the_mask_fixture_is_whole_and_masked() {
+    let (f, _) = whole_and_masked("mask", &[]);
+    let mut regs = std::collections::BTreeSet::new();
+    for ((a, _, step), (res, _, class)) in &f.rows {
+        assert_eq!(res, "ok", "{a:08x} {step}");
+        regs.insert(*a);
+        if step == "restore" {
+            assert!(class.contains("restore=held"), "{a:08x}: {class}");
+        }
+    }
+    assert_eq!(regs.len(), 121);
+    assert_eq!(f.rows.len(), 4 * 121);
 }
 
 #[test]
@@ -182,8 +285,8 @@ fn scratch(name: &str) -> Option<PathBuf> {
     Some(d)
 }
 
-#[test]
-fn the_emulator_read_pass_matches_the_unit() {
+/// emu-xy's pass `pass` against the unit's fixture, apart from the pass's known list.
+fn emulator_pass_matches_the_unit(pass: &str) {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let (Some(bootloader), Some(testos), Some(_)) = (
         env("HW_SWEEP_BOOTLOADER"),
@@ -197,14 +300,15 @@ fn the_emulator_read_pass_matches_the_unit() {
         eprintln!("SKIPPED: needs python3");
         return;
     }
+    let _one = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
-    let dir = scratch("pass").expect("a scratch directory");
-    let emu = dir.join("emu-master-p2-read.tsv");
+    let dir = scratch(&format!("pass-{pass}")).expect("a scratch directory");
+    let emu = dir.join(format!("emu-master-p2-{pass}.tsv"));
     let sweep = root().join("tools/hw-sweep/sweep.py");
     let o = Command::new("python3")
         .arg("-I")
         .arg(&sweep)
-        .args(["emu", "--bootloader"])
+        .args(["emu", "--pass", pass, "--bootloader"])
         .arg(&bootloader)
         .arg("--testos")
         .arg(&testos)
@@ -218,11 +322,11 @@ fn the_emulator_read_pass_matches_the_unit() {
         .unwrap();
     assert!(
         o.status.success(),
-        "sweep.py emu: {}{}",
+        "sweep.py emu --pass {pass}: {}{}",
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
-    let unit = records(&fixture());
+    let unit = records(&fixture_of(pass));
     let ours = records(&emu);
     let (uc, ec) = (&unit.head["chain"], &ours.head["chain"]);
     for image in ["waffle-boot", "testos"] {
@@ -240,18 +344,39 @@ fn the_emulator_read_pass_matches_the_unit() {
         .arg("-I")
         .arg(&sweep)
         .arg("compare")
-        .arg(fixture())
+        .arg(fixture_of(pass))
         .arg(&emu)
         .arg("--known")
-        .arg(root().join("tools/hw-sweep/known.tsv"))
+        .arg(known_of(pass))
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&o.stdout);
     eprintln!("{}", report.lines().take(5).collect::<Vec<_>>().join("\n"));
     assert!(
         o.status.success(),
-        "differences known.tsv does not list, or entries that no longer differ:\n{report}{}",
+        "{pass}: differences the known list does not list, or entries that no longer differ:\n\
+         {report}{}",
         String::from_utf8_lossy(&o.stderr)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_emulator_read_pass_matches_the_unit() {
+    emulator_pass_matches_the_unit("read");
+}
+
+#[test]
+fn the_emulator_dense_pass_matches_the_unit() {
+    emulator_pass_matches_the_unit("dense");
+}
+
+#[test]
+fn the_emulator_fault_status_pass_matches_the_unit() {
+    emulator_pass_matches_the_unit("fault-status");
+}
+
+#[test]
+fn the_emulator_mask_pass_matches_the_unit() {
+    emulator_pass_matches_the_unit("mask");
 }

@@ -57,6 +57,10 @@ start	end	core	class	reason
 200c101c	200c103f	both	masked	DMC0 PHY_STAT0-5 and CAL_PADCTL0-2: the DDR PHY's calibration results for this unit's memory
 200d0384	200d0393	both	masked	USB0 words past the register list, beside the PHY's: not documented; they may hold PHY trim [inference]
 200d039c	200d0fff	both	masked	USB0 words past the register list, after PLL_OSC: not documented; they may hold PHY trim [inference]
+20007100	20007123	both	masked	page 20007000 (in no register list): the words at +100 to +120 read values that look like per-chip data (trim or fuse copies); the rest of the readable words read 0 (measured on a unit, master, dense pass) [inference]
+20014d00	20014d03	both	masked	STM0 (the CoreSight STM, part 0x962 by its peripheral ID): hardware event enable register, read/write with no defined reset value; reads a value that looks random and may differ per chip [inference, the STM programmers' model, ARM IHI 0054]
+20014d20	20014d23	both	masked	STM0 hardware event trigger enable register: as at +d00 [inference, ARM IHI 0054]
+20014e60	20014e6f	both	masked	STM0 stimulus port select and override registers: read/write with no defined reset value; read values that look random [inference, ARM IHI 0054]
 # Moves by itself
 20002024	2000202b	both	live	CGU0 TSCOUNT0/1: the time stamp counter
 20046008	2004600b	both	live	WDOG0 STAT: the watchdog's count

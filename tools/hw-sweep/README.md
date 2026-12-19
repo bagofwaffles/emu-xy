@@ -6,10 +6,13 @@ compares the two record files register by register. What the unit gives back is 
 for the emulator's device models: values at a known point of the boot, which addresses fault, which
 hold storage nobody models, which move by themselves.
 
-Both sides have run. The first unit pass (a unit's master at the test OS's monitor, 2026-12-18)
-is the fixture `crates/cli/tests/hw_sweep/unit-master-p2-read.tsv`, masked by `reads.tsv`; emu-xy
-takes its faulting reads and its reset values from it (`docs/devices/measured.md`), and
-`crates/cli/tests/hw_sweep.rs` checks emu-xy's own pass against it.
+Both sides have run. Four passes ran on a unit's master at the test OS's monitor (2026-12-18,
+waffle-boot 0.9.66), all without a hang: the read pass (twice; the second differed from the first
+only in a watchdog counter, a CRC result and two USB link words), the dense pass, the
+fault-status probe and the mask pass. Their masked record files are the fixtures in
+`crates/cli/tests/hw_sweep/` (`unit-master-p2-PASS.tsv`); emu-xy takes its faulting reads, its
+reset values and the other measured behaviour from them (`docs/devices/measured.md`), and
+`crates/cli/tests/hw_sweep.rs` checks emu-xy's own pass of each against its fixture.
 
 - `hrm_registers.tsv`: the BF70x system registers (3000 addresses in 77 instances) with their
   widths and reset values, made from the hardware reference's Appendix A by `hrm_extract.py`.
@@ -28,8 +31,9 @@ takes its faulting reads and its reset values from it (`docs/devices/measured.md
 - `sweep.py`: builds the routine and its plan, runs the read pass in emu-xy, drives a session on
   a unit (or in emu-xy) request by request, writes the record file, compares two record files and
   checks a write list against the table.
-- `known.tsv`: the differences between the fixture and emu-xy's pass, each with why it differs
-  (or "not yet explained" and what it would take) and what would remove it.
+- `known.tsv`: the differences between the read pass's fixture and emu-xy's pass, each with why
+  it differs (or "not yet explained" and what it would take) and what would remove it;
+  `known-dense.tsv`, `known-fault-status.tsv` and `known-mask.tsv` the same for the other passes.
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -152,7 +156,11 @@ python3 -I tools/hw-sweep/sweep.py reset-values FIXTURE.tsv EMU-NP.tsv \
 ```
 
 `mask` applies `reads.tsv` to a unit's record file as a pass would today, for a file whose
-values must not be committed as they are (the header gets `# masked reads.tsv <sha>`).
+values must not be committed as they are (the header gets `# masked reads.tsv <sha>`). With
+`--compact` it writes each run of two or more consecutive 32-bit words that agree in step, result,
+value and class as one row whose address is `first-last` (`20200000-20200ffc 32 r ok 00000000 -`);
+every reader of a record file expands it back to one row a word, so the comparison is the same.
+The dense fixture is written so: 256000 rows, 220 pages of them all zero, in 323 lines.
 `read-faults` and `reset-values` make emu-xy's two measured tables from the fixture
 (`docs/devices/measured.md`): `reset-values` needs an emulator pass with the presets off.
 
@@ -326,9 +334,9 @@ The slave core, the second measurement point (before the OS starts) and the labe
 after that, each its own session. The dense pass, the fault-status probe and the mask pass are
 below.
 
-## The other passes (not yet run on a unit)
+## The other passes
 
-None of the three below has run on a unit. Each has run in emu-xy, and against the stand-in
+Each of the three below has run on a unit (the fixtures), in emu-xy, and against the stand-in
 monitor in `test_sweep.py`. `--pass` picks one for `plan`, `build`, `emu`, `unit` and
 `emu-session`; each has its own plan (its name and hash on the record file's `# plan` line), its
 own session directory (`build/unit-session-PASS`) and its own record file

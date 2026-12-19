@@ -1577,8 +1577,22 @@ def pass_lines(spec):
 
 # --- The comparison -----------------------------------------------------------------------
 
+def row_addrs(text, width):
+    """The addresses of a record row's `addr`: one (`a`), or a run (`a-b`, 32-bit rows only:
+    every word from a to b, both included, as written by `compact_lines`)."""
+    lo, _, hi = text.partition('-')
+    lo = int(lo, 16)
+    if not hi:
+        return [lo]
+    hi = int(hi, 16)
+    if width != 32 or lo % 4 or hi % 4 or hi <= lo:
+        raise ValueError('record row: bad run %r (32-bit words only)' % text)
+    return list(range(lo, hi + 4, 4))
+
+
 def read_records(path):
-    """({key: value} header, {(addr, width, step): (result, value, [classes])})."""
+    """({key: value} header, {(addr, width, step): (result, value, [classes])}). A run row
+    (`a-b`) stands for one row per word, each with the run's step, result, value and class."""
     hdr, rows = {}, {}
     with open(path) as f:
         for line in f:
@@ -1591,8 +1605,29 @@ def read_records(path):
                 continue
             p = line.split('\t')
             cls = [] if p[5] == '-' else p[5].split(',')
-            rows[(int(p[0], 16), int(p[1]), p[2])] = (p[3], p[4], cls)
+            w = int(p[1])
+            for a in row_addrs(p[0], w):
+                key = (a, w, p[2])
+                if key in rows:
+                    raise ValueError('%s: a second row for %08x/%d %s' % (path, a, w, p[2]))
+                rows[key] = (p[3], p[4], list(cls))
     return hdr, rows
+
+
+def compact_lines(rows):
+    """Record rows (lists of the six text fields, in address order) with each run of two or
+    more consecutive 32-bit words that agree in step, result, value and class written as one
+    `a-b` row. `read_records` reads it back to the same rows: nothing is dropped."""
+    out = []
+    for p in rows:
+        if out and p[1] == '32' and out[-1][1] == '32' and out[-1][2:] == p[2:]:
+            last = out[-1][0]
+            end = int(last.partition('-')[2] or last, 16)
+            if int(p[0], 16) == end + 4:
+                out[-1][0] = '%s-%s' % (last.partition('-')[0], p[0])
+                continue
+        out.append(list(p))
+    return out
 
 
 def instance_of(addr, regs=None, _cache={}):
@@ -1774,12 +1809,13 @@ def report(unit_path, emu_path, known_path=None):
 
 # --- Fixtures -----------------------------------------------------------------------------
 
-def mask_records(src, dst, reads_path=None):
+def mask_records(src, dst, reads_path=None, compact=False):
     """Write `src` (a record file) to `dst` with reads.tsv's classes applied as a pass would
     apply them today: a row a `masked` range touches loses its value (`masked`, with `live` kept
     when the two reads differed), one a `skip` or `labelled` range touches becomes `skipped`.
     For a unit's file whose values must not be committed, and for re-masking a file recorded
-    before a range was added. Returns the number of rows changed."""
+    before a range was added. With `compact`, runs of equal 32-bit rows are written as one
+    `a-b` row (`compact_lines`). Returns the number of rows changed."""
     hdr_lines, rows = [], []
     core = 'master'
     with open(src) as f:
@@ -1791,7 +1827,9 @@ def mask_records(src, dst, reads_path=None):
                 if line and not line.startswith('# masked '):
                     hdr_lines.append(line)
                 continue
-            rows.append(line.split('\t'))
+            p = line.split('\t')
+            for a in row_addrs(p[0], int(p[1])):
+                rows.append(['%08x' % a] + p[1:])
     cls_ranges = ranges(reads_path or os.path.join(HERE, 'reads.tsv'), core)
     changed = 0
     for p in rows:
@@ -1808,6 +1846,8 @@ def mask_records(src, dst, reads_path=None):
     head = [h for h in hdr_lines if not h.startswith('addr\t')]
     with open(reads_path or os.path.join(HERE, 'reads.tsv'), 'rb') as f:
         head.append('# masked reads.tsv %s' % hashlib.sha256(f.read()).hexdigest()[:16])
+    if compact:
+        rows = compact_lines(rows)
     with open(dst, 'w') as f:
         f.write('\n'.join(head + ['addr\twidth\tstep\tresult\tvalue\tclass']
                           + ['\t'.join(p) for p in rows]) + '\n')
@@ -3299,6 +3339,8 @@ def main():
     ap.add_argument('--testos', help='emu: the test OS with its monitor (waffle-test-mon.ldr)')
     ap.add_argument('--out')
     ap.add_argument('--known', help='compare: the known differences (known.tsv)')
+    ap.add_argument('--compact', action='store_true',
+                    help='mask: write each run of equal 32-bit rows as one `a-b` row')
     ap.add_argument('--watch-hwerr', action='store_true',
                     help='emu: watch the SEC source 7 (the routine writes SCTL7 and SSTAT7)')
     ap.add_argument('--start-ms', type=float, help='emu: guest time of the first request')
@@ -3390,7 +3432,7 @@ def main():
     elif a.cmd == 'mask':
         if len(a.files) != 1 or not a.out:
             sys.exit('mask needs one record file and --out')
-        n = mask_records(a.files[0], a.out)
+        n = mask_records(a.files[0], a.out, compact=a.compact)
         print('%s: %d rows masked or skipped by reads.tsv' % (a.out, n))
     elif a.cmd == 'read-faults':
         if len(a.files) != 1 or not a.out:
