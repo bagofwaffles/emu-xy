@@ -107,6 +107,14 @@ from the board file (and enters the config hash only when on).
   write; the HRM's reset value is `0xFFFF`. Kept at 0, since
   the firmware's read-modify-write is logged and the replay compares it.
 
+- `// observed:` the OS on the slave writes timer 6's `WID`, `DLY` and one of two `PER` writes
+  in a mode that does not use them and never starts it; those writes are now lost, which
+  changes only the end-of-run state hashes of a 30 s run (both chains: screens, audio, logs
+  the same). With `gp_timer_hardware` on, the factory bootloader's timer 7 (`IRQMODE` 2, `WID`
+  1) requests one count after its start and its stop before the OS waits for the period's
+  end; the OS's timing moves by tens of nanoseconds and its screens and audio are the same.
+  waffle-boot 0.9.66's chain differs only in the slave's `STAT_ILAT` write being cleared.
+
 **Not modelled:** WIDCAP, WATCHDOG, EXTCLK and PININT (they run the periodic train under both
 rule sets, as before: their timing needs the pin), the counter overflow error and the other
 modes' errors, the triggers (`TRG_*` stored), the pin and the alternate clocks. The exact count
