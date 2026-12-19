@@ -665,6 +665,19 @@ With `emmc_cache` or `emmc_flush_fail` the card's snapshot is `RSI3` (the cache,
 count, a pending ERROR); otherwise it is `RSI2`. Every run with an
 output directory writes `emmc.log` when the card took a CMD6 ([cli.md](cli.md) "Outputs").
 
+## Measured MMR behaviour (`bus::measured`)
+
+An `[os]` key turns off what the hardware read pass measured on a unit's master
+([devices/measured.md](devices/measured.md), which has the rules and their sources). It is on
+by default and applies to the master only; the slave keeps storage either way.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `read_faults` | `true` | a master read of an MMR address whose read faulted on the unit raises `EXCAUSE` 0x2E, as on the unit, before any device sees it. Writes keep today's behaviour. `false`: such reads return the backing store, as before the measurement |
+
+The key enters the config hash only when `false`, so a file without it keeps its hash and its
+snapshots.
+
 ## The Nordic (`devices::nordic`)
 
 The Nordic BLE chip is a serial peer on the master's UART1 (DMA12 transmit, DMA13 receive,

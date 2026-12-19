@@ -62,6 +62,11 @@ pub enum BusFault {
     /// An MMR address inside a mapped MMR space that no device claims, when the bus is
     /// configured to fault on those (see the bus crate's unmapped-MMR policy).
     UnmappedMmr { addr: u32 },
+    /// An MMR address whose read the silicon answers with an error instead of a value: a
+    /// reserved offset in a peripheral's page or an unpopulated page, as the BF703 master's
+    /// answered a read pass on a unit (the bus crate's `measured::ReadFaults`,
+    /// `docs/devices/measured.md`). The core raises EXCAUSE 0x2E, the code the unit gave.
+    ReadRefused { addr: u32 },
 }
 
 impl BusFault {
@@ -71,7 +76,8 @@ impl BusFault {
             BusFault::Unmapped { addr }
             | BusFault::Misaligned { addr, .. }
             | BusFault::ReadOnly { addr }
-            | BusFault::UnmappedMmr { addr } => addr,
+            | BusFault::UnmappedMmr { addr }
+            | BusFault::ReadRefused { addr } => addr,
         }
     }
 
@@ -79,7 +85,8 @@ impl BusFault {
     /// an unclaimed MMR), which the core reports by setting `ILLADDR` (bit 19) in
     /// `L1DM_DSTAT` for a data access or `L1IM_ISTAT` for a fetch, with the address in
     /// `L1DM_DCPLB_FAULT_ADDR` / `L1IM_ICPLB_FAULT_ADDR` (PRM Tables 7-26 and 7-18). A
-    /// misaligned access and a write to the ROM are not illegal addresses. The OS's exception
+    /// misaligned access and a write to the ROM are not illegal addresses, and neither is a
+    /// refused MMR read: the read pass recorded only its `EXCAUSE`, not `DSTAT`. The OS's exception
     /// reporter at `0x8c0d002c` reads both status and fault-address registers for every
     /// exception.
     pub const fn illegal_address(self) -> bool {
@@ -100,6 +107,9 @@ impl BusFault {
         match (self, fetch) {
             (BusFault::Misaligned { .. }, false) => ExcCause::DataMisaligned,
             (BusFault::Misaligned { .. }, true) => ExcCause::FetchMisaligned,
+            // measured: the unit's master took 0x2E for these reads (PRM Table 4-12 also makes
+            // 0x2E the code of an error no other cause covers)
+            (BusFault::ReadRefused { .. }, false) => ExcCause::IllegalSupervisorResource,
             (_, false) => ExcCause::DataProtection,
             (_, true) => ExcCause::FetchAccess,
         }
@@ -132,6 +142,7 @@ impl std::fmt::Display for BusFault {
             }
             BusFault::ReadOnly { addr } => write!(f, "write to read-only memory at {addr:08x}"),
             BusFault::UnmappedMmr { addr } => write!(f, "unmapped MMR {addr:08x}"),
+            BusFault::ReadRefused { addr } => write!(f, "MMR read refused at {addr:08x}"),
         }
     }
 }

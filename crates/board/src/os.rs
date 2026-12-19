@@ -559,6 +559,12 @@ pub struct OsSection {
     /// `emmc_cache`: the card advertises a volatile cache and holds writes in it while
     /// CACHE_CTRL is on (default off: EXT_CSD as before).
     pub emmc_cache: bool,
+    /// `read_faults = false` (this field `true`): the master's reads of the MMR addresses that
+    /// faulted on a unit read storage, as before the measurement. The default (no key, or
+    /// `true`, this field `false`): they raise EXCAUSE 0x2E as on the unit
+    /// (`bus::ReadFaults::bf703_master`, `docs/devices/measured.md`). The slave is not
+    /// measured and keeps storage either way.
+    pub no_read_faults: bool,
 }
 
 /// Build the card `opxy-mkemmc --os <os> [--content <dir>]` builds, with its default
@@ -1716,6 +1722,10 @@ impl OsBoard {
         file.strict.apply(slave.as_mut())?;
         file.strict.bus(&mut mb, d(ids::SEC));
         file.strict.bus(&mut sb, d(ids::SEC));
+        // measured on the master only: the slave keeps storage
+        if !os.no_read_faults {
+            mb.set_read_faults(Some(bus::ReadFaults::bf703_master()));
+        }
         mb.set_dcache(file.dcache.for_core(0));
         sb.set_dcache(file.dcache.for_core(1));
         let mcore = wrap(

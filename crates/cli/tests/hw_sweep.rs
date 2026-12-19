@@ -1,13 +1,18 @@
 //! The hardware read pass (`tools/hw-sweep/`) against its fixture, a unit's master MMR reads at
 //! the test OS's monitor (`hw_sweep/unit-master-p2-read.tsv`, masked by `tools/hw-sweep/
-//! reads.tsv`).
+//! reads.tsv`), and the tables made from it (`crates/bus/src/measured/`,
+//! `docs/devices/measured.md`).
 //!
 //! - **The fixture** is whole and masked: its header names the chain and the images' SHA-256
 //!   prefixes, every row is a record, and no row a masked or skipped range of reads.tsv touches
 //!   holds a value.
+//! - **The measured table** agrees with it: a 32-bit read faults exactly where the unit's
+//!   did, and (with `python3`) `read_faults.tsv` is what `sweep.py read-faults` makes from the
+//!   fixture.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -116,4 +121,52 @@ fn the_fixture_is_whole_and_masked() {
             );
         }
     }
+}
+
+#[test]
+fn the_measured_tables_agree_with_the_fixture() {
+    let f = records(&fixture());
+    let faults = bus::ReadFaults::bf703_master();
+    let mut faulted = 0;
+    for ((a, w, _), (res, _, _)) in &f.rows {
+        if *w != 32 {
+            continue;
+        }
+        assert_eq!(faults.faults(*a), res == "exc2e", "{a:08x}: {res}");
+        faulted += usize::from(res == "exc2e");
+    }
+    assert!(faulted > 50_000, "{faulted} faults");
+    let Some(dir) = scratch("measured") else {
+        return;
+    };
+    let out = dir.join("read_faults.tsv");
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(root().join("tools/hw-sweep/sweep.py"))
+        .arg("read-faults")
+        .arg(fixture())
+        .arg("--out")
+        .arg(&out)
+        .output();
+    let Ok(o) = o else {
+        eprintln!("SKIPPED (the generated table's check): needs python3");
+        return;
+    };
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let made = std::fs::read_to_string(&out).unwrap();
+    let kept =
+        std::fs::read_to_string(root().join("crates/bus/src/measured/read_faults.tsv")).unwrap();
+    assert!(
+        made == kept,
+        "crates/bus/src/measured/read_faults.tsv is not what sweep.py read-faults makes"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A fresh directory of this test's own under the system's temporary folder.
+fn scratch(name: &str) -> Option<PathBuf> {
+    let d = std::env::temp_dir().join(format!("emu-xy-hw-sweep-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).ok()?;
+    Some(d)
 }
