@@ -1429,6 +1429,7 @@ impl OsBoard {
         c.dma_sid.insert(16, devices::mdma::DMA16_SID);
         c.dma_sid.insert(17, devices::mdma::DMA17_SID);
         c.sec_nest = file.strict.self_nest;
+        c.timer_rules = file.strict.timer_rules();
         c.uart_strict = file.strict.uart();
         let mut ex = Extras {
             spi0: Some(Box::new(Spi::new(
@@ -1556,6 +1557,7 @@ impl OsBoard {
         c.inputs = slave_inputs(&file.strict);
         c.dma_sid = crate::slave::SLAVE_DMA_SID.iter().copied().collect();
         c.sec_nest = file.strict.self_nest;
+        c.timer_rules = file.strict.timer_rules();
         c.uart_strict = file.strict.uart();
         c.status_defaults = false;
         c.input_labels = vec!["bridge pb15".into()];

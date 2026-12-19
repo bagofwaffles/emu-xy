@@ -24,6 +24,7 @@ pub const STRICT_KEYS: &[&str] = &[
     "emmc_ri_enabled",
     "emmc_stream",
     "emmc_idmac_lag_ns",
+    "gp_timer_hardware",
 ];
 
 /// The `[strict]` table as read.
@@ -94,6 +95,10 @@ pub struct StrictSection {
     /// `emmc_idmac_lag_ns` (implies `emmc_stream`): a read's last block lands this long after `DTO`
     /// (`RsiConfig::idmac_lag_ns`). `None`: 0.
     pub emmc_idmac_lag_ns: Option<u64>,
+    /// `gp_timer_hardware`: the GP timers follow the hardware-true rules where the unit and
+    /// the reference boot emulator differ (`devices::timer::TimerRules::HardwareTrue`). Off:
+    /// reference-compatible.
+    pub gp_timer_hardware: bool,
 }
 
 impl StrictSection {
@@ -149,6 +154,7 @@ impl StrictSection {
             emmc_ri_enabled: flag("emmc_ri_enabled")?,
             emmc_stream: flag("emmc_stream")?,
             emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
+            gp_timer_hardware: flag("gp_timer_hardware")?,
         })
     }
 
@@ -172,6 +178,7 @@ impl StrictSection {
             (self.irq_idle_high, b"strict irq_idle_high"),
             (self.emmc_ri_enabled, b"strict emmc_ri_enabled"),
             (self.emmc_stream, b"strict emmc_stream"),
+            (self.gp_timer_hardware, b"strict gp_timer_hardware"),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -238,6 +245,15 @@ impl StrictSection {
         devices::dma::UartStrict {
             baud: self.uart_baud,
             gate: self.uart_gate,
+        }
+    }
+
+    /// The GP timers' rule set, for both chips' device subsets.
+    pub fn timer_rules(&self) -> devices::timer::TimerRules {
+        if self.gp_timer_hardware {
+            devices::timer::TimerRules::HardwareTrue
+        } else {
+            devices::timer::TimerRules::ReferenceCompatible
         }
     }
 
@@ -421,10 +437,20 @@ mod tests {
             "emmc_ri_enabled = true",
             "emmc_stream = true",
             "emmc_idmac_lag_ns = 500",
+            "gp_timer_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
         }
+        let g = BoardFile::parse("[os]\n[strict]\ngp_timer_hardware = true\n", Path::new("/"));
+        assert_eq!(
+            g.unwrap().strict.timer_rules(),
+            devices::timer::TimerRules::HardwareTrue
+        );
+        assert_eq!(
+            off.strict.timer_rules(),
+            devices::timer::TimerRules::ReferenceCompatible
+        );
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(
