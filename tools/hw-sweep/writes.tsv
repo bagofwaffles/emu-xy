@@ -68,13 +68,11 @@ start	end	core	rule	tier	clear	reason
 20043060	2004315f	master	allow	1	-	TIMER0 TMR0-7 CFG, CNT, PER, WID, DLY with every timer stopped (TIMER0_RUN read 0 on the unit): the test OS uses the cycle counter, not GP timers; only the bootloader's hand-over touches TIMER0, to stop every timer (waffle-boot src/drivers/bf70x/timer.h, timer.c, src/board/boot/handover.c)
 2004301c	20043027	master	allow	1	-	TIMER0 DATA_IMSK, STAT_IMSK, TRG_MSK (not RUN, RUN_SET, the TRG actions or the broadcast registers)
 2007c000	2007ffff	master	allow	1	-	DMA0-3 (SPORT0 and SPORT1): waffle-boot never starts a SPORT or these channels; CFG only by its masked row
-20082000	20083fff	master	allow	1	-	DMA6/7 (SPI1): SPI1 is unused (OPXY_SPI_FLASH 2, OPXY_SPI_LINK 0 in waffle-boot src/include/waffle/board/values.h)
+20082000	20083fff	both	deny	-	-	DMA6/7: SPI1's channels. SPI1 is unused on this board, but the owner allows no sweep writes on anything belonging to an SPI (2026-12-18)
 2008a000	2008bfff	master	allow	1	-	DMA14/15 (EPPI0): waffle-boot has no EPPI driver
 2007c008	2007c00b	master	allow-masked	1	00000001	DMA0 CFG with EN clear
 2007d008	2007d00b	master	allow-masked	1	00000001	DMA1 CFG with EN clear
 2007e008	2007e00b	master	allow-masked	1	00000001	DMA2 CFG with EN clear
 2007f008	2007f00b	master	allow-masked	1	00000001	DMA3 CFG with EN clear
-20082008	2008200b	master	allow-masked	1	00000001	DMA6 CFG with EN clear
-20083008	2008300b	master	allow-masked	1	00000001	DMA7 CFG with EN clear
 2008a008	2008a00b	master	allow-masked	1	00000001	DMA14 CFG with EN clear
 2008b008	2008b00b	master	allow-masked	1	00000001	DMA15 CFG with EN clear

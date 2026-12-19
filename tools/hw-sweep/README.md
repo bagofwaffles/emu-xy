@@ -372,8 +372,9 @@ unit's read pass left DSTAT `0x00020000`. The probe measures which status a refu
 
 ### Write mask (`--pass mask`)
 
-For each register of tier 1 in `writes.tsv` (147 on the master: TIMER0, DMA0 to DMA3, DMA6,
-DMA7, DMA14 and DMA15; 32-bit registers only), with interrupts off: read and save it, write all
+For each register of tier 1 in `writes.tsv` (121 on the master: TIMER0, DMA0 to DMA3,
+DMA14 and DMA15; 32-bit registers only; nothing belonging to an SPI, SPI1's DMA6 and DMA7
+included), with interrupts off: read and save it, write all
 ones but its kept-clear bits (the `clear` column: a DMA channel's `CFG` enable bit), read, write
 0, read, write the saved value back, read. All five values are recorded; `sweep.py mask-facts
 FILE` prints each register's writable mask, the bits the read-backs differ in, write-1-to-clear

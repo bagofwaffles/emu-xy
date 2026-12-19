@@ -881,13 +881,14 @@ class MaskPass(SessionCase):
     def test_the_tier_1_list(self):
         regs = sweep.mask_registers()
         insts = {i for _, _, i, _, _ in regs}
-        self.assertEqual(insts, {'TIMER0', 'DMA0', 'DMA1', 'DMA2', 'DMA3', 'DMA6', 'DMA7',
-                                 'DMA14', 'DMA15'})
+        self.assertEqual(insts, {'TIMER0', 'DMA0', 'DMA1', 'DMA2', 'DMA3', 'DMA14', 'DMA15'})
+        self.assertFalse([a for a, _, _, _, _ in regs if 0x20082000 <= a < 0x20084000],
+                         "DMA6 and DMA7 are SPI1's channels: no sweep writes on an SPI")
         self.assertFalse([a for a, _, _, _, _ in regs if 0x200B0000 <= a < 0x200B2000],
                          'CRC0 and CRC1 are out of tier 1')
         self.assertEqual(sweep.check_writes([(a, 4) for a, _, _, _, _ in regs], 'master'), [])
         cfg = {a: (p, k) for a, n, _, p, k in regs if n.endswith('_CFG') and n.startswith('DMA')}
-        self.assertEqual(len(cfg), 8)
+        self.assertEqual(len(cfg), 6)
         self.assertTrue(all(v == (0xFFFFFFFE, 1) for v in cfg.values()))
 
     def test_storage_read_only_bits_and_the_facts(self):
@@ -1025,7 +1026,7 @@ class MaskPass(SessionCase):
         self.assertIn('WRITES each of these %d registers' % len(allow), out)
         self.assertIn('no device was opened', out)
         runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
-        self.assertEqual(len(runs), 9)
+        self.assertEqual(len(runs), 7)
 
     @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
                          'needs BFIN_GNU_BIN and EMU_XY')
