@@ -220,6 +220,18 @@ register set. Two differences are kept because the reference boot emulator's rep
   SPORT handler does the same on DMA2. The unit also reads RUN 2 (data transfer, `0x6200`)
   from the running UART receive ring, where the reference and emu-xy read 1.
 
+## Status and set/clear registers the models now read as the manual says
+
+Where the read pass showed a model reading something the manual rules out, and the manual says
+what the register reads, the model was changed in its device (not in a table), and the known
+list's entry went. Each change was checked against the reference boot emulator's replay
+(`crates/devices/tests/refboot_replay.rs`, all three runs: no change) and against 30 s of both
+real firmware chains above.
+
+| Register | The unit | emu-xy before | emu-xy now | Manual |
+| --- | --- | --- | --- | --- |
+| SEC0 `SSTAT<n>` | 0 at rest, after the test OS's write of `0x100` to each | what was written (`0x100`) | `PND`/`ACT` from the model, write-one-to-clear, `ERR`/`ERRC` with `ERREN` ([sec.md](sec.md)) | HRM Table 8-27, pp. 310-311 |
+
 ## The check
 
 `crates/cli/tests/hw_sweep.rs` checks:

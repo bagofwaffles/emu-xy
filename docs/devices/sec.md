@@ -21,7 +21,7 @@ highest-priority pending source (lowest `SCTL.PRIO`), the lowest SID among equal
 (`0x2000441c`, Table 8-10, p. 286: the SID of the interrupt last issued to the core) reads the
 same; a write to it is the interrupt acknowledge and leaves the value unchanged (p. 286; the
 interrupt process, p. 272: the core reads `SEC_CSID[n]` "or core version", writes it, then
-writes `SEC_END`). Without nesting (below) the acknowledge has no other effect. `SEC0_END`
+writes `SEC_END`). Without nesting (below) the acknowledge only sets `SSTAT.ACT`. `SEC0_END`
 retires `SID` (bits 7:0), re-latches IVG11 if more are pending, and notifies the devices whose
 levels must be re-evaluated (SPI2 for `0x2e`/`0x2f`, SPI0 for `0x25`, PINT for `0x14`/`0x15`;
 wired by `bootloader::install`). A source raised while pending or in service does not latch a
@@ -38,10 +38,28 @@ interrupt for the highest-priority pending source that is not active (what `CEC_
 `CSID0` then read) only when its `PRIO` is lower than every active source's, at the raise that
 makes it so or at the `SEC0_END` that does. `SEC_CPLVL0` is taken at its reset value (PLVL 7: all
 eight `PRIO` bits compared, Table 8-7); `SEC_CPMSK0` and `SEC_CGMSK0` are not modelled. With
-nesting the snapshot is `SEC3` (the active sources added); without it `SEC2`, and a source is
+nesting, or with a source in service, the snapshot is `SEC3` (the active sources added);
+otherwise `SEC2` (and `SEC4` below). Without nesting a source is
 forwarded at once whatever is in service, which is harmless while the core does not self-nest
 (the latched IVG11 waits for the handler's RTI) but would nest, under SYSCFG.SNEN, sources the
 silicon holds back.
+
+**Source status, `SEC0_SSTAT<n>`** (Table 8-27, pp. 310-311; the flows on pp. 8-9 to 8-10) is
+composed from the model on every read (a write still lands in the backing store, which no read
+sees). `PND` (bit 8) is set while the source is
+held, forwarded and not yet acknowledged, or raised again while in service (the re-raise the
+model delivers after `SEC0_END`). `ACT` (bit 9) is set from the acknowledge (a write of its id to
+`CSID0` or `CEC_SID`, with or without nesting) to its `SEC0_END`. Writing 1 clears `PND` (the
+source is no longer held, pending or remembered for re-delivery; one in service stays in service),
+`ACT` and `ERR`; the other bits are read-only. A cleared `ACT` reads 0 until the END, but the
+model keeps the source in service until then (its re-raise waits for the END; with nesting it
+still holds back lower priorities): the manual does not say what clearing it does beyond the bit.
+`ERR` (bit 1) with `ERRC` (5:4) keeps the first error while `SCTL.ERREN` (bit 4) is set: a source
+overflow (0: a raise while `PND` is set, with `SCTL.ES` edge) or an end error (2: an END while
+`ACT` is clear). `CHID` reads 0. A captured error or a cleared `ACT` makes the snapshot `SEC4`.
+A unit's test OS reads every `SSTAT` as 0 after its write of `0x100` to each
+([measured.md](measured.md)); the bootloader and the reference's logs never touch them. The
+factory OS's display interrupt writes `SSTAT59 = 0x200` (`mdma.md`).
 
 **Observed:**
 - `// observed:` the dispatcher (`rtl_sec_vector`) reads `CEC_SID`, writes it back and writes
@@ -74,7 +92,7 @@ HRM Table 8-25, p. 306: "the SEC raises the source's event status to pending") a
 would: the same enables, the same `sec raise <sid>` line.
 
 **Not modelled:** `CPND`/`CACT`/`CPMSK`/`CGMSK`/`CPLVL`
-(stored), `SSTAT`, nesting against the active source's priority, `CSTAT`'s R/NW and W1C bits
+(stored), `GSTAT`'s summary of the source errors, nesting against the active source's priority, `CSTAT`'s R/NW and W1C bits
 (`CCTL.NMIEN`, `CSTAT.NMI` are stored values), the rest of the fault interface (above), `LOCK`,
 reset values (the diagrams show 0; the PDF tables were not rendered). The bootloader only
 reads `CCTL0`/`CSTAT0`/`GCTL`/`SCTL` back. `GSTAT` is storage except ADRERR (bit 30,
@@ -84,6 +102,7 @@ keeps it write-one-to-clear (measured on a unit, [measured.md](measured.md)).
 **Tests:** `sec::tests` (latch, the software raise, lowest SID, retire, re-raise on/off, conditional raise,
 listeners, snapshot; `csid0_reads_the_issued_source_and_a_write_only_acknowledges`, a dispatcher
 that reads `SEC0_CSID0` instead of `CEC_SID`; SEN/IEN held and forwarded, held while GCTL/CCTL0
-disabled, `END` bits 7:0, priority then SID); the replay matches every `sec raise` line and every `CEC_SID` read of the hold run; in the boot
+disabled, `END` bits 7:0, priority then SID; `SSTAT`'s `PND`/`ACT` from the model, its W1C bits
+and errors); the replay matches every `sec raise` line and every `CEC_SID` read of the hold run; in the boot
 run the few that differ follow from the RAM-dependent DMA descriptors, which the replay does not
 have.
