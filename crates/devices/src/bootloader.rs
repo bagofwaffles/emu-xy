@@ -59,6 +59,8 @@ pub struct Config {
     pub sec_redeliver: bool,
     /// SEC nesting by priority (`Sec::set_nest`), for a core that obeys SYSCFG.SNEN.
     pub sec_nest: bool,
+    /// The GP timers' rule set ([`crate::timer::TimerRules`]; reference-compatible by default).
+    pub timer_rules: crate::timer::TimerRules,
     /// Where the guest keeps the teserial CRC-8 table.
     pub crc_table_addr: u32,
     /// DMA completion delay in core cycles.
@@ -106,6 +108,7 @@ impl Config {
             input_labels: Vec::new(),
             sec_redeliver: true,
             sec_nest: false,
+            timer_rules: crate::timer::TimerRules::ReferenceCompatible,
             crc_table_addr: crate::uart::DEFAULT_CRC_TABLE_ADDR,
             dma_done_cycles: crate::dma::DEFAULT_DONE_CYCLES,
             dma_pacing: None,
@@ -257,7 +260,8 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     for &(n, mask, dev, token) in &extras.pint_inv_set_listeners {
         pint.add_inv_set_listener(n, mask, dev, token);
     }
-    let timer = Timer::new(ids.sec, cfg.cclk_hz);
+    let mut timer = Timer::new(ids.sec, cfg.cclk_hz);
+    timer.set_rules(cfg.timer_rules);
 
     let mut dma = Dma::new(ids.sec, cfg.cclk_hz);
     dma.set_done_cycles(cfg.dma_done_cycles);
@@ -374,6 +378,7 @@ mod tests {
         w32(&mut b, sec::CCTL0, 1);
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * 0x12, sec::SCTL_SEN_IEN);
+        w32(&mut b, timer::cfg(7), 0x2c);
         w32(&mut b, timer::per(7), 100_000);
         w32(&mut b, timer::RUN_SET, 0x80);
         run_events(&mut b, 1_000_000);
