@@ -31,8 +31,8 @@
 //!   value after a refused read of an RCU0 hole (`bus::AddrErrors`).
 //! - `MSG`/`MSG_SET`/`MSG_CLR` hold one register (`// observed:` the routine at `0x08010270` reads
 //!   bit 16, C0L1INIT in Table 35-10, and sets it with `MSG_SET = 0x10000`; the reboot clears it
-//!   with `MSG_CLR = 0xffffffff`). `MSG_SET` and `MSG_CLR` read `MSG` (Tables 35-11 and 35-12 have
-//!   them read 0; kept as it was, no reference run reads them).
+//!   with `MSG_CLR = 0xffffffff`). `MSG_SET` and `MSG_CLR` read 0 (R0/W1S and R0/W1C, Tables
+//!   35-11 and 35-12, pp. 1861-1862; a unit reads 0 there; no reference run reads them).
 //! - `SVECT0` is storage (`_start` writes `0x11a00000`); the ROM model boots whatever it holds.
 //! - `SISTAT` reads `SIDIS` (an interface disable completes at once).
 //! - **System reset**, the RCU's part (the board performs the rest; `docs/board.md`, "Resets").
@@ -362,7 +362,10 @@ impl Device for Rcu {
             SVECT_LCK => self.svect_lck,
             BCODE => self.bcode,
             SVECT0 => self.svect0,
-            MSG | MSG_SET | MSG_CLR => self.msg,
+            MSG => self.msg,
+            // HRM Tables 35-11 and 35-12 (pp. 1861-1862): R0/W1C and R0/W1S, reading 0 (a
+            // unit reads 0 there, measured.md)
+            MSG_SET | MSG_CLR => 0,
             _ => return MmrRead::Backing,
         };
         MmrRead::Value((u64::from(v) >> (8 * (addr & 3))) & width.mask())
@@ -505,6 +508,9 @@ mod tests {
         assert_eq!(r32(&mut b, MSG) & MSG_C0L1INIT, 0);
         w32(&mut b, MSG_SET, MSG_C0L1INIT);
         assert_eq!(r32(&mut b, MSG), MSG_C0L1INIT);
+        // HRM Tables 35-11 and 35-12: the set and clear ports read 0
+        assert_eq!(r32(&mut b, MSG_SET), 0);
+        assert_eq!(r32(&mut b, MSG_CLR), 0);
         // the reboot
         w32(&mut b, MSG_CLR, 0xffff_ffff);
         assert_eq!(r32(&mut b, MSG), 0);

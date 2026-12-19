@@ -232,6 +232,7 @@ real firmware chains above.
 | --- | --- | --- | --- | --- |
 | SEC0 `SSTAT<n>` | 0 at rest, after the test OS's write of `0x100` to each | what was written (`0x100`) | `PND`/`ACT` from the model, write-one-to-clear, `ERR`/`ERRC` with `ERREN` ([sec.md](sec.md)) | HRM Table 8-27, pp. 310-311 |
 | SPI0/SPI2 `IMSK_SET`, `IMSK_CLR`; SPI0 `ILAT_CLR` | read as `IMSK` and `ILAT` read (0 at rest) | what was written | `IMSK` and `ILAT` ([spi.md](spi.md), [spi2.md](spi2.md)) | HRM Tables 29-20, 29-22, 29-23 (R/W1C and R/W1S bits of those registers) |
+| RCU0 `MSG_SET`, `MSG_CLR` | 0 | `MSG` | 0 ([rcu.md](rcu.md)) | HRM Tables 35-11, 35-12 (R0/W1C, R0/W1S: reading returns 0) |
 
 ## The check
 

@@ -16,8 +16,7 @@ addr	width	kind	mask	reason	removes
 1fc0a004	32	live	*	a counter beside BP_CFG that moves on the unit (live); emu-xy keeps storage	a model of the counter
 20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (the unit booted through the factory first stage, emu-xy through its own)	an emulator pass through the factory first stage
 20000024-2000005c	32	value	89000000	RCU0_SVECT1 and the 14 unlisted words after it read 89000000 on the unit (the slave's start vector the unit's chain wrote, seen at every word: an alias of one register); emu-xy's chain leaves 0	an RCU model of SVECT1 and its aliases and the factory chain's write
-20000060	32	value	400000	RCU0_MSG differs by the chain (bit 22), and MSG_SET/MSG_CLR read 0 on the unit where emu-xy keeps the written value as storage	RCU MSG_SET/MSG_CLR modelled as set/clear ports
-20000064-20000068	32	value	10000	RCU0_MSG differs by the chain (bit 22), and MSG_SET/MSG_CLR read 0 on the unit where emu-xy keeps the written value as storage	RCU MSG_SET/MSG_CLR modelled as set/clear ports
+20000060	32	value	400000	RCU0_MSG differs by the chain (bit 22)	an emulator pass through the factory chain
 200017f0	32	value	1	not yet explained: an unlisted TRU0 word reads 1 on the unit (probably a revision ID); the HRM gives no register here	a manual that names it
 20002014	32	value	7600	not yet explained: an unlisted CGU0 word reads 7600 on the unit; the HRM gives no register here	a manual that names it
 20003008-20003018	32	value	1	not yet explained: unlisted DPM0 words read 1 on the unit; the HRM gives no registers here	a manual that names them

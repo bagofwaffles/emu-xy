@@ -15,8 +15,8 @@ bits come from the chip configuration (none by default, so `STAT` reads `0x100` 
 reference runs; the OS board passes the HRM's HWRST, `rcu::POWER_ON_CAUSE`). RSTOUT and the error
 bits 16–18 are not the model's (read 0), except that on the OS board's master the bus sets
 ADDRERR (bit 16) when a read of an RCU0 hole is refused and keeps it write-one-to-clear (from the
-HRM, not measured: [measured.md](measured.md), "What a refused read leaves"). `MSG` with its set/clear aliases (which read `MSG`, not 0
-as Tables 35-11/35-12 say), `SVECT0`, `BCODE`, `CRCTL` and the cause bits are registers. `CTL`
+HRM, not measured: [measured.md](measured.md), "What a refused read leaves"). `MSG` with its set/clear ports (which read 0,
+Tables 35-11/35-12, as a unit does), `SVECT0`, `BCODE`, `CRCTL` and the cause bits are registers. `CTL`
 reads back without its R0/W bits 0–2. `SISTAT` mirrors `SIDIS`.
 
 **System reset.** Requests go on a `ResetSignal` (an output the OS
