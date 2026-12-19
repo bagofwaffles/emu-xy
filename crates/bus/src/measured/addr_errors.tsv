@@ -3,15 +3,15 @@
 # inside [start, end] sets `set` in the register at `status`; when `erraddr` is given and none of
 # `w1c` was set before, the register at `erraddr` takes the address's offset in the block. A write
 # of 1 to a bit of `w1c` clears it; a write never sets one. `from`: measured (the fault-status
-# pass saw it on a unit) or manual (the HRM documents the bit, not measured); the HRM table and
-# page follow. The latched bits live in the backing store at `status`, and a read of `status`
+# pass saw it on a unit; its clears too, for the rows that say so) or manual (the HRM documents
+# the bit, not measured); the HRM table and page follow. The latched bits live in the backing store at `status`, and a read of `status`
 # shows them whoever serves the rest of the register.
 block	start	end	status	set	w1c	erraddr	from	source
 RCU0	20000000	20000fff	20000004	00010000	00010000	-	manual	RCU_STAT.ADDRERR, HRM Table 35-16 (p. 35-22)
-TRU0	20001000	20001fff	200017ec	00000002	00000003	200017e8	measured	TRU_STAT.ADDRERR and LWERR, Table 9-10 (p. 9-17); TRU_ERRADDR, Table 9-6 (p. 9-12)
+TRU0	20001000	20001fff	200017ec	00000002	00000003	200017e8	measured	TRU_STAT.ADDRERR and LWERR, Table 9-10 (p. 9-17); TRU_ERRADDR, Table 9-6 (p. 9-12); the clear by a write of 1, ERRADDR kept, measured too
 CGU0	20002000	20002fff	20002008	00010000	00010000	-	measured	CGU_STAT.ADDRERR, Table 3-16 (p. 3-31); bus errors, p. 3-7
 DPM0	20003000	20003fff	20003004	00010000	00010000	-	manual	DPM_STAT.ADDRERR, Table 7-12 (p. 7-15); DPM errors, p. 7-5
-SEC0	20004000	20004fff	20004004	40000000	40000000	-	measured	SEC_GSTAT.ADRERR, Table 8-24 (p. 8-41)
+SEC0	20004000	20004fff	20004004	40000000	40000000	-	measured	SEC_GSTAT.ADRERR, Table 8-24 (p. 8-41); the clear by a write of 1 measured too
 SPU0	20005000	20005fff	20005004	40000000	40000000	-	manual	SPU_STAT.ADDRERR, Table 4-9 (p. 4-16)
 SMPU0	20006000	20006fff	20006004	00010000	00010000	-	measured	SMPU_STAT.ADRERR, Table 5-19 (p. 5-29)
 SWU0	2000c000	2000cfff	2000c004	40000000	40000000	-	manual	SWU_GSTAT.ADDRERR, Table 38-10 (p. 38-17); SWU status and errors, p. 38-6

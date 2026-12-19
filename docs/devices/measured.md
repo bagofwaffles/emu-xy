@@ -77,15 +77,27 @@ reads were refused. What they left on the unit:
 - **The owning block**, for four of the nine: `CGU0_STAT.ADDRERR` (bit 16) after a CGU0 hole,
   `SEC0_GSTAT.ADRERR` (bit 30) after a SEC0 hole, `SMPU0_STAT.ADRERR` (bit 16) after an SMPU0
   hole, `TRU0_STAT.ADDRERR` (bit 1) with `TRU0_ERRADDR` = `0x1A0`, the hole's offset in the
-  block, after a TRU0 hole. The bits stayed set through the later cases: nothing clears them
-  but a write of 1.
+  block, after a TRU0 hole. The bits stayed set through the later cases.
+- **The clears** (the same pass with its clear list, `--clear-status`, run twice in a row on one
+  boot on 2026-12-19: `unit-master-p2-fault-status-clear.tsv` and `-clear2.tsv`). Before every
+  case the routine wrote 1 to `TRU0_STAT` bits 1:0 and `SEC0_GSTAT` bit 30. `GSTAT.ADRERR`, set
+  by the SEC0 hole (case 7), read 0 again before case 8; `TRU0_STAT`, 2 after the TRU0 hole (the
+  last case of the first run), read 0 at the start of the second run, while `TRU0_ERRADDR` kept
+  `0x1A0`: the clear takes the status bits and leaves the error address. `CGU0_STAT` bit 16 and
+  `SMPU0_STAT` bit 16, which the routine did not write, stayed set across the cases and into the
+  second run. So the write-one-to-clear rule of these four is measured, not only the manual's.
+  emu-xy did all of this already: its pass of each run (`sweep.py emu --pass fault-status
+  --clear-status`, with `--repeat 2` for the second) differs from the unit's only where the pass
+  without the clears does (`known-fault-status-clear.tsv`, `-clear2.tsv`).
 - **Nothing** for a hole in a core page, in L1DM's page, in an empty page, in TIMER0's page,
   or for `DMC0_CPHY_CTL`.
 
 `addr_errors.tsv` (edited by hand) lists, per block, the status register, the bit a refused
 read sets, its write-one-to-clear bits and the ERRADDR register when there is one. Each row is
-marked `measured` (the four above) or `manual`: blocks whose address error bit the HRM documents
-but no pass has measured.
+marked `measured` (the four above: the bit a refused read sets and that it stays; for TRU0 and
+SEC0 also the clear by a write of 1, and that TRU0's error address survives it) or `manual`:
+blocks whose address error bit the HRM documents but no pass has measured. CGU0's and SMPU0's
+clears were not written, so their write-one-to-clear rule is still the manual's.
 
 | Block | Register, bit | From | HRM |
 | --- | --- | --- | --- |
