@@ -466,6 +466,16 @@ copied).
   other passes or the reference replay touches CAN, so the model is not behind a `[strict]`
   key.
 
+- **WDOG0 +`0x800`: named, not a second watchdog** (measured; public source for the BF60x
+  name). A public BF60x header puts a second watchdog, `WDOG1`, at WDOG0 +`0x800`, and the
+  survey suggested modelling one. The fixture does not support it: the BF70x HRM lists only
+  WDOG0 (Table A-78) and one expiry source (`WDOG0_EXP`, Table 22-2), and on the unit +`0x800`
+  reads `CTL` 0 and `CNT` `0x0BEBC200` exactly as WDOG0's own words do, with `STAT` lower by
+  the time between the two reads, while +`0x400` and +`0xC00` fault. That is WDOG0 repeated at
+  +`0x800`; a second watchdog would read its reset `CTL` (`0x0AD0`, disabled) unless the chain
+  had started it with WDOG0's count. Nothing is instantiated; the two rows stay in `known.tsv`
+  with this reading. A unit pass that writes WDOG0's `CNT` and reads +`0x804` would settle it.
+
 ## Status and set/clear registers the models now read as the manual says
 
 Where the read pass showed a model reading something the manual rules out, and the manual says

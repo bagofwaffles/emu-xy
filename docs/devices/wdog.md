@@ -24,3 +24,11 @@ Enabling resumes from `STAT` rather than reloading `CNT`. The firmware's reboot 
 **Tests:** `wdog::tests` (the reboot sequence resets at exactly 0.2 s with SID 3 masked from the
 core and the fault reaching the RCU through the SEC; every gate of the chain and the fault delays;
 service, disable, snapshot).
+
+## WDOG0 +0x800
+
+A unit reads WDOG0's `CTL`, `CNT` and a later `STAT` again at `0x20046800` to `0x20046808`, where
+the BF60x family has a second watchdog; the BF70x HRM lists none, and the words fault at +`0x400`
+and +`0xC00`. The model does not serve them (they are storage); [measured.md](measured.md)
+("Words a manual or a public source explains") says why it reads them as WDOG0 repeated, not a
+second watchdog.
