@@ -1,0 +1,71 @@
+# hw-sweep boot-stage reads (sweep.py unit --stage bootloader, README "The boot stage's read
+# pass"): the registers read at the bootloader's held mode, before any test OS runs, through
+# waffle-boot's developer requests (READ on the master, SREAD on the slave over the bridge).
+# Each is a register whose value the read pass (under the test OS) showed differing from emu-xy
+# or from the HRM by the chain, or left unexplained (known.tsv, known-slave.tsv), or that says
+# which stage set it. Only words that read `ok` in that core's read-pass fixture are allowed
+# (sweep.py refuses the rest), and nothing of an SPI, the OTP or the flash: a read that faults
+# at this stage has no handler. Columns: core, address (`a` or `a-b`, every word), name, why.
+core	addr	name	why
+master	1fc00000	core 1fc00000	reads 11800000 under the test OS, not explained: set by a stage or a reset value
+master	1fc00008	L1DM_DSTAT	the data fault status the chain left (the slave's reads 00020000)
+master	1fc0000c	L1DM_DCPLB_FAULT_ADDR	reads 4 under the test OS: whose fault address
+master	1fc02100	EVT_OVERRIDE	reads 8000 under the test OS: the factory first stage, waffle-boot or the reset value
+master	1fc02104	IMASK	the interrupts waffle-boot's held mode has unmasked
+master	1fc09000	core 1fc09000	reads 1 under the test OS, the PRM lists no register there
+master	20000004	RCU0_STAT	bit 13 differs from emu-xy's chain
+master	20000020-20000024	RCU0_SVECT0-1	the slave's start vector (89000000 under the test OS)
+master	20000060	RCU0_MSG	bit 22 differs from emu-xy's chain
+master	20002000	CGU0_CTL	the clocks the bootloader runs at
+master	20002008	CGU0_STAT	the clocks the bootloader runs at
+master	2000200c	CGU0_DIV	the clocks the bootloader runs at
+master	20002014	CGU0 +14	reads 7600 under the test OS, not in the HRM
+master	20004000	SEC0_GCTL	the SEC as the bootloader set it
+master	20004004	SEC0_GSTAT	the SEC as the bootloader set it
+master	20004010	SEC0_FCTL	the SEC as the bootloader set it
+master	20004400	SEC0_CCTL0	the SEC as the bootloader set it
+master	20004808	SEC0_SCTL1	emu-xy's chain enables it, the unit's (under the test OS) did not
+master	20004898	SEC0_SCTL19	emu-xy's chain enables it, the unit's (under the test OS) did not
+master	200048a0	SEC0_SCTL20	emu-xy's chain enables it, the unit's (under the test OS) did not
+master	200048a8	SEC0_SCTL21	emu-xy's chain enables it, the unit's (under the test OS) did not
+master	20005a00-20005b34	SPU0_SECUREP	read 2 under the test OS where the HRM's reset value is 1: which stage writes them
+master	20006800-2000681c	SMPU0_SECURECTL	read 500 under the test OS, not the HRM's reset value 0
+master	200c8800	SMPU1_SECURECTL	read 500 under the test OS, not the HRM's reset value 0
+master	20008010	L2CTL0_STAT	status a run set: whether the bootloader's run sets it
+master	20040000-20040030	PORTA FER to MUX	the pins as the bootloader set them
+master	20040080-200400b0	PORTB FER to MUX	the pins as the bootloader set them
+master	20040100-20040130	PORTC FER to MUX	the pins as the bootloader set them
+master	20040404	PADS0_PCFG0	reads 1 under the test OS, not the HRM's reset value 0
+master	20041020-20041024	PINT0 PINSTATE, LATCH	pin levels and latches at this stage
+master	20041120-20041124	PINT1 PINSTATE, LATCH	pin levels and latches at this stage
+master	20041220-20041224	PINT2 PINSTATE, LATCH	pin levels and latches at this stage
+master	20043004	TIMER0_RUN	the bootloader's 1 ms tick on timer 7
+master	20043140-20043150	TMR7_CFG to DLY	the bootloader's 1 ms tick on timer 7
+master	20046000	WDOG0_CTL	whether the bootloader runs the watchdog
+master	2005d000	SMC0 +00	reads 30 under the test OS, not in the HRM
+master	2005d00c	SMC0_B0CTL	the bank controls (B1-B3 read 01000000 under the test OS, the HRM says 0)
+master	2005d01c	SMC0_B1CTL	the bank controls (B1-B3 read 01000000 under the test OS, the HRM says 0)
+master	2005d02c	SMC0_B2CTL	the bank controls (B1-B3 read 01000000 under the test OS, the HRM says 0)
+master	2005d03c	SMC0_B3CTL	the bank controls (B1-B3 read 01000000 under the test OS, the HRM says 0)
+master	2005f008	UART0_STAT	the UART to the PSoC at this stage
+master	2005f408	UART1_STAT	the UART to the radio at this stage
+master	200c0004	DMC0_CTL	the DDR controller after the bootloader's set-up
+master	200c0008	DMC0_STAT	the DDR controller after the bootloader's set-up (it moves under the test OS)
+master	200c0040	DMC0_CFG	the DDR controller after the bootloader's set-up
+slave	1fc00000	core 1fc00000	reads 11800000 under the test OS, as on the master
+slave	1fc00008	L1DM_DSTAT	reads 00020000 under the test OS: a fault recorded by a stage before it
+slave	1fc0000c	L1DM_DCPLB_FAULT_ADDR	reads c under the test OS: which stage read address c
+slave	1fc02100	EVT_OVERRIDE	reads 8000 under the test OS, as on the master
+slave	1fc09000	core 1fc09000	reads 1 under the test OS, as on the master
+slave	20000004	RCU0_STAT	bit 13 set, as on the master
+slave	20000024	RCU0_SVECT1	reads 89000000 under the test OS
+slave	20000060	RCU0_MSG	bit 22, as on the master
+slave	20005a00-20005b34	SPU0_SECUREP	read 2 under the test OS, as on the master
+slave	20006800	SMPU0_SECURECTL	reads 500 under the test OS, as on the master
+slave	200c8800	SMPU1_SECURECTL	reads 500 under the test OS, as on the master
+slave	2005d01c	SMC0_B1CTL	reads 01000000 under the test OS, as on the master
+slave	2005d02c	SMC0_B2CTL	reads 01000000 under the test OS, as on the master
+slave	2005d03c	SMC0_B3CTL	reads 01000000 under the test OS, as on the master
+slave	200c0008	DMC0_STAT	the slave's DDR controller after calibration
+slave	20040100-20040130	PORTC FER to MUX	the slave's pins at this stage
+slave	20040404	PADS0_PCFG0	reads 1 under the test OS, as on the master

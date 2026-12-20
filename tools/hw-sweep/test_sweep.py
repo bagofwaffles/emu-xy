@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import hashlib
 import io
+import json
 import os
 import re
 import struct
@@ -2251,6 +2252,197 @@ class CaseSecondSet(CasePass):
         for tier in ('case-timer2', 'case-timer6'):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertTrue(sweep.selftest_cases(tier), out.getvalue())
+
+
+class StagePass(SessionCase):
+    """The boot stage's read pass (unit --stage bootloader) against a stand-in held mode."""
+
+    def spec(self, core='master'):
+        return sweep.stage_spec('bootloader', core)
+
+    def session(self, fake, spec, name='s', state='approved'):
+        return sweep.StageSession(sweep.ChannelLink(fake), spec, os.path.join(self.d, name),
+                                  os.path.join(self.d, name + '.tsv'),
+                                  sweep.stage_meta(spec), say=self.said.append,
+                                  hl_state=None if state is None else lambda: state)
+
+    def log(self, name='s'):
+        with open(os.path.join(self.d, name, 'session.json')) as f:
+            return json.load(f)
+
+    def refused_list(self, rows, text):
+        p = write(self.d, 'st.tsv', 'core\taddr\tname\twhy\n' + rows)
+        with self.assertRaises(SystemExit) as cm:
+            sweep.stage_regs(p)
+        self.assertIn(text, str(cm.exception))
+
+    def test_the_list(self):
+        regs = sweep.stage_regs()
+        self.assertEqual(len(regs['master']), 173)
+        self.assertEqual(len(regs['slave']), 106)
+        for core in ('master', 'slave'):
+            for a, _, _ in regs[core]:
+                self.assertFalse(0x20055000 <= a < 0x20059000, 'an SPI')
+                self.assertFalse(0x20075000 <= a < 0x20076000, 'the OTP')
+        self.refused_list('master\t20043114\tTIMER0 +114\ttest\n', 'did not read ok')  # exc2e
+        self.refused_list('master\t2005501c\tSPI0\ttest\n', 'SPI0, SPI1 and SPI2 is never read')
+        self.refused_list('master\t20075000\tOTP\ttest\n', 'the OTP is never read')
+        self.refused_list('master\t20000002\tx\ttest\n', 'not a word')
+        self.refused_list('master\t40000000\tflash\ttest\n', 'not a word')
+        self.refused_list('master\t20000004\ta\tt\nmaster\t20000004\tb\tt\n', 'listed twice')
+        self.refused_list('psoc\t20000004\ta\tt\n', 'no core')
+
+    def test_the_requests(self):
+        m = self.spec()['reqs']
+        self.assertEqual(m[0][1], bytes([sweep.DEV_PING]))
+        self.assertTrue(all(p[0] == sweep.DEV_READ and 1 <= p[5] <= 60 for _, p, _ in m[1:]))
+        spu = [x for x in m if x[2] and x[2][0] == 0x20005A00][0]
+        self.assertEqual(len(spu[2]), 60)                       # 78 words: 60, then 18
+        self.assertEqual(sum(len(x[2]) for x in m), 173)
+        s = self.spec('slave')['reqs']
+        self.assertTrue(all(p[0] == sweep.DEV_SREAD and len(p) == 5 for _, p, _ in s[1:]))
+        self.assertEqual(len(s), 107)
+
+    def test_a_whole_session(self):
+        for core in ('master', 'slave'):
+            spec = self.spec(core)
+            fake = sweep.FakeBootloader(regs={0x20000004: 0x2101}, sregs={0x20000004: 0x2201})
+            out = self.session(fake, spec, name=core).run()
+            hdr, rows = sweep.read_records(out)
+            self.assertEqual((hdr['pass'], hdr['core'], hdr['point']),
+                             ('stage-bootloader', core, 'bootloader-held'))
+            self.assertEqual(rows[(0x20000004, 32, 'r')][:2],
+                             ('ok', '00002101' if core == 'master' else '00002201'))
+            self.assertEqual(len(rows), len(spec['regs']))
+            self.assertEqual({r[0] for r in rows.values()}, {'ok'})
+            self.assertEqual({p[0] for p in fake.reqs},
+                             {0, 1 if core == 'master' else 20}, 'nothing but PING and reads')
+
+    def test_the_host_link_session_must_be_approved(self):
+        for state in ('none', 'pending', 'approved, no hold', 'refused'):
+            fake = sweep.FakeBootloader()
+            e = self.stop(self.session(fake, self.spec(), name=state.replace(' ', '')
+                                       .replace(',', ''), state=state))
+            self.assertIn('the host link\'s session is "%s"' % state, str(e))
+            self.assertEqual(fake.reqs, [], 'nothing sent')
+        self.session(sweep.FakeBootloader(), self.spec(), name='t', state='trusted').run()
+
+    def test_ping_must_be_the_bootloaders(self):
+        e = self.stop(self.session(sweep.FakeMonitor(), self.spec(), name='mon'))
+        self.assertIn('the test OS\'s monitor', str(e))
+        fake = sweep.FakeBootloader(dev_mode=False)
+        e = self.stop(self.session(fake, self.spec(), name='off'))
+        self.assertIn('is Developer mode on', str(e))
+        self.assertEqual(len(fake.reqs), 1)
+
+    def test_not_approved_then_resume(self):
+        spec = self.spec()
+        fake = sweep.FakeBootloader(approved=False)
+        e = self.stop(self.session(fake, spec))
+        self.assertIn('not approved', str(e))
+        self.assertEqual(len(fake.reqs), 2)
+        fake.approved = True
+        self.session(fake, spec).run(resume=True)
+        self.assertEqual(set(self.log()['state'].values()), {'done'})
+
+    def test_a_word_that_stops_the_unit_then_resume(self):
+        spec = self.spec()
+        fake = sweep.FakeBootloader(hang={0x20002014})
+        s = self.session(fake, spec)
+        e = self.stop(s)
+        self.assertEqual(e.code, 3)
+        self.assertIn('THE UNIT DID NOT ANSWER read 20002014', str(e))
+        e = self.stop(self.session(fake, spec), resume=False)       # a session is there
+        self.assertIn('--resume', str(e))
+        fresh = sweep.FakeBootloader()                               # after the power switch
+        out = self.session(fresh, spec).run(resume=True)
+        _, rows = sweep.read_records(out)
+        for a in (0x20002000, 0x20002008, 0x2000200C, 0x20002014):
+            self.assertEqual(rows[(a, 32, 'r')][0], 'hang' if a == 0x20002014 else 'ok', hex(a))
+        sent = [struct.unpack_from('<I', p, 1)[0] for p in fresh.reqs if p[0] == 1]
+        self.assertNotIn(0x20002014, sent, 'never sent again')
+        self.assertIn(0x20004000, sent, 'the rest carried on')
+        self.assertNotIn(0x1FC00000, sent, 'done requests are not sent again')
+
+    def test_a_request_the_host_lost_is_left_out(self):
+        spec = self.spec()
+        os.makedirs(os.path.join(self.d, 's'))
+        log = {'plan': spec['plan_hash'], 'state': {'1': 'done', '2': 'sent'},
+               'values': {'1fc00000': ['ok', 0x11800000]}, 'events': []}
+        with open(os.path.join(self.d, 's', 'session.json'), 'w') as f:
+            json.dump(log, f)
+        fake = sweep.FakeBootloader()
+        out = self.session(fake, spec).run(resume=True)
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x1FC00000, 32, 'r')][:2], ('ok', '11800000'))
+        lost = spec['reqs'][2][2]
+        self.assertTrue(all(rows[(a, 32, 'r')][0] == 'hang' for a in lost))
+        self.assertNotIn(spec['reqs'][2][1], fake.reqs)
+        self.assertTrue(any('never answered: left out' in x for x in self.said))
+
+    def test_the_guard(self):
+        s = self.session(sweep.FakeBootloader(), self.spec())
+        for p in (bytes([2]) + struct.pack('<II', 0x20000004, 0),          # WRITE
+                  bytes([1]) + struct.pack('<IB', 0x20055000, 1),          # a READ not planned
+                  bytes([22]) + struct.pack('<I', 0),                       # a hand-over
+                  bytes([sweep.MON_RUN]) + struct.pack('<III', 0, 0, 0)):
+            with self.assertRaises(sweep.Stop):
+                s.guard(p)
+        for _, p, _ in self.spec()['reqs']:
+            s.guard(p)
+
+    def test_the_slave_word_of_a_failed_bridge(self):
+        spec = self.spec('slave')
+        out = self.session(sweep.FakeBootloader(hang={0x20000004}), spec, name='sl').run()
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20000004, 32, 'r')], ('ok', 'ffffffff', ['bridge-failed?']))
+
+    def stage_args(self, **kw):
+        a = dict(stage='bootloader', core='master', session=os.path.join(self.d, 'u'), out=None,
+                 dry_run=False, port=None, resume=False, unit_label=None, bootloader=None)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def test_the_dry_run_opens_nothing(self):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        saved = sweep.UnitLink
+        sweep.UnitLink = refuse
+        try:
+            for core, n in (('master', 42), ('slave', 107)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = sweep.stage_unit(self.stage_args(dry_run=True, core=core))
+                self.assertEqual(code, 0)
+                self.assertIn('%d frames; no device was opened' % n, out.getvalue())
+                self.assertIn('it writes nothing', out.getvalue())
+            with self.assertRaises(AssertionError):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sweep.stage_unit(self.stage_args())
+        finally:
+            sweep.UnitLink = saved
+
+    def test_hostlink_needs_waffle_boot(self):
+        saved = os.environ.pop('WAFFLE_BOOT_DIR', None)
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                sweep.hostlink_mod()
+            self.assertIn('WAFFLE_BOOT_DIR', str(cm.exception))
+        finally:
+            if saved is not None:
+                os.environ['WAFFLE_BOOT_DIR'] = saved
+
+    @unittest.skipUnless(os.environ.get('WAFFLE_BOOT_DIR'), 'needs WAFFLE_BOOT_DIR')
+    def test_the_frames_are_waffle_boots(self):
+        tm = sweep.testos_mon()
+        self.assertEqual(tm.ID, sweep.MON_ID)
+        hl = sweep.hostlink_mod()
+        self.assertEqual((hl.ID, hl.SESSION), (sweep.HOSTLINK_ID, 1))
+        self.assertEqual(hl.SESSIONS[2], 'approved')
+        self.assertEqual(hl.SESSIONS[6], 'trusted')
+        self.assertTrue(hasattr(tm, 'FdPort'))
+        for _, p, _ in self.spec()['reqs'][:3]:
+            self.assertEqual(tm.frame(p, 5), sweep.frame(p, 5))
 
 
 class SessionLinks(unittest.TestCase):

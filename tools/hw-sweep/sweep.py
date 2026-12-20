@@ -5828,6 +5828,452 @@ def slave_unit(a):
 
 # --- Command line -------------------------------------------------------------------------
 
+# --- The boot stage's read pass (unit --stage bootloader) ---------------------------------
+#
+# waffle-boot's bootloader serves developer requests from held mode (the boot menu) on the
+# monitor's frame id (waffle-boot: src/include/waffle/host/devhost.h): PING answers "DEV1" (the
+# test OS's monitor answers "MON1"), READ (addr:4 words:1, 1 to 60 words) reads the master's
+# registers and core MMRs, SREAD (addr:4) one word of the slave over the bridge. They answer only
+# with Developer mode on and the host link's session "approved" (the hold) or "trusted": an
+# "approved, no hold" session gets status 4, developer mode off status 1. A READ is a plain load
+# with no exception handler behind it, so only words that read `ok` in the read pass under the
+# test OS are asked (stages.tsv). The pass writes nothing: no WRITE, no RUN, no hand-over.
+
+DEV_PING, DEV_READ, DEV_SREAD = 0, 1, 20
+DEV_MAGIC = 0x44455631          # "DEV1"
+DEV_STATUS = {0: 'ok', 1: 'refused (Developer mode off, or an address it refuses)',
+              2: 'malformed', 4: 'not approved (the host link\'s session)'}
+DEV_READ_MAX = 60
+DEV_REFUSED_WORD = 0xDEADBEEF   # what READ gives for a word it refuses
+STAGES = ['bootloader']
+STAGE_FIXTURES = {'master': 'unit-master-p2-read.tsv', 'slave': 'unit-slave-p2-read.tsv'}
+STAGE_NEVER = [(0x20055000, 0x20058FFF, 'SPI0, SPI1 and SPI2'), (0x20075000, 0x20075FFF, 'the OTP')]
+STAGE_APPROVED = ('approved', 'trusted')
+STAGE_TIMEOUT = 3.0             # a READ or SREAD's reply (a slave word waits on the bridge)
+
+
+def stage_regs(path=None, fixtures=None):
+    """{core: [(addr, name, why)]} of stages.tsv, every word of a range, in the file's order.
+    Stops (sys.exit) on a word that did not read `ok` (32 bits) in that core's read-pass
+    fixture, one outside the developer requests' reach (the MMRs 20000000 to 2fffffff and the
+    core MMRs 1fc00000 to 1fffffff, aligned), one in STAGE_NEVER, or one listed twice."""
+    path = path or os.path.join(HERE, 'stages.tsv')
+    fixtures = fixtures or os.path.join(ROOT, 'crates', 'cli', 'tests', 'hw_sweep')
+    ok = {}
+    for core, name in STAGE_FIXTURES.items():
+        _, rows = read_records(os.path.join(fixtures, name))
+        ok[core] = {a for (a, w, _), (res, _, _) in rows.items() if res == 'ok' and w == 32}
+    out = {'master': [], 'slave': []}
+    seen = set()
+    for r in read_tsv(path):
+        core = r['core']
+        if core not in out:
+            sys.exit('stages.tsv: no core %r' % core)
+        lo, hi, step = known_addrs(r['addr'])
+        for a in range(lo, hi + 4, step):
+            where = 'stages.tsv: %s %08x (%s)' % (core, a, r['name'])
+            if (core, a) in seen:
+                sys.exit('%s: listed twice' % where)
+            seen.add((core, a))
+            if a & 3 or not (0x1FC00000 <= a < 0x30000000):
+                sys.exit('%s: not a word the developer requests read' % where)
+            for s, e, what in STAGE_NEVER:
+                if s <= a <= e:
+                    sys.exit('%s: %s is never read' % (where, what))
+            if a not in ok[core]:
+                sys.exit('%s: it did not read ok in %s, and a read that faults at the '
+                         'bootloader has no handler' % (where, STAGE_FIXTURES[core]))
+            out[core].append((a, r['name'], r['why']))
+    return out
+
+
+def stage_requests(regs, core):
+    """[(what, payload, [addrs])]: PING, then the core's words: on the master READs of runs of
+    consecutive words (at most 60 a request), on the slave one SREAD a word."""
+    reqs = [('ping', bytes([DEV_PING]), [])]
+    addrs = [a for a, _, _ in regs[core]]
+    if core == 'slave':
+        return reqs + [('sread', bytes([DEV_SREAD]) + struct.pack('<I', a), [a]) for a in addrs]
+    run = []
+    for a in addrs + [None]:
+        if run and (a is None or a != run[-1] + 4 or len(run) == DEV_READ_MAX):
+            reqs.append(('read', bytes([DEV_READ]) + struct.pack('<IB', run[0], len(run)), run))
+            run = []
+        if a is not None:
+            run.append(a)
+    return reqs
+
+
+def stage_spec(stage, core, path=None):
+    if stage not in STAGES:
+        sys.exit('no stage %s' % stage)
+    regs = stage_regs(path)
+    reqs = stage_requests(regs, core)
+    h = hashlib.sha256(b''.join(p for _, p, _ in reqs)).hexdigest()[:16]
+    return dict(stage=stage, core=core, regs=regs[core], reqs=reqs, plan_hash=h,
+                name='stage-' + stage)
+
+
+def stage_lines(spec):
+    """What the stage pass sends, printed before anything is opened."""
+    n = len(spec['regs'])
+    out = ['stage %s, %s: %d words in %d requests after PING, plan %s' % (
+        spec['stage'], spec['core'], n, len(spec['reqs']) - 1, spec['plan_hash']),
+        'it sends only PING (answer DEV1), %s; it writes nothing (no WRITE, no RUN, no hand-over)'
+        % ('READ of these words' if spec['core'] == 'master' else
+           'SREAD of these words (the master reads each from the slave over the bridge)'),
+        'before the first request it reads the host link\'s session (hostlink.py\'s SESSION): '
+        'it goes on only when the session is "approved" or "trusted"']
+    for a, name, why in spec['regs']:
+        out.append('  %08x %-24s %s' % (a, name, why))
+    return out
+
+
+def stage_meta(spec, side='unit', label=None, bootloader=None):
+    return dict(side=side, core=spec['core'], point='bootloader-held', pass_=spec['name'],
+                probe='developer-requests v1', plan='%s %s' % (spec['name'], spec['plan_hash']),
+                chain='first-stage=%s waffle-boot=%s' % (
+                    'factory' if side == 'unit' else 'emu-xy',
+                    sha16(bootloader) if bootloader else 'unknown'),
+                unit=label, emu_xy=git_commit() if side == 'emu' else None)
+
+
+def stage_rows(spec, values):
+    """Record rows (addr, 4, 'r', result, value, classes) from {addr: (result, value)}; a word
+    with no answer is `hang`."""
+    rows = []
+    for a, _, _ in spec['regs']:
+        res, v = values.get(a, ('hang', None))
+        cls = []
+        if res == 'ok' and spec['core'] == 'slave' and v == 0xFFFFFFFF:
+            cls.append('bridge-failed?')        # SREAD's answer when the bridge request failed
+        if res == 'ok' and spec['core'] == 'master' and v == DEV_REFUSED_WORD:
+            cls.append('refused?')              # READ's answer for a word it refuses
+        rows.append((a, 4, 'r', res, '-' if v is None else '%08x' % v, cls))
+    return rows
+
+
+def stage_values(spec, pairs):
+    """{addr: (result, value)} from (request payload, reply payload or None) pairs."""
+    values = {}
+    by = {p: addrs for _, p, addrs in spec['reqs']}
+    for req, rep in pairs:
+        addrs = by.get(req)
+        if not addrs:
+            continue
+        if rep is None:
+            continue
+        if rep[0] != 0:
+            for a in addrs:
+                values[a] = ('refused', None)
+            continue
+        for k, a in enumerate(addrs):
+            if len(rep) >= 5 + 4 * k:
+                values[a] = ('ok', struct.unpack_from('<I', rep, 1 + 4 * k)[0])
+    return values
+
+
+class StageSession:
+    """The boot stage's read pass over a link to the bootloader's held mode: the host link's
+    session read (`hl_state`, a callable: the unit's uses hostlink.py's Client), PING (DEV1),
+    then each request of the plan, one at a time. The session's directory holds session.json:
+    each request's state (`sent` before it goes, then `done` with its values, or `hang`). A
+    request still `sent` when a session starts again with --resume is one the unit did not
+    answer before the host lost it: it is left out (its words `hang`), never sent again."""
+
+    def __init__(self, link, spec, sdir, out, meta, say=print, hl_state=None):
+        self.link, self.spec, self.sdir, self.out, self.meta = link, spec, sdir, out, meta
+        self.say, self.hl_state = say, hl_state
+        self.allowed = {p for _, p, _ in spec['reqs']}
+        self.log_path = os.path.join(sdir, 'session.json')
+        self.sent = []
+
+    def guard(self, p):
+        """Only the plan's own requests: PING, and READ or SREAD of its words."""
+        if p not in self.allowed or p[0] not in (DEV_PING, DEV_READ, DEV_SREAD):
+            raise Stop('refused to send %s: the stage pass sends only its plan\'s PING, READ '
+                       'and SREAD' % p[:8].hex())
+        if p[0] == DEV_READ and not 1 <= p[5] <= DEV_READ_MAX:
+            raise Stop('refused to READ %d words' % p[5])
+
+    def call(self, p):
+        self.guard(p)
+        self.sent.append(p)
+        return self.link.call(p, STAGE_TIMEOUT)
+
+    def save(self, log):
+        with open(self.log_path, 'w') as f:
+            json.dump(log, f, indent=1)
+
+    def run(self, resume=False):
+        os.makedirs(self.sdir, exist_ok=True)
+        log = None
+        if os.path.exists(self.log_path):
+            with open(self.log_path) as f:
+                log = json.load(f)
+            if not resume:
+                raise Stop('%s holds a session: --resume to carry it on, or another --session'
+                           % self.sdir, 2)
+            if log.get('plan') != self.spec['plan_hash']:
+                raise Stop('the session in %s is of another plan' % self.sdir, 2)
+        log = log or {'plan': self.spec['plan_hash'], 'state': {}, 'values': {}, 'events': []}
+        if self.hl_state is not None:
+            st = self.hl_state()
+            log['events'].append(['session', st])
+            if st not in STAGE_APPROVED:
+                self.save(log)
+                raise Stop('the host link\'s session is "%s": the developer requests answer only '
+                           '"approved" (hostlink.py approve, then hold 1 on the unit with "4 Host '
+                           'link without hold" off) or "trusted" (hostlink.py auth). Nothing was '
+                           'read' % st, 2)
+        rep = self.call(self.spec['reqs'][0][1])
+        if rep[:1] != b'\0' or len(rep) < 5:
+            raise Stop('PING answered status %d (%s): is Developer mode on?'
+                       % (rep[0], DEV_STATUS.get(rep[0], '?')), 2)
+        magic = struct.unpack_from('<I', rep, 1)[0]
+        if magic != DEV_MAGIC:
+            raise Stop('PING answered %08x, not the bootloader\'s DEV1%s: nothing was read'
+                       % (magic, ' (that is the test OS\'s monitor)' if magic == MON_MAGIC
+                          else ''), 2)
+        for i, (what, p, addrs) in enumerate(self.spec['reqs'][1:], 1):
+            k = str(i)
+            st = log['state'].get(k)
+            if st == 'done' or st == 'hang':
+                continue
+            if st == 'sent':
+                log['state'][k] = 'hang'
+                log['events'].append([i, 'hang', 'left out: sent before the host lost it'])
+                self.say('request %d (%s %08x) was sent and never answered: left out'
+                         % (i, what, addrs[0]))
+                self.save(log)
+                continue
+            log['state'][k] = 'sent'
+            self.save(log)
+            try:
+                rep = self.call(p)
+            except (NoReply, BadFrame) as e:
+                log['state'][k] = 'hang'
+                log['events'].append([i, 'hang', str(e)])
+                self.save(log)
+                raise Stop('THE UNIT DID NOT ANSWER %s %08x (%s). Send it nothing else: power '
+                           'switch off and on, the boot menu as before, then the same command '
+                           'with --resume (this request is left out)' % (what, addrs[0], e), 3)
+            if rep[:1] == bytes([4]):
+                log['state'][k] = None
+                self.save(log)
+                raise Stop('the unit answered "not approved": the session ended. Approve again '
+                           'and --resume', 2)
+            if rep[:1] == bytes([2]):
+                raise Stop('the unit answered "malformed" to %s' % p.hex(), 2)
+            vals = stage_values(self.spec, [(p, rep)])
+            log['values'].update({'%08x' % a: [r, v] for a, (r, v) in vals.items()})
+            log['state'][k] = 'done'
+            self.save(log)
+        values = {int(a, 16): (r, v) for a, (r, v) in log['values'].items()}
+        rows = stage_rows(self.spec, values)
+        write_records(self.out, self.meta, rows)
+        self.say(summary(self.out, rows, 0, 0))
+        return self.out
+
+
+class FakeBootloader:
+    """A stand-in for the bootloader's held mode on a byte channel (ChannelLink): the
+    developer requests as devhost.c answers them, the master's and the slave's words from
+    `regs` and `sregs` (a word not there reads 0), `dev_mode`, `approved`, and `hang`: a word
+    whose read never answers (the unit stops)."""
+
+    def __init__(self, regs=None, sregs=None, dev_mode=True, approved=True, hang=()):
+        self.regs, self.sregs = dict(regs or {}), dict(sregs or {})
+        self.dev_mode, self.approved, self.hang = dev_mode, approved, set(hang)
+        self.rx, self.out, self.dead, self.reqs = bytearray(), bytearray(), False, []
+
+    def write(self, data):
+        self.rx += data
+        while b'\0' in self.rx:
+            wire, _, rest = bytes(self.rx).partition(b'\0')
+            self.rx = bytearray(rest)
+            got = unframe(wire)
+            if got is None or got[1] != MON_ID:
+                continue
+            self.reqs.append(got[2])
+            rep = None if self.dead else self.answer(got[2])
+            if rep is not None:
+                self.out += frame(rep, got[0], route=REPLY_ROUTE)
+
+    def read(self):
+        data = bytes(self.out)
+        self.out.clear()
+        return data
+
+    @staticmethod
+    def mem_ok(a):
+        return not a & 3 and (0x20000000 <= a < 0x30000000 or 0x1FC00000 <= a < 0x20000000) \
+            and not 0x20075000 <= a < 0x20076000
+
+    def answer(self, p):
+        if not self.dev_mode:
+            return bytes([1])
+        if p[0] != DEV_PING and not self.approved:
+            return bytes([4])
+        if p[0] == DEV_PING:
+            return b'\0' + struct.pack('<I', DEV_MAGIC)
+        if p[0] == DEV_READ:
+            a, k = struct.unpack_from('<IB', p, 1)
+            if not 1 <= k <= DEV_READ_MAX:
+                return bytes([2])
+            if any(a + 4 * i in self.hang for i in range(k)):
+                self.dead = True
+                return None
+            return b'\0' + b''.join(struct.pack('<I', self.regs.get(a + 4 * i, 0)
+                                                if self.mem_ok(a + 4 * i) else DEV_REFUSED_WORD)
+                                    for i in range(k))
+        if p[0] == DEV_SREAD:
+            a = struct.unpack_from('<I', p, 1)[0]
+            if a in self.hang:
+                return b'\0' + struct.pack('<I', 0xFFFFFFFF)    # the bridge call failed
+            return b'\0' + struct.pack('<I', self.sregs.get(a, 0))
+        return bytes([2])
+
+
+def hostlink_mod():
+    """waffle-boot's tools/hostlink.py as a module (WAFFLE_BOOT_DIR), as testos_mon() finds
+    testos_mon.py. It is used only for its SESSION call; the tool never gives it a key."""
+    d = os.environ.get('WAFFLE_BOOT_DIR')
+    if not d:
+        sys.exit('set WAFFLE_BOOT_DIR (a waffle-boot checkout): the stage pass reads the host '
+                 'link\'s session with its tools/hostlink.py')
+    path = os.path.join(d, 'tools', 'hostlink.py')
+    if not os.path.isfile(path):
+        sys.exit('no hostlink.py at %s' % path)
+    import importlib.util
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, os.path.dirname(path))
+    spec = importlib.util.spec_from_file_location('hostlink', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def unit_session_state(link):
+    """The host link's session on the unit, by hostlink.py's Client over the monitor's open
+    port (testos_mon.py's FdPort): one SESSION call, which changes nothing on the unit."""
+    hl = hostlink_mod()
+    client = hl.Client(link.tm.FdPort(link.mon))
+    try:
+        state = client.session()
+    except hl.HostLinkError as e:
+        raise Stop('host link: %s' % e, 2)
+    link.drain()
+    return state
+
+
+def stage_unit(a):
+    """`sweep.py unit --stage bootloader [--core slave]`: the stage pass on a unit in held mode,
+    or --dry-run."""
+    spec = stage_spec(a.stage, a.core)
+    for line in stage_lines(spec):
+        print(line)
+    sfx = '' if a.core == 'master' else '-slave'
+    sdir = a.session or os.path.join(BUILD, 'unit-session-stage-%s%s' % (a.stage, sfx))
+    out = a.out or os.path.join(BUILD, 'unit-%s-stage-%s.tsv' % (a.core, a.stage))
+    if a.dry_run:
+        for i, (what, p, addrs) in enumerate(spec['reqs']):
+            print('%5d %-6s %s' % (i, what, frame(p, i + 1).hex()))
+        print('dry run: the host link\'s SESSION and %d frames; no device was opened'
+              % len(spec['reqs']))
+        return 0
+    link = UnitLink(a.port)
+    try:
+        s = StageSession(link, spec, sdir, out, stage_meta(spec, 'unit', a.unit_label,
+                                                           a.bootloader),
+                         hl_state=lambda: unit_session_state(link))
+        s.run(resume=a.resume)
+    except Stop as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    finally:
+        link.close()
+    return 0
+
+
+# The emulator's way to the same place: the boot menu as for the ram-boot (a key held at power-on;
+# 2 Settings, 1 Developer mode on, 8 back), but no "Host link without hold"; HELLO, then APPROVE
+# (pending), then the number key 1 held 6 s (S15_HOLD_MS is 5 s) so the session is "approved";
+# then the developer requests.
+STAGE_MENU_DIGITS = [(8000, 2), (8500, 1), (9000, 8)]
+STAGE_HOLD_NS = (12_500_000_000, 18_500_000_000)
+STAGE_REQ_NS = 19_500_000_000
+STAGE_GAP_NS = {'ping': 50_000_000, 'read': 5_000_000, 'sread': 20_000_000}
+
+
+def stage_script(spec):
+    lines = ['# hw-sweep: the boot stage read pass (tools/hw-sweep/sweep.py emu --stage)',
+             '0ms keystatus %s' % HOLD_AT_POWER_ON]
+    for ms, d in STAGE_MENU_DIGITS:
+        k = digit_key(d)
+        lines += ['%dms key %#x down' % (ms, k), '%dms key %#x up' % (ms + 100, k)]
+    t = HOSTLINK_START_NS
+    for seq, payload in ((1, bytes([0x00, 1, 3])), (2, bytes([0x02, 2]))):     # HELLO, APPROVE
+        lines.append('%dns usb cdc send %s' % (t, frame(payload, seq, ident=HOSTLINK_ID).hex()))
+        t += 50_000_000
+    k = digit_key(1)
+    lines += ['%dns key %#x down' % (STAGE_HOLD_NS[0], k),
+              '%dns key %#x up' % (STAGE_HOLD_NS[1], k)]
+    t = STAGE_REQ_NS
+    for seq, (what, p, _) in enumerate(spec['reqs'], 1):
+        lines.append('%dns usb cdc send %s' % (t, frame(p, seq).hex()))
+        t += STAGE_GAP_NS[what]
+    return '\n'.join(lines) + '\n', t
+
+
+def stage_emu(a):
+    """`sweep.py emu --stage bootloader [--core slave]`: the same requests in emu-xy, open loop;
+    the record file and what the host link answered."""
+    if not a.bootloader or not a.testos:
+        sys.exit('emu needs --bootloader and --testos')
+    spec = stage_spec(a.stage, a.core)
+    run_dir = a.run_dir or os.path.join(BUILD, 'emu-run-stage-%s-%s' % (a.stage, a.core))
+    emu_prepare(a.bootloader, a.testos, run_dir, 'os')
+    text, end = stage_script(spec)
+    with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
+        f.write(text)
+    with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
+        f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, a.interp, (),
+                           a.cpu))
+    out_dir = os.path.join(run_dir, 'out')
+    print('emu-xy: the boot menu, the host link\'s approval by the hold, %d requests from '
+          '%.3f s to %.3f s guest time' % (len(spec['reqs']), STAGE_REQ_NS / 1e9, end / 1e9),
+          flush=True)
+    r = subprocess.run(emu_cmd() + ['run', os.path.join(run_dir, 'board.toml'), '--scenario',
+                                    os.path.join(run_dir, 'script.txt'), '--out', out_dir],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stdout.write(r.stdout[-3000:] + r.stderr[-3000:])
+        sys.exit('emu-xy failed')
+    frames = cdc_frames(os.path.join(out_dir, 'cdc.log'))
+    for _, way, _, ident, p in frames:
+        if ident == HOSTLINK_ID and way == 'rx' and len(p) >= 3 and p[0] in (0x00, 0x02):
+            s = p[3] if p[0] == 0x02 and len(p) > 3 else None
+            print('host link %s: status %d%s' % (HL_CALLS[p[0]], p[2], '' if s is None else
+                                                 ', session "%s"' % (HL_SESSIONS[s] if s < len(
+                                                     HL_SESSIONS) else s)))
+    pairs = replies(os.path.join(out_dir, 'cdc.log'))
+    if pairs and pairs[0][1] is not None:
+        rep = pairs[0][1]
+        print('PING: status %d%s' % (rep[0], ', %08x' % struct.unpack_from('<I', rep, 1)[0]
+                                     if len(rep) >= 5 else ''))
+    bad = [rep[0] for _, rep in pairs[1:] if rep is not None and rep[0] != 0]
+    if bad:
+        print('%d requests answered status %d (%s)' % (len(bad), bad[0],
+                                                       DEV_STATUS.get(bad[0], '?')))
+    rows = stage_rows(spec, stage_values(spec, pairs))
+    add_emu_classes(rows, out_dir, a.core)
+    out = a.out or os.path.join(BUILD, 'emu-%s-stage-%s.tsv' % (a.core, a.stage))
+    write_records(out, stage_meta(spec, 'emu', bootloader=a.bootloader), rows)
+    print(summary(out, rows, sum(1 for _, rep in pairs if rep is None), 0))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument('cmd', choices=['plan', 'build', 'selftest', 'emu', 'decode', 'compare',
@@ -5893,6 +6339,10 @@ def main():
                     help='--core slave: the srun way (the read routine on the slave), for a test '
                          'OS whose slave takes request 0x10; default the peek way')
     ap.add_argument('--cases', help='--pass case-*: only these cases (comma-separated names)')
+    ap.add_argument('--stage', choices=STAGES,
+                    help='unit, emu, plan: the boot stage read pass at this stage (stages.tsv): '
+                         'the bootloader\'s held mode, through its developer requests; --core '
+                         'slave reads the slave\'s words over the bridge')
     ap.add_argument('--first-case-only', action='store_true',
                     help='unit --pass case-*: the first case only, its rows printed')
     ap.add_argument('--timed', dest='cpu', action='store_const', const='timed',
@@ -5915,7 +6365,16 @@ def main():
     if a.cases and a.pass_ not in CASE_TIERS:
         sys.exit('--cases is for the case passes')
     only = [x for x in (a.cases or '').split(',') if x] or None
-    if a.cmd in ('plan', 'build') and a.pass_ in CASE_TIERS:
+    if a.stage and (a.pass_ != 'read' or a.cmd not in ('plan', 'unit', 'emu')):
+        sys.exit('--stage is for plan, unit and emu, without --pass')
+    if a.stage and a.cmd == 'plan':
+        for line in stage_lines(stage_spec(a.stage, a.core)):
+            print(line)
+    elif a.stage and a.cmd == 'unit':
+        sys.exit(stage_unit(a))
+    elif a.stage and a.cmd == 'emu':
+        stage_emu(a)
+    elif a.cmd in ('plan', 'build') and a.pass_ in CASE_TIERS:
         for line in case_lines(pass_spec(a.pass_, a.core, only=only)):
             print(line)
     elif a.cmd in ('plan', 'build') and a.pass_ != 'read':

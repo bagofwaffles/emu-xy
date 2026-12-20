@@ -985,3 +985,88 @@ After steps 1 to 3 of "On a unit", and only with the owner's go for tier 2:
 
 Watch for the same messages as tier 2: `A RESTORE FAILED` (power switch; do not run again until
 understood), `BLOCK N DID NOT ANSWER` (power switch, "On a unit" steps 1 to 3, `--resume`).
+
+## The boot stage's read pass (`--stage bootloader`)
+
+Not yet run on a unit. Built and tested in emu-xy and against a stand-in only.
+
+The read pass reads the registers under the test OS, after the factory first stage, waffle-boot
+and the test OS have each set some. This pass reads a short list of them one stage earlier, at
+waffle-boot's held mode (the boot menu), before any test OS runs, so a value can be put down to
+the stage that set it. It needs no change to waffle-boot: from 0.9.66 the bootloader answers
+developer requests on the monitor's frame id from held mode (`src/board/dev/devhost.c`):
+
+- `PING` answers `DEV1` (the test OS's monitor answers `MON1`: the pass stops on that);
+- `READ` (address, 1 to 60 words) reads the master's registers and core MMRs with a plain
+  load: no exception handler is behind it, so a word that faults would stop the unit;
+- `SREAD` (address) reads one word of the slave over the bridge (the slave's server reads it;
+  a failed bridge request answers `ffffffff`).
+
+They answer only with Developer mode on and the host link's session `approved` (with the hold)
+or `trusted`: an `approved, no hold` session (Developer menu, "4 Host link without hold") is
+refused with status 4. The pass reads the session first with hostlink.py's `SESSION` call (it
+changes nothing on the unit) and goes on only when it is `approved` or `trusted`; it never asks
+for the approval itself and never handles a key (the trusted way is hostlink.py's, which reads
+the key from its environment).
+
+`stages.tsv` lists the words (core, address or range, name, why): 173 on the master in 41
+`READ`s, 106 on the slave, one `SREAD` each. They are the registers `known.tsv` and
+`known-slave.tsv` put down to the chain or leave unexplained (`SPU0_SECUREP`, `SMPU0` and `SMPU1`
+`SECURECTL`, `RCU0_STAT`, `SVECT`, `MSG`, `SMC0`'s bank controls, `EVT_OVERRIDE`, the core words
+at `1fc00000` and `1fc09000`, `L1DM_DCPLB_FAULT_ADDR`, `SEC0_SCTL1` and `SCTL19` to `21`), and
+a few that show the stage: the CGU, the SEC's global registers, the ports and pin interrupts,
+timer 7 (the bootloader's tick), `WDOG0_CTL`, the UARTs' status and the DMC. `sweep.py` refuses a
+word that did not read `ok` in that core's read-pass fixture, any SPI's or the OTP's, and any
+outside the MMRs and core MMRs. `SEQSTAT` is a core register, not an MMR: no request reads it.
+The pass sends only `PING` and its plan's `READ`s or `SREAD`s (the guard refuses anything else):
+no `WRITE`, no `RUN`, no hand-over.
+
+The session (`build/unit-session-stage-bootloader`, `-slave` for the slave) logs each request as
+sent before it goes and done after: a request that never answered (the unit stopped on it) or
+that was sent when the host was lost is left out on `--resume` (its words `hang`), never sent
+again. The record files are `build/unit-master-stage-bootloader.tsv` and
+`build/unit-slave-stage-bootloader.tsv` (pass `stage-bootloader`, point `bootloader-held`); `compare`
+takes the unit's and the emulator's file of the same core.
+
+In emu-xy (`sweep.py emu --stage bootloader [--core slave] --bootloader waffle-boot.ldr --testos
+waffle-test-mon.ldr`, about 25 s): the script holds a key at power-on, presses 2, 1, 8 (Developer
+mode on, no Host link without hold), sends `HELLO` and `APPROVE` (`pending`), holds the number key
+1 for 6 s, then sends the requests. The approval is given, `PING` answers `DEV1`, and every word
+reads `ok` on both cores. On the master 128 of the 173 differ from the unit's values under the
+test OS: emu-xy's own first stage and the test OS's writes between the two points.
+
+`test_sweep.py`'s `StagePass` covers the list and its refusals, the requests, whole sessions of
+both cores against a stand-in held mode (`FakeBootloader`), the session check (`none`, `pending`,
+`approved, no hold` and `refused` stop before anything is sent; `trusted` goes on), `PING`
+answering `MON1` or Developer mode off, a `not approved` answer then `--resume`, a word that stops
+the unit then `--resume` after the power switch (left out, never sent again), a request the host
+lost, the guard, a failed bridge word, the dry run opening nothing, and (with `WAFFLE_BOOT_DIR`)
+that the frames and the session names are waffle-boot's.
+
+### At the unit (not yet run)
+
+Before the unit: `export WAFFLE_BOOT_DIR=...`, `sweep.py plan --stage bootloader` and the same
+with `--core slave` (the lists), and the two `emu --stage bootloader` runs.
+
+1. `sweep.py unit --stage bootloader --dry-run`, then with `--core slave`: the words, the
+   `SESSION` call and every frame; nothing is opened.
+2. Switch the unit on into the boot menu as in "On a unit", step 1, and do steps 1.1 to 1.3 only
+   (2, 1 if Developer mode is off, 8). Leave "4 Host link without hold" off: with it on the
+   session is `approved, no hold`, which the developer requests refuse.
+3. `python3 -I $WAFFLE_BOOT_DIR/tools/hostlink.py approve`: the unit shows the approval screen;
+   hold the number key 1 until it is allowed (5 s), and only while that screen shows. The tool
+   returns once the unit has answered. (With the
+   trusted key in the environment, `hostlink.py auth` gives `trusted` instead.)
+4. `sweep.py unit --stage bootloader --bootloader waffle-boot.ldr`: `PING` (`DEV1`), then 41
+   `READ`s. Writes `build/unit-master-stage-bootloader.tsv`. If it says the session is not
+   approved, or `PING` answered `MON1`, nothing was read: go back to step 2 or 3.
+5. `sweep.py unit --stage bootloader --core slave --bootloader waffle-boot.ldr`: 106 `SREAD`s.
+   Writes `build/unit-slave-stage-bootloader.tsv`. A row `ffffffff` with `bridge-failed?` is a
+   bridge request that failed, not a value.
+6. `sweep.py mask` each file before it is kept (`reads.tsv`), then `compare` it with the emulator's
+   file of the same core, and set it beside the read pass's fixture by address.
+
+Watch for `THE UNIT DID NOT ANSWER ...`: the unit stopped on that read. Send it nothing else;
+switch it off with the power switch and on again, steps 2 and 3 again, and the same command with
+`--resume`: that request is left out. A slave word that stops the slave shows as `ffffffff`
+(`bridge-failed?`) and the master keeps answering; the slave comes back with the power switch.
