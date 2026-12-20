@@ -625,6 +625,15 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   | slave read | 1,530 | 33 | 22 |
   | case-timer (timed) | 15 cases | 1 known (with `gp_timer_hardware`) | the same 1 |
 
+  After the words a manual or a public source explains (above, same day), the passes that
+  changed:
+
+  | Pass | Rows | Differences, default | Differences, hardware-true |
+  | --- | --- | --- | --- |
+  | read | 113,958 | 840 | 812 |
+  | dense | 256,000 | 56 | 56 |
+  | slave read | 1,530 | 27 | 16 |
+
 Nothing measured argues against the keys: the unit's reading is the manual's in four of the five
 (the port `DATA_SET`/`DATA_CLR` readback is the unit's against the manual), both firmware chains
 run normally with all of them on, and what moves is the factory chain's timing through the GP
