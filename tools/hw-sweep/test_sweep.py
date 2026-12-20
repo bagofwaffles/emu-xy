@@ -2254,6 +2254,119 @@ class CaseSecondSet(CasePass):
                 self.assertTrue(sweep.selftest_cases(tier), out.getvalue())
 
 
+class CoreTimer(SessionCase):
+    """The core timer's tier, case-coretimer: its own rows, the core MMRs' deny row lifted for
+    it alone, IMASK bit 6 checked clear before every case's first write."""
+
+    spec = CaseSecondSet.spec
+    session = CaseSecondSet.session
+
+    def fake(self, **kw):
+        return CaseSecondSet.fake(self, tier='case-coretimer', **kw)
+
+    def compileK(self, body, saves='  save TCNTL\n'):
+        p = write(self.d, 't.case', 'tier case-coretimer\ntimer 6\ncase X\n' + saves + body +
+                  'end\n')
+        return sweep.compile_cases('case-coretimer', path=p)
+
+    def test_the_list_and_the_lifted_deny_row(self):
+        allow = sweep.case_allow('case-coretimer')
+        got = {name: (a, clear, keep) for a, name, clear, keep, *_ in allow}
+        self.assertEqual(got['TCNTL'], (0x1FC03000, 0xFFFFFFF0, 0))
+        self.assertEqual(got['TSCALE'][1], 0xFFFFFF00)
+        self.assertEqual(got['ILAT'], (0x1FC0210C, 0xFFFFFFBF, 0))
+        self.assertNotIn('IMASK', got)
+        core = {a for a, *_ in allow if 0x1FC00000 <= a < 0x20000000}
+        self.assertEqual(core, {0x1FC03000, 0x1FC03004, 0x1FC03008, 0x1FC0300C, 0x1FC0210C})
+        # no other tier lifts it: a core-timer row in another tier's name is refused
+        w = os.path.join(self.d, 'w.tsv')
+        with open(os.path.join(sweep.HERE, 'writes.tsv')) as f:
+            text = f.read()
+        with open(w, 'w') as f:
+            f.write(text + '1fc03000\t1fc03003\tmaster\tcase\tcase-timer6\tfffffff0\tx\t-\n')
+        with self.assertRaises(SystemExit) as cm:
+            sweep.case_allow('case-timer6', writes_path=w)
+        self.assertIn('touches a deny row', str(cm.exception))
+
+    def test_the_cases_compile(self):
+        cases, _ = sweep.compile_cases('case-coretimer')
+        self.assertEqual([c['name'] for c in cases], ['K0', 'K1', 'K2', 'K3', 'K4'])
+        self.assertFalse(cases[0]['writes'])
+        self.assertTrue(all(c['writes'] for c in cases[1:]))
+
+    def test_a_write_before_the_imask_check_is_refused(self):
+        with self.assertRaises(sweep.CaseError) as cm:
+            self.compileK('  wr TCNTL 0x1\n')
+        self.assertIn('the tier needs it first', str(cm.exception))
+        with self.assertRaises(sweep.CaseError) as cm:
+            self.compileK('  wr TCNTL 0x1\n  check IMASK 0x40 0\n')
+        self.assertIn('the tier needs it first', str(cm.exception))
+        self.compileK('  check IMASK 0x40 0\n  wr TCNTL 0x1\n')
+        self.compileK('  rd TCNTL\n')                       # reads only: no check needed
+
+    def test_the_compiler_refusals(self):
+        def refused(body, text):
+            with self.assertRaises(sweep.CaseError) as cm:
+                self.compileK('  check IMASK 0x40 0\n' + body)
+            self.assertIn(text, str(cm.exception))
+        refused('  wr IMASK 0x885f\n', "not in writes.tsv's case-coretimer rows")
+        refused('  wr IPEND 0\n', "not in writes.tsv's case-coretimer rows")
+        refused('  wr TCNTL 0x13\n', 'sets kept-clear bits 00000010')
+        refused('  wr ILAT 0xc0\n', 'sets kept-clear bits 00000080')
+        refused('  wr TMR_CFG 0x083c\n', "not in writes.tsv's case-coretimer rows")
+        refused('  wr RUN_SET TBIT\n', "not in writes.tsv's case-coretimer rows")
+        refused('  wr 0x1fc02000 0\n', "not in writes.tsv's case-coretimer rows")
+
+    def test_armed_every_case_runs_and_is_put_back(self):
+        spec = self.spec(armed=True, tier='case-coretimer')
+        fake = self.fake()
+        before = dict(fake.regs)
+        out = self.session(fake, spec, name='k').run()
+        allow = {a for a, *_ in spec['allow']}
+        self.assertTrue(fake.writes)
+        self.assertTrue(all(a in allow for a, _ in fake.writes))
+        self.assertNotIn(0x1FC02104, {a for a, _ in fake.writes}, 'IMASK never written')
+        self.assertEqual(fake.regs.get(0x1FC03000, 0), 0, 'TCNTL put back to 0')
+        self.assertEqual(fake.regs.get(0x1FC02104), before[0x1FC02104])
+        _, rows = sweep.case_file_rows(out)
+        ends = {r[0]: r[4] for r in rows if r[1] == 'end'}
+        # the stand-in has no core timer: K3 and K4's polls of INT time out into the restore
+        self.assertEqual(ends, dict(K0='done', K1='done', K2='done', K3='aborted',
+                                    K4='aborted'))
+        self.assertEqual(fake.regs.get(0x1FC0210C), 0, 'ILAT bit 6 acknowledged')
+
+    def test_ivg6_unmasked_or_the_timer_on_refuses_before_any_write(self):
+        for regs in ({0x1FC02104: 0x885F}, {0x1FC03000: 0x3}):
+            spec = self.spec(armed=True, only=['K1'], tier='case-coretimer')
+            fake = self.fake(regs=regs)
+            e = self.stop(self.session(fake, spec, name='u%x' % min(regs)))
+            self.assertIn('IVG6 is unmasked', str(e))
+            self.assertEqual(fake.writes, [], regs)
+
+    def test_the_precheck_is_in_this_build_only(self):
+        self.assertEqual(sweep.precheck_lines(()), [])
+        lines = sweep.case_tables('case-coretimer', sweep.case_allow('case-coretimer'))
+        self.assertIn('\tLDI R0, 0x1fc02104', lines['PRECHECK'])
+        self.assertIn('\tLDI R0, 0x1fc03000', lines['PRECHECK'])
+        self.assertEqual(sweep.case_tables('case-timer', sweep.case_allow('case-timer'))[
+            'PRECHECK'], [])
+
+    def test_unarmed_only_k0(self):
+        spec = self.spec(armed=False, tier='case-coretimer')
+        self.assertEqual([c['name'] for c in spec['cases']], ['K0'])
+        fake = self.fake()
+        self.session(fake, spec).run()
+        self.assertEqual(fake.writes, [])
+
+    def test_the_other_tiers_are_unchanged(self):
+        for t in ('case-timer', 'case-timer2', 'case-timer6'):
+            core = [a for a, *_ in sweep.case_allow(t) if 0x1FC00000 <= a < 0x20000000]
+            self.assertFalse(core, t)
+            self.assertNotIn('precheck', sweep.CASE_TIERS[t])
+            self.assertNotIn('deny_lifted', sweep.CASE_TIERS[t])
+        self.assertEqual(len(sweep.case_allow('case-timer')), 16)
+
+
 class StagePass(SessionCase):
     """The boot stage's read pass (unit --stage bootloader) against a stand-in held mode."""
 

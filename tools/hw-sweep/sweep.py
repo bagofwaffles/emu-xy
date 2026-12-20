@@ -1855,8 +1855,8 @@ CASE_ERRORS = {
     9: 'the case\'s timer is not in the routine\'s pin table: refused, nothing written',
     10: 'the timer\'s pin is given to a peripheral (its PORT_FER bit is set): refused, nothing '
         'written. Stop: the pin map is not what the cases assume',
-    11: 'a timer is running, or another timer has a broadcast enable in its CFG: refused, '
-        'nothing written',
+    11: 'a timer is running, or another timer has a broadcast enable in its CFG (case-coretimer: '
+        'or IVG6 is unmasked, or the core timer is enabled): refused, nothing written',
     12: 'a pre-flight read faulted or was refused: nothing written'}
 CASE_READ_COST = 47             # core cycles of a system MMR read on the unit (timing suite)
 TIMER0 = 0x20043000
@@ -1944,6 +1944,34 @@ CASE_TIERS['case-timer6'] = dict(
     reads=CASE_TIERS['case-timer']['reads'][:-1] + [
         (0x20004880, 0x2000489F, 'SEC0 SCTL and SSTAT 16 to 19: the timer sources around '
                                  'timer 6')])
+# The core timer (cases/coretimer.case): TCNTL, TPERIOD, TSCALE, TCOUNT and its latch ILAT bit 6
+# (IVTMR). The test OS never starts it (its TCNTL reads 0 in the read pass's fixture) and leaves
+# IVG6 masked (IMASK 881f, EVT6 its fault entry), so the timer's interrupt is never taken: every
+# case checks IMASK bit 6 clear before its first write (`first_check`), and the restore puts
+# TCNTL back to 0 (stopped, low power) and acknowledges ILAT bit 6. writes.tsv denies the core
+# MMRs to every pass; this tier alone lifts that deny row for its own five rows (`deny_lifted`).
+# The case routine's timer is 6: its V_TBIT, 0x40, is IVTMR's ILAT bit, which the restore
+# acknowledges, and the stop the routine ends every case with stops GP timer 6 (not running);
+# timer 6's pin PA_11 is checked as in case-timer6.
+CORE_TIMER = {'TCNTL': 0x1FC03000, 'TPERIOD': 0x1FC03004, 'TSCALE': 0x1FC03008,
+              'TCOUNT': 0x1FC0300C, 'IMASK': 0x1FC02104, 'IPEND': 0x1FC02108, 'ILAT': 0x1FC0210C}
+CASE_TIERS['case-coretimer'] = dict(
+    CASE_TIERS['case-timer6'], file='cases/coretimer.case',
+    reads=[(0x20043000, 0x200431FF, 'TIMER0: the routine\'s pre-checks and its stop'),
+           (0x20040000, 0x2004017F, 'PORTA-C: the pin check'),
+           (0x1FC02104, 0x1FC0210F, 'IMASK, IPEND, ILAT'),
+           (0x1FC03000, 0x1FC0300F, 'the core timer: TCNTL, TPERIOD, TSCALE, TCOUNT')],
+    kinds={'TIMER0_RUN_CLR': (KIND_ACTION, 0, None),
+           'TIMER0_STOP_CFG': (KIND_STATE, 0xFF, 'TIMER0_STOP_CFG'),
+           'TIMER0_STOP_CFG_SET': (KIND_ACTION, 0, 'TIMER0_STOP_CFG'),
+           'TCNTL': (KIND_STATE, 0x7, 'TCNTL'),        # INT (bit 3, sticky) not compared
+           'TPERIOD': (KIND_STATE, 0xFFFFFFFF, 'TPERIOD'),
+           'TSCALE': (KIND_STATE, 0xFF, 'TSCALE'),
+           'TCOUNT': (KIND_STATE, 0, 'TCOUNT'),        # it counts: written back, not compared
+           'ILAT': (KIND_W1C, 0x40, None)},
+    deny_lifted={0x1FC00000: 'the core timer\'s four registers and ILAT bit 6 only'},
+    precheck=[(0x1FC02104, 0x40), (0x1FC03000, 0x2)],      # IVG6 masked, the core timer off
+    first_check=(0x1FC02104, 0x40, 0))
 CASE_TIER_NAMES = list(CASE_TIERS)
 PASSES += [t for t in CASE_TIERS if t not in PASSES]
 PASSES.append('mask-bits')                  # the single-bit pass: bits_plan
@@ -1966,6 +1994,8 @@ def case_names(tier):
     for n in range(0, 100):
         out['SEC0_SCTL%d' % n] = 0x20004800 + 8 * n
         out['SEC0_SSTAT%d' % n] = 0x20004804 + 8 * n
+    for k, a in CORE_TIMER.items():
+        out.setdefault(k, a)
     return out
 
 
@@ -1979,6 +2009,8 @@ def reg_name(addr, _cache={}):
         for n in range(8):
             for x in ('CFG', 'CNT', 'PER', 'WID', 'DLY'):
                 r[tmr(n, x)] = 'TMR%d_%s' % (n, x)
+        for k, a in CORE_TIMER.items():
+            r.setdefault(a, k)
         _cache['r'] = r
     return _cache['r'].get(addr, '%08x' % addr)
 
@@ -1994,7 +2026,7 @@ def case_allow(tier, core='master', writes_path=None, regs=None):
         if rule != 'case' or r.get('tier') != tier:
             continue
         for d_s, d_e, d_rule, d_r in w:
-            if d_rule == 'deny' and s <= d_e and e >= d_s:
+            if d_rule == 'deny' and s <= d_e and e >= d_s and d_s not in t.get('deny_lifted', {}):
                 sys.exit('writes.tsv: the %s row %08x-%08x touches a deny row (%s): a deny wins'
                          % (tier, s, e, d_r['reason']))
         if e - s != 3 or s % 4:
@@ -2275,6 +2307,13 @@ def compile_cases(tier, path=None, allow=None, only=None):
                                 % (o['line'], r['args']['from']))
             if o['label']:
                 seen_labels.add(o['label'])
+        fc = t.get('first_check')
+        if fc and writes:
+            first = next(k for k, o in enumerate(ops) if o['op'] == 'wr')
+            if not any(o['op'] == 'check' and o['addr'] == fc[0] and o['words'][-2:] == [
+                    fc[1], fc[2]] for o in ops[:first]):
+                raise CaseError('%s: case %s writes before `check %08x %#x %#x` (the tier needs '
+                                'it first)' % (c['line'], c['name'], fc[0], fc[1], fc[2]))
         kept = sum(1 for a in allow if a[4] != KIND_ACTION)
         nrec += 1 + 1 + (kept if writes else 0)     # abort, stop, restores
         out.append(dict(name=c['name'], timer=timer, writes=writes, ops=ops, labels=labels,
@@ -2342,7 +2381,19 @@ def case_tables(tier, allow, pins=None, reads=None):
             'GSAVE': ['\t.space %d' % (4 * max(1, len(allow)))],
             'PINS': ['\t.long %d' % len(pins)] + ['\t.long %d, %#x, %#x, %#x, %#x' % (
                 n, fer, bit, mux, field) for n, (_, fer, bit, mux, field) in sorted(pins.items())],
-            'RALLOW': ['\t.long %d' % len(reads)] + ['\t.long %#x, %#x' % r for r in reads]}
+            'RALLOW': ['\t.long %d' % len(reads)] + ['\t.long %#x, %#x' % r for r in reads],
+            'PRECHECK': precheck_lines(t.get('precheck', ()))}
+
+
+def precheck_lines(checks):
+    """cases.S's armed pre-flight beyond its own: each (address, mask) read, error 11 unless
+    the masked bits read 0. Empty for the tiers without one (their builds are as before)."""
+    out = []
+    for a, m in checks:
+        out += ['\tLDI R0, %#x' % a, '\tCALL _rd;', '\tIF !CC JUMP .Lerr12;',
+                '\tLDI R1, %#x' % m, '\tR0 = R0 & R1;', '\tCC = R0 == 0;',
+                '\tIF !CC JUMP .Lerr11;']
+    return out
 
 
 def build_cases(tier, core='master', allow=None, pins=None, reads=None, stem=None):
@@ -2862,6 +2913,25 @@ def selftest_cases(tier='case-timer'):
         return {r[0]: r for r in recs if r[1] == RESTORE_STEP}
     pokes = [(t, 0x5A5A5A5A), (t + 8, 0), (t + 0x10, 0x10), (t + 0x14, 0)]
     cfg, per = tmr(n, 'CFG'), tmr(n, 'PER')
+    core = 'first_check' in CASE_TIERS[tier]    # the core timer's tier: its own registers
+    if core:
+        per = CORE_TIMER['TPERIOD']
+        refusals = (
+            ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
+            ('TCNTL with bit 4 set', [op('save', CORE_TIMER['TCNTL']),
+                                      op('wr', CORE_TIMER['TCNTL'], 0x13)], RF_CLEAR),
+            ('ILAT with bit 7 besides bit 6', [op('wr', CORE_TIMER['ILAT'], 0xC0)], RF_CLEAR),
+            ('IMASK (not on the list)', [op('wr', CORE_TIMER['IMASK'], 0x885F)], RF_LIST),
+            ('TMR%d_CFG (not on the list)' % n, [op('wr', cfg, 0x083C)], RF_LIST),
+            ('RUN_SET (not on the list)', [op('wr', TIMER0 + 8, 1 << n)], RF_LIST))
+    else:
+        refusals = (
+            ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
+            ('TMR%d_CFG with OUTDIS clear' % n, [op('save', cfg), op('wr', cfg, 0x003C)], RF_SET),
+            ('TMR%d_CFG with CLKSEL set' % n, [op('save', cfg), op('wr', cfg, 0x093C)], RF_CLEAR),
+            ('RUN_SET with timer %d\'s bit' % (n ^ 1),
+             [op('wr', TIMER0 + 8, 1 << n | 1 << (n ^ 1))], RF_CLEAR),
+            ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 1 << n)], RF_LIST))
 
     # 1 unarmed
     data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
@@ -2878,13 +2948,7 @@ def selftest_cases(tier='case-timer'):
                                                   for r in recs))
     ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 3 refusals of the list and its masks
-    for label, ops, why in (
-            ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
-            ('TMR%d_CFG with OUTDIS clear' % n, [op('save', cfg), op('wr', cfg, 0x003C)], RF_SET),
-            ('TMR%d_CFG with CLKSEL set' % n, [op('save', cfg), op('wr', cfg, 0x093C)], RF_CLEAR),
-            ('RUN_SET with timer %d\'s bit' % (n ^ 1),
-             [op('wr', TIMER0 + 8, 1 << n | 1 << (n ^ 1))], RF_CLEAR),
-            ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 1 << n)], RF_LIST)):
+    for label, ops, why in refusals:
         data = plan((n, 1, ops + [op('end')]))
         got, ret, recs = run('3 armed, ' + label, info, 'cases-selftest', data,
                              ARG_EMPTY | ARG_ARMED, pokes)
@@ -2910,7 +2974,7 @@ def selftest_cases(tier='case-timer'):
                                                           '%02x' % cause),
                 reason == A_EXC and cause == 0x24)
     r = restores(recs).get(per)
-    ok &= check('TMR%d_PER put back: saved 0, read back 0' % n,
+    ok &= check('%s put back: saved 0, read back 0' % reg_name(per),
                 r and r[3] == ST_RESTORE and r[4] == 0 and r[5] == 0)
     ok &= check('every kept register restored, the routine returned its records',
                 ret == len(recs) and all(x[3] == ST_RESTORE for x in restores(recs).values()))
@@ -4145,6 +4209,12 @@ class FakeMonitor:
                     return self.store(recs, ERR_BASE + 12)
                 if c & 0x7000:
                     return self.store(recs, ERR_BASE + 11)
+            for a, m in CASE_TIERS[tier].get('precheck', ()):
+                ok, c = rd(a)
+                if not ok:
+                    return self.store(recs, ERR_BASE + 12)
+                if c & m:
+                    return self.store(recs, ERR_BASE + 11)
             for a, _, _, _, kind, _, _, _ in allow:
                 if kind != KIND_ACTION:
                     ok, val = rd(a)
@@ -4363,6 +4433,11 @@ class FakeMonitor:
 
     def timer_wr(self, a, val):
         self.timer_now()
+        if a == CORE_TIMER['ILAT']:
+            # write 1 to clear, as in supervisor mode (PRM); nothing counts in the stand-in
+            self.writes.append((a, val))
+            self.regs[a] = self.regs.get(a, 0) & ~val
+            return
         if a == TIMER0 + 0x8 or a == TIMER0 + 0xC or a == TIMER0 + 0x2C or a == TIMER0 + 0x30:
             # RUN_SET, RUN_CLR and the latches act on bits; nothing is stored
             once = self.wfault_once.pop(a, None)
@@ -4403,7 +4478,9 @@ def case_regs():
     """The registers a case pass reads, with the values the unit's read pass saw: the
     stand-in monitor's starting point for the case routine."""
     r = {TIMER0 + 0x1C: 0xFF, TIMER0 + 0x20: 0xFF, TIMER0 + 0x24: 0xFF,
-         0x20040000: 0x4040, 0x20040030: 0x30002000, 0x20046004: 0x0BEBC200}
+         0x20040000: 0x4040, 0x20040030: 0x30002000, 0x20046004: 0x0BEBC200,
+         CORE_TIMER['IMASK']: 0x881F, CORE_TIMER['IPEND']: 0x8000, CORE_TIMER['ILAT']: 0}
+    r.update((CORE_TIMER[k], 0) for k in ('TCNTL', 'TPERIOD', 'TSCALE', 'TCOUNT'))
     for n in range(8):
         r[tmr(n, 'CNT')] = 1
     return r

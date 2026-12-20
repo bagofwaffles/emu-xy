@@ -1070,3 +1070,83 @@ Watch for `THE UNIT DID NOT ANSWER ...`: the unit stopped on that read. Send it 
 switch it off with the power switch and on again, steps 2 and 3 again, and the same command with
 `--resume`: that request is left out. A slave word that stops the slave shows as `ffffffff`
 (`bridge-failed?`) and the master keeps answering; the slave comes back with the power switch.
+
+## The core timer (`--pass case-coretimer`)
+
+Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+
+A case pass of its own (`cases/coretimer.case`, `build/cases-case-coretimer.bin`) on the core
+timer: `TCNTL`, `TPERIOD`, `TSCALE`, `TCOUNT` and its latch, `ILAT` bit 6 (IVTMR). The other
+tiers' rows, routines and plans are unchanged.
+
+| Case | Measures | The manual says |
+| --- | --- | --- |
+| K0 | reads only, not armed: the four registers, `IMASK`, `IPEND`, `ILAT` | the read pass's fixture: all 0, `IMASK` `881f` |
+| K1 | 32 samples of `TCOUNT` with `TSCALE` 0; then `EN` cleared, `TCOUNT` read twice 4000 cycles apart | one count a core cycle; held once `EN` is clear |
+| K2 | the same with `TSCALE` 3 | one count every four core cycles |
+| K3 | one shot, `TCOUNT` 4000: when `INT` sets, then `TCOUNT`, `ILAT`, `INT` written 0, `ILAT` bit 6 written 1 | `INT` at 4000 cycles (1000 SCLK counts), `TCOUNT` stops at 0, `ILAT` bit 6 latched though IVG6 is masked; `INT` sticky until written 0; `ILAT` write 1 to clear |
+| K4 | auto-reload, `TPERIOD` 4000: the first two `INT`s | at 1000 and 2000 SCLK counts |
+
+Why this is safe on the test OS. The test OS never starts the core timer: waffle-boot only
+stops it (`wb_coretmr_stop`), its `TCNTL` reads 0 in the read pass's fixture, and `EVT6` is the
+fault entry. IVG6 stays masked (`IMASK` `881f`), so the timer's interrupt is latched in `ILAT`
+and never taken. Three guards keep it that way:
+
+- The routine's armed pre-flight (this tier's build only, `PRECHECK` in `cases.S`; the other
+  tiers' builds are byte for byte as before) reads `IMASK` and `TCNTL` and refuses with error 11,
+  nothing written, when IVG6 is unmasked or the core timer is enabled.
+- The compiler refuses a case of this tier that writes before `check IMASK 0x40 0`, so a case
+  also aborts into its restore if IVG6 were unmasked later in a session.
+- The list: `TCNTL` keeps bits 4 to 31 clear, `TSCALE` bits 8 to 31, `ILAT` every bit but 6 (a
+  write of 1 clears, in supervisor mode, with IVG6 masked, as the PRM asks); `IMASK`, `IPEND`
+  and every other core MMR are not on it. The restore puts `TCNTL` back to 0 (stopped, low
+  power) before the other registers and acknowledges `ILAT` bit 6 last, on every path.
+
+`writes.tsv` denies the core MMRs (`1fc00000`-`1fffffff`) to every pass. This tier alone lifts
+that row (`deny_lifted` in `CASE_TIERS`), and only for its own five `case` rows; a core MMR row of
+any other tier is still refused. The routine needs a GP timer for its pin check and its stop at
+the end of each case: it is timer 6, never started here (`RUN_CLR` and `STOP_CFG_SET` with its
+bit only; PA_11 checked as in `case-timer6`). Its bit, `40`, is also `ILAT`'s IVTMR bit, which is
+what the restore acknowledges.
+
+`selftest --pass case-coretimer` runs the real routine (40 checks: the seven of `case-timer`,
+with `TCNTL` bit 4, `ILAT` bit 7, `IMASK`, `TMR6_CFG` and `RUN_SET` refused). `test_sweep.py`'s
+`CoreTimer` covers the list and the lifted row, the compiler's refusals, the pre-flight (in this
+build only; IVG6 unmasked or the timer on refuses with nothing written), unarmed K0 only, and an
+armed stand-in session put back.
+
+In emu-xy (`sweep.py emu --pass case-coretimer --timed`): every case `done`, every register put
+back. K1 counts 80460 in 80460 cycles, K2 a quarter; K3's `INT` within its 1000 counts, `TCOUNT`
+0 and `ILAT` `40`, then 0 after the write; K4's two `INT`s at 1000 and 2000 counts. K0's `IMASK`
+reads `8800` in emu-xy against the unit's `881f` (bits 0 to 4 read as set on the unit): an
+emulator difference this pass shows.
+
+### The SEC latch case (T12): left out
+
+T12 would measure how a timer request reaches the SEC (`SEC0_SSTAT` of the timer's source, its
+pending and active bits). It needs `SEC0_SCTL` written to enable the source, and `SEC0_SSTAT`
+written to clear it. The SEC is the test OS's interrupt controller and its fault-to-reset path:
+an enabled source raises IVG11 into the test OS's dispatcher, which knows no timer source, and a
+wrong write to the SEC's fault registers can reset the chip. Neither can be shown safe from the
+routine's side, so `writes.tsv` keeps SEC0 denied to every tier. What can be had without a
+write is in `case-timer6`'s U0 (`SEC0_SCTL16` to `19` and `SSTAT16` to `19`, read only).
+
+### At the unit (not yet run)
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3.
+
+1. `sweep.py unit --pass case-coretimer --dry-run`: the 8 registers and their kept bits, the pin
+   check, the bounds, only K0 in the plan. Nothing is opened.
+2. `sweep.py unit --pass case-coretimer --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`: K0 unarmed, writes nothing. Check `TCNTL` 0 and `IMASK` bit 6 clear
+   (`881f`). If either is not so, stop: the test OS is not the one this tier assumes.
+3. Only with the owner's go for tier `case-coretimer`: K3 alone first,
+   `--i-have-the-owners-go-for-tier case-coretimer --cases K3
+   --session build/unit-session-core-k3 --out build/unit-master-p2-core-k3.tsv ...` (10 us of a one-shot timer). Expect `K3.end done`, `ILAT`
+   `40` then 0, and `held` restore rows.
+4. The whole pass with the go, `--first-case-only`, then `--resume`: 5 RUNs, writes
+   `build/unit-master-p2-case-coretimer.tsv`.
+5. `sweep.py emu --pass case-coretimer --timed ...`, then `compare` the two files.
+
+Watch for error 11 before any write (IVG6 unmasked or the core timer on: nothing written, stop
+and report) and the same messages as `case-timer`.

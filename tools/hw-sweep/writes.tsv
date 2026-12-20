@@ -180,3 +180,18 @@ start	end	core	rule	tier	clear	reason	set
 2004300c	2004300f	master	case	case-timer6	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only	-
 20043014	20043017	master	case	case-timer6	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only (abrupt stop, HRM p. 935)	-
 20043018	2004301b	master	case	case-timer6	ffffffbf	TIMER0_STOP_CFG_CLR: timer 6's bit only (graceful stop)	-
+# Case tier case-coretimer (master): the core timer (cases/coretimer.case). The core MMRs' deny row
+# above holds for every other pass and tier; this tier alone lifts it, for these four registers
+# and ILAT's bit 6 (CASE_TIERS deny_lifted), and runs only with the owner's go for its own tier.
+# The test OS never starts the core timer and leaves IVG6 masked (IMASK 881f in the read pass's
+# fixture; EVT6 is its fault entry): every case checks IMASK bit 6 clear before its first write,
+# so the timer's interrupt is latched in ILAT but never taken. TCNTL put back to 0 and ILAT bit 6
+# acknowledged on every path. Rows in restore order, last first.
+1fc0210c	1fc0210f	master	case	case-coretimer	ffffffbf	ILAT: write 1 to clear in supervisor mode while IMASK bit 6 is clear (PRM); bit 6 (IVTMR) only, acknowledged after every armed case	-
+1fc0300c	1fc0300f	master	case	case-coretimer	-	TCOUNT: any count	-
+1fc03008	1fc0300b	master	case	case-coretimer	ffffff00	TSCALE: the 8-bit prescale only (PRM Table 5-6)	-
+1fc03004	1fc03007	master	case	case-coretimer	-	TPERIOD: any period	-
+1fc03000	1fc03003	master	case	case-coretimer	fffffff0	TCNTL: PWR, EN, AUTORLD, INT only (PRM Table 5-3); put back to 0 (stopped, low power)	-
+20043010	20043013	master	case	case-coretimer	ffffffff	TIMER0_STOP_CFG: put back only; the routine's stop at the end of every case sets timer 6's bit through STOP_CFG_SET	ffffffff
+20043014	20043017	master	case	case-coretimer	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only, the routine's own stop (GP timer 6 is not started by this tier)	-
+2004300c	2004300f	master	case	case-coretimer	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only, the routine's own stop	-

@@ -36,7 +36,9 @@
  * 5 the marker would not fit, 6 a restore failed (records and marker written), 7 the case
  * writes and the run is not armed (nothing done), 8 the plan is for another routine, 9 the
  * case's timer has no entry in the pin table, 10 that timer's pin is given to a peripheral
- * (its FER bit is set), 11 armed and a timer runs or another timer has a broadcast enable,
+ * (its FER bit is set), 11 armed and a timer runs or another timer has a broadcast enable
+ * (or a tier's own pre-flight, PRECHECK, finds a masked bit set: case-coretimer's IVG6 unmasked
+ * or the core timer enabled),
  * 12 a pre-flight read faulted. Errors 7 to 12 write no register (10 to 12 after the pin record).
  *
  * The plan (PLAN_ADDR): magic CASE_MAGIC, version, mode, cases, op words; per case {first op
@@ -244,6 +246,7 @@ _case_entry:
 	R1 = 8;
 	CC = R5 < R1;
 	IF CC JUMP 4b;
+	PRECHECK
 	CALL _save_all;
 	IF !CC JUMP .Lerr12;
 

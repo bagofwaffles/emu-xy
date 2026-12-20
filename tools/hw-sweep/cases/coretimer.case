@@ -1,0 +1,124 @@
+# hw-sweep behaviour cases: the core timer (tier case-coretimer). Format: README.md, "Behaviour
+# cases"; this tier: "The core timer". TCNTL, TPERIOD, TSCALE, TCOUNT (PRM chapter 5, TMR) and
+# IVTMR's latch, ILAT bit 6. IVG6 stays masked: every armed case checks IMASK bit 6 clear before
+# its first write (the compiler refuses one that does not), so the timer's interrupt is latched,
+# never taken. TCNTL: PWR 1, EN 2, AUTORLD 4, INT 8 (sticky). The core timer counts CCLK (400 MHz)
+# / (TSCALE + 1); `time` rules count SCLK0, a quarter of the core cycles.
+# The routine's timer is 6: its bit 0x40 is ILAT's IVTMR bit (README).
+tier case-coretimer
+timer 6
+
+block save
+  save TCNTL
+  save TPERIOD
+  save TSCALE
+  save TCOUNT
+endblock
+
+block masked
+  check IMASK 0x40 0                    # IVG6 masked, or nothing is written
+endblock
+
+# The timer stopped (EN clear, PWR kept for a read), INT cleared, the latch acknowledged.
+block off
+  wr TCNTL 0x1
+  wr TCNTL 0x0
+  wr ILAT 0x40
+endblock
+
+case K0
+  predict reads only: the core timer as the read pass saw it (TCNTL, TPERIOD, TSCALE, TCOUNT 0,
+  predict IMASK 881f, ILAT 0).
+  emu as the read pass's fixture.
+  rd TCNTL ; exact value=00000000
+  rd TPERIOD ; exact value=00000000
+  rd TSCALE ; exact value=00000000
+  rd TCOUNT ; exact value=00000000
+  rd IMASK ; exact value=0000881f
+  rd IPEND ; report
+  rd ILAT ; exact value=00000000
+end
+
+case K1
+  predict TCOUNT counts down once a core cycle with TSCALE 0 (PRM, "Core Timer"): slope -1; it holds
+  predict its value when EN clears.
+  emu emu-xy's core timer as it is today.
+  include masked
+  include save
+  wr TCNTL 0x1                          # PWR first: EN without PWR is not defined
+  wr TSCALE 0
+  wr TPERIOD 0x10000000
+  wr TCOUNT 0x10000000
+  cli 800000
+  wr TCNTL 0x3 @start
+  sample TCOUNT 32 2000 ; slope per=-1 tol=0.001
+  sti
+  wr TCNTL 0x1
+  rd TCOUNT ; report
+  wait 4000
+  rd TCOUNT ; report
+  include off
+end
+
+case K2
+  predict with TSCALE 3 TCOUNT counts down once every four core cycles: slope -0.25.
+  emu emu-xy's core timer as it is today.
+  include masked
+  include save
+  wr TCNTL 0x1
+  wr TSCALE 3
+  wr TPERIOD 0x10000000
+  wr TCOUNT 0x10000000
+  cli 800000
+  wr TCNTL 0x3
+  sample TCOUNT 32 2000 ; slope per=-0.25 tol=0.001
+  sti
+  include off
+end
+
+case K3
+  predict one shot (AUTORLD clear), TCOUNT 4000, TSCALE 0: INT sets 4000 core cycles (1000 SCLK
+  predict counts) after EN, TCOUNT stops at 0, ILAT bit 6 latches though IVG6 is masked; INT is
+  predict sticky until written 0; ILAT's bit clears on a write of 1.
+  emu emu-xy's core timer as it is today.
+  include masked
+  include save
+  wr TCNTL 0x1
+  wr TSCALE 0
+  wr TPERIOD 4000
+  wr TCOUNT 4000
+  wr ILAT 0x40
+  cli 800000
+  wr TCNTL 0x3 @start
+  poll TCNTL 0x8 0x8 100000 ; time from=start sclk=1000 tol=50
+  sti
+  rd TCOUNT ; exact value=00000000
+  rd ILAT ; exact value=00000040
+  rd TCNTL ; report
+  wr TCNTL 0x1                          # INT written 0, EN clear
+  rd TCNTL ; exact value=00000001
+  wr ILAT 0x40
+  rd ILAT ; exact value=00000000
+  include off
+end
+
+case K4
+  predict auto-reload, TPERIOD 4000: INT at 4000 cycles, TCOUNT reloaded from TPERIOD, then again
+  predict 4000 cycles later (2000 SCLK counts from the start).
+  emu emu-xy's core timer as it is today.
+  include masked
+  include save
+  wr TCNTL 0x1
+  wr TSCALE 0
+  wr TPERIOD 4000
+  wr TCOUNT 4000
+  wr ILAT 0x40
+  cli 800000
+  wr TCNTL 0x7 @start
+  poll TCNTL 0x8 0x8 100000 ; time from=start sclk=1000 tol=50
+  wr TCNTL 0x7                          # INT written 0, still running
+  poll TCNTL 0x8 0x8 100000 ; time from=start sclk=2000 tol=50
+  rd TCOUNT ; report
+  sti
+  include off
+end
