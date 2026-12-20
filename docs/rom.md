@@ -241,11 +241,31 @@ both skipped when `RCU_BCODE.NOMEMINIT` (bit 4, Table 35-6) is set. `rom::preboo
 gives the ranges for a `BCODE`. The model does not run the step itself: the emulator's memory is
 zero at the first power-on, so it would change nothing there. The OS board applies it when it
 performs a reset ([board.md](board.md), "Resets"), with the master's kept `BCODE` after a system
-reset and 0 otherwise. Not set: the completion flags `RCU_MSG.L2INIT` (p. 36-6) and the flag of
-Table 36-11 (its column names `C1L1INIT`, a core the BF70x does not have): the reference runs
-read `RCU_MSG` as 0 after power-on, and `C0L1INIT` (bit 16) is the flag the firmware sets
-itself. The rest of preboot (the fault configuration of Table 36-5, SPU, SMPU, caches) is not
-modelled. On a reset the model also resets the slave link's memory of the ready pin it drove
+reset and 0 otherwise. The flag of Table 36-11 is not set (its column names `C1L1INIT`, a core
+the BF70x does not have), and `C0L1INIT` (bit 16) is the flag the firmware sets itself.
+
+### Preboot's registers (`rom::preboot::registers`, `msg_set`)
+
+What the preboot leaves in the registers, for an open device (no lock in OTP), which a unit's
+read pass shows on both chips at the test OS's monitor (`tools/hw-sweep`,
+[devices/measured.md](devices/measured.md)). The OS board writes them on each chip at power-on,
+after its presets, and after each reset with that chip's `BCODE` ([board.md](board.md),
+"Resets"):
+
+| Registers | Value | HRM |
+| --- | --- | --- |
+| `SPU0_SECUREP0` to `SECUREP77` | 2: `SSECCLR` clears every `SSEC`, then `MSEC` is set in each | p. 36-7, "SPU Configuration"; Table 4-8 (reset value 1) |
+| `SMPU0_SECURECTL`, `SMPU1_SECURECTL` | `0x500`, `WNSEN` \| `RNSEN` (and the seven words after each, which the unit reads as aliases of it) | Table 36-7; Table 5-17 |
+| `L2CTL0_STAT`, `L2CTL0_ISTAT` | `INITDN` (`0x20`) and every bank done (`0xff`); 0 with `NOMEMINIT` | p. 36-6; Tables 11-34, 11-27 |
+| `RCU0_MSG` | `L2INIT` (bit 22) set; untouched with `NOMEMINIT` | p. 36-6; Table 35-10 |
+
+Not modelled: the fault configuration (Tables 36-5 and 36-12: the fault sources' `SCTL.FEN`,
+`FDLY` and `FSRDLY` `0x100`, `FCTL.FIEN` and `FOEN`; the firmware's SEC start-up resets them,
+[devices/sec.md](devices/sec.md), and with them armed a bus error before it would reset the
+system), `SMPU_CTL.RSDIS` (p. 36-8: the unit reads `SMPU0_CTL` and `SMPU1_CTL` as 0 at the
+monitor), the caches, the secure debug key and the CGU from OTP. The reference boot emulator's
+runs read `RCU_MSG` as 0 after power-on; neither its comparison boards nor the replay use the OS
+board, so they are unchanged. On a reset the model also resets the slave link's memory of the ready pin it drove
 (`SlaveLink::reset`): the GPIO is back at its power-on state, so the next boot drives it again.
 
 ### SPI2 memory-mapped mode (HRM verified)

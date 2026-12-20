@@ -18,17 +18,12 @@ addr	width	kind	mask	reason	removes	setting
 1fc0a004	32	live	*	a counter beside BP_CFG that moves on the unit (live); emu-xy keeps storage	a model of the counter
 20000004	32	value	2000	RCU0_STAT bit 13 differs: a chain value (the unit booted through the factory first stage, emu-xy through its own)	an emulator pass through the factory first stage
 20000024-2000005c	32	value	89000000	RCU0_SVECT1 and the 14 unlisted words after it read 89000000 on the unit (the slave's start vector the unit's chain wrote, seen at every word: an alias of one register); emu-xy's chain leaves 0	an RCU model of SVECT1 and its aliases and the factory chain's write
-20000060	32	value	400000	RCU0_MSG differs by the chain (bit 22)	an emulator pass through the factory chain
 200017f0	32	value	1	not yet explained: an unlisted TRU0 word reads 1 on the unit (probably a revision ID); the HRM gives no register here	a manual that names it
 20002014	32	value	7600	not yet explained: an unlisted CGU0 word reads 7600 on the unit; the HRM gives no register here	a manual that names it
 20003008-20003018	32	value	1	not yet explained: unlisted DPM0 words read 1 on the unit; the HRM gives no registers here	a manual that names them
 20004018	32	value	10000	SEC0 FSID and CPND hold the fault and pending interrupt of the unit's run (a run value: the test OS's state at the read)	an emulator run whose interrupts match the unit's
 20004408-2000440c	32	value	44d	SEC0 FSID and CPND hold the fault and pending interrupt of the unit's run (a run value: the test OS's state at the read)	an emulator run whose interrupts match the unit's
-20005a00-20005b34	32	value	2	SPU0_SECUREP reads 2 on the unit where the HRM's reset value is 1 (a chain value: something before the monitor writes them); emu-xy keeps 0	reading them at the unit after each boot stage
-20006228-200067fc	32	value	20102a08	SMPU0: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
-20006800-2000681c	32	value	500	SMPU0: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
-20008010	32	value	20	L2CTL0 STAT/ISTAT hold status the unit's run set (the HRM reset value is 0); a run value	an L2 controller model
-20008038	32	value	ff	L2CTL0 STAT/ISTAT hold status the unit's run set (the HRM reset value is 0); a run value	an L2 controller model
+20006228-200067fc	32	value	20102a08	SMPU0: the unlisted words between REVID and SECURECTL read a fixed pattern on the unit (20102a08 at every word: probably an alias of a read-only identification or configuration register the HRM does not list); not yet explained	a manual that names the words, or a read after each boot stage
 20011000	32	value	20	not yet explained: the core debug component of the CoreSight system (ADI part 000 by its peripheral ID, not documented in the HRM or PRM) reads 20 at +000 (the dense pass and known-dense.tsv)	the component's documentation
 20015000	32	value	300	the CoreSight funnel (ARM part 908): its control register reads 300, its reset value by offset in ARM's funnel programmers' model (known-dense.tsv); emu-xy keeps storage	a funnel model, or the register preset at its reset value once checked against the text
 20018000	32	value	ff	the CoreSight TPIU (ARM part 912): its supported port sizes register reads ff, read-only (known-dense.tsv); emu-xy keeps storage	a TPIU model
@@ -182,6 +177,5 @@ addr	width	kind	mask	reason	removes	setting
 200c0024	32	value	e	DMC0: unlisted words and STAT hold the DDR controller's state after the unit's calibration (STAT moves)	a DMC model of its status
 200c00c0	32	value	44400	DMC0: unlisted words and STAT hold the DDR controller's state after the unit's calibration (STAT moves)	a DMC model of its status
 200c0300	32	value	1	DMC0: unlisted words and STAT hold the DDR controller's state after the unit's calibration (STAT moves)	a DMC model of its status
-200c8228-200c87fc	32	value	40102a08	SMPU1: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
-200c8800-200c881c	32	value	500	SMPU1: unlisted words read a fixed pattern and SECURECTL[n] 500 on the unit (not the HRM reset value); not yet explained	a manual that names the words, or a read after each boot stage
+200c8228-200c87fc	32	value	40102a08	SMPU1: the unlisted words between REVID and SECURECTL read a fixed pattern on the unit (40102a08 at every word: probably an alias of a read-only identification or configuration register the HRM does not list); not yet explained	a manual that names the words, or a read after each boot stage
 200d12a0	32	value	c	RTC0: an unlisted word reads c on the unit	a manual that names it

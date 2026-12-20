@@ -315,18 +315,36 @@ in `known-slave.tsv` with why:
   secure-check words.
 - 1 was `DSPID`: the constants above.
 - 119 are run or chain values, as on the master (each also in `known.tsv`): SPU0's 78
-  `SECUREPn` read 2 where the HRM's reset value is 1 (something before the monitor writes them),
-  eight DMA `STAT` bus-width fields (kept for the reference replay, [dma.md](dma.md)), the pin
-  levels of port C, PADS0 and the PINTs, CAN `INT.CANTX`, the DDR controller's status, the L2
-  controller's status, RCU0's `STAT` bit 13, `SVECT1` and `MSG` bit 22, CRC1's last result,
-  DMA18's last address, SMC0's bank 1 to 3 control words (01000000 where the HRM gives 0), the
-  SMPUs' `SECURECTL` (500), and seven core words (the first word of the core block, a read fault
-  recorded at address 0xC, `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the
-  counter beside `BP_CFG`).
+  `SECUREPn` read 2 where the HRM's reset value is 1, eight DMA `STAT` bus-width fields (kept
+  for the reference replay, [dma.md](dma.md)), the pin levels of port C, PADS0 and the PINTs,
+  CAN `INT.CANTX`, the DDR controller's status, the L2 controller's status, RCU0's `STAT` bit
+  13, `SVECT1` and `MSG` bit 22, CRC1's last result, DMA18's last address, SMC0's bank 1 to 3
+  control words (01000000 where the HRM gives 0), the SMPUs' `SECURECTL` (500), and seven core
+  words (the first word of the core block, a read fault recorded at address 0xC,
+  `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the counter beside
+  `BP_CFG`). The SPU, SMPU and L2 controller values and `MSG` bit 22 have since been explained
+  as the boot ROM's preboot (below).
 
 None is a model bug the pass could show cheaply: the core words and SMC0's are not yet
 explained, and reading them at the unit after each boot stage would say which come from the
 chain.
+
+## What the boot ROM's preboot leaves
+
+Four groups of the read passes' "chain values" are what the boot ROM's preboot does for an open
+device, as the HRM's boot chapter describes it, on both chips: every `SPU0_SECUREPn` 2 (`SSEC`
+cleared, `MSEC` set; p. 36-7), both SMPUs' `SECURECTL` `0x500` (`WNSEN` | `RNSEN`, Table 36-7,
+read at its seven following words too), `L2CTL0_STAT` `0x20` and `ISTAT` `0xff` (the L2
+initialisation done, p. 36-6) and `RCU0_MSG.L2INIT` (bit 22). No guest code of waffle-boot or
+the test OS touches the SPU, the SMPUs or the L2 controller. emu-xy's OS board now writes them
+as the ROM leaves them ([rom.md](../rom.md), "Preboot's registers"), at power-on and after each
+reset (the L2 ones not with `NOMEMINIT`), and 97 rows of the master's read pass and 83 of the
+slave's no longer differ. The reference replay does not use the OS board; 30 s of both firmware
+chains ran the same instructions, frames and audio (only the end-of-run state hashes changed).
+
+`SMPU_CTL.RSDIS`, which the same chapter says the preboot sets, reads 0 on the unit at the
+monitor on both SMPUs, and the fault configuration (Tables 36-5, 36-12) is gone after the test
+OS's SEC soft reset: neither is modelled, and a read at an earlier boot stage would settle both.
 
 ## Status and set/clear registers the models now read as the manual says
 

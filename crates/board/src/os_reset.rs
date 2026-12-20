@@ -31,7 +31,8 @@
 //!    them. Then the boot ROM's memory initialisation runs on each chip as its `BCODE` says
 //!    (`rom::preboot`: L2 and the L1 of HRM Table 36-11 zeroed unless `NOMEMINIT`): the master's
 //!    kept `BCODE` after a system reset, 0 after a hardware reset or power cycle and on the
-//!    slave.
+//!    slave, and the registers its preboot leaves (`rom::preboot::registers`, `RCU_MSG.L2INIT`
+//!    unless `NOMEMINIT`).
 //! 4. **The cores** restart at the reset vector through the ROM model (`Cpu::reset`, as at
 //!    power-on; the translator drops its code), and run.
 //!
@@ -292,6 +293,7 @@ impl OsBoard {
                     b.zero_ram(base, len);
                 }
             }
+            crate::os::apply_preboot(b, bcode);
         }
 
         // 4. The cores.
@@ -479,8 +481,8 @@ pub(crate) mod tests {
     }
 
     /// Without NOMEMINIT the ROM zeroes the L1 (HRM Table 36-11) at each start, so the count
-    /// starts again while `MSG` (in the RCU) is kept; `[os] reset_memory = "lost"` loses memory
-    /// even with NOMEMINIT.
+    /// starts again while `MSG` (in the RCU) is kept, with the ROM's `L2INIT` (p. 36-6) set
+    /// again; `[os] reset_memory = "lost"` loses memory even with NOMEMINIT.
     #[test]
     fn without_nomeminit_or_with_memory_lost_the_marker_restarts() {
         for (nomeminit, extra) in [(false, ""), (true, "reset_memory = \"lost\"\n")] {
@@ -488,9 +490,14 @@ pub(crate) mod tests {
             b.run(2_500_000, u64::MAX, |_| false);
             assert_eq!(b.resets().len(), 2, "{extra}");
             assert_eq!(word(&mut b, SCRATCH), 1, "{extra}");
+            let l2init = if nomeminit {
+                0
+            } else {
+                rom::preboot::MSG_L2INIT
+            };
             assert_eq!(
                 word(&mut b, SCRATCH + 4),
-                1,
+                1 | l2init,
                 "MSG kept: the previous boot's count"
             );
             assert_eq!(word(&mut b, SCRATCH + 8), 0x105);
@@ -498,7 +505,8 @@ pub(crate) mod tests {
     }
 
     /// The script's events: `reset system` is a software reset (SWRST) at its time; `power
-    /// cycle` loses memory and every register (STAT back to HWRST, BCODE and MSG 0); the
+    /// cycle` loses memory and every register (STAT back to HWRST, BCODE 0 and MSG the ROM's
+    /// `L2INIT` alone); the
     /// flash's and the card's changes survive both.
     #[test]
     fn script_resets_and_a_power_cycle() {
@@ -527,7 +535,11 @@ pub(crate) mod tests {
             .reset_log()
             .contains(" power-cycle script requested 1700000\n"));
         assert_eq!(word(&mut b, SCRATCH), 1, "memory lost");
-        assert_eq!(word(&mut b, SCRATCH + 4), 0, "MSG at power-on");
+        assert_eq!(
+            word(&mut b, SCRATCH + 4),
+            rom::preboot::MSG_L2INIT,
+            "MSG at power-on: the ROM's L2INIT"
+        );
         assert_eq!(word(&mut b, SCRATCH + 8), 0x101, "HWRST only");
         assert_eq!(word(&mut b, SCRATCH + 12), 0, "BCODE at power-on");
         assert_eq!(b.flash.changes().get(&0xf_0000), Some(&0x42));

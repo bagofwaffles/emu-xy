@@ -1296,6 +1296,25 @@ pub(crate) mod ids {
 
 /// The chip's power-on state (HRM: `RCU_STAT` after a hardware reset, Table 35-x via
 /// `rcu::POWER_ON_CAUSE`; `CGU_CTL`/`CGU_DIV` reset values, Table A-3, `Cgu::power_on`).
+/// The registers the boot ROM's preboot leaves on a chip whose `RCU_BCODE` is `bcode`
+/// (`rom::preboot::registers` and `msg_set`; `docs/rom.md`, "Preboot's registers"): at power-on
+/// and after each reset ([`crate::os_reset`]).
+pub(crate) fn apply_preboot(b: &mut SystemBus, bcode: u32) {
+    for (a, v) in rom::preboot::registers(bcode) {
+        b.mmr_init(a, v);
+    }
+    let set = rom::preboot::msg_set(bcode);
+    if set != 0 {
+        // through the RCU, which holds `MSG`; an untraced write, as the ROM model's own
+        let _ = cpu_api::Bus::write_untraced(
+            b,
+            devices::rcu::MSG_SET,
+            cpu_api::Width::B4,
+            u64::from(set),
+        );
+    }
+}
+
 fn chip_config(bmode: u32, display: bool, pacing: Option<DmaPacing>) -> ChipConfig {
     ChipConfig {
         bmode,
@@ -1796,6 +1815,11 @@ impl OsBoard {
             m.replace_timeline(bus::Timeline::starting_at(now, seq));
         }
         m.reset_devices();
+        // the boot ROM's preboot on each chip, as it leaves the registers before the first
+        // instruction runs (at power-on `BCODE` is 0)
+        for core in [MASTER, SLAVE] {
+            m.with_bus(core, |b| apply_preboot(b, 0));
+        }
         m.set_event_hook(Some(bridge_event_hook(marks.clone())));
         if policy.events && policy.fine_ns > 0 {
             m.set_edge_signal(Some(watch.edge_signal()));

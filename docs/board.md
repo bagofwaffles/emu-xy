@@ -893,7 +893,9 @@ cycle` are performed by the OS board. The chain, from the HRM:
    system reset, the master RCU's kept registers put back (`Rcu::system_reset`: `BCODE`,
    `STAT`, `CRCTL`, `MSG`, `CTL.SRSTREQEN`; HRM Table 35-4 and the register descriptions,
    [devices/rcu.md](devices/rcu.md)); memory kept or lost; the boot ROM's memory initialisation per
-   `BCODE` (`rom::preboot`, HRM Table 36-11 and p. 36-5); both cores reset to the ROM's reset
+   `BCODE` (`rom::preboot`, HRM Table 36-11 and p. 36-5) and the registers its preboot leaves
+   (SPU, SMPU, L2 status, `RCU0_MSG.L2INIT`; [rom.md](rom.md), "Preboot's registers"), as at
+   power-on; both cores reset to the ROM's reset
    vector (`Cpu::reset`) and running.
 
 | | system reset | `reset hardware` | `power cycle` |
