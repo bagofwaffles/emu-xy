@@ -1,0 +1,196 @@
+# hw-sweep behaviour cases, second set: TIMER0, timer 7 only (tier case-timer2). Format: README.md,
+# "Behaviour cases"; this set: "Timer cases, second set". The cases of timer.case are not changed
+# (its plan's hash is on the unit fixture); this file has its own plan, routine build and rows.
+# Counts: P, W, D in SCLK0 counts (100 MHz); cycles are core cycles (400 MHz), r = 4.
+# HRM references are to the ADSP-BF70x HRM, chapter 21 (TIMER).
+tier case-timer2
+timer 7
+
+block save
+  save TMR_CFG
+  save TMR_PER
+  save TMR_WID
+  save TMR_DLY
+  save DATA_IMSK
+  save STAT_IMSK
+  save STOP_CFG
+endblock
+
+# An abrupt stop (HRM p. 935), then RUN read until timer 7's bit is 0.
+block stop
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  wr DATA_ILAT TBIT
+endblock
+
+case T6
+  predict T6 of timer.case again, the abrupt stop's tolerance 250 counts in place of 150: (a)
+  predict graceful: RUN stays set until the period ends; (b) abrupt: RUN clears at once; (c)
+  predict graceful stop and RUN_SET within the period: runs on as if nothing happened (p. 935-936).
+  predict On the unit (2026-12-19) (b) read 162 counts, the cost of the op that writes RUN_CLR (about
+  predict 520 core cycles) and of the poll's first read.
+  emu with the GP timers' hardware-true rules (timed tier): (a) and (c) 20000 counts as the unit, (b)
+  emu RUN 0 on the poll's first read.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 20000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr DATA_IMSK 0x7f
+  wr STOP_CFG_CLR TBIT              # (a) graceful
+  cli 800000
+  wr RUN_SET TBIT @a
+  wait 5000
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 120000 ; time from=a sclk=20000 tol=50
+  sti
+  include stop
+  wr STOP_CFG_SET TBIT              # (b) abrupt
+  cli 800000
+  wr RUN_SET TBIT
+  wait 5000
+  wr RUN_CLR TBIT @b
+  poll RUN TBIT 0 20000 ; time from=b sclk=0 tol=250   # the poll's first read is a full one
+  sti
+  include stop
+  wr STOP_CFG_CLR TBIT              # (c) graceful stop, then started again in the period
+  cli 800000
+  wr RUN_SET TBIT @c
+  wait 5000
+  wr RUN_CLR TBIT
+  wait 2000
+  wr RUN_SET TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=c sclk=20000 tol=50
+  sti
+  include stop
+end
+
+case T8m
+  predict T8's three programming errors with STAT_IMSK masking timer 7 (left at its ff), STAT_ILAT
+  predict acknowledged before each start. The illegal-state tables (Tables 21-9 to 21-12, p. 948-949)
+  predict give ERR_TYPE's code whatever the mask and set STAT_ILAT only when enabled: ERR_TYPE c000,
+  predict 8000, c000 as in T8 and STAT_ILAT 0. ERR_TYPE's own description (p. 966) loads the code when
+  predict an error is latched in STAT_ILAT, which would leave it 0. Then STAT_IMSK unmasked for one read:
+  predict whether the masked error shows in STAT_ILAT afterwards (a masked DATA request did not, T5).
+  predict The continuous timer runs on through each error (RUN 80, T8).
+  emu with the hardware-true rules: ERR_TYPE c000, 8000, c000 though masked, STAT_ILAT 0, and 0 still
+  emu once unmasked.
+  include save
+  wr TMR_CFG 0x082d                  # single pulse, W 0, STAT_IMSK left at ff
+  wr TMR_WID 0
+  wr TMR_DLY 100
+  wr STAT_ILAT TBIT
+  wr RUN_SET TBIT
+  wait 4000
+  rd ERR_TYPE ; exact
+  rd STAT_ILAT ; exact value=00000000
+  rd RUN ; report
+  wr STAT_IMSK 0x7f
+  rd STAT_ILAT ; exact
+  wr STAT_IMSK 0xff
+  include stop
+  wr TMR_CFG 0x083c                  # continuous, P 1
+  wr TMR_PER 1
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr STAT_ILAT TBIT
+  wr RUN_SET TBIT
+  wait 4000
+  rd ERR_TYPE ; exact
+  rd STAT_ILAT ; exact value=00000000
+  rd RUN ; exact value=00000080
+  wr STAT_IMSK 0x7f
+  rd STAT_ILAT ; exact
+  wr STAT_IMSK 0xff
+  include stop
+  wr TMR_CFG 0x083c                  # continuous, W + D > P
+  wr TMR_PER 1000
+  wr TMR_WID 800
+  wr TMR_DLY 400
+  wr STAT_ILAT TBIT
+  wr RUN_SET TBIT
+  wait 12000
+  rd ERR_TYPE ; exact
+  rd STAT_ILAT ; exact value=00000000
+  rd RUN ; exact value=00000080
+  wr STAT_IMSK 0x7f
+  rd STAT_ILAT ; exact
+  wr STAT_IMSK 0xff
+  include stop
+end
+
+block t13-run
+  wr TMR_PER 20000
+  wr TMR_WID 6000
+  wr TMR_DLY 4000
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+endblock
+
+case T13
+  predict CNT right at the start and at each request. (a) a period of 7: the counter runs 1 to P (Fig.
+  predict 21-1, p. 935), so 64 samples about 110 counts apart (gcd 1 with 7) see every count from 1 to 7
+  predict (0 would mean it runs 0 to P - 1 or 0 to P). (b) the count at enable, "0 or 1" (p. 973): RUN_SET
+  predict then RUN_CLR at once with an abrupt stop keeps CNT (T1): CNT - (cycles between the two writes)/4
+  predict is the start value plus the write's own latency, four times; then 16 samples back to back
+  predict from the start, slope 0.25 per cycle. (c) the count when the request fires, IRQMODE 1, 2 and 3
+  predict (D 4000, D + W 10000, P 20000; Table 21-36): CNT read at once after the poll that saw the latch,
+  predict three times each; the request's count is that CNT less the cycles between the two records / 4,
+  predict within one poll read (about 12 counts).
+  emu with the hardware-true rules: (a) every count 1 to 7; (b) CNT the cycles between the two
+  emu writes' records / 4, within one; (c) each request on its count, CNT read 177 to 211 counts on.
+  include save
+  wr TMR_CFG 0x083c                  # (a) continuous, P 7
+  wr TMR_PER 7
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT
+  sample TMR_CNT 64 0 ; range min=1 max=7
+  sti
+  include stop
+  wr TMR_PER 0x08000000              # (b) the start value
+  wr STOP_CFG_SET TBIT
+  loop 4
+  cli 800000
+  wr RUN_SET TBIT @s
+  wr RUN_CLR TBIT @c
+  sti
+  poll RUN TBIT 0 20000
+  rd TMR_CNT ; report
+  next
+  cli 800000
+  wr RUN_SET TBIT @s16
+  sample TMR_CNT 16 0 ; slope per=0.25 tol=0.002
+  sti
+  include stop
+  wr TMR_CFG 0x081c                  # (c) IRQMODE 1: the request at D
+  include t13-run
+  loop 3
+  cli 800000
+  wr RUN_SET TBIT @r1
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=r1 sclk=4000 tol=50
+  rd TMR_CNT ; report
+  sti
+  include stop
+  next
+  wr TMR_CFG 0x082c                  # IRQMODE 2: at D + W
+  loop 3
+  cli 800000
+  wr RUN_SET TBIT @r2
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=r2 sclk=10000 tol=50
+  rd TMR_CNT ; report
+  sti
+  include stop
+  next
+  wr TMR_CFG 0x083c                  # IRQMODE 3: at P
+  loop 3
+  cli 800000
+  wr RUN_SET TBIT @r3
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=r3 sclk=20000 tol=50
+  rd TMR_CNT ; report
+  sti
+  include stop
+  next
+end

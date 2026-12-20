@@ -145,3 +145,38 @@ start	end	core	rule	tier	clear	reason	set
 20070010	20070013	master	allow	2	-	CNT0_DEBNCE: the input filter's prescale (HRM Table 24-11)
 20070018	2007001f	master	allow	2	-	CNT0_MAX, MIN: boundary registers; a software write sets no status (HRM p. 24-13)
 20074004	2007400f	master	allow	2	-	HADC0_CHAN_MSK, IMSK, STAT: the channel mask and interrupt masks of a converter held in reset and powered down (CTL read 1aa: NRST 0, PD 1 [inference: NRST active low]), STAT write 1 to clear and 0 at rest (HRM Tables 34-7, 34-10, 34-11)
+# Case tier case-timer2 (master): the second set of timer 7 cases (cases/timer2.case), its own
+# rows so that case-timer's list, routine and fixture stay as they are: case-timer's rows for
+# timer 7 without the broadcast registers, which no case of the set writes. Rows in restore order,
+# last first.
+2004302c	2004302f	master	case	case-timer2	ffffff7f	TIMER0_DATA_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-31), acknowledged after every armed case	-
+20043030	20043033	master	case	case-timer2	ffffff7f	TIMER0_STAT_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-32), acknowledged after every armed case	-
+20043010	20043013	master	case	case-timer2	ffffffff	TIMER0_STOP_CFG: put back only (a write sets every timer's stop mode); cases use STOP_CFG_SET and STOP_CFG_CLR	ffffffff
+2004301c	2004301f	master	case	case-timer2	ffffff00	TIMER0_DATA_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043020	20043023	master	case	case-timer2	ffffff00	TIMER0_STAT_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043140	20043143	master	case	case-timer2	fffff740	TMR7_CFG: OUTDIS always set (the pin is never driven); TGLTRIG, EMURUN, BPEREN, BWIDEN, BDLYEN (no broadcast register is on this list), TINSEL, CLKSEL (SCLK0 only), SLAVETRIG and the reserved bits always clear (HRM Table 21-36)	00000800
+20043148	2004314b	master	case	case-timer2	-	TMR7_PER: any period	-
+2004314c	2004314f	master	case	case-timer2	-	TMR7_WID: any width	-
+20043150	20043153	master	case	case-timer2	-	TMR7_DLY: any delay	-
+20043008	2004300b	master	case	case-timer2	ffffff7f	TIMER0_RUN_SET: timer 7's bit only (no other timer is started); TIMER0_RUN itself is not on the list, as a write to it reaches every timer	-
+2004300c	2004300f	master	case	case-timer2	ffffff7f	TIMER0_RUN_CLR: timer 7's bit only	-
+20043014	20043017	master	case	case-timer2	ffffff7f	TIMER0_STOP_CFG_SET: timer 7's bit only (abrupt stop, HRM p. 935)	-
+20043018	2004301b	master	case	case-timer2	ffffff7f	TIMER0_STOP_CFG_CLR: timer 7's bit only (graceful stop)	-
+# Case tier case-timer6 (master): the core timer cases on timer 6 (cases/timer6.case), its pin
+# PA_11 checked to be a GPIO before every case (on the master PORTA_FER, DIR and INEN bit 11 read 0
+# in the read pass's fixture; waffle-boot names PA11 only as the OP-1F's panel D/C line), OUTDIS forced in every
+# CFG. Timer 6's bit only in the block registers; no other timer, pin, SPI, DMA or SEC register.
+# Rows in restore order, last first.
+2004302c	2004302f	master	case	case-timer6	ffffffbf	TIMER0_DATA_ILAT: write 1 to clear; timer 6's bit only (HRM Table 21-31), acknowledged after every armed case	-
+20043030	20043033	master	case	case-timer6	ffffffbf	TIMER0_STAT_ILAT: write 1 to clear; timer 6's bit only (HRM Table 21-32), acknowledged after every armed case	-
+20043010	20043013	master	case	case-timer6	ffffffff	TIMER0_STOP_CFG: put back only (a write sets every timer's stop mode); cases use STOP_CFG_SET and STOP_CFG_CLR	ffffffff
+2004301c	2004301f	master	case	case-timer6	ffffff00	TIMER0_DATA_IMSK: only timer 6's mask bit may clear; the others stay masked (unit read 000000ff)	000000bf
+20043020	20043023	master	case	case-timer6	ffffff00	TIMER0_STAT_IMSK: only timer 6's mask bit may clear; the others stay masked (unit read 000000ff)	000000bf
+20043120	20043123	master	case	case-timer6	fffff740	TMR6_CFG: OUTDIS always set (the pin is never driven); TGLTRIG, EMURUN, BPEREN, BWIDEN, BDLYEN (no broadcast register is on this list), TINSEL, CLKSEL (SCLK0 only), SLAVETRIG and the reserved bits always clear (HRM Table 21-36)	00000800
+20043128	2004312b	master	case	case-timer6	-	TMR6_PER: any period	-
+2004312c	2004312f	master	case	case-timer6	-	TMR6_WID: any width	-
+20043130	20043133	master	case	case-timer6	-	TMR6_DLY: any delay	-
+20043008	2004300b	master	case	case-timer6	ffffffbf	TIMER0_RUN_SET: timer 6's bit only (no other timer is started); TIMER0_RUN itself is not on the list, as a write to it reaches every timer	-
+2004300c	2004300f	master	case	case-timer6	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only	-
+20043014	20043017	master	case	case-timer6	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only (abrupt stop, HRM p. 935)	-
+20043018	2004301b	master	case	case-timer6	ffffffbf	TIMER0_STOP_CFG_CLR: timer 6's bit only (graceful stop)	-

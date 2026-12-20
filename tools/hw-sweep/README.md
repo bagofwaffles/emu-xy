@@ -822,3 +822,109 @@ At the unit, after steps 1 to 3 of "On a unit" (the ram-boot of the test OS):
    again. The register stays out (`hang`).
 5. When every block is done it writes `build/unit-slave-p2-read.tsv`. `sweep.py mask` it before
    it is kept, then compare it with the emulator's file and the master's fixture.
+
+## Timer cases, second set (`--pass case-timer2`, `--pass case-timer6`)
+
+Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+
+Two more case passes, each a tier of its own with its own `case` rows in `writes.tsv`, its own
+build of the same `cases.S` (`build/cases-case-timer2.bin`, `build/cases-case-timer6.bin`), plan,
+session directory and record file. `case-timer`'s rows, routine (`fc2edb1f325c9e28`), plan
+(`68a169db553898a4`) and fixture are unchanged. Neither tier lists a broadcast register, so
+every `CFG` written also keeps `BPEREN`, `BWIDEN` and `BDLYEN` clear (kept clear `fffff740`).
+
+`cases/timer2.case`, timer 7 again (pin PA_04, as `case-timer`):
+
+| Case | Measures | The manual says |
+| --- | --- | --- |
+| T6 | T6 again, the abrupt stop's tolerance 250 counts (the unit read 162 against 150) | as T6 |
+| T8m | T8's three errors with `STAT_IMSK` masking timer 7 (left at `ff`), `STAT_ILAT` acknowledged before each start; then `STAT_IMSK` unmasked for one read | the illegal-state tables: `ERR_TYPE` set whatever the mask, `STAT_ILAT` only when enabled; `ERR_TYPE`'s own description: loaded only with a latched error |
+| T13 | (a) 64 samples of `CNT` back to back with P 7; (b) four times `RUN_SET` then `RUN_CLR` at once (abrupt), `CNT` read after; 16 samples from the start; (c) per IRQMODE three times: the request's poll, then `CNT` at once | (a) every count 1 to 7, never 0; (b) the start value, 0 or 1, is `CNT` less the cycles between the two writes' records / 4; (c) the count at the request, within a poll read (about 12 counts) |
+
+`cases/timer6.case`, the core cases on timer 6:
+
+| Case | Measures | As on timer 7 |
+| --- | --- | --- |
+| U0 | reads only, not armed: TIMER0, timer 6's registers, `PORTA_FER`, `MUX`, `DIR`, `INEN`, `DATA`, `TRU0_GCTL`, `SEC0_SCTL16` to `19` | T0 |
+| U1 | `CNT` against `CYCLES`; kept after an abrupt stop | T1 |
+| U2 | `PER` written while running: the old value until the period ends | T3c |
+| U3 | the first two requests of IRQMODE 1, 2 and 3 (P 20000, W 6000, D 4000) | T4 |
+| U4 | a graceful stop: `RUN` until the period ends | T6 (a) |
+
+Why timer 6. Timers 0, 1 and 3 may never drive a pin and timer 7 has its cases. Of the others,
+timer 2's pin PA_07 is the display's TE input on the master (`PORTA_INEN` bit 7 set); timers 4
+and 5 (PA_09, PA_10) are as idle on the master as timer 6, which is chosen for the reason at the
+end of this paragraph. Timer 6's pin PA_11 on the master is not a function pin
+(`PORTA_FER` bit 11 0), not a GPIO output (`PORTA_DIR` `a128`, bit 11 0) and not an input
+(`PORTA_INEN` `c0`) in the read pass's fixture; waffle-boot names PA11 only as the OP-1F's
+panel D/C line (the OP-XY's is PA5). The pass is for the OP-XY: on an OP-1F PA11 would be a GPIO
+output the timer still never drives (`OUTDIS`), but run it there only after the owner
+has looked at that case again.
+The routine refuses every case while `PORTA_FER` bit 11 reads 1 (`PORTA_MUX` field 22-23 is
+recorded), and the list forces `OUTDIS` in every `CFG`: the pin is never routed to the timer and
+never driven. Timer 6 is also the timer the OS on the slave programs (docs/devices/timer.md), so
+its behaviour is worth having from the hardware. The `_SET`, `_CLR` and `ILAT` registers carry
+timer 6's bit only (kept clear `ffffffbf`); `DATA_IMSK` and `STAT_IMSK` may clear timer 6's mask
+bit only (kept set `000000bf`).
+
+Width capture and the other input modes are left out: they count against the timer's pin or its
+alternate capture input (the UART receive lines on this part, live links to the PSoC and the
+radio), so a case could not be shown to touch no pin.
+
+`selftest --pass case-timer2` and `--pass case-timer6` run the real routines under `emu-xy cost
+call` (the same seven checks as `case-timer`, with the tier's own timer: `OUTDIS` cleared and
+`CLKSEL` set refused, the other timer's `RUN_SET` bit refused, `TIMER0_RUN` refused, the pin
+check, an exception put back, a latch that does not clear, the bounds). `test_sweep.py`'s
+`CaseSecondSet` covers the lists, the compiler's refusals for timer 6, the stand-in sessions (only
+U0 unarmed and nothing written; every case armed and put back; the pin check; a running timer; a
+poll timeout and an exception put back; a failed restore; an unarmed run of a writing case), the
+go named for each tier, and the dry runs.
+
+In emu-xy (`sweep.py emu --pass case-timer2 --gp-timer-hardware --timed`, about 40 s, and the same
+for `case-timer6`): every case `done`, every register put back.
+
+- T6: (a) and (c) 20000 counts, (b) `RUN` 0 on the poll's first read.
+- T8m: `ERR_TYPE` `c000`, `8000`, `c000` though masked; `STAT_ILAT` 0, and still 0 once
+  unmasked.
+- T13: (a) every count 1 to 7 seen; (b) `CNT` 239 for 954 cycles between the two writes' records
+  (the start at 1 in the model); (c) `CNT` read 177 to 211 counts past the request.
+- U0: as the read pass's fixture, except `PORTA_DATA` (`2124`, unit `2160`), `PORTA_INEN` (0,
+  unit `c0`) and `SEC0_SCTL19` (5, unit 0), which the read pass's known list already has. These
+  are `report` rows.
+- U1 to U4: as T1, T3c, T4 and T6 (a) on timer 7.
+
+### At the unit (not yet run)
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3. The least risky first:
+timer 7 again (already run on this unit), then timer 6's read-only case, then one armed case of
+timer 6, then the rest.
+
+1. `sweep.py unit --pass case-timer2 --dry-run --i-have-the-owners-go-for-tier case-timer2`:
+   prints the 13 registers and their kept bits, the pin check, the bounds, the 3 cases, the
+   frames. Nothing is opened. Without the go the pass has no case to run (each writes) and stops.
+2. Only with the owner's go for tier `case-timer2`: `sweep.py unit --pass case-timer2
+   --i-have-the-owners-go-for-tier case-timer2 --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`: 3 RUNs, writes `build/unit-master-p2-case-timer2.tsv`. Expect three
+   `end done` rows and `held` rows on every restore; T6's (b) about 160 counts; T8m's
+   `ERR_TYPE` rows (masked) are the answer to the question.
+3. `sweep.py unit --pass case-timer6 --dry-run`: the 13 registers of timer 6, the pin check
+   (`PORT_FER 20040000 bit 00000800`), only U0 in the plan. Nothing is opened.
+4. `sweep.py unit --pass case-timer6 --bootloader waffle-boot.ldr --testos waffle-test-mon.ldr`:
+   U0 unarmed (writes nothing), `build/unit-master-p2-case-timer6-unarmed.tsv`. Check `U0.pin`
+   `00004040` (PA_11 not a function pin) and the `PORTA_DIR` row `0000a128`. An error 10 (`PORT_FER
+   bit is set`) or a `DIR` with bit 11 set means PA_11 is in use: stop there.
+5. Only with the owner's go for tier `case-timer6`: the smallest armed case alone,
+   `sweep.py unit --pass case-timer6 --i-have-the-owners-go-for-tier case-timer6 --cases U2
+   --session build/unit-session-case6-u2 --out build/unit-master-p2-case6-u2.tsv ...` (one
+   period of 4000 counts, about 40 us of running). Expect `U2.end done`.
+6. The whole pass: `sweep.py unit --pass case-timer6 --i-have-the-owners-go-for-tier case-timer6
+   --first-case-only ...`, then the same with `--resume`: 5 RUNs. Writes
+   `build/unit-master-p2-case-timer6.tsv`.
+7. `sweep.py emu --pass case-timer2 --gp-timer-hardware --timed ...` and the same for
+   `case-timer6`, then `compare` each unit file with its emulator file.
+
+Watch for the same messages as `case-timer`: `BLOCK N DID NOT ANSWER` (power switch off and on,
+"On a unit" steps 1 to 3 again, `--resume`; the case is logged and left out), `A RESTORE FAILED`
+(power switch; do not run again until it is understood: the message names the register and both
+values), and a routine error before any write (`a timer is running`, the pin check): nothing was
+written, stop and report.

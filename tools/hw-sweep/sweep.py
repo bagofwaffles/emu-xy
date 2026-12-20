@@ -1782,7 +1782,44 @@ CASE_TIERS = {
         # CFG.TMODE values a case may write (host check): IDLE 0, continuous PWMOUT 12, single
         # pulse 13 (Table 21-36); no input mode, which would wait on a pin
         tmodes=(0, 12, 13))}
+
+
+def timer_kinds(n):
+    """CASE_TIERS kinds for a tier of one timer `n` without the broadcast registers: how the
+    routine puts back each register writes.tsv's rows of the tier may name."""
+    bit = 1 << n
+    k = {'TIMER0_RUN_SET': (KIND_ACTION, 0, None), 'TIMER0_RUN_CLR': (KIND_ACTION, 0, None),
+         'TIMER0_STOP_CFG': (KIND_STATE, 0xFF, 'TIMER0_STOP_CFG'),
+         'TIMER0_STOP_CFG_SET': (KIND_ACTION, 0, 'TIMER0_STOP_CFG'),
+         'TIMER0_STOP_CFG_CLR': (KIND_ACTION, 0, 'TIMER0_STOP_CFG'),
+         'TIMER0_DATA_IMSK': (KIND_STATE, 0xFF, 'TIMER0_DATA_IMSK'),
+         'TIMER0_STAT_IMSK': (KIND_STATE, 0xFF, 'TIMER0_STAT_IMSK'),
+         'TIMER0_DATA_ILAT': (KIND_W1C, bit, None), 'TIMER0_STAT_ILAT': (KIND_W1C, bit, None)}
+    t = 'TMR%d_' % n
+    k[t + 'CFG'] = (KIND_STATE, 0x1FFFF, t + 'CFG')
+    for r in ('PER', 'WID', 'DLY'):
+        k[t + r] = (KIND_STATE, 0, t + r)
+    return k
+
+
+# The second set of timer cases (cases/timer2.case, README "Timer cases, second set"): timer 7
+# again, its own tier, rows and routine build, so case-timer's routine, plan and fixture stay as
+# they are. The same pin, reads and bounds as case-timer; no broadcast register on its list.
+CASE_TIERS['case-timer2'] = dict(
+    CASE_TIERS['case-timer'], file='cases/timer2.case', kinds=timer_kinds(7))
+# The core cases on one other timer (cases/timer6.case): timer 6, whose pin PA_11 is on the
+# master neither a function pin (PORTA_FER bit 11 0) nor a GPIO output or input (PORTA_DIR and
+# PORTA_INEN bit 11 0 in the read pass's fixture); waffle-boot names PA11 only as the OP-1F's
+# panel D/C line. The OS on the slave programs timer 6 (README). OUTDIS forced, the pin check
+# before every case, as for timer 7.
+CASE_TIERS['case-timer6'] = dict(
+    CASE_TIERS['case-timer'], file='cases/timer6.case', timers=(6,),
+    pins={6: ('PA_11', 0x20040000, 1 << 11, 0x20040030, 3 << 22)}, kinds=timer_kinds(6),
+    reads=CASE_TIERS['case-timer']['reads'][:-1] + [
+        (0x20004880, 0x2000489F, 'SEC0 SCTL and SSTAT 16 to 19: the timer sources around '
+                                 'timer 6')])
 CASE_TIER_NAMES = list(CASE_TIERS)
+PASSES += [t for t in CASE_TIERS if t not in PASSES]
 
 
 def case_names(tier):
@@ -2642,7 +2679,7 @@ def selftest_cases(tier='case-timer'):
       1 unarmed: a case that writes returns error 7 and writes nothing
       2 a WR in a case marked as writing nothing, armed: refused (not armed), nothing written
       3 armed, a write to a RAM word not on the list: refused; one with a kept-clear bit
-        (OUTDIS cleared in TMR7_CFG): refused; another timer's RUN_SET bit: refused
+        (OUTDIS cleared in the timer's CFG): refused; another timer's RUN_SET bit: refused
       4 the pin check: FER (a RAM word) with the pin's bit set: error 10, nothing written
       5 an exception (a misaligned MMR read, 0x20004002: exception 0x24) after a write: the
         case aborts, every register is put back (TMR7_PER read back 0)
@@ -2653,12 +2690,14 @@ def selftest_cases(tier='case-timer'):
     t = SELF_T
     allow = case_allow(tier)
     base = [(a, n, c, s, k, m, sv, r) for a, n, c, s, k, m, sv, r in allow]
-    test_allow = base + [(t + 8, 'RAM W1C', 0xFFFFFF7F, 0, KIND_W1C, 0x80, None, 'test')]
+    n = CASE_TIERS[tier]['timers'][0]           # the tier's timer (7 for case-timer)
+    tb = 1 << n
+    test_allow = base + [(t + 8, 'RAM W1C', ~tb & 0xFFFFFFFF, 0, KIND_W1C, tb, None, 'test')]
     reads = [(s, e) for s, e, _ in CASE_TIERS[tier]['reads']] + [(t, t + 0x1F),
                                                                   (0x20004000, 0x20004003)]
     pins_ok = CASE_TIERS[tier]['pins']
     info = build_cases(tier, allow=test_allow, reads=reads, stem='cases-selftest')
-    pin_t = {7: ('test', t + 0x10, 1 << 4, t + 0x14, 0x300)}
+    pin_t = {n: ('test', t + 0x10, 1 << 4, t + 0x14, 0x300)}
     info_pin = build_cases(tier, allow=test_allow, pins=pin_t, reads=reads,
                            stem='cases-selftest-pin')
 
@@ -2695,16 +2734,16 @@ def selftest_cases(tier='case-timer'):
     def restores(recs):
         return {r[0]: r for r in recs if r[1] == RESTORE_STEP}
     pokes = [(t, 0x5A5A5A5A), (t + 8, 0), (t + 0x10, 0x10), (t + 0x14, 0)]
-    cfg, per = tmr(7, 'CFG'), tmr(7, 'PER')
+    cfg, per = tmr(n, 'CFG'), tmr(n, 'PER')
 
     # 1 unarmed
-    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
     got, ret, recs = run('1 unarmed, a case that writes', info, 'cases-selftest', data,
                          ARG_EMPTY, pokes)
     ok &= check('error 7, no record', ret == ERR_BASE + 7 and not recs)
     ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 2 a write in a case marked as writing nothing
-    data = plan((7, 0, [op('wr', t, 1), op('end')]))
+    data = plan((n, 0, [op('wr', t, 1), op('end')]))
     got, ret, recs = run('2 armed bit, case marked read-only', info, 'cases-selftest', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
     ok &= check('refused: not armed', abort_of(recs) == (A_REFUSED, RF_ARMED))
@@ -2714,11 +2753,12 @@ def selftest_cases(tier='case-timer'):
     # 3 refusals of the list and its masks
     for label, ops, why in (
             ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
-            ('TMR7_CFG with OUTDIS clear', [op('save', cfg), op('wr', cfg, 0x003C)], RF_SET),
-            ('TMR7_CFG with CLKSEL set', [op('save', cfg), op('wr', cfg, 0x093C)], RF_CLEAR),
-            ('RUN_SET with timer 6\'s bit', [op('wr', TIMER0 + 8, 0xC0)], RF_CLEAR),
-            ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 0x80)], RF_LIST)):
-        data = plan((7, 1, ops + [op('end')]))
+            ('TMR%d_CFG with OUTDIS clear' % n, [op('save', cfg), op('wr', cfg, 0x003C)], RF_SET),
+            ('TMR%d_CFG with CLKSEL set' % n, [op('save', cfg), op('wr', cfg, 0x093C)], RF_CLEAR),
+            ('RUN_SET with timer %d\'s bit' % (n ^ 1),
+             [op('wr', TIMER0 + 8, 1 << n | 1 << (n ^ 1))], RF_CLEAR),
+            ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 1 << n)], RF_LIST)):
+        data = plan((n, 1, ops + [op('end')]))
         got, ret, recs = run('3 armed, ' + label, info, 'cases-selftest', data,
                              ARG_EMPTY | ARG_ARMED, pokes)
         ok &= check('refused (%s)' % REFUSALS[why], abort_of(recs) == (A_REFUSED, why))
@@ -2727,14 +2767,14 @@ def selftest_cases(tier='case-timer'):
                                              for r in recs))
         ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 4 the pin check
-    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
     got, ret, recs = run('4 the pin\'s FER bit set', info_pin, 'cases-selftest-pin', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
     ok &= check('error 10 after the pin record', ret == ERR_BASE + 10 and len(recs) == 1
                 and recs[0][3] == ST_PIN and recs[0][4] == 0x10)
     ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 5 an exception after a write
-    data = plan((7, 1, [op('save', per), op('wr', per, 0x1234), op('rd', per),
+    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('rd', per),
                         op('rd', 0x20004002), op('wr', t, 1), op('end')]))
     got, ret, recs = run('5 a misaligned read after a write', info, 'cases-selftest', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
@@ -2743,27 +2783,27 @@ def selftest_cases(tier='case-timer'):
                                                           '%02x' % cause),
                 reason == A_EXC and cause == 0x24)
     r = restores(recs).get(per)
-    ok &= check('TMR7_PER put back: saved 0, read back 0',
+    ok &= check('TMR%d_PER put back: saved 0, read back 0' % n,
                 r and r[3] == ST_RESTORE and r[4] == 0 and r[5] == 0)
     ok &= check('every kept register restored, the routine returned its records',
                 ret == len(recs) and all(x[3] == ST_RESTORE for x in restores(recs).values()))
     ok &= check('nothing after the exception ran (the RAM word)', got.get(t) == 0x5A5A5A5A)
     # 6 a failed restore
-    data = plan((7, 1, [op('wr', t + 8, 0x80), op('end')]))
+    data = plan((n, 1, [op('wr', t + 8, tb), op('end')]))
     got, ret, recs = run('6 a latch that does not clear', info, 'cases-selftest', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
     r = restores(recs).get(t + 8)
     ok &= check('error 6', ret == ERR_BASE + 6)
     ok &= check('its restore record says the read-back differs',
-                r and r[3] == ST_RFAIL and r[2] == RS_VALUE and r[5] == 0x80)
+                r and r[3] == ST_RFAIL and r[2] == RS_VALUE and r[5] == tb)
     ok &= check('the rest were still put back and the marker written',
                 restores(recs).get(per, (0, 0, 0, 0))[3] == ST_RESTORE
                 and recs[-1][3] == ST_BLOCK)
     # 7 the bounds
-    data = plan((7, 0, [op('poll', t, 0xFF, 0x01, 50000), op('end')]),
-                (7, 0, [op('cli', 100000), op('wait', 1000000), op('sti'), op('end')]),
-                (7, 0, [op('cli', 2000000), op('wait', 1000000), op('sti'), op('end')]),
-                (7, 0, [op('poll', t, 0xFF, 0x01, 50000, flags=1), op('end')]))
+    data = plan((n, 0, [op('poll', t, 0xFF, 0x01, 50000), op('end')]),
+                (n, 0, [op('cli', 100000), op('wait', 1000000), op('sti'), op('end')]),
+                (n, 0, [op('cli', 2000000), op('wait', 1000000), op('sti'), op('end')]),
+                (n, 0, [op('poll', t, 0xFF, 0x01, 50000, flags=1), op('end')]))
     for k, (want, label) in enumerate(((A_TIMEOUT, 'a poll past its bound'),
                                        (A_CLI, 'a wait past cli 100000'),
                                        (A_CLI, 'a wait past cli 2000000 (capped)'),

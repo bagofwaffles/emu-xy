@@ -1,0 +1,156 @@
+# hw-sweep behaviour cases: TIMER0, timer 6 only (tier case-timer6). Format: README.md, "Behaviour
+# cases"; why timer 6: "Timer cases, second set". timer.case's core cases on another timer: the
+# count, the buffered period, the requests of each IRQMODE and the graceful stop. Its pin PA_11 is
+# checked before every case (the routine refuses the case while PORTA_FER bit 11 reads 1) and
+# every CFG written has OUTDIS set (the list forces it), so the pin is never driven.
+# Counts: P, W, D in SCLK0 counts (100 MHz); cycles are core cycles (400 MHz), r = 4.
+# HRM references are to the ADSP-BF70x HRM, chapter 21 (TIMER).
+tier case-timer6
+timer 6
+
+block save
+  save TMR_CFG
+  save TMR_PER
+  save TMR_WID
+  save TMR_DLY
+  save DATA_IMSK
+  save STAT_IMSK
+  save STOP_CFG
+endblock
+
+# An abrupt stop (HRM p. 935), then RUN read until timer 6's bit is 0.
+block stop
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  wr DATA_ILAT TBIT
+endblock
+
+case U0
+  predict reads only: TIMER0 as the read pass saw it (RUN 0, the masks ff, TMR6_CNT 1, TMR6's other
+  predict registers 0); PA_11 neither a function pin nor a GPIO output or input (PORTA_FER, DIR and
+  predict INEN bit 11 clear); SEC0 sources 16 to 19 recorded. PORTA_INEN, PORTA_DATA and the SEC0
+  predict words are recorded only: the read pass compares them (known.tsv).
+  emu timer registers as the read pass's fixture.
+  rd TIMER0_RUN ; exact value=00000000
+  rd STOP_CFG
+  rd DATA_IMSK ; exact value=000000ff
+  rd STAT_IMSK ; exact value=000000ff
+  rd DATA_ILAT
+  rd STAT_ILAT
+  rd ERR_TYPE
+  rd TMR6_CFG ; exact value=00000000
+  rd TMR6_CNT ; exact value=00000001
+  rd TMR6_PER ; exact value=00000000
+  rd TMR6_WID ; exact value=00000000
+  rd TMR6_DLY ; exact value=00000000
+  rd PORTA_FER ; exact value=00004040
+  rd PORTA_MUX ; exact value=30002000
+  rd PORTA_DIR ; exact value=0000a128
+  rd PORTA_INEN ; report
+  rd PORTA_DATA ; report
+  rd TRU0_GCTL ; exact value=00000000
+  rd SEC0_SCTL16 ; report
+  rd SEC0_SCTL17 ; report
+  rd SEC0_SCTL18 ; report
+  rd SEC0_SCTL19 ; report
+end
+
+case U1
+  predict CNT counts SCLK0 from the start, slope 0.25 per core cycle, and keeps its value after an
+  predict abrupt stop (T1 on timer 7, p. 932, p. 973).
+  emu with the GP timers' hardware-true rules: as T1 on timer 7.
+  include save
+  wr TMR_CFG 0x083c                  # OUTDIS | IRQMODE 3 | continuous PWMOUT
+  wr TMR_PER 0x08000000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  sample TMR_CNT 32 20000 ; slope per=0.25 tol=0.001
+  sti
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+  rd TMR_CNT ; report
+  wait 4000
+  rd TMR_CNT ; report
+  include stop
+end
+
+case U2
+  predict PER written while running reads the old value until the period ends, then the new one
+  predict (T3c on timer 7, p. 932, Table 21-6).
+  emu with the hardware-true rules: as T3c on timer 7.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 4000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  cli 800000
+  wr RUN_SET TBIT @start
+  wait 2000
+  wr TMR_PER 8000 @write
+  rd TMR_PER ; report
+  poll TMR_PER 0xffffffff 8000 100000 ; time from=start sclk=4000 tol=50
+  rd TMR_CNT ; report
+  sti
+  include stop
+end
+
+block u3-run
+  wr TMR_PER 20000
+  wr TMR_WID 6000
+  wr TMR_DLY 4000
+  wr DATA_IMSK 0xbf
+  wr DATA_ILAT TBIT
+  cli 800000
+  wr RUN_SET TBIT @start
+endblock
+
+case U3
+  predict continuous, P 20000, W 6000, D 4000: IRQMODE 1 requests at D, 2 at D+W, 3 at P, then once
+  predict a period (T4 on timer 7, Table 21-36, p. 971).
+  emu with the hardware-true rules: as T4 on timer 7.
+  include save
+  wr TMR_CFG 0x081c                  # IRQMODE 1
+  include u3-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=4000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=24000 tol=50
+  sti
+  include stop
+  wr TMR_CFG 0x082c                  # IRQMODE 2
+  include u3-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=10000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=30000 tol=50
+  sti
+  include stop
+  wr TMR_CFG 0x083c                  # IRQMODE 3
+  include u3-run
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=20000 tol=50
+  wr DATA_ILAT TBIT
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=40000 tol=50
+  sti
+  include stop
+end
+
+case U4
+  predict a graceful stop: RUN stays set until the period ends (T6 (a) on timer 7, p. 935).
+  emu with the hardware-true rules: as T6 (a) on timer 7.
+  include save
+  wr TMR_CFG 0x083c
+  wr TMR_PER 20000
+  wr TMR_WID 1
+  wr TMR_DLY 0
+  wr DATA_IMSK 0xbf
+  wr STOP_CFG_CLR TBIT
+  cli 800000
+  wr RUN_SET TBIT @a
+  wait 5000
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 120000 ; time from=a sclk=20000 tol=50
+  sti
+  include stop
+end
