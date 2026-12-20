@@ -70,7 +70,9 @@
 //! `sec_init` sequence only needs `CCTL0`, `CSTAT0`, `GCTL` and
 //! the `SCTL`s to hold their values. `// observed:` `GCTL.RESET` and `CCTL.RESET` are R0/W in the
 //! HRM, but the reference's `hold` run reads both back as written (`sec_init` reads `GCTL`/`CCTL0`
-//! after writing 2 and ORs in EN), so they are stored and the soft reset is not performed. Not
+//! after writing 2 and ORs in EN), so they are stored. `GCTL.RESET`'s soft reset is performed on
+//! the source and fault registers ([`Sec::soft_reset`]: a unit's read pass shows it), not on
+//! `GCTL` or the core interface, which keep what was written; `CCTL.RESET` resets nothing. Not
 //! modelled: the `CPND`/`CACT` mirrors, `CSTAT`'s R/NW and W1C bits, `GSTAT`'s summary of the
 //! source errors.
 //!
@@ -128,6 +130,10 @@ pub const FCTL: u32 = 0x2000_4010;
 pub const FDLY: u32 = 0x2000_4020;
 /// `SEC0_FSRDLY`, fault system reset delay (Table A-51; Table 8-20).
 pub const FSRDLY: u32 = 0x2000_4028;
+/// `SEC0_FCOPP_CUR`, the last register of the fault interface (Table A-51).
+pub const FCOPP_CUR: u32 = 0x2000_4034;
+/// `SEC_GCTL.RESET`, the soft reset (Table 8-23, p. 8-40).
+pub const GCTL_RESET: u32 = bit(1);
 /// `SEC_FCTL.EN` (Table 8-15, p. 294).
 pub const FCTL_EN: u32 = bit(0);
 /// `SEC_FCTL.SREN` (Table 8-15, p. 293).
@@ -417,6 +423,31 @@ impl Sec {
         }
     }
 
+    /// `GCTL.RESET`, the soft reset (HRM Table 8-23, p. 8-40: a write of 1 resets the SEC's
+    /// registers): every source's `SCTL` and status and the fault interface's registers back to
+    /// their reset value, 0, and no source pending, held, active or in error. A unit's test OS
+    /// relies on it (its SEC start-up writes `GCTL` = 2 then 1 after the bootloader's hand-over
+    /// left sources 1, 19, 20 and 21 enabled; the unit reads their `SCTL` as 0,
+    /// `docs/devices/measured.md`). `GCTL` itself and the core interface (`CCTL0` and the
+    /// registers beside it) keep what was written: the reference's hold run reads `GCTL` and
+    /// `CCTL0` back as 2 after the reset (module doc).
+    fn soft_reset(&mut self, ctx: &mut DeviceCtx<'_>) {
+        for sid in 0..SOURCES {
+            let at = SCTL0 + 8 * sid;
+            ctx.set_backing_u32(at, 0);
+            ctx.set_backing_u32(at + 4, 0);
+        }
+        for at in (FCTL..=FCOPP_CUR).step_by(4) {
+            ctx.set_backing_u32(at, 0);
+        }
+        self.pending.clear();
+        self.held.clear();
+        self.reraised.clear();
+        self.active.clear();
+        self.errors.clear();
+        self.act_cleared.clear();
+    }
+
     /// After a write to `GCTL`, `CCTL0` or an `SCTL`: forward the held sources it enabled.
     fn release(&mut self, ctx: &mut DeviceCtx<'_>) {
         let ready: Vec<u32> = self
@@ -501,6 +532,9 @@ impl Device for Sec {
             self.write_sstat(sid, value as u32);
             // stored as before, never read: a read is composed from the model
             return MmrWrite::Backing;
+        }
+        if addr == GCTL && width == Width::B4 && value as u32 & GCTL_RESET != 0 {
+            self.soft_reset(ctx);
         }
         let enable = addr == GCTL
             || addr == CCTL0
@@ -691,11 +725,18 @@ mod tests {
     /// The bootloader's `sec_init` and a source enable, as the notes describe them: reset the
     /// core interface, enable CCTL0 and GCTL, then SEN|IEN in the source's SCTL.
     fn init(b: &mut SystemBus, sid: u32) {
+        init_sources(b, &[sid]);
+    }
+
+    /// `sec_init` once (its `GCTL.RESET` clears every `SCTL`), then SEN|IEN in each source's SCTL.
+    fn init_sources(b: &mut SystemBus, sids: &[u32]) {
         w32(b, CCTL0, 2);
         w32(b, CCTL0, 1);
         w32(b, GCTL, 2);
         w32(b, GCTL, 1);
-        w32(b, SCTL0 + 8 * sid, SCTL_SEN_IEN);
+        for &sid in sids {
+            w32(b, SCTL0 + 8 * sid, SCTL_SEN_IEN);
+        }
     }
 
     fn latched(b: &mut SystemBus) -> bool {
@@ -736,8 +777,7 @@ mod tests {
         w32(&mut b, 0x2005_5000, 0x12);
         assert_eq!(model_lines(&log), ["sec raise 12 (masked)"]);
         assert!(!latched(&mut b));
-        init(&mut b, 0x12);
-        init(&mut b, 0x31);
+        init_sources(&mut b, &[0x12, 0x31]);
         w32(&mut b, 0x2005_5000, 0x31);
         w32(&mut b, 0x2005_5000, 0x12);
         assert_eq!(model_lines(&log), ["sec raise 31", "sec raise 12"]);
@@ -760,8 +800,7 @@ mod tests {
     #[test]
     fn csid0_reads_the_issued_source_and_a_write_only_acknowledges() {
         let (mut b, _log) = src_bus();
-        init(&mut b, 0x4d);
-        init(&mut b, 0x31);
+        init_sources(&mut b, &[0x4d, 0x31]);
         assert_eq!(r32(&mut b, CSID0), 0, "nothing issued yet");
         w32(&mut b, 0x2005_5000, 0x4d);
         assert!(latched(&mut b));
@@ -798,8 +837,8 @@ mod tests {
                 base: 0x2005_5000,
             },
         );
+        init_sources(&mut b, &[0x20, 0x21, 0x22]);
         for (sid, prio) in [(0x20, 4), (0x21, 4), (0x22, 2)] {
-            init(&mut b, sid);
             w32(&mut b, SCTL0 + 8 * sid, SCTL_SEN_IEN | prio << 8);
         }
         w32(&mut b, 0x2005_5000, 0x20);
@@ -1056,9 +1095,7 @@ mod tests {
     #[test]
     fn cec_sid_is_the_highest_priority_pending_source_then_the_lowest_sid() {
         let (mut b, _) = src_bus();
-        init(&mut b, 0x12);
-        init(&mut b, 0x31);
-        init(&mut b, 0x40);
+        init_sources(&mut b, &[0x12, 0x31, 0x40]);
         w32(&mut b, SCTL0 + 8 * 0x12, 0x200 | SCTL_SEN_IEN);
         w32(&mut b, SCTL0 + 8 * 0x31, 0x100 | SCTL_SEN_IEN);
         w32(&mut b, SCTL0 + 8 * 0x40, 0x100 | SCTL_SEN_IEN);
@@ -1151,5 +1188,41 @@ mod tests {
         let mut snap2 = Vec::new();
         s2.snapshot(&mut snap2).unwrap();
         assert_eq!(snap, snap2);
+    }
+
+    /// `GCTL.RESET` (HRM Table 8-23): a unit's test OS writes `GCTL` = 2 then 1 after the
+    /// bootloader's hand-over enabled sources 1, 19, 20 and 21, and its read pass reads their
+    /// `SCTL` as 0. The soft reset clears every source's `SCTL`, its pending state and the fault
+    /// interface; `GCTL` and `CCTL0` keep what was written (the reference's hold run reads them
+    /// back as 2).
+    #[test]
+    fn gctl_reset_returns_the_sources_and_the_fault_interface_to_reset() {
+        let (mut b, _) = src_bus();
+        for (sid, v) in [(1, 5), (19, 5), (20, 0x105), (21, 0x105)] {
+            w32(&mut b, SCTL0 + 8 * sid, v);
+        }
+        w32(&mut b, GCTL, 1);
+        w32(&mut b, CCTL0, 1);
+        w32(&mut b, FCTL, FCTL_EN | FCTL_SREN);
+        w32(&mut b, FDLY, 0x100);
+        w32(&mut b, 0x2005_5000, 19);
+        assert!(latched(&mut b));
+        assert_eq!(r32(&mut b, SCTL0 + 8 * 19 + 4), SSTAT_PND);
+        w32(&mut b, CCTL0, 2);
+        w32(&mut b, GCTL, 2);
+        for sid in [1, 19, 20, 21] {
+            assert_eq!(r32(&mut b, SCTL0 + 8 * sid), 0, "SCTL{sid}");
+            assert_eq!(r32(&mut b, SCTL0 + 8 * sid + 4), 0, "SSTAT{sid}");
+        }
+        assert_eq!(r32(&mut b, FCTL), 0);
+        assert_eq!(r32(&mut b, FDLY), 0);
+        assert_eq!(r32(&mut b, CEC_SID), 0, "nothing pending");
+        assert_eq!(r32(&mut b, GCTL), 2, "stored as written");
+        assert_eq!(r32(&mut b, CCTL0), 2, "the core interface is not reset");
+        // a write without RESET resets nothing
+        w32(&mut b, GCTL, 1);
+        w32(&mut b, SCTL0 + 8 * 19, 5);
+        w32(&mut b, GCTL, 1);
+        assert_eq!(r32(&mut b, SCTL0 + 8 * 19), 5);
     }
 }

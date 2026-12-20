@@ -72,7 +72,17 @@ factory OS's display interrupt writes `SSTAT59 = 0x200` (`mdma.md`).
   unit test performs.
 - `// observed:` `GCTL.RESET` and `CCTL.RESET` (bit 1) are R0/W soft resets in the HRM, but the
   hold run reads `GCTL` and `CCTL0` back as 2 after writing 2 (`sec_init` then ORs in EN), so
-  the model stores them and performs no soft reset (HRM contradiction left).
+  the model stores both (HRM contradiction left).
+- `GCTL.RESET`'s soft reset (Table 8-23, p. 8-40) is performed on the rest: a 32-bit write with
+  bit 1 set returns every source's `SCTL` and `SSTAT` and the fault interface (`FCTL` to
+  `FCOPP_CUR`) to 0 and leaves no source pending, held, active or in error. `GCTL` itself and
+  the core interface (`CCTL0` and its neighbours) keep what was written, as the hold run reads
+  them. A unit shows it: waffle-boot's hand-over leaves sources 1, 19, 20 and 21 enabled, the
+  test OS's SEC start-up writes `GCTL` = 2 then 1, and the read pass finds their `SCTL` 0
+  ([measured.md](measured.md)). The reference runs never write an `SCTL` before the reset, so
+  the replay is unchanged; the factory chain's OS start-up resets what its bootloader left
+  enabled, with the same instructions, frames and audio as before. `CCTL.RESET` resets
+  nothing.
 
 **Fault interface, the system reset action only.** Addresses Table A-51:
 `SEC0_FCTL` `0x20004010`, `FDLY` `0x20004020`, `FSRDLY` `0x20004028`. A raised source with

@@ -336,11 +336,14 @@ list's entry went. Each change was checked against the reference boot emulator's
 (`crates/devices/tests/refboot_replay.rs`, all three runs: no change) and against 30 s of both
 real firmware chains above: every output the same, apart from the end-of-run state hashes after
 the `BP_CFG` change (the OS's start code writes `0x02778001` there once on each core, and the
-backing store now keeps `0x02778000`).
+backing store now keeps `0x02778000`) and after the SEC's soft reset (the stored `SCTL` and
+`SSTAT` words the bootloader left; both factory OS and waffle-boot chains then run the same
+instructions, frames and audio).
 
 | Register | The unit | emu-xy before | emu-xy now | Manual |
 | --- | --- | --- | --- | --- |
 | SEC0 `SSTAT<n>` | 0 at rest, after the test OS's write of `0x100` to each | what was written (`0x100`) | `PND`/`ACT` from the model, write-one-to-clear, `ERR`/`ERRC` with `ERREN` ([sec.md](sec.md)) | HRM Table 8-27, pp. 310-311 |
+| SEC0 `SCTL1`, `SCTL19` to `SCTL21` | 0 | 5, 5, `0x105`, `0x105`: waffle-boot's hand-over enables them, and emu-xy kept them through the test OS's `GCTL` write of 2 | 0: `GCTL.RESET` resets every source's `SCTL` and status and the fault interface; `GCTL` and the core interface keep what was written ([sec.md](sec.md)) | HRM Table 8-23, p. 8-40 (`RESET`, a soft reset of the SEC's registers) |
 | SPI0/SPI2 `IMSK_SET`, `IMSK_CLR`; SPI0 `ILAT_CLR` | read as `IMSK` and `ILAT` read (0 at rest) | what was written | `IMSK` and `ILAT` ([spi.md](spi.md), [spi2.md](spi2.md)) | HRM Tables 29-20, 29-22, 29-23 (R/W1C and R/W1S bits of those registers) |
 | RCU0 `MSG_SET`, `MSG_CLR` | 0 | `MSG` | 0 ([rcu.md](rcu.md)) | HRM Tables 35-11, 35-12 (R0/W1C, R0/W1S: reading returns 0) |
 | core `BP_CFG` (`0x1FC0A000`) | `0x02778000` | `0x02778001`, as the OS wrote it | `CLRBP` (bit 0) not kept ([os_stubs.md](os_stubs.md)) | PRM Table 4-33, p. 4-82 (R0/W) |
@@ -366,9 +369,9 @@ change the reference replay or the firmware's timing, so they are behind the boa
 gp_timer_hardware` ([board.md](../board.md)), off by default; the rest is on for every run.
 
 With the key on, on the timed tier, emu-xy's pass differs from the unit's in two places
-(`tools/hw-sweep/known-case-timer.tsv`): `SEC0_SCTL19` (`TIMER0_STAT`'s source control, which
-emu-xy's chain enables, as the read pass found) and the counts the T2 samples happen to read,
-both inside the rule. Without the key the request times of T4 and T6 differ (a period after the
+(`tools/hw-sweep/known-case-timer.tsv`): the counts the T2 samples happen to read, inside the
+rule. (`SEC0_SCTL19`, `TIMER0_STAT`'s source control, differed too until the SEC's soft reset
+above.) Without the key the request times of T4 and T6 differ (a period after the
 start, not at `DLY`, `DLY + WID` or the period), T6's graceful stop is immediate, and from T8 on
 each case fails to put `STAT_ILAT` back: the routine clears it by writing ones, which the
 reference-compatible rules store.
