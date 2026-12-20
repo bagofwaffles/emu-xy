@@ -5,7 +5,7 @@
 //! HRM: chapter 35, "Reset Control Unit (RCU)", reviewed against the HRM (Rev 1.0). Addresses,
 //! Table A-48 (PDF p. 2165): `RCU0_CTL` `0x20000000`, `RCU0_STAT` `0x04`, `CRCTL` `0x08`,
 //! `CRSTAT` `0x0c`, `SIDIS` `0x10`, `SISTAT` `0x14`, `SVECT_LCK` `0x18`, `BCODE` `0x1c`, `SVECT0`
-//! `0x20`, `SVECT1` `0x24` (not claimed: backing-store storage), `MSG` `0x60` with `MSG_SET`
+//! `0x20`, `SVECT1` `0x24` (reads `SVECT0`, below), `MSG` `0x60` with `MSG_SET`
 //! `0x64` / `MSG_CLR` `0x68`, `REVID` `0x70`. `CTL`, Table 35-9 (p. 1856–1857): bit 0 SYSRST,
 //! bit 1 RSTOUTASRT, bit 2 RSTOUTDSRT (all R0/W), bit 8 SRSTREQEN (SYSCLK-domain reset sources
 //! such as the SEC may reset the system), bit 9 CRSTREQEN, bit 31 LOCK. `STAT`, Table 35-16
@@ -34,6 +34,10 @@
 //!   with `MSG_CLR = 0xffffffff`). `MSG_SET` and `MSG_CLR` read 0 (R0/W1S and R0/W1C, Tables
 //!   35-11 and 35-12, pp. 1861-1862; a unit reads 0 there; no reference run reads them).
 //! - `SVECT0` is storage (`_start` writes `0x11a00000`); the ROM model boots whatever it holds.
+//!   `SVECT1` (`0x24`) and the unlisted words after it up to `MSG` read `SVECT0`: a unit's read
+//!   pass reads the chain's vector at each of them on both chips, the BF70x having one core and
+//!   one vector register (HRM Table 36-2). A write there is stored and not read back (whether
+//!   it reaches `SVECT0` on the chip is not measured).
 //! - `SISTAT` reads `SIDIS` (an interface disable completes at once).
 //! - **System reset**, the RCU's part (the board performs the rest; `docs/board.md`, "Resets").
 //!   A request is put on the [`ResetSignal`], an output the board polls between quanta, with
@@ -87,6 +91,9 @@ pub const SVECT_LCK: u32 = 0x2000_0018;
 pub const BCODE: u32 = 0x2000_001c;
 /// `RCU0_SVECT0`.
 pub const SVECT0: u32 = 0x2000_0020;
+/// `RCU0_SVECT1` (HRM Table A-48), which the BF70x's one core does not have: it and the words up
+/// to `MSG` read `SVECT0`.
+pub const SVECT1: u32 = 0x2000_0024;
 /// `RCU0_MSG`.
 pub const MSG: u32 = 0x2000_0060;
 /// `RCU0_MSG_SET`.
@@ -362,6 +369,9 @@ impl Device for Rcu {
             SVECT_LCK => self.svect_lck,
             BCODE => self.bcode,
             SVECT0 => self.svect0,
+            // `SVECT1` and the words up to `MSG` read `SVECT0` on both of a unit's chips (the
+            // read pass): the BF70x has one core and one vector (HRM Table 36-2)
+            a if (SVECT1..MSG).contains(&a) => self.svect0,
             MSG => self.msg,
             // HRM Tables 35-11 and 35-12 (pp. 1861-1862): R0/W1C and R0/W1S, reading 0 (a
             // unit reads 0 there, measured.md)
@@ -505,6 +515,10 @@ mod tests {
             "the INIT stage's SPI-boot test"
         );
         w32(&mut b, SVECT0, 0x11a0_0000);
+        // the unit's read pass: SVECT1 and the words up to MSG read SVECT0
+        for a in (SVECT1..MSG).step_by(4) {
+            assert_eq!(r32(&mut b, a), 0x11a0_0000, "{a:08x}");
+        }
         assert_eq!(r32(&mut b, MSG) & MSG_C0L1INIT, 0);
         w32(&mut b, MSG_SET, MSG_C0L1INIT);
         assert_eq!(r32(&mut b, MSG), MSG_C0L1INIT);
