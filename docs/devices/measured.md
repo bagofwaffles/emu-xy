@@ -452,8 +452,8 @@ copied).
   (`reset_values_hand.tsv`): the HRM lists none of the four, Linux's `dw_mmc.h` gives their
   offsets. The slave's model gets the HRM's reset values the master's storage had already
   (`TMOUT`, `BLKSIZ`, `BYTCNT`, `STAT`, `FIFOTH`, `DEBNCE` as presets, `CMD` in the model).
-  `ISTAT` (`0x00010001` on the master) stays listed. The survey's suggestion to make `USRID` a
-  constant is not taken: no source read here makes it read-only.
+  `ISTAT` (`0x00010001` on the master) stays listed. `USRID` is a preset, not a constant: no source
+  read here makes it read-only.
 
 - **CAN0 and CAN1 read as both chips show** (`devices::can`, [can.md](can.md); manual, public
   source and measured). The 48 read-pass rows and the slave's two are gone: below `+0x200` the
@@ -467,8 +467,8 @@ copied).
   key.
 
 - **WDOG0 +`0x800`: named, not a second watchdog** (measured; public source for the BF60x
-  name). A public BF60x header puts a second watchdog, `WDOG1`, at WDOG0 +`0x800`, and the
-  survey suggested modelling one. The fixture does not support it: the BF70x HRM lists only
+  name). A public BF60x header puts a second watchdog, `WDOG1`, at WDOG0 +`0x800`, which suggests
+  modelling one. The fixture does not support it: the BF70x HRM lists only
   WDOG0 (Table A-78) and one expiry source (`WDOG0_EXP`, Table 22-2), and on the unit +`0x800`
   reads `CTL` 0 and `CNT` `0x0BEBC200` exactly as WDOG0's own words do, with `STAT` lower by
   the time between the two reads, while +`0x400` and +`0xC00` fault. That is WDOG0 repeated at
@@ -480,8 +480,8 @@ copied).
   At `+0x400`, `+0x800` and `+0xC00` the read pass read every timer word equal to the one it
   repeats, so `devices::timer` now answers those reads from the register repeated (timer.md,
   "Repeats"), and the three repeats of the revision ID are constants; writes there are stored at
-  their own address, as before. The survey read the SPORT pages' `0x40` words at `+0x07C` of
-  every `0x80` as the half-SPORT's register file repeating; the fixture does not show that: past
+  their own address, as before. The SPORT pages' `0x40` words at `+0x07C` of every `0x80`
+  could be read as the half-SPORT's register file repeating; the fixture does not show that: past
   `+0x100` every other word of the page faults, so only the identification word repeats, and it
   is modelled as 64 constants (above), not as an alias.
 
