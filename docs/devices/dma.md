@@ -22,8 +22,10 @@ only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2.
 The rule set changes only what a read returns: the model's `STAT` words, the snapshot and every
 transfer are the same. Not modelled under either: RUN 1, 3 and 4 (descriptor fetch, waiting for
 a trigger, draining), IRQERR and `ERRC`, PIRQ, `FIFOFILL`, `TWAIT` (read 0). With the key on, the
-replay of `hold_ui3/orig` shows the `STAT` reads of DMA4, 5 and 10 to 13 as mismatches
-([measured.md](measured.md), "Hardware-true keys").
+replay shows the `STAT` reads of the channels the firmware runs as mismatches: 51,390 on
+`hold_ui3/orig` (DMA4, 5 and 10 to 13), 5,505 on `boot_real5/spliced` (DMA4, 5, 10, 11); both
+firmware chains run the same, only their end-of-run state hashes change (the firmware keeps a
+`STAT` value in RAM) ([measured.md](measured.md), "Hardware-true keys").
 
 **Modelled:** `CFG` with EN starts a transfer. Autobuffer: `STAT` = RUN, `XCNT_CUR`/`ADDR_CUR`
 reset, line `dma<n> autobuffer <addr>+<count>`, nothing arrives by itself. Other flows run at

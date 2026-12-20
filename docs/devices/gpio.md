@@ -20,8 +20,10 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
   `INEN_SET` sets bits of `INEN`, `INEN_CLR` clears them, all three read `INEN` (HRM Tables 20-18
   to 20-20). A unit agrees: on every port of the master and on the slave's port C, all three
   read the same word (the hardware sweep's read passes: port A `0xc0`, B `0x400`, C `0x34` on
-  the master, C `0x4000` on the slave). With it on, the reference replay differs where the
-  reference read `INEN` after an `INEN_SET` ([measured.md](measured.md), "Hardware-true keys").
+  the master, C `0x4000` on the slave). With it on, the reference replay differs in one read on
+  `hold_ui3/orig` and `boot_real5/spliced`: port A's `INEN` at `mmr.log` line 338, 0 in the
+  reference, `0x80` after the `INEN_SET` of `0x80` before it ([measured.md](measured.md),
+  "Hardware-true keys").
 - `data_set_clr_latch` (`port_data_set_clr_hardware`): `DATA_SET` and `DATA_CLR` read the
   output latch, as `DATA_TGL` does. The HRM says they read as `DATA`, the pins' state where the
   input driver is enabled (p. 20-45, Tables 20-9 and 20-10), which is the model's default. A unit
@@ -37,7 +39,9 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
 
   Four ports, two chips, four different pins: the evidence is consistent. It cannot tell the
   latch from `DATA & DIR` or `DATA & !INEN` (in all four the latch has no bit outside `DIR` and
-  `INEN`); the latch is the reading `DATA_TGL` is documented to give, and the three read alike.
+  `INEN`); the latch is the reading `DATA_TGL` is documented to give, and the three read alike. No
+  reference run reads `DATA_SET` or `DATA_CLR`, and neither firmware chain does: the key changes
+  nothing in the replay or in either chain's outputs.
 
 **Modelled:** `DATA` reads `(data & dir) | (input & !dir)`; `DIR` reads the direction; the
 set/clear/toggle writes update the model and the aliases read as above; every write is also
