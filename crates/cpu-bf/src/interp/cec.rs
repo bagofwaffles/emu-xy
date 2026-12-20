@@ -21,7 +21,10 @@
 //!   0x1FC02000, the core MMR block the PRM names on p. 7-30 (a PRM erratum).
 //! - Reset: Table 3-5 (IPEND, IMASK, ILAT cleared, IPEND[4] set) and p. 3-8 ("As the reset
 //!   state is exited, IPEND is set to 0x02"). The core starts where the boot ROM hands over, at
-//!   the reset event level, `IPEND = 0x02` (cpu-api `Regs::reset`).
+//!   the reset event level, `IPEND = 0x02` (cpu-api `Regs::reset`). `EVT_OVERRIDE` resets to
+//!   `0x8000`, its IVG1 bit (bit 15) set: PRM Figure 4-19 (p. 4-71) prints a 1 there and 0 in every
+//!   other bit, Table 4-28 names the bit, and p. 4-38 says software clears it to have `RAISE 1`
+//!   take EVT1. A unit's read passes read `0x8000` there on both chips at the test OS's monitor.
 //! - Self-nesting (PRM "Self-Nesting of Core Interrupts", p. 4-43; SYSCFG.SNEN, Table 3-7):
 //!   with SNEN set, an interrupt at the level being serviced is taken once IPEND[4] is clear
 //!   (RETI saved), "for any interrupt level generated with the RAISE instruction, as well as
@@ -80,11 +83,24 @@ impl RetReg {
     }
 }
 
+/// `EVT_OVERRIDE`'s reset value: IVG1 (bit 15) set (PRM Figure 4-19, p. 4-71).
+pub const EVT_OVERRIDE_RESET: u32 = 0x8000;
+
 /// The CEC state that is not in `cpu_api::Regs` (which holds ILAT, IMASK and IPEND).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cec {
     pub evt: [u32; 16],
     pub evt_override: u32,
+}
+
+impl Default for Cec {
+    /// The reset state: the vectors 0, `EVT_OVERRIDE` [`EVT_OVERRIDE_RESET`].
+    fn default() -> Cec {
+        Cec {
+            evt: [0; 16],
+            evt_override: EVT_OVERRIDE_RESET,
+        }
+    }
 }
 
 impl Cec {
@@ -122,8 +138,8 @@ impl Cec {
     }
 
     /// The vector for `level`: EVT1 only when EVT_OVERRIDE[15] is clear (p. 4-38); with it set
-    /// the RCU supplies the reset vector, which this model has no source for, so EVT1 is used
-    /// there too.
+    /// (its reset value) the RCU supplies the reset vector, which this model has no source for,
+    /// so EVT1 is used there too.
     pub fn vector(&self, level: u8) -> u32 {
         self.evt[usize::from(level & 15)]
     }
@@ -176,6 +192,22 @@ pub fn rti_nest(ipend: u32, reti: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PRM Figure 4-19 (p. 4-71): `EVT_OVERRIDE` comes out of reset with IVG1 (bit 15) set, as a
+    /// unit's read passes read it on both chips; a write still replaces it.
+    #[test]
+    fn evt_override_resets_to_ivg1() {
+        let mut c = Cec::default();
+        assert_eq!(c.evt_override, 0x8000);
+        c.evt_override = 0;
+        c.evt[1] = 0x1234;
+        c.reset();
+        assert_eq!((c.evt_override, c.evt[1]), (0x8000, 0));
+        let mut snap = Vec::new();
+        c.evt_override = 0x0100;
+        c.write_to(&mut snap).unwrap();
+        assert_eq!(Cec::read_from(&mut &snap[..]).unwrap().evt_override, 0x0100);
+    }
 
     #[test]
     fn priority_logic() {

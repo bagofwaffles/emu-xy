@@ -45,7 +45,7 @@ The interpreter executes the decoder's `Insn`s (`docs/decoder.md`) with the arch
 | Register | Address | Behaviour |
 | --- | --- | --- |
 | EVT0-15 | 0x1FC02000 + 4n | stored |
-| EVT_OVERRIDE | 0x1FC02100 | stored |
+| EVT_OVERRIDE | 0x1FC02100 | stored; resets to `0x8000`, IVG1 set (PRM Figure 4-19, p. 4-71; a unit reads it on both chips) |
 | IMASK | 0x1FC02104 | stored (all 32 bits); with `Strict::imask_unmaskable` a read has bits 4:0 set (semantics decision 25) |
 | IPEND | 0x1FC02108 | read-only |
 | ILAT | 0x1FC0210C | a 1 written to bit n clears it while IMASK[n] is 0 (p. 4-34) |

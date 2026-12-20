@@ -329,8 +329,9 @@ in `known-slave.tsv` with why:
   words (the first word of the core block, a read fault recorded at address 0xC,
   `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the counter beside
   `BP_CFG`). The SPU, SMPU and L2 controller values and `MSG` bit 22 have since been explained
-  as the boot ROM's preboot (below), and the first word of the core block is
-  `L1DM_SRAM_BASE_ADDR`, now a constant (above).
+  as the boot ROM's preboot (below), the first word of the core block is
+  `L1DM_SRAM_BASE_ADDR`, now a constant (above), and `EVT_OVERRIDE` is its reset value ("Words a
+  manual or a public source explains").
 
 None is a model bug the pass could show cheaply: the core words and SMC0's are not yet
 explained, and reading them at the unit after each boot stage would say which come from the
@@ -352,6 +353,21 @@ chains ran the same instructions, frames and audio (only the end-of-run state ha
 `SMPU_CTL.RSDIS`, which the same chapter says the preboot sets, reads 0 on the unit at the
 monitor on both SMPUs, and the fault configuration (Tables 36-5, 36-12) is gone after the test
 OS's SEC soft reset: neither is modelled, and a read at an earlier boot stage would settle both.
+
+## Words a manual or a public source explains (2026-12-20)
+
+Differences the read passes left as "not yet explained", explained since by the vendor manuals or
+by a public register description, each checked against both chips' fixtures. Each says where its
+value comes from: **measured** (a unit's read passes), **manual** (the HRM or the PRM, figure or
+table and page), or **public source** (a named document, file and section; facts only, nothing
+copied).
+
+- **`EVT_OVERRIDE` (`0x1FC02100`) resets to `0x8000`** (manual and measured): the PRM's register
+  diagram prints bit 15, IVG1, as 1 and every other bit as 0 (Figure 4-19, p. 4-71; Table 4-28
+  names the bit), and p. 4-38 says software clears it to have `RAISE 1` take EVT1. Both chips
+  read `0x8000` at the monitor. `cpu-bf`'s CEC now resets it so on both cores
+  ([interpreter.md](../interpreter.md)); `RAISE 1` still vectors through EVT1, since the RCU's
+  vector has no source in the model.
 
 ## Status and set/clear registers the models now read as the manual says
 

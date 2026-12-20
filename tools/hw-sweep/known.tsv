@@ -11,7 +11,6 @@
 # none there), `hardware-true` for one only that run has, empty for both (README, "Two settings").
 addr	width	kind	mask	reason	removes	setting
 1fc0000c	32	value	2ff00004	not yet explained: L1DM_DCPLB_FAULT_ADDR reads 4 on the unit; emu-xy has the address of the last read the pass had refused (2ff00000), as a refused read leaves it on the unit (the fault-status pass). Something between the pass's runs records a fault at a low address on the unit (508 in the fault-status pass, known-fault-status.tsv)	knowing which access records it
-1fc02100	32	value	8000	not yet explained: core EVT_OVERRIDE reads 8000 on the unit (a chain value: the factory first stage or waffle-boot may set it)	reading it at the unit after each boot stage
 1fc02104	32	value	1f	IMASK: the unit reads bits 4:0 set, as PRM Table 4-30 gives them (UNMASKABLE, read-only, always set); emu-xy's default reads the register as stored, as cpu-bf's cli_clears_imask test expects; with [strict] imask_hardware (--hardware-true) it reads them set (docs/interpreter.md, decision 25)	imask_hardware by default	default
 1fc09000	32	value	1	not yet explained: core page 1fc09000 reads 1 at +000, the only word of the page that reads (the dense pass); the PRM lists no register there	the PRM's or the core's documentation
 1fc0a004	32	live	*	a counter beside BP_CFG that moves on the unit (live); emu-xy keeps storage	a model of the counter
