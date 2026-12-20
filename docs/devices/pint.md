@@ -7,7 +7,10 @@
 and `REQ` R/W1C (a `REQ` write clears the latch); `PINSTATE` is the pin state after `INV`;
 `ASSIGN` resets to `0x101` (Figure 20-24), whose byte lanes give the fixed routing used here
 (PINT0 upper = PA, PINT1 lower = PC, PINT2 lower = PA, upper = PC). Kept as observed: PA2
-latches PINT0 bit 18 with its `INEN` clear (the bootloader reads `LATCH` = `0x440000`).
+latches PINT0 bit 18 with its `INEN` clear (the bootloader reads `LATCH` = `0x440000`). With
+`[strict] port_inen_hardware` the PINT sees a pin only where its port's `INEN` is set, 0
+elsewhere, driven outputs included, as a unit's read passes show ([gpio.md](gpio.md),
+"Hardware-true rules").
 
 **Modelled:** PINT0 bits 16–31 are port A's pins 0–15, PINT1 bits 0–15 port C's. The set/clear
 aliases of `MSK`, `EDGE`, `INV` read back the one register; `REQ` reads `LATCH & MSK`;

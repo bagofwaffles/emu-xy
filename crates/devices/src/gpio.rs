@@ -19,10 +19,16 @@
 //!   pin state only where `INEN` enables the input driver and the flip-flop elsewhere. Line 420
 //!   reads port A `DATA` = 4 (the PA2 strap) while PA2's `INEN` is clear and its flip-flop 0.
 //! - `PORT_INEN`, `INEN_SET` and `INEN_CLR` are three stored registers, not one: line 338
-//!   reads port A `INEN` = 0 after line 238's `INEN_SET` 0x80 (the HRM would give 0x80). With
-//!   [`PortRules::inen_one`] (the board's `[strict] port_inen_hardware`) they are one register,
-//!   as the HRM (Tables 20-18 to 20-20) and a unit (all three read the same word on every port of
-//!   both chips, the hardware sweep's read passes) have it.
+//!   reads port A `INEN` = 0 after line 238's `INEN_SET` 0x80 (the HRM would give 0x80).
+//! - The PINT sees every pin's level, `INEN` or not (`pint.rs`).
+//!
+//! With [`PortRules::inen_hardware`] (the board's `[strict] port_inen_hardware`) the three are
+//! one register, as the HRM (Tables 20-18 to 20-20) and a unit (all three read the same word on
+//! every port of both chips, the hardware sweep's read passes) have it, and `INEN` gates the
+//! input: `PORT_DATA` reads the pin where `INEN` is set and the flip-flop elsewhere, and the PINT
+//! sees a pin's level only where `INEN` is set, 0 elsewhere, as a unit's read passes show on both
+//! chips (master port A `DATA` `0x2160` with the latch `0x2120` and `INEN` `0xC0`; its PINTs'
+//! `PINSTATE` without the driven outputs PA5, PA8, PA13 and PC11).
 //! - `DATA_SET` and `DATA_CLR` read as `DATA` (HRM Tables 20-9, 20-10). A unit reads the output
 //!   latch there, as `DATA_TGL`: with [`PortRules::data_set_clr_latch`] (`[strict]
 //!   port_data_set_clr_hardware`) the model does too.
@@ -128,7 +134,8 @@ pub const fn reg(port: u8, reg: u32) -> u32 {
 pub struct Pins {
     /// The port.
     pub port: u8,
-    /// What `PORT_DATA` reads: driven outputs, injected inputs.
+    /// The pins' levels: driven outputs, injected inputs (what `PORT_DATA` reads, unless
+    /// [`PortRules::inen_hardware`] gates it).
     pub value: u32,
     /// `PORT_DIR` (1 = output).
     pub dir: u32,
@@ -183,8 +190,11 @@ pub fn retell_token(port: u8) -> u64 {
 pub struct PortRules {
     /// `INEN`, `INEN_SET` and `INEN_CLR` are one register: `INEN_SET` sets bits of `INEN`,
     /// `INEN_CLR` clears them, and all three read `INEN` (HRM Tables 20-18 to 20-20; a unit's
-    /// read passes). Off: three stored registers, each reading what it was written.
-    pub inen_one: bool,
+    /// read passes). And `INEN` enables the input: `PORT_DATA` reads the pin where it is set and
+    /// the output flip-flop elsewhere (HRM "Input Mode", Table 20-8), and the PINT sees the pin
+    /// only where it is set (a unit's read passes, both chips). Off: three stored registers, each
+    /// reading what it was written, and every pin's level in `PORT_DATA` and the PINT.
+    pub inen_hardware: bool,
     /// `DATA_SET` and `DATA_CLR` read the output latch, as `DATA_TGL` does, where a unit's master
     /// and slave read it on every port the read passes covered (an input pin's level shows in
     /// `DATA` only). Off: they read as `DATA` (HRM Tables 20-9, 20-10 and p. 20-45: "reads from
@@ -311,17 +321,42 @@ impl Gpio {
             | (u64::from(mask) << 32)
     }
 
-    /// The value `PORT_DATA` reads on `port`.
+    /// The levels of `port`'s pins: driven outputs, injected inputs (what `PORT_DATA` reads,
+    /// unless [`PortRules::inen_hardware`] gates it by `INEN`).
     pub fn value(&self, port: usize) -> u32 {
         (self.data[port] & self.dir[port]) | (self.input[port] & !self.dir[port])
     }
 
+    /// `port`'s `INEN` (the one register of [`PortRules::inen_hardware`]).
+    fn inen(&self, ctx: &mut DeviceCtx<'_>, port: usize) -> u32 {
+        ctx.backing_u32(reg(port as u8, INEN))
+    }
+
+    /// What `PORT_DATA` reads: the pins, or with [`PortRules::inen_hardware`] the pins where
+    /// `INEN` is set and the output flip-flop elsewhere (HRM "Input Mode", Table 20-8).
+    fn data_read(&self, ctx: &mut DeviceCtx<'_>, port: usize) -> u32 {
+        if self.rules.inen_hardware {
+            let inen = self.inen(ctx, port);
+            (self.value(port) & inen) | (self.data[port] & !inen)
+        } else {
+            self.value(port)
+        }
+    }
+
+    /// What the PINT sees of `port`: every pin's level, or with [`PortRules::inen_hardware`]
+    /// only where `INEN` enables the input (a unit's read passes).
+    fn pint_view(&self, ctx: &mut DeviceCtx<'_>, port: usize) -> u32 {
+        if self.rules.inen_hardware {
+            self.value(port) & self.inen(ctx, port)
+        } else {
+            self.value(port)
+        }
+    }
+
     fn tell_pint(&self, ctx: &mut DeviceCtx<'_>, port: usize, eval: bool) {
         if let Some(p) = self.pint {
-            ctx.notify(
-                p,
-                pint::port_value_token(port as u8, self.value(port), eval),
-            );
+            let v = self.pint_view(ctx, port);
+            ctx.notify(p, pint::port_value_token(port as u8, v, eval));
         }
     }
 
@@ -371,14 +406,15 @@ impl Device for Gpio {
             // PA2's INEN clear; the HRM gives the flip-flop, 0, there)
             // a unit: SET and CLR read the latch, as DATA_TGL (the hardware sweep's read passes)
             DATA_SET | DATA_CLR if self.rules.data_set_clr_latch => self.data[p],
-            DATA | DATA_SET | DATA_CLR => self.value(p),
+            // with `inen_hardware`: the pins where INEN is set, the flip-flop elsewhere
+            DATA | DATA_SET | DATA_CLR => self.data_read(ctx, p),
             // HRM Table 20-11: the output flip-flop, not the input
             DATA_TGL => self.data[p],
             DIR | DIR_SET | DIR_CLR => self.dir[p],
             FER | FER_SET | FER_CLR => self.fer[p],
             POL | POL_SET | POL_CLR => ctx.backing_u32(reg(p as u8, POL)),
             // HRM Tables 20-18..20-20, a unit's read passes: one register
-            INEN | INEN_SET | INEN_CLR if self.rules.inen_one => {
+            INEN | INEN_SET | INEN_CLR if self.rules.inen_hardware => {
                 ctx.backing_u32(reg(p as u8, INEN))
             }
             // observed: INEN, INEN_SET and INEN_CLR read back what each was written (mmr.log
@@ -394,6 +430,7 @@ impl Device for Gpio {
         let v = value as u32;
         let before = self.value(p);
         let fer_before = self.fer[p];
+        let pint_before = self.pint_view(ctx, p);
         match addr & (PORT_STRIDE - 1) {
             DATA => self.data[p] = v,
             DATA_SET => {
@@ -421,19 +458,28 @@ impl Device for Gpio {
                 let pol = ctx.backing_u32(reg(p as u8, POL));
                 ctx.set_backing_u32(reg(p as u8, POL), pol & !v);
             }
-            INEN_SET | INEN_CLR if self.rules.inen_one => {
-                let inen = ctx.backing_u32(reg(p as u8, INEN));
-                let inen = if addr & (PORT_STRIDE - 1) == INEN_SET {
-                    inen | v
-                } else {
-                    inen & !v
+            INEN | INEN_SET | INEN_CLR if self.rules.inen_hardware => {
+                let off = addr & (PORT_STRIDE - 1);
+                let inen = self.inen(ctx, p);
+                let inen = match off {
+                    INEN => v,
+                    INEN_SET => inen | v,
+                    _ => inen & !v,
                 };
                 ctx.set_backing_u32(reg(p as u8, INEN), inen);
-                return MmrWrite::Handled;
+                // a pin whose input is enabled or disabled changes what the PINT sees
+                if self.pint_view(ctx, p) != pint_before {
+                    self.tell_pint(ctx, p, true);
+                }
+                return if off == INEN {
+                    MmrWrite::Backing
+                } else {
+                    MmrWrite::Handled
+                };
             }
             _ => {}
         }
-        if self.value(p) != before {
+        if self.pint_view(ctx, p) != pint_before {
             self.tell_pint(ctx, p, false);
         }
         if self.value(p) != before || self.fer[p] != fer_before {
@@ -558,14 +604,14 @@ mod tests {
 
     /// `INEN`, `INEN_SET`, `INEN_CLR`: three stored registers by default (the reference's: the
     /// hold run reads `INEN` 0 after an `INEN_SET` of 0x80); one register with
-    /// `PortRules::inen_one` (HRM Tables 20-18 to 20-20, a unit's read passes).
+    /// `PortRules::inen_hardware` (HRM Tables 20-18 to 20-20, a unit's read passes).
     #[test]
     fn inen_is_three_registers_or_one() {
         for one in [false, true] {
             let (mut b, _log) = bus();
             let mut g = Gpio::new([0; 3]);
             g.set_rules(PortRules {
-                inen_one: one,
+                inen_hardware: one,
                 ..PortRules::default()
             });
             add(&mut b, g);
@@ -607,6 +653,43 @@ mod tests {
             let want = if latch { 0x2120 } else { 0x2160 };
             assert_eq!(r32(&mut b, reg(PORT_A, DATA_SET)), want, "latch {latch}");
             assert_eq!(r32(&mut b, reg(PORT_A, DATA_CLR)), want, "latch {latch}");
+        }
+    }
+
+    /// `PORT_DATA` reads every pin's level by default (the reference's: its hold run reads the
+    /// PA2 strap with PA2's `INEN` clear); with `PortRules::inen_hardware` the pin where `INEN` is
+    /// set and the output flip-flop elsewhere (HRM "Input Mode", Table 20-8): the shape of a
+    /// unit's master ports A and C in the read pass (A: `DATA` 0x2160 with the latch 0x2120,
+    /// `DIR` 0xa128, `INEN` 0xc0, PA2 and PA6 high; C: `DATA` 0x820, PC5 high with `INEN` 0x34).
+    #[test]
+    fn data_reads_the_pin_where_inen_is_set() {
+        for hw in [false, true] {
+            let (mut b, _log) = bus();
+            let mut g = Gpio::new([0x44, 0, 0x20]);
+            g.set_rules(PortRules {
+                inen_hardware: hw,
+                ..PortRules::default()
+            });
+            add(&mut b, g);
+            w32(&mut b, reg(PORT_A, DIR), 0xa128);
+            w32(&mut b, reg(PORT_A, DATA_SET), 0x2120);
+            w32(&mut b, reg(PORT_A, INEN), 0xc0);
+            w32(&mut b, reg(PORT_C, DATA_SET), 0x800);
+            w32(&mut b, reg(PORT_C, DIR_SET), 0x800);
+            w32(&mut b, reg(PORT_C, INEN_SET), 0x34);
+            let a = r32(&mut b, reg(PORT_A, DATA));
+            let c = r32(&mut b, reg(PORT_C, DATA));
+            if hw {
+                assert_eq!((a, c), (0x2160, 0x820));
+                // an input pin's flip-flop shows where INEN is clear, the pin where it is set
+                w32(&mut b, reg(PORT_A, DATA_SET), 0x4);
+                w32(&mut b, reg(PORT_A, DATA_CLR), 0x40);
+                assert_eq!(r32(&mut b, reg(PORT_A, DATA)), 0x2164);
+                w32(&mut b, reg(PORT_A, INEN_CLR), 0x40);
+                assert_eq!(r32(&mut b, reg(PORT_A, DATA)), 0x2124);
+            } else {
+                assert_eq!((a, c), (0x2164, 0x820));
+            }
         }
     }
 

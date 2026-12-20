@@ -393,7 +393,7 @@ request timing, the graceful stop, the missing period floor and `STAT_ILAT`'s wr
 change the reference replay or the firmware's timing, so they are behind the board's `[strict]
 gp_timer_hardware` ([board.md](../board.md)), off by default; the rest is on for every run.
 
-With the key on, on the timed tier, emu-xy's pass differs from the unit's in two places
+With the key on, on the timed tier, emu-xy's pass differs from the unit's in one place
 (`tools/hw-sweep/known-case-timer.tsv`): the counts the T2 samples happen to read, inside the
 rule. (`SEC0_SCTL19`, `TIMER0_STAT`'s source control, differed too until the SEC's soft reset
 above.) Without the key the request times of T4 and T6 differ (a period after the
@@ -419,7 +419,7 @@ behind a board key under `[strict]` ([board.md](../board.md), "Strict behaviours
 | --- | --- | --- | --- | --- | --- |
 | GP timers: `IRQMODE` request timing, graceful stop, no period floor, `STAT_ILAT` W1C, an idle timer idle | timer 7 in the case pass ([timer.md](timer.md)) | the same where it says (Tables 21-5, 21-31) | one request a period, the first a period after the start, every stop at once, a 1000-count floor, `STAT_ILAT` stored | `gp_timer_hardware` | reference |
 | DMA0-17 `STAT`: bus widths and RUN | `0x6000` at rest on every channel, `0x6200` (RUN 2) on the running UART receive ring | MBWID 1 and PBWID 2 read-only, RUN 2 data transfer (Table 19-30, Figure 19-15) | 0 at rest, RUN 1 (`0x100`) | `dma_stat_hardware` | reference |
-| PORTA-C `INEN`, `INEN_SET`, `INEN_CLR` | one register: all three read the same word on every port of both chips | one register (Tables 20-18 to 20-20) | three stored registers | `port_inen_hardware` | reference |
+| PORTA-C `INEN`, `INEN_SET`, `INEN_CLR`, and what `INEN` gates | one register: all three read the same word on every port of both chips; `DATA` reads the output latch where `INEN` is clear, and the PINTs see only the pins whose `INEN` is set, driven outputs not (master ports A to C, slave port C, both chips' PINTs) | one register (Tables 20-18 to 20-20); `DATA` the pin where `INEN` is set, the flip-flop elsewhere (p. 20-5, Table 20-8); `PINSTATE` a pin's level whether an input or an output (p. 20-7) | three stored registers; `DATA` and the PINTs every pin's level | `port_inen_hardware` | reference |
 | PORTA-C `DATA_SET`, `DATA_CLR` read | the output latch, as `DATA_TGL`, on all four ports read (master A, B, C, slave C) | as `DATA`: the pins' state where the input is enabled (p. 20-45, Tables 20-9, 20-10) | as `DATA` | `port_data_set_clr_hardware` | the manual's (and the reference's) |
 | core `IMASK` read through its MMR, bits 4:0 | set (`0x881F` at the monitor, both cores) | read-only, always set (PRM Table 4-30, p. 4-77) | no core in the replay; the oracle corpus (a reference emulator's function runs) constrains `CLI`'s saved value and the register, never the MMR | `imask_hardware` | stored, as `cpu-bf`'s `cli_clears_imask` expects |
 
@@ -433,9 +433,15 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   6,803, DMA12 1,002, DMA13 43,429, from line 5149953 on: the reference reads 1 or `0x100`, the
   model `0x6001` or `0x6200`), on `boot_real5/spliced` 5,505 (DMA4 84, DMA5 84, DMA10 38, DMA11
   5,299; DMA4's and DMA5's were counted as derived from RAM-dependent descriptors before, and
-  are model bugs to the replay now that more than IRQDONE differs). `port_inen_hardware`: one
-  read on each of the two longer runs, port A `INEN` at `mmr.log` line 338 (the reference 0, the
-  model `0x80`, after the `INEN_SET` of `0x80` before it). `gp_timer_hardware`: none on
+  are model bugs to the replay now that more than IRQDONE differs). `port_inen_hardware`, on each
+  of the two longer runs: port A `INEN` at `mmr.log` line 338 (the reference 0, the model
+  `0x80`, after the `INEN_SET` of `0x80` before it); every port A `DATA` read but one, 393,419
+  of 393,420 on `hold_ui3/orig` and 393,621 of 393,622 on `boot_real5/spliced`, from line 420
+  on (the reference 4, the PA2 strap, the model 0: PA2's `INEN` is clear; most are the slave
+  boot stream's polls of PA6); and two PINT latches, PINT0 `LATCH` at line 5149917 (the
+  reference `0x440000`, the model `0x400000`: PA2) and PINT1 `LATCH` at line 5149902 (the
+  reference `0x800`, the model 0: PC11, a driven output). The `DATA` and PINT ones came with
+  the input gating (2026-12-20); before it the key changed only the `INEN` read. `gp_timer_hardware`: none on
   `hold_ui3/orig`; one on `boot_real5/spliced`, `TIMER0_STAT_ILAT` at line 7306701 (the
   reference `0x80`, the model 0: the firmware's write of ones cleared it). `port_data_set_clr_hardware`
   and `imask_hardware`: nothing (no run reads `DATA_SET` or `DATA_CLR`; the replay has no core).
@@ -454,27 +460,38 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   `gp_timer_hardware` as above (waffle-boot's chain: only the slave's `STAT_ILAT` write is
   cleared); `dma_stat_hardware` only the state hashes (the firmware keeps a `STAT` value in
   RAM); `port_inen_hardware` only the state hashes and the MMR audit (the `INEN_SET` and
-  `INEN_CLR` accesses are served by the model, not storage); `port_data_set_clr_hardware` and
+  `INEN_CLR` accesses are served by the model, not storage), and with the input gating
+  (2026-12-20) the value the master's port A `DATA` polls read (the OS report's last value
+  `0xE160` for `0xE164`: PA2, its `INEN` clear, reads 0), against the key without the gating:
+  every screen, the audio, LEDs, display commands, eMMC and link logs and the MMR audit stay
+  byte-identical on both chains; `port_data_set_clr_hardware` and
   `imask_hardware` nothing at all, not even the hashes: neither chain reads those registers.
 - **The hardware sweep's passes** (`crates/cli/tests/hw_sweep.rs` runs each both ways, emu-xy's
   pass against the unit's fixture; `sweep.py emu --hardware-true`): with every key on, no pass
-  differs from the unit anywhere it did not before, and 40 known-list entries are explained by
-  the keys alone (their `setting` is `default`: the read pass's 22, the mask pass's 6, mask tier
-  2's `STAT_ILAT`, the slave's 11). Among them the read pass's PORTA-C `INEN`, `INEN_SET`,
+  differs from the unit anywhere it did not before, and 54 known-list entries hold only for the
+  default (their `setting` is `default`: the read pass's 30, the mask pass's 6, mask tier 2's
+  `STAT_ILAT`, the slave's 17). Among them the read pass's PORTA-C `INEN`, `INEN_SET`,
   `INEN_CLR`, `DATA_SET` and `DATA_CLR` words, which the list had put down to the chains' pin
-  settings: with the two port keys on they read what the unit read.
+  settings: with the two port keys on they read what the unit read. With the input gating port
+  A's `DATA` and PINT2's `PINSTATE` on the master match too, and the other PINT words and port
+  B's `DATA` differ only in the pins the boards drive (the master's PB10 high, edges on PB4, PC2
+  and PC4; the slave's PA1, PB4, PB15 and PC14 high, edges on PA8, PA15 and PB10), which emu-xy's
+  boards do not: 12 entries with the narrower bits hold for that run alone (`hardware-true`, six
+  in each list), each beside its `default` entry.
+
+  The counts after the chain values above and `L1DM_SRAM_BASE_ADDR` (2026-12-20):
 
   | Pass | Rows | Differences, default | Differences, hardware-true |
   | --- | --- | --- | --- |
-  | read | 113,958 | 1,133 | 1,107 |
+  | read | 113,958 | 1,013 | 985 |
   | dense | 256,000 | 66 | 66 |
   | fault-status | 470 | 74 | 74 |
   | fault-status, clearing | 490 | 74 | 74 |
   | fault-status, clearing, second run | 490 | 71 | 71 |
   | mask | 484 | 24 | 0 |
   | mask tier 2 | 476 | 31 | 30 |
-  | slave read | 1,530 | 119 | 108 |
-  | case-timer (timed) | 15 cases | 2 known (with `gp_timer_hardware`) | the same 2 |
+  | slave read | 1,530 | 33 | 22 |
+  | case-timer (timed) | 15 cases | 1 known (with `gp_timer_hardware`) | the same 1 |
 
 Nothing measured argues against the keys: the unit's reading is the manual's in four of the five
 (the port `DATA_SET`/`DATA_CLR` readback is the unit's against the manual), both firmware chains

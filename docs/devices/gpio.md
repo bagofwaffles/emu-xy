@@ -16,14 +16,26 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
 **Hardware-true rules** (`gpio::PortRules`, each behind a board key under `[strict]`,
 [board.md](../board.md); off by default):
 
-- `inen_one` (`port_inen_hardware`): `INEN`, `INEN_SET` and `INEN_CLR` are one register.
-  `INEN_SET` sets bits of `INEN`, `INEN_CLR` clears them, all three read `INEN` (HRM Tables 20-18
-  to 20-20). A unit agrees: on every port of the master and on the slave's port C, all three
-  read the same word (the hardware sweep's read passes: port A `0xc0`, B `0x400`, C `0x34` on
-  the master, C `0x4000` on the slave). With it on, the reference replay differs in one read on
-  `hold_ui3/orig` and `boot_real5/spliced`: port A's `INEN` at `mmr.log` line 338, 0 in the
-  reference, `0x80` after the `INEN_SET` of `0x80` before it ([measured.md](measured.md),
-  "Hardware-true keys").
+- `inen_hardware` (`port_inen_hardware`): `INEN`, `INEN_SET` and `INEN_CLR` are one register,
+  and `INEN` enables the input.
+  - One register: `INEN_SET` sets bits of `INEN`, `INEN_CLR` clears them, all three read `INEN`
+    (HRM Tables 20-18 to 20-20). A unit agrees: on every port of the master and on the slave's
+    port C, all three read the same word (the hardware sweep's read passes: port A `0xc0`, B
+    `0x400`, C `0x34` on the master, C `0x4000` on the slave).
+  - The input: `DATA` reads the pin where `INEN` is set and the output flip-flop elsewhere (HRM
+    "Input Mode", p. 20-5, and Table 20-8), and the PINT sees a pin's level only where `INEN` is
+    set, 0 elsewhere. In the four ports the read passes covered, `DATA` is `(pin & INEN) |
+    (latch & !INEN)` (the table below): master port A reads `0x2160`, the latch `0x2120` with
+    PA6 high, and not PA2, the master strap, high on the board but with its `INEN` clear. The
+    master's PINTs' `PINSTATE` hold exactly the high pins whose `INEN` is set: PINT0
+    `0x00400400` (PA6, PB10), PINT1 `0x04000020` (PB10, PC5), PINT2 `0x00200000` (PC5; PA6,
+    the slave's ready line, had moved). The slave's PINT1 and PINT2 have PC14, its one high
+    input of port C (the pass did not read the slave's ports A and B). The driven outputs (master
+    PA5, PA8, PA13, PC11, their `INEN` clear) are in none of them, although the HRM says a pin's
+    level shows whether it is an input or an output (p. 20-7): the unit's reading is kept.
+  - With it on, the reference replay differs where it reads `INEN` after a write to `INEN_SET`
+    and where it reads a pin whose `INEN` is clear (the PA2 strap in `DATA`, PINT0's latch of
+    it): [measured.md](measured.md), "Hardware-true keys", has the counts.
 - `data_set_clr_latch` (`port_data_set_clr_hardware`): `DATA_SET` and `DATA_CLR` read the
   output latch, as `DATA_TGL` does. The HRM says they read as `DATA`, the pins' state where the
   input driver is enabled (p. 20-45, Tables 20-9 and 20-10), which is the model's default. A unit
@@ -57,8 +69,8 @@ ready); PC5 the slave's attention line (high = nothing finished); PC11 the maste
 to the slave; PA8 the display reset; PA12 the slave's `SPT0_AFS`, whose `FER` bit SPORT0 is told
 of as a pin listener ([sport.md](sport.md)). Scenario inputs: port A `0x4`, port C `0x20`.
 
-**Not modelled:** pin multiplexing, input enables (stored, or one register with `inen_one`; they
-do not gate `DATA`), polarity (one stored register under its
+**Not modelled:** pin multiplexing, input enables by default (stored; one register that gates
+`DATA` and the PINT with `inen_hardware`), polarity (one stored register under its
 three addresses; it does not invert the input), `LOCK`, `TRIG_TGL`; the pins' electrical side.
 
 **Tests:** `gpio::tests`; the replay matches every `DATA` read (the slave boot stream polls PA6

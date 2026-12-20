@@ -15,6 +15,11 @@
 //!
 //! Kept as observed: PA2 latches PINT0 bit 18 although its `INEN` is clear (the HRM would see
 //! 0 on a pin whose input driver is off; `mmr.log` line 5149917 reads `LATCH` = `0x440000`).
+//! With the ports' `PortRules::inen_hardware` (the board's `[strict] port_inen_hardware`) the
+//! GPIO gives this model only the pins whose `INEN` is set, 0 for the others, as a unit's read
+//! passes show on both chips: its `PINSTATE` has the inputs that read high with `INEN` set and
+//! none of the driven outputs (master PA5, PA8, PA13, PC11), where the HRM (p. 20-7) has an
+//! output's level too.
 //!
 //! Behaviour, from the reference boot emulator's source, lines 560–589 (its `[pint]` model):
 //!
@@ -386,6 +391,44 @@ mod tests {
         // retired while the request stays: raised again
         w32(&mut b, sec::END, PINT0_SID);
         assert_eq!(model_lines(&log), ["sec raise 14"]);
+    }
+
+    /// The PINT sees every pin's level by default (the reference's: PA2, the master strap, an
+    /// input with `INEN` clear, latches PINT0 bit 18); with `PortRules::inen_hardware` only where
+    /// the port's `INEN` enables the input, as a unit's read passes show (master port A: PA6 high
+    /// with `INEN` set in `PINSTATE`, the driven outputs and PA2 not). Enabling a high pin's
+    /// input latches it as a level.
+    #[test]
+    fn pins_whose_input_is_off_read_zero_with_inen_hardware() {
+        for hw in [false, true] {
+            let (mut b, _log) = bus();
+            let sec = add(&mut b, Sec::new());
+            let mut g = Gpio::new([0x44, 0, 0]);
+            g.set_pint(DeviceId(2));
+            g.set_rules(gpio::PortRules {
+                inen_hardware: hw,
+                ..gpio::PortRules::default()
+            });
+            add(&mut b, g);
+            assert_eq!(add(&mut b, Pint::new(sec)), DeviceId(2));
+            b.reset_devices();
+            w32(&mut b, gpio::reg(PORT_A, gpio::DIR), 0xa128);
+            w32(&mut b, gpio::reg(PORT_A, gpio::DATA_SET), 0x2120);
+            w32(&mut b, gpio::reg(PORT_A, gpio::INEN), 0x80);
+            w32(&mut b, reg(0, LATCH), 0xffff_ffff);
+            let (state, latch) = (r32(&mut b, reg(0, PINSTATE)), r32(&mut b, reg(0, LATCH)));
+            if hw {
+                assert_eq!((state, latch), (0, 0));
+                w32(&mut b, gpio::reg(PORT_A, gpio::INEN_SET), 0x40);
+                assert_eq!(r32(&mut b, reg(0, PINSTATE)), 0x40_0000);
+                assert_eq!(r32(&mut b, reg(0, LATCH)), 0x40_0000);
+                w32(&mut b, gpio::reg(PORT_A, gpio::INEN_CLR), 0x40);
+                assert_eq!(r32(&mut b, reg(0, PINSTATE)), 0);
+            } else {
+                assert_eq!(state, 0x2164_0000);
+                assert_eq!(latch, 0x2164_0000);
+            }
+        }
     }
 
     /// The OS's TE set-up (at `0x8c0c97f4`, through the pin service at `0x8c044adc`, as the

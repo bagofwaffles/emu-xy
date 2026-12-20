@@ -120,9 +120,10 @@ pub struct StrictSection {
     /// always, RUN 2 while running (`devices::dma::Dma::set_stat_hardware`). Off: as the reference
     /// boot emulator's, no bus widths and RUN 1.
     pub dma_stat_hardware: bool,
-    /// `port_inen_hardware`: each port's `INEN`, `INEN_SET` and `INEN_CLR` are one register
-    /// (`devices::gpio::PortRules::inen_one`). Off: three stored registers, as the reference
-    /// boot emulator's.
+    /// `port_inen_hardware`: each port's `INEN`, `INEN_SET` and `INEN_CLR` are one register, and
+    /// `INEN` gates the input: `DATA` reads the pin only where it is set, the PINT sees the pin
+    /// only there (`devices::gpio::PortRules::inen_hardware`). Off: three stored registers and
+    /// every pin's level in `DATA` and the PINT, as the reference boot emulator's.
     pub port_inen_hardware: bool,
     /// `port_data_set_clr_hardware`: each port's `DATA_SET` and `DATA_CLR` read the output
     /// latch, as `DATA_TGL` (`devices::gpio::PortRules::data_set_clr_latch`). Off: as `DATA`, the
@@ -322,7 +323,7 @@ impl StrictSection {
     /// The ports' rule set, for both chips' device subsets.
     pub fn port_rules(&self) -> devices::gpio::PortRules {
         devices::gpio::PortRules {
-            inen_one: self.port_inen_hardware,
+            inen_hardware: self.port_inen_hardware,
             data_set_clr_latch: self.port_data_set_clr_hardware,
         }
     }
@@ -538,13 +539,13 @@ mod tests {
             Path::new("/"),
         );
         let pi = pi.unwrap().strict.port_rules();
-        assert!(pi.inen_one && !pi.data_set_clr_latch);
+        assert!(pi.inen_hardware && !pi.data_set_clr_latch);
         let pd = BoardFile::parse(
             "[os]\n[strict]\nport_data_set_clr_hardware = true\n",
             Path::new("/"),
         );
         let pd = pd.unwrap().strict.port_rules();
-        assert!(pd.data_set_clr_latch && !pd.inen_one);
+        assert!(pd.data_set_clr_latch && !pd.inen_hardware);
         let im = BoardFile::parse("[os]\n[strict]\nimask_hardware = true\n", Path::new("/"));
         let im = im.unwrap().strict.core();
         assert!(im.imask_unmaskable && !im.self_nest);
