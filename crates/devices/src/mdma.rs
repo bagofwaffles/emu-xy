@@ -97,6 +97,8 @@ pub const XMOD: u32 = 0x10;
 pub const YCNT: u32 = 0x14;
 /// `YMOD`.
 pub const YMOD: u32 = 0x18;
+/// `ADDR_CUR`.
+pub const ADDR_CUR: u32 = 0x2c;
 /// `STAT`.
 pub const STAT: u32 = 0x30;
 /// `XCNT_CUR`.
@@ -534,6 +536,7 @@ impl Mdma {
             if self.pacing.is_some() {
                 ctx.ddr_uncount(mark);
             }
+            Mdma::moved(ctx, ch);
             self.crc[k].input_in_place(&mut data);
             if self.fifo[k].is_empty() {
                 self.fifo[k] = VecDeque::from(data);
@@ -636,9 +639,26 @@ impl Mdma {
         self.run = run;
         self.smc = smc;
         if d.walk.done() {
+            Mdma::moved(ctx, FIRST + 2 * k as u8 + 1);
             self.schedule_done(ctx, 2 * k + 1, d.irq);
         } else {
             self.dest[k] = Some(d);
+        }
+    }
+
+    /// Channel `ch`'s bytes have all moved. HRM Table 19-21: `ADDR_CUR` is the work unit's
+    /// present address; a 1-D unit leaves it one element past its last. `// observed:` a unit
+    /// reads DMA18's so after waffle-boot's CRC of the image (start + `XCNT` × `XMOD`), kept
+    /// through the later writes of 0 to `CFG`, `ADDRSTART` and `XCNT`. Not modelled: the address
+    /// while the unit runs, and after a 2-D one.
+    fn moved(ctx: &mut DeviceCtx<'_>, ch: u8) {
+        let cfg = ctx.backing_u32(reg(ch, CFG));
+        if cfg & CFG_TWOD == 0 {
+            let start = ctx.backing_u32(reg(ch, ADDRSTART));
+            let x = ctx.backing_u32(reg(ch, XCNT));
+            let m = ctx.backing_u32(reg(ch, XMOD));
+            let end = start.wrapping_add(x.wrapping_mul(m));
+            crate::util::store_backing(ctx, reg(ch, ADDR_CUR), Width::B4, u64::from(end));
         }
     }
 
@@ -1218,6 +1238,24 @@ mod tests {
                 "SID 0x{sid} in {l:?}"
             );
         }
+    }
+
+    /// HRM Table 19-21: `ADDR_CUR` is the work unit's present address; after a 1-D unit both
+    /// channels read one element past the last (`// observed:` a unit's DMA18 after
+    /// waffle-boot's CRC reads start + XCNT × XMOD), and the teardown's writes of 0 to
+    /// `CFG`, `ADDRSTART` and `XCNT` leave it.
+    #[test]
+    fn addr_cur_ends_past_the_last_element() {
+        let mut rig = display_rig();
+        set_up_panel(&mut rig);
+        mdma1_copy(&mut rig, 0);
+        let b = &mut rig.b;
+        assert_eq!(r32(b, reg(18, ADDR_CUR)), FB + 16);
+        assert_eq!(r32(b, reg(19, ADDR_CUR)), FB + 0x110);
+        for r in [CFG, ADDRSTART, XCNT] {
+            w32(b, reg(18, r), 0);
+        }
+        assert_eq!(r32(b, reg(18, ADDR_CUR)), FB + 16);
     }
 
     /// [`display_rig`] with the generic DMA channels beside it, DMA16/17 paired as MDMA0 with

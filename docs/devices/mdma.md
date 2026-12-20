@@ -58,7 +58,12 @@ polled with 1 ms delays); `display_fill` (CRC0 fill → DMA19 in the same 2-D pa
 **Not modelled:** descriptor modes on these channels, IRQERR, `ERRC` and the error SID, row
 interrupts (`INT` 1 with TWOD), RUN 1/3/4, `STAT`'s FIFO-fill field (reads 0),
 bandwidth (a frame completes 10 µs after its last byte, not at the bus's rate),
-`ADDR_CUR`/`XCNT_CUR`.
+`ADDR_CUR` while a unit runs and after a 2-D one.
+
+**`ADDR_CUR` after a 1-D work unit** (HRM Table 19-21) reads one element past the last, start +
+`XCNT` × `XMOD`, from when the unit's bytes have moved (a source's at its start, a destination's
+when its walk ends), and later writes of 0 to `CFG`, `ADDRSTART` and `XCNT` leave it: a unit's
+read passes show DMA18 so on both chips after waffle-boot's CRC of the image.
 
 **Tests:** `mdma::tests` (the frame through CRC1 to the panel with the firmware's polls, the GRAM checked
 against the framebuffer; the white fill and the CRC0 framebuffer clear with theirs;
