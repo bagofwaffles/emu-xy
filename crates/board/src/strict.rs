@@ -29,9 +29,22 @@ pub const STRICT_KEYS: &[&str] = &[
     "port_inen_hardware",
     "port_data_set_clr_hardware",
     "imask_hardware",
+    "hardware_true",
 ];
 
-/// The `[strict]` table as read.
+/// The keys `hardware_true` turns on: where a unit (and mostly the manual) and the reference boot
+/// emulator differ, each reference-compatible by default.
+pub const HARDWARE_TRUE_KEYS: &[&str] = &[
+    "gp_timer_hardware",
+    "dma_stat_hardware",
+    "port_inen_hardware",
+    "port_data_set_clr_hardware",
+    "imask_hardware",
+];
+
+/// The `[strict]` table as read. `hardware_true` is not a field: it is the default of each of
+/// [`HARDWARE_TRUE_KEYS`], which a key given overrides, so the config hash sees the keys it
+/// set and a file with it hashes as one with those keys on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StrictSection {
     /// `self_nest`: SYSCFG.SNEN is obeyed (PRM "Self-Nesting of Core Interrupts", p. 4-43;
@@ -148,6 +161,14 @@ impl StrictSection {
                 (None, true) => Err(format!("[strict] {key} is a time in ns, 0 or more")),
             }
         };
+        // `hardware_true` is the default of each hardware-true key; a key given wins
+        let hardware = flag("hardware_true")?;
+        let hw = |key: &str| -> Result<bool, String> {
+            match t.keys("strict").contains(&key) {
+                true => flag(key),
+                false => Ok(hardware),
+            }
+        };
         Ok(StrictSection {
             self_nest: flag("self_nest")?,
             ram_fill: word("ram_fill")?,
@@ -173,11 +194,11 @@ impl StrictSection {
             emmc_ri_enabled: flag("emmc_ri_enabled")?,
             emmc_stream: flag("emmc_stream")?,
             emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
-            gp_timer_hardware: flag("gp_timer_hardware")?,
-            dma_stat_hardware: flag("dma_stat_hardware")?,
-            port_inen_hardware: flag("port_inen_hardware")?,
-            port_data_set_clr_hardware: flag("port_data_set_clr_hardware")?,
-            imask_hardware: flag("imask_hardware")?,
+            gp_timer_hardware: hw("gp_timer_hardware")?,
+            dma_stat_hardware: hw("dma_stat_hardware")?,
+            port_inen_hardware: hw("port_inen_hardware")?,
+            port_data_set_clr_hardware: hw("port_data_set_clr_hardware")?,
+            imask_hardware: hw("imask_hardware")?,
         })
     }
 
@@ -528,6 +549,39 @@ mod tests {
         let im = im.unwrap().strict.core();
         assert!(im.imask_unmaskable && !im.self_nest);
         assert!(!off.strict.core().imask_unmaskable);
+        // the umbrella: every hardware-true key, each overridable, hashed as the keys it sets
+        let all = BoardFile::parse("[os]\n[strict]\nhardware_true = true\n", Path::new("/"));
+        let all = all.unwrap();
+        let each = HARDWARE_TRUE_KEYS
+            .iter()
+            .map(|k| format!("{k} = true\n"))
+            .collect::<String>();
+        let each = BoardFile::parse(&format!("[os]\n[strict]\n{each}"), Path::new("/")).unwrap();
+        assert_eq!(all.strict, each.strict);
+        assert_eq!(
+            crate::os_snap::config_hash(&all),
+            crate::os_snap::config_hash(&each)
+        );
+        assert!(all.strict.gp_timer_hardware && all.strict.dma_stat_hardware);
+        assert!(all.strict.port_inen_hardware && all.strict.port_data_set_clr_hardware);
+        assert!(all.strict.imask_hardware && !all.strict.self_nest && !all.strict.unclaimed_mmr);
+        let but = BoardFile::parse(
+            "[os]\n[strict]\nhardware_true = true\ndma_stat_hardware = false\n",
+            Path::new("/"),
+        );
+        let but = but.unwrap();
+        assert!(!but.strict.dma_stat_hardware && but.strict.imask_hardware);
+        let none = BoardFile::parse("[os]\n[strict]\nhardware_true = false\n", Path::new("/"));
+        assert_eq!(
+            crate::os_snap::config_hash(&none.unwrap()),
+            crate::os_snap::config_hash(&off),
+            "the umbrella off hashes as no table"
+        );
+        let e = BoardFile::parse("[strict]\nhardware_true = 1\n", Path::new("/")).unwrap_err();
+        assert!(
+            e.contains("[strict] hardware_true is `true` or `false`"),
+            "{e}"
+        );
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(
