@@ -28,6 +28,7 @@ pub const STRICT_KEYS: &[&str] = &[
     "dma_stat_hardware",
     "port_inen_hardware",
     "port_data_set_clr_hardware",
+    "imask_hardware",
 ];
 
 /// The `[strict]` table as read.
@@ -114,6 +115,9 @@ pub struct StrictSection {
     /// latch, as `DATA_TGL` (`devices::gpio::PortRules::data_set_clr_latch`). Off: as `DATA`, the
     /// HRM's and the reference boot emulator's.
     pub port_data_set_clr_hardware: bool,
+    /// `imask_hardware`: both cores' `IMASK` read through its MMR has bits 4:0 set
+    /// (`cpu_api::Strict::imask_unmaskable`). Off: the MMR reads the register as stored.
+    pub imask_hardware: bool,
 }
 
 impl StrictSection {
@@ -173,6 +177,7 @@ impl StrictSection {
             dma_stat_hardware: flag("dma_stat_hardware")?,
             port_inen_hardware: flag("port_inen_hardware")?,
             port_data_set_clr_hardware: flag("port_data_set_clr_hardware")?,
+            imask_hardware: flag("imask_hardware")?,
         })
     }
 
@@ -180,6 +185,7 @@ impl StrictSection {
     pub fn core(&self) -> cpu_api::Strict {
         cpu_api::Strict {
             self_nest: self.self_nest,
+            imask_unmaskable: self.imask_hardware,
         }
     }
 
@@ -203,6 +209,7 @@ impl StrictSection {
                 self.port_data_set_clr_hardware,
                 b"strict port_data_set_clr_hardware",
             ),
+            (self.imask_hardware, b"strict imask_hardware"),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -483,6 +490,7 @@ mod tests {
             "dma_stat_hardware = true",
             "port_inen_hardware = true",
             "port_data_set_clr_hardware = true",
+            "imask_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
@@ -516,6 +524,10 @@ mod tests {
         );
         let pd = pd.unwrap().strict.port_rules();
         assert!(pd.data_set_clr_latch && !pd.inen_one);
+        let im = BoardFile::parse("[os]\n[strict]\nimask_hardware = true\n", Path::new("/"));
+        let im = im.unwrap().strict.core();
+        assert!(im.imask_unmaskable && !im.self_nest);
+        assert!(!off.strict.core().imask_unmaskable);
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(

@@ -46,7 +46,7 @@ The interpreter executes the decoder's `Insn`s (`docs/decoder.md`) with the arch
 | --- | --- | --- |
 | EVT0-15 | 0x1FC02000 + 4n | stored |
 | EVT_OVERRIDE | 0x1FC02100 | stored |
-| IMASK | 0x1FC02104 | stored (bits 15:0) |
+| IMASK | 0x1FC02104 | stored (all 32 bits); with `Strict::imask_unmaskable` a read has bits 4:0 set (semantics decision 25) |
 | IPEND | 0x1FC02108 | read-only |
 | ILAT | 0x1FC0210C | a 1 written to bit n clears it while IMASK[n] is 0 (p. 4-34) |
 | L1DM_DCTL, L1DM_DCPLB_DFLT | 0x1FC00004, 0x1FC00010 | stored; ENCPLB (bit 1) enables the data CPLBs |
@@ -93,6 +93,8 @@ Instruction behaviour follows the reference pages; this lists the places where t
 23. **Options in the syntax template.** The decoder spells some options in the row's syntax (`(iu)`, `(x)`, `(z)`, `(w32)`, `(asr)`, `(gt)`, `(v)`, `(hi)`, `(brev)`) and others as a field's text operand (`(s)`, `(co)`, `(r)`, the MAC modes); the dispatcher looks in both. `opts.s` covers the template-spelled ones.
 
 24. **Self-nesting** (p. 4-43, "Self-Nesting of Core Interrupts"; SYSCFG.SNEN, Table 3-7): with `Strict::self_nest` and SNEN set, an interrupt (IVHW to IVG15) at the level being serviced is taken once IPEND[4] is clear (`cec::Cec::pending_nest`). IPEND has one bit per level (p. 4-33) and the PRM does not say how an RTI leaves a self-nested level; the model marks a same-level entry in RETI's bit 0, which no instruction address uses: the entry saves `pc | 1`, and an RTI whose RETI has bit 0 set returns to the address without it and leaves the level's IPEND bit set (`cec::rti_nest`; it also clears RETI's bit 0, which translated code reads as the target). This is the scheme the Blackfin toolchain's simulator describes in its CEC test cases (behaviour only); unconfirmed on silicon. Without `self_nest` SNEN is stored and ignored. The translator's inline pending test (after CLI, STI, the RETI push and pop, RAISE) always leaves for the dispatcher while `self_nest` is on, and the pinned tier leaves such blocks to Cranelift; `tests/strict.rs` runs `self_nest.s` on both tiers.
+
+25. **IMASK's unmaskable bits** (PRM Table 4-30, p. 4-77: bits 4:0, `UNMASKABLE`, R/NW, "always set"). The register keeps what `STI` and an MMR write store, and `CLI` saves it as stored and clears it to 0: the oracle corpus records exactly that (its `CLI` cases save the register as the case set it, 0 included, and leave `IMASK` 0, read through the fixture interface, not the MMR; `res/critical_enter`, `rt/osal_interrupts_restore`), and no corpus case reads the MMR. A unit's master reads the MMR as `0x881F` at the test OS's monitor (the hardware sweep's read pass). With `Strict::imask_unmaskable` (the board's `[strict] imask_hardware`) a read of the MMR returns the register with bits 4:0 set; nothing else changes. Without it the MMR reads the register as stored, which `tests/asm/interp/cli.s` (`cli_clears_imask`) expects. Whether the real `CLI` saves bits 4:0 set too is not measured: the firmware's saved values come from `STI` of words that have them (`0x881F`), so it would not tell. `tests/strict.rs` runs `imask_mmr.s` and `cli.s` on both tiers with and without the key.
 
 ## The boot chain test
 

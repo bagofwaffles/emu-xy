@@ -1309,6 +1309,10 @@ impl Interp {
         }
         match addr {
             cec::EVT_OVERRIDE => self.cec.evt_override,
+            // PRM Table 4-30: bits 4:0 read-only and always set (a unit reads them so)
+            cec::IMASK_ADDR if self.strict.imask_unmaskable => {
+                self.regs.imask | cec::ALWAYS_ENABLED
+            }
             cec::IMASK_ADDR => self.regs.imask,
             cec::IPEND_ADDR => self.regs.ipend & 0xffff,
             cec::ILAT_ADDR => self.regs.ilat & 0xffff,

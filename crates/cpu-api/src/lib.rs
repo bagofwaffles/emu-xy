@@ -133,6 +133,11 @@ pub struct Strict {
     /// SYSCFG.SNEN is obeyed: an interrupt at the level being serviced is taken once RETI is
     /// saved (PRM "Self-Nesting of Core Interrupts", p. 4-43). Off: SNEN is stored and ignored.
     pub self_nest: bool,
+    /// `IMASK` read through its MMR (`0x1FC02104`) has bits 4:0 set: they are read-only and always
+    /// set (PRM Table 4-30, p. 4-77, `UNMASKABLE`), as a unit reads them. The register itself,
+    /// what `CLI` saves and what `STI` and an MMR write store, is unchanged. Off: the MMR reads the
+    /// register as stored.
+    pub imask_unmaskable: bool,
 }
 
 /// A Blackfin+ core as the board sees it. Implemented by `cpu-bf` (both tiers) and the scripted

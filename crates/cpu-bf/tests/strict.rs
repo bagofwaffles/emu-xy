@@ -24,7 +24,10 @@ fn self_nesting_takes_the_same_level_inside_its_handler() {
     };
     let after_raise = prog.sym("after_raise");
     let first_on = prog.sym("first_on");
-    let on = Strict { self_nest: true };
+    let on = Strict {
+        self_nest: true,
+        ..Strict::default()
+    };
     for r in both("self_nest", on).unwrap() {
         assert_eq!(r.r[7], 2, "IVG14 entered twice");
         assert_eq!(r.r[5], 0x21, "the second entry ran inside the first");
@@ -76,5 +79,41 @@ fn self_nesting_takes_the_same_level_inside_its_handler() {
         assert_eq!(r.r[3], after_raise, "taken at task level: a plain RETI");
         assert_eq!(r.r[4], 0x4000);
         assert_eq!(r.r[6], 0);
+    }
+}
+
+/// `imask_unmaskable`: the `IMASK` MMR reads bits 4:0 set (PRM Table 4-30, a unit's 0x881f); the
+/// register, `CLI`'s saved value and `STI` are as without it (the oracle corpus's `CLI` cases: the
+/// saved value is the register as set, `IMASK` 0 after). Off: the MMR reads the register.
+#[test]
+fn imask_reads_its_unmaskable_bits_set() {
+    let on = Strict {
+        imask_unmaskable: true,
+        ..Strict::default()
+    };
+    for (strict, low) in [(Strict::default(), 0), (on, 0x1f)] {
+        let Some(regs) = both("imask_mmr", strict) else {
+            return;
+        };
+        for r in regs {
+            assert_eq!(r.r[0], 0x8800 | low, "the MMR after STI 0x8800");
+            assert_eq!(r.r[1], 0x8800, "CLI saves the register");
+            assert_eq!(r.r[2], low, "the MMR after CLI");
+            assert_eq!(r.r[3], 0x8800 | low, "the MMR after STI of the saved value");
+            assert_eq!(r.r[4], 0, "CLI after CLI saves 0");
+            assert_eq!(
+                r.r[5],
+                0x8800 | low,
+                "an MMR write stores, the read sets 4:0"
+            );
+            assert_eq!(r.imask, 0x8800, "the register as stored");
+        }
+    }
+    // the cli test's program: what it reads through the MMR gains bits 4:0 and nothing else
+    let regs = both("cli", on).unwrap();
+    for r in regs {
+        assert_eq!((r.r[1], r.r[2], r.r[3]), (0x881f, 0x1f, 0x881f));
+        assert_eq!(r.r[4], 0x5b26_fa3f);
+        assert_eq!(r.r[5], 0x5b26_fa27, "CLI saves the register as stored");
     }
 }
