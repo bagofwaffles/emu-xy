@@ -158,7 +158,7 @@ and the ROM table at `0x20010000` lists the other eleven pages. Read by their pe
 
 `constants.tsv` (edited by hand) holds the registers whose value a public specification
 fixes and the unit showed, and the revision IDs below ("Words a manual or a public source
-explains"): 269 words.
+explains"): 272 words.
 
 - the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
 - each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
@@ -475,6 +475,15 @@ copied).
   +`0x800`; a second watchdog would read its reset `CTL` (`0x0AD0`, disabled) unless the chain
   had started it with WDOG0's count. Nothing is instantiated; the two rows stay in `known.tsv`
   with this reading. A unit pass that writes WDOG0's `CNT` and reads +`0x804` would settle it.
+
+- **TIMER0 repeats its register set every `0x400` for reads; the SPORT pages do not** (measured).
+  At `+0x400`, `+0x800` and `+0xC00` the read pass read every timer word equal to the one it
+  repeats, so `devices::timer` now answers those reads from the register repeated (timer.md,
+  "Repeats"), and the three repeats of the revision ID are constants; writes there are stored at
+  their own address, as before. The survey read the SPORT pages' `0x40` words at `+0x07C` of
+  every `0x80` as the half-SPORT's register file repeating; the fixture does not show that: past
+  `+0x100` every other word of the page faults, so only the identification word repeats, and it
+  is modelled as 64 constants (above), not as an alias.
 
 ## Status and set/clear registers the models now read as the manual says
 

@@ -500,6 +500,9 @@ fn the_measured_tables_agree_with_the_fixture() {
         0x2004_00fc,
         0x2004_017c,
         0x2004_3000,
+        0x2004_3400,
+        0x2004_3800,
+        0x2004_3c00,
     ];
     for base in [0x2004_d000u32, 0x2004_e000] {
         want.extend((0..32).map(|k| base + 0x80 * k + 0x7c));

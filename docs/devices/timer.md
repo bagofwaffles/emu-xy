@@ -144,3 +144,16 @@ TIMER0's word at `+0x000`, which the HRM's register list leaves out, reads `0x40
 revision ID, `TIMER_REVID` in a public BF60x header). The OS board serves it as a read-only constant
 before the timer model sees the access ([measured.md](measured.md), "Words a manual or a public
 source explains").
+
+## Repeats
+
+A unit reads the register set again at `+0x400`, `+0x800` and `+0xC00` (`0x20043400` to
+`0x20043DFF`): every word the read pass read there equals the word `0x400`, `0x800` or `0xC00`
+below it (the revision ID, the masks' reset value `0xFF`, each timer's count), and the words
+between the sets fault, as at `+0x200` to `+0x3FF`. The HRM lists the set once. The model
+answers a read of a repeat as a read of the register it repeats (a counter reads its live
+count); the revision ID's repeats are read-only constants (`constants.tsv`). Writes are not
+repeated: what a write to a repeat does on the silicon is not measured, so it is stored at its
+own address and changes no register, as before ([measured.md](measured.md), "Words a manual or a
+public source explains").
+

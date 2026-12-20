@@ -106,6 +106,13 @@ use std::io::{Read, Write};
 
 /// The block's base.
 pub const TIMER_BASE: u32 = 0x2004_3000;
+/// The register set's span; a unit reads it again every [`ALIAS_STEP`] up to [`ALIAS_SPAN`]
+/// (`docs/devices/timer.md`, "Repeats").
+pub const REGS_SPAN: u32 = 0x200;
+/// The repeat's step.
+pub const ALIAS_STEP: u32 = 0x400;
+/// The span the repeats fill.
+pub const ALIAS_SPAN: u32 = 0x1000;
 /// `TIMER0_RUN`.
 pub const RUN: u32 = TIMER_BASE + 0x04;
 /// `TIMER0_RUN_SET`.
@@ -635,10 +642,27 @@ impl Device for Timer {
     }
 
     fn claims(&self) -> Vec<Range> {
-        vec![Range::new(TIMER_BASE, 0x200)]
+        // the registers at +000 to +1ff, repeated for reads at +400, +800 and +c00
+        vec![Range::new(TIMER_BASE, ALIAS_SPAN)]
     }
 
     fn read(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width) -> MmrRead {
+        let off = addr - TIMER_BASE;
+        if off & (ALIAS_STEP - 1) >= REGS_SPAN {
+            // between the register sets: storage, as before (the measured faults come first)
+            return MmrRead::Backing;
+        }
+        if off >= ALIAS_STEP {
+            // a repeat reads the register it repeats (docs/devices/timer.md, "Repeats")
+            let reg = TIMER_BASE + (off & (ALIAS_STEP - 1));
+            return match self.read(ctx, reg, width) {
+                MmrRead::Backing => {
+                    let word = ctx.backing_u32(reg & !3);
+                    MmrRead::Value((u64::from(word) >> (8 * (addr & 3))) & width.mask())
+                }
+                v => v,
+            };
+        }
         let lane = |v: u32| MmrRead::Value((u64::from(v) >> (8 * (addr & 3))) & width.mask());
         match addr & !3 {
             RUN => lane(self.run),
@@ -658,6 +682,10 @@ impl Device for Timer {
     }
 
     fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width, value: u64) -> MmrWrite {
+        if addr - TIMER_BASE >= REGS_SPAN {
+            // a repeat or the space between: stored at its own address, as before
+            return MmrWrite::Backing;
+        }
         let v = value as u32 & 0xff;
         let keep = match (addr & !3, Timer::tmr_reg(addr)) {
             (DATA_IMSK | STAT_IMSK | TRG_MSK | STOP_CFG, _) => Some(TIMER_BITS),
@@ -888,6 +916,42 @@ mod tests {
         t2.restore(&mut s.as_slice()).unwrap();
         assert_eq!(t2.run, 1);
         assert_eq!(t2.cclk_hz, DEFAULT_CCLK_HZ);
+    }
+
+    /// The register set reads again at +400, +800 and +c00, as a unit shows; a write there is
+    /// stored at its own address and reaches no register.
+    #[test]
+    fn the_registers_repeat_for_reads() {
+        let (mut b, _log) = bus();
+        let sec = add(&mut b, Sec::new());
+        add(&mut b, Timer::with_default_clock(sec));
+        w32(&mut b, DATA_IMSK, 0xff);
+        w32(&mut b, TMR0_CFG + 0x20 * 3, 0x2c);
+        w32(&mut b, per(3), 1234);
+        w32(&mut b, RUN_SET, 0x08);
+        for k in 1..4 {
+            let at = |a: u32| a + ALIAS_STEP * k;
+            assert_eq!(r32(&mut b, at(RUN)), 0x08);
+            assert_eq!(r32(&mut b, at(DATA_IMSK)), 0xff);
+            let own = r32(&mut b, per(3));
+            assert_eq!(r32(&mut b, at(per(3))), own, "PER as at its own address");
+            assert_eq!(
+                r32(&mut b, at(RUN_SET)),
+                0,
+                "write-only, as at its own address"
+            );
+            assert_eq!(b.read(at(RUN) + 1, Width::B1).unwrap(), 0, "any width");
+        }
+        w32(&mut b, RUN_CLR + ALIAS_STEP, 0x08);
+        assert_eq!(r32(&mut b, RUN), 0x08, "a write to a repeat stops nothing");
+        assert_eq!(
+            b.backing(RUN_CLR + ALIAS_STEP, Width::B4),
+            0x08,
+            "it is stored"
+        );
+        // between the sets: storage
+        w32(&mut b, TIMER_BASE + 0x600, 5);
+        assert_eq!(r32(&mut b, TIMER_BASE + 0x600), 5);
     }
 
     /// A timer stopped and started again within a period: the tick left from the first train
