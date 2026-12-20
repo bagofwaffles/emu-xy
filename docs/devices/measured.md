@@ -435,6 +435,16 @@ copied).
   `0x20201FE0`): read/write, reset to the tidemark the interconnect was built with. They stay
   listed (a write could change them; a preset needs a measured write first).
 
+- **`PADS0` +`0x040` and `DPM0` +`0x008` to +`0x018`: named, not modelled** (public source and
+  measured). A public BF60x register header (`defBF60x_base.h`, offsets and names only) names
+  `PADS0` +`0x040` `PORTS_HYST`, the ports' input hysteresis enables (the unit reads `0x7F`), and
+  `DPM0` +`0x008` to +`0x018` `CCBF_DIS`, `CCBF_EN`, `CCBF_STAT`, `CCBF_STAT_STKY` and
+  `SCBF_DIS`, clock-buffer controls and their status (each reads 1). Neither the HRM nor the
+  header gives a value, and the controls are written by software, so a constant could shadow a
+  write: they stay in `known.tsv` under these names until a read before any boot stage, or a
+  write and read back, says whether 1 and `0x7F` are reset values. `PADS0` +`0x020` (`0x2AAA`)
+  and +`0x024` (`0x0A`) have no public name.
+
 ## Status and set/clear registers the models now read as the manual says
 
 Where the read pass showed a model reading something the manual rules out, and the manual says
