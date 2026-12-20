@@ -61,6 +61,13 @@ addr	value	name	source
 20013ff4	00000090	CTI (ARM part 906) CIDR1	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
 20013ff8	00000005	CTI (ARM part 906) CIDR2	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
 20013ffc	000000b1	CTI (ARM part 906) CIDR3	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
+20014cfc	00000002	STM STMDMAIDR	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): the DMA transfer identification register, read-only; measured 2
+20014df4	00000080	STM STMHEMASTR	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): the hardware event master number, read-only; measured 80
+20014df8	00100035	STM STMHEFEAT1R	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): hardware event feature register 1, read-only; measured
+20014dfc	00000001	STM STMHEIDR	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): hardware event ID register, read-only; measured 1
+20014ea0	006587d1	STM STMSPFEAT1R	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): stimulus port feature register 1, read-only; measured
+20014ea4	000104f2	STM STMSPFEAT2R	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): stimulus port feature register 2, read-only; measured
+20014ea8	0000007f	STM STMSPFEAT3R	CoreSight STM (ARM part 962) by offset (Linux drivers/hwtracing/coresight/coresight-stm.c, GPL-2, offsets only): stimulus port feature register 3, read-only; measured
 20014fc8	00010000	STM (ARM part 962) DEVID	CoreSight device configuration and type (ARM IHI 0029)
 20014fcc	00000063	STM (ARM part 962) DEVTYPE	CoreSight device configuration and type (ARM IHI 0029)
 20014fd0	00000004	STM (ARM part 962) PIDR4	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
@@ -117,6 +124,9 @@ addr	value	name	source
 20017ff4	00000090	TMC (ARM part 961) CIDR1	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
 20017ff8	00000005	TMC (ARM part 961) CIDR2	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
 20017ffc	000000b1	TMC (ARM part 961) CIDR3	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)
+20018000	000000ff	TPIU supported port sizes	CoreSight TPIU (ARM part 912) by offset (Nordic nRF9160 product specification, TPIU register list, offsets only): +000, read-only: port widths 1 to 8 bits; measured by the read and dense passes
+20018100	0000011f	TPIU supported trigger modes	CoreSight TPIU (ARM part 912) by offset (Nordic nRF9160 product specification, TPIU register list, offsets only): +100, read-only; measured
+20018200	0003000f	TPIU supported test patterns	CoreSight TPIU (ARM part 912) by offset (Nordic nRF9160 product specification, TPIU register list, offsets only): +200, read-only; measured
 20018fc8	000000a0	TPIU (ARM part 912) DEVID	CoreSight device configuration and type (ARM IHI 0029)
 20018fcc	00000011	TPIU (ARM part 912) DEVTYPE	CoreSight device configuration and type (ARM IHI 0029)
 20018fd0	00000004	TPIU (ARM part 912) PIDR4	CoreSight component and peripheral identification (ARM IHI 0029, the CoreSight Architecture Specification, which the Blackfin+ PRM names)

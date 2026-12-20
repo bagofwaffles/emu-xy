@@ -158,7 +158,7 @@ and the ROM table at `0x20010000` lists the other eleven pages. Read by their pe
 
 `constants.tsv` (edited by hand) holds the registers whose value a public specification
 fixes and the unit showed, and the revision IDs below ("Words a manual or a public source
-explains"): 257 words.
+explains"): 267 words.
 
 - the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
 - each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
@@ -414,6 +414,26 @@ copied).
   and the logs of their first 1.5 s from reset (the bootloaders) show no access to these words.
   A write to one changes nothing a read sees; whether the silicon ignores writes too is not
   measured.
+
+- **The STM's and the TPIU's feature words, now read-only constants** (`constants.tsv`, 10
+  words; public source and measured). The offsets come from public register descriptions, used
+  for offsets and names only: Linux's CoreSight STM driver (`drivers/hwtracing/coresight/
+  coresight-stm.c`) for the STM at `0x20014000` and the TPIU register list of Nordic's nRF9160
+  product specification for the TPIU at `0x20018000`. Read-only there, and read by the dense pass:
+  `STMDMAIDR` (+`0xCFC`, 2), `STMHEMASTR` (+`0xDF4`, `0x80`), `STMHEFEAT1R` (+`0xDF8`,
+  `0x00100035`), `STMHEIDR` (+`0xDFC`, 1), `STMSPFEAT1R` to `3R` (+`0xEA0` to +`0xEA8`,
+  `0x006587D1`, `0x000104F2`, `0x7F`), and the TPIU's supported port sizes (+`0x000`, `0xFF`),
+  trigger modes (+`0x100`, `0x11F`) and test patterns (+`0x200`, `0x3000F`). The rows left in
+  `known-dense.tsv` now carry the names these sources give, and stay there because a write
+  changes them or the boot chain may have written them: the STM's `STMHEMCR` and `STMTCSR` (trace
+  ID 3, which software sets), the funnel's control and priority words, the two TMCs' (one an ETF,
+  one an ETR by their `DEVID`) RAM size, status, read data and formatter status words, the TPIU's
+  current port size, formatter control and integration words. The three SCB0 words at
+  `0x202C4040`, `0x202C5040` and `0x202C6040` that read 4 are the `wr_tidemark` registers of the
+  interconnect's internal bridges IB2 to IB4 (Arm NIC-301 technical reference manual, DDI 0397G,
+  Tables 3-1 and 3-2, matched by the GPV layout and the interconnect's identification at
+  `0x20201FE0`): read/write, reset to the tidemark the interconnect was built with. They stay
+  listed (a write could change them; a preset needs a measured write first).
 
 ## Status and set/clear registers the models now read as the manual says
 

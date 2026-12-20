@@ -825,6 +825,20 @@ mod tests {
         ] {
             assert_eq!(t.check(a), MeasuredRead::Constant(v), "{a:08x}");
         }
+        // the STM's and the TPIU's read-only feature words; their control registers are storage
+        assert_eq!(t.check(0x2001_4dfc), MeasuredRead::Constant(1), "STMHEIDR");
+        assert_eq!(
+            t.check(0x2001_8000),
+            MeasuredRead::Constant(0xff),
+            "TPIU sizes"
+        );
+        assert_eq!(t.check(0x2001_4e80), MeasuredRead::Plain, "STMTCSR");
+        assert_eq!(
+            t.check(0x2001_8004),
+            MeasuredRead::Plain,
+            "TPIU current size"
+        );
+        assert_eq!(t.check(0x202c_4040), MeasuredRead::Plain, "wr_tidemark");
         // the registers beside them are the devices'
         assert_eq!(t.check(0x2004_3004), MeasuredRead::Plain, "TIMER0_RUN");
         assert_eq!(t.check(0x2005_7004), MeasuredRead::Plain, "SPI2_CTL");
