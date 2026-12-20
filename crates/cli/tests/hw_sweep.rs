@@ -30,7 +30,10 @@
 //!   `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise. The passes run
 //!   one at a time: they share `sweep.py`'s build directory. The timer cases run with the GP
 //!   timers' hardware-true rules (`[strict] gp_timer_hardware`, `docs/board.md`) on the timed
-//!   tier, so their `time` rules are compared between the two sides too.
+//!   tier, so their `time` rules are compared between the two sides too. Every pass runs a
+//!   second time with every hardware-true rule (`sweep.py --hardware-true`, the board's
+//!   `[strict] hardware_true`), against the known list's entries for that setting (its
+//!   `setting` column: `default`, `hardware-true`, or empty for both).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -548,7 +551,12 @@ fn emulator_matches(name: &str, known: &str, sweep_args: &[&str]) {
     }
     let _one = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
-    let dir = scratch(&format!("pass-{name}")).expect("a scratch directory");
+    let setting = if sweep_args.contains(&"--hardware-true") {
+        "-hardware-true"
+    } else {
+        ""
+    };
+    let dir = scratch(&format!("pass-{name}{setting}")).expect("a scratch directory");
     let emu = dir.join(format!("emu-{name}.tsv"));
     let sweep = root().join("tools/hw-sweep/sweep.py");
     let mut cmd = Command::new("python3");
@@ -684,4 +692,90 @@ fn the_emulator_slave_read_pass_matches_the_unit() {
 #[test]
 fn the_emulator_case_timer_pass_matches_the_unit() {
     emulator_pass_matches_the_unit_with("case-timer", &["--gp-timer-hardware", "--timed"]);
+}
+
+/// `sweep.py ARGS --hardware-true` (every hardware-true rule, the board's `[strict]
+/// hardware_true`) against the fixture `unit-NAME.tsv`, apart from the entries of the known list
+/// `known-KNOWN.tsv` that hold under that setting (its `setting` column).
+fn emulator_matches_hardware_true(name: &str, known: &str, sweep_args: &[&str]) {
+    let mut all = sweep_args.to_vec();
+    all.push("--hardware-true");
+    emulator_matches(name, known, &all);
+}
+
+#[test]
+fn the_emulator_read_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true("master-p2-read", "read", &["emu", "--pass", "read"]);
+}
+
+#[test]
+fn the_emulator_dense_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true("master-p2-dense", "dense", &["emu", "--pass", "dense"]);
+}
+
+#[test]
+fn the_emulator_fault_status_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "master-p2-fault-status",
+        "fault-status",
+        &["emu", "--pass", "fault-status"],
+    );
+}
+
+#[test]
+fn the_emulator_mask_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true("master-p2-mask", "mask", &["emu", "--pass", "mask"]);
+}
+
+#[test]
+fn the_emulator_mask_2_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "master-p2-mask-2",
+        "mask-2",
+        &["emu", "--pass", "mask", "--tier", "2"],
+    );
+}
+
+#[test]
+fn the_emulator_fault_status_clear_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "master-p2-fault-status-clear",
+        "fault-status-clear",
+        &["emu", "--pass", "fault-status", "--clear-status"],
+    );
+}
+
+#[test]
+fn the_emulator_fault_status_clear_second_run_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "master-p2-fault-status-clear2",
+        "fault-status-clear2",
+        &[
+            "emu",
+            "--pass",
+            "fault-status",
+            "--clear-status",
+            "--repeat",
+            "2",
+        ],
+    );
+}
+
+#[test]
+fn the_emulator_slave_read_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "slave-p2-read",
+        "slave",
+        &["emu-session", "--core", "slave"],
+    );
+}
+
+/// The timer cases with every hardware-true rule (the timer rules among them), timed.
+#[test]
+fn the_emulator_case_timer_pass_matches_the_unit_hardware_true() {
+    emulator_matches_hardware_true(
+        "master-p2-case-timer",
+        "case-timer",
+        &["emu", "--pass", "case-timer", "--timed"],
+    );
 }

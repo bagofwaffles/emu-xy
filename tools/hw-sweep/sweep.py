@@ -645,7 +645,7 @@ def script(reqs, start_ns, pre=()):
 
 # `[os]` lines every emulator board gets (`--no-presets`: `reset_values = false`).
 OS_KEYS = []
-STRICT_KEYS = []                # the board's [strict] keys (--gp-timer-hardware)
+STRICT_KEYS = []                # the board's [strict] keys (--hardware-true, --gp-timer-hardware)
 
 
 def board_file(bootloader, testos, limit_ns, interp=False, run_keys=(), cpu=None):
@@ -2701,8 +2701,8 @@ def case_report(unit_path, emu_path, known_path=None):
     ru, ufrom = case_r(ur)
     re_, efrom = case_r(er)
     ud, ed = case_derive(ur, ru), case_derive(er, re_)
-    known = [(k['case'], k['step'], k['reason']) for k in read_tsv(known_path)] \
-        if known_path and os.path.exists(known_path) else []
+    known = [(k['case'], k['step'], k['reason'])
+             for k in known_rows(known_path, known_setting(eh))]
     used, unlisted = set(), 0
     untimed = eh.get('cpu') != 'timed'
     texts = case_texts(uh.get('pass'))
@@ -3157,13 +3157,35 @@ def known_name(addrs):
     return '%08x-%08x' % (lo, hi) + ('' if step == 4 else '/%x' % step)
 
 
-def read_known(path):
-    """[((first, last, stride), width, kind, mask or None, reason, removes)] of a known.tsv. An
-    entry's addresses are one (`a`) or a range (`a-b`, every word; `a-b/s`, every s bytes)."""
+KNOWN_SETTINGS = ('default', 'hardware-true')
+
+
+def known_setting(head):
+    """The setting an emulator record ran under, for its known list: `hardware-true` with the
+    board's `[strict] hardware_true` (--hardware-true), else `default`."""
+    return 'hardware-true' if 'hardware_true=true' in head.get('strict', '').split() \
+        else 'default'
+
+
+def known_rows(path, setting=None):
+    """The rows of a known list that hold under `setting` (None: all). A list may have a
+    `setting` column: `default` (an entry that exists only because the default is the reference
+    boot emulator's reading), `hardware-true` (one that exists only with the hardware-true rules),
+    or empty for both."""
+    rows = read_tsv(path) if path and os.path.exists(path) else []
+    for r in rows:
+        if r.get('setting', '') not in ('',) + KNOWN_SETTINGS:
+            raise ValueError('%s: setting %r is not one of %s' % (path, r['setting'],
+                                                                 ', '.join(KNOWN_SETTINGS)))
+    return [r for r in rows if setting is None or r.get('setting', '') in ('', setting)]
+
+
+def read_known(path, setting=None):
+    """[((first, last, stride), width, kind, mask or None, reason, removes)] of a known.tsv, the
+    entries that hold under `setting` (`known_rows`). An entry's addresses are one (`a`) or a
+    range (`a-b`, every word; `a-b/s`, every s bytes)."""
     out = []
-    if not path or not os.path.exists(path):
-        return out
-    for r in read_tsv(path):
+    for r in known_rows(path, setting):
         m = r['mask']
         out.append((known_addrs(r['addr']), int(r['width']), r['kind'],
                     None if m == '*' else int(m, 16), r['reason'], r.get('removes', '')))
@@ -3199,14 +3221,15 @@ def report(unit_path, emu_path, known_path=None):
     if up != ep:
         sys.exit('compare: %s is a %s pass, %s a %s pass' % (unit_path, up, emu_path, ep))
     diffs = differences(ur, er)
-    known = read_known(known_path)
+    known = read_known(known_path, known_setting(eh))
     unlisted, stale = check_known(diffs, known)
     listed = set(map(id, diffs)) - set(map(id, unlisted))
     lines = ['# hw-sweep comparison', '',
              '- unit: %s (%s, %s, %s)' % (os.path.basename(unit_path), uh.get('side', '?'),
                                          uh.get('core', '?'), uh.get('point', '?')),
-             '- emu: %s (%s, %s, %s)' % (os.path.basename(emu_path), eh.get('side', '?'),
-                                        eh.get('core', '?'), eh.get('point', '?')),
+             '- emu: %s (%s, %s, %s, %s setting)' % (
+                 os.path.basename(emu_path), eh.get('side', '?'), eh.get('core', '?'),
+                 eh.get('point', '?'), known_setting(eh)),
              '- %d rows compared, %d differences: %d listed in the known list, %d not; %d known '
              'entries no longer differ' % (len(set(ur) | set(er)), len(diffs), len(listed),
                                            len(unlisted), len(stale)), '']
@@ -5840,6 +5863,8 @@ def slave_meta(spec, bootloader=None, testos=None, label=None, side='unit', path
         meta['chain'] = meta['chain'].replace('first-stage=factory', 'first-stage=emu-xy') \
             .replace('start=ram-boot', 'start=%s' % path)
         meta['emu_xy'] = git_commit()
+        if STRICT_KEYS:
+            meta['strict'] = ' '.join(k.replace(' ', '') for k in STRICT_KEYS)
     return meta
 
 
@@ -6427,6 +6452,10 @@ def main():
     ap.add_argument('--gp-timer-hardware', action='store_true',
                     help='emu, emu-session: the GP timers\' hardware-true rules (the board\'s '
                          '`[strict] gp_timer_hardware = true`, docs/board.md)')
+    ap.add_argument('--hardware-true', action='store_true',
+                    help='emu, emu-session: every hardware-true rule, the GP timers\' included '
+                         '(the board\'s `[strict] hardware_true = true`, docs/board.md); compare '
+                         'then checks the known list\'s entries for that setting')
     a = ap.parse_args()
     a.pass_ = mask_pass_of(a.pass_, a.tier, a.owners_go)
     if a.repeat < 1 or (a.repeat > 1 and a.cmd != 'emu'):
@@ -6439,6 +6468,8 @@ def main():
         OS_KEYS.append('reset_values = false')
     if a.gp_timer_hardware:
         STRICT_KEYS.append('gp_timer_hardware = true')
+    if a.hardware_true:
+        STRICT_KEYS.append('hardware_true = true')
     if a.cases and a.pass_ not in CASE_TIERS:
         sys.exit('--cases is for the case passes')
     only = [x for x in (a.cases or '').split(',') if x] or None

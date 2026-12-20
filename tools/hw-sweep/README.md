@@ -152,6 +152,20 @@ covers understood differences: the address is one word (`20000000`), every word 
 when a difference is on no row, or a row covers no difference (a fix that has landed: take the
 row out).
 
+**Two settings.** `sweep.py emu` and `emu-session` take `--hardware-true`: the emulator's board
+gets `[strict] hardware_true = true`, every rule where a unit and the reference boot emulator
+differ that emu-xy keeps reference-compatible by default (DMA `STAT`, the ports' `INEN` and
+`DATA_SET`/`DATA_CLR`, `IMASK`'s unmaskable bits, the GP timers; `docs/board.md`, "Strict
+behaviours", and `docs/devices/measured.md`, "Hardware-true keys"). The record's header names it
+(`# strict hardware_true=true`), and `compare` then uses the entries of the known list that hold
+under that setting. A known list may have a seventh column, `setting`: `default` for an entry
+that exists only because the default is the reference's reading (it is checked, and must still
+differ, on a default run), `hardware-true` for one that exists only with those rules, empty for
+both. A list without the column holds under both. The report's `emu` line names the setting. Both
+settings of every pass are checked against the fixtures (`crates/cli/tests/hw_sweep.rs`), so
+each list is exact under each. `--gp-timer-hardware` still gives the timers' rules alone, and
+counts as the default setting for the known lists.
+
 ```bash
 python3 -I tools/hw-sweep/sweep.py mask UNIT.tsv --out FIXTURE.tsv
 python3 -I tools/hw-sweep/sweep.py read-faults READ-FIXTURE.tsv DENSE-FIXTURE.tsv \
@@ -590,7 +604,8 @@ graceful stop and `STAT_ILAT`'s write-one-to-clear only with `--gp-timer-hardwar
 T4 and T6 request times are a period after the start and T6's graceful stop is immediate, and
 from T8 on each case fails to put `STAT_ILAT` back. `time` rules are compared between the sides
 only on the timed tier; on the others each side is still checked against the manual. The test
-(`crates/cli/tests/hw_sweep.rs`) runs the pass with `--gp-timer-hardware --timed`.
+(`crates/cli/tests/hw_sweep.rs`) runs the pass with `--gp-timer-hardware --timed`, and again
+with `--hardware-true --timed`.
 
 T6's abrupt stop misses its tolerance of 150 counts on both sides (unit 162): the poll's first
 read saw the timer stopped, and the 162 counts are the cost of the op that wrote `RUN_CLR`

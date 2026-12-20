@@ -176,6 +176,42 @@ class BoardFile(unittest.TestCase):
         self.assertEqual(lines[i + 1], 'gp_timer_hardware = true')
 
 
+class KnownSettings(unittest.TestCase):
+    """A known list's `setting` column: an entry for `default` or `hardware-true` holds only for
+    an emulator record of that setting, an empty one for both."""
+
+    def test_the_setting_comes_from_the_records_strict_header(self):
+        self.assertEqual(sweep.known_setting({}), 'default')
+        self.assertEqual(sweep.known_setting({'strict': 'gp_timer_hardware=true'}), 'default')
+        self.assertEqual(sweep.known_setting({'strict': 'hardware_true=true'}), 'hardware-true')
+
+    def test_entries_hold_under_their_setting(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'known.tsv')
+            with open(p, 'w') as f:
+                f.write('addr\twidth\tkind\tmask\treason\tremoves\tsetting\n'
+                        '100\t32\tvalue\t1\tboth\t-\t\n'
+                        '104\t32\tvalue\t1\treference\t-\tdefault\n'
+                        '108\t32\tvalue\t1\tunit\t-\thardware-true\n')
+            name = lambda rows: [r[4] for r in rows]
+            self.assertEqual(name(sweep.read_known(p)), ['both', 'reference', 'unit'])
+            self.assertEqual(name(sweep.read_known(p, 'default')), ['both', 'reference'])
+            self.assertEqual(name(sweep.read_known(p, 'hardware-true')), ['both', 'unit'])
+            with open(p, 'a') as f:
+                f.write('10c\t32\tvalue\t1\tbad\t-\thardware\n')
+            with self.assertRaises(ValueError):
+                sweep.read_known(p)
+
+    def test_hardware_true_reaches_the_board(self):
+        sweep.STRICT_KEYS.append('hardware_true = true')
+        try:
+            text = sweep.board_file('b.ldr', 't.ldr', 1_000_000_000)
+        finally:
+            sweep.STRICT_KEYS.clear()
+        lines = text.splitlines()
+        self.assertEqual(lines[lines.index('[strict]') + 1], 'hardware_true = true')
+
+
 class Records(unittest.TestCase):
     def test_runs_expand_over_the_blocks_probes(self):
         blocks = [('b0', [(0x100, 4, None, None), (0x104, 4, 'skip', {'reason': 'x'}),
