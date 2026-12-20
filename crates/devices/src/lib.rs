@@ -52,6 +52,7 @@
 
 pub mod bootloader;
 pub mod bridge;
+pub mod can;
 pub mod cgu;
 pub mod chip;
 pub mod core_timer;

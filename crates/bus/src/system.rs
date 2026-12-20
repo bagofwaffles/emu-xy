@@ -1342,8 +1342,13 @@ impl SystemBus {
             w.put_u32(end)?;
         }
         self.shared.timeline.write_to(w)?;
-        w.put_u32(self.devices.len() as u32)?;
+        // a stateless device (`Device::stateless`) is left out, so adding one keeps the format
+        let saved = self.devices.iter().filter(|d| !d.stateless()).count();
+        w.put_u32(saved as u32)?;
         for (d, name) in self.devices.iter().zip(&self.names) {
+            if d.stateless() {
+                continue;
+            }
             w.put_str(name)?;
             let mut buf = Vec::new();
             d.snapshot(&mut buf)?;
@@ -1454,10 +1459,13 @@ impl SystemBus {
         *self.shared.timeline = Timeline::read_from(r)?;
         self.shared.outbox.clear();
         let nd = r.get_u32()? as usize;
-        if nd != self.devices.len() {
+        if nd != self.devices.iter().filter(|d| !d.stateless()).count() {
             return Err(invalid("bus: device count differs"));
         }
         for (d, name) in self.devices.iter_mut().zip(&self.names) {
+            if d.stateless() {
+                continue;
+            }
             let got = r.get_str(256)?;
             if &got != name {
                 return Err(invalid(format!("bus: device {got} where {name} expected")));
@@ -2354,6 +2362,49 @@ mod tests {
         // a bus with a different device set refuses
         let mut d = SystemBus::new(CoreId(0), MemoryMap::bf703_with_ddr(0x1000));
         assert!(d.restore(&mut s.as_slice()).is_err());
+    }
+
+    /// A device whose state is the backing store alone.
+    struct Plain;
+
+    impl Device for Plain {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn claims(&self) -> Vec<Range> {
+            vec![Range::new(0x2006_c000, 0x10)]
+        }
+        fn snapshot(&self, _: &mut dyn Write) -> std::io::Result<()> {
+            panic!("a stateless device is not saved")
+        }
+        fn restore(&mut self, _: &mut dyn Read) -> std::io::Result<()> {
+            panic!("a stateless device is not restored")
+        }
+        fn stateless(&self) -> bool {
+            true
+        }
+    }
+
+    /// A stateless device is left out of the snapshot: a bus that gains one writes the bytes it
+    /// wrote without it and restores a snapshot taken without it, and the backing store it
+    /// answers from goes with the bus.
+    #[test]
+    fn stateless_devices_keep_the_snapshot_format() {
+        let snap = |b: &SystemBus| {
+            let mut s = Vec::new();
+            b.snapshot(&mut s).unwrap();
+            s
+        };
+        let mut without = SystemBus::new(CoreId(0), MemoryMap::bf703_with_ddr(0x1000));
+        without.write(0x2006_c004, Width::B4, 7).unwrap();
+        let mut with = SystemBus::new(CoreId(0), MemoryMap::bf703_with_ddr(0x1000));
+        with.add_device(Box::new(Plain)).unwrap();
+        with.write(0x2006_c004, Width::B4, 7).unwrap();
+        assert_eq!(snap(&with), snap(&without));
+        let old = snap(&without);
+        with.write(0x2006_c004, Width::B4, 9).unwrap();
+        with.restore(&mut old.as_slice()).unwrap();
+        assert_eq!(with.read(0x2006_c004, Width::B4).unwrap(), 7);
     }
 
     /// Streams `last` bytes of DDR over the next 1000 ns at every write.

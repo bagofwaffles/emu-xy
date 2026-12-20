@@ -4,8 +4,6 @@
 # master's chip, after its own boot chain (the factory ROM booting it from the master over SPI,
 # then the test OS's slave image).
 addr	width	kind	mask	reason	removes	setting
-2006c2a4	32	value	40	CAN INT bit 6 (CANTX, R/NW: the level the CAN sees on its transmit pin, recessive 1, HRM Table 27-21) reads 1 on the slave as on the master (known.tsv); emu-xy keeps storage	a CAN model of the pin status
-2006d2a4	32	value	40	CAN INT bit 6 (CANTX, R/NW: the level the CAN sees on its transmit pin, recessive 1, HRM Table 27-21) reads 1 on the slave as on the master (known.tsv); emu-xy keeps storage	a CAN model of the pin status
 200b1040	32	value	80000	CRC1 STAT and RESULT_CUR hold the slave chain's last CRC (a run value; the master's differs, known.tsv)	an emulator pass through the factory chain
 200b1050	32	value	5a80ed22	CRC1 STAT and RESULT_CUR hold the slave chain's last CRC (a run value; the master's differs, known.tsv)	an emulator pass through the factory chain
 2007c030	32	value	6000	DMA STAT: the unit reads the bus-width fields, 00006000 (MBWID 1, PBWID 2, HRM Table 19-30); emu-xy's default reads 0 there, as the reference boot emulator does, whose replay compares every STAT read; with [strict] dma_stat_hardware (--hardware-true) emu-xy reads them too (docs/devices/dma.md)	dma_stat_hardware by default	default

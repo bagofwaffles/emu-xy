@@ -1758,6 +1758,14 @@ impl OsBoard {
         file.strict.apply(slave.as_mut())?;
         file.strict.bus(&mut mb, d(ids::SEC));
         file.strict.bus(&mut sb, d(ids::SEC));
+        // CAN0 and CAN1 at rest, on both chips (`devices::can`): the last devices, stateless, so
+        // no other device's id and no snapshot changes
+        for b in [&mut mb, &mut sb] {
+            for k in 0..2 {
+                b.add_device(Box::new(devices::can::Can::new(k)))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         // the read faults measured on the master only (the slave's read pass skipped them);
         // the constants, reset values and write masks on both (a BF703 each)
         if !os.no_read_faults || !os.no_id_registers {

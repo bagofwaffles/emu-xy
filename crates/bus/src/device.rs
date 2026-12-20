@@ -103,6 +103,15 @@ pub trait Device {
     /// The inverse of `snapshot`, into an instance built the same way.
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()>;
 
+    /// Whether the device keeps no state of its own: what it answers follows from its
+    /// configuration and the MMR backing store, which the bus saves itself. Such a device is
+    /// left out of the bus snapshot (its `snapshot` and `restore` are not called), so a board
+    /// that gains one keeps its snapshot format and restores the snapshots taken before. The
+    /// default is `false`.
+    fn stateless(&self) -> bool {
+        false
+    }
+
     /// Whether a read of `addr` with `width` is *steady* (W1, `docs/wait-loops.md`): it changes
     /// no state (the device's own, state it shares with other devices, the bus's), does not
     /// read the time, and returns a value that only a write to the device or one of its events

@@ -455,6 +455,17 @@ copied).
   `ISTAT` (`0x00010001` on the master) stays listed. The survey's suggestion to make `USRID` a
   constant is not taken: no source read here makes it read-only.
 
+- **CAN0 and CAN1 read as both chips show** (`devices::can`, [can.md](can.md); manual, public
+  source and measured). The 48 read-pass rows and the slave's two are gone: below `+0x200` the
+  control registers repeat every `0x100` (measured, both blocks, reads only); `+0x2A8` and
+  `+0x2D4` read `0xF5C0` and `0x0104` (the `version` words of Linux's Blackfin CAN header,
+  offsets only); `CAN_INT` reads `CANTX` set (HRM Table 27-21: the transmit pin's level, idle
+  recessive); and `CAN_GIS.UIAIS` is set by an access to an offset the HRM lists no register at
+  (p. 27-19, Table 27-20, R/W1C), which is why the master, whose pass read the holes, reads
+  `0x20` and the slave, whose pass did not, reads 0. Nothing in the firmware, the test OS's
+  other passes or the reference replay touches CAN, so the model is not behind a `[strict]`
+  key.
+
 ## Status and set/clear registers the models now read as the manual says
 
 Where the read pass showed a model reading something the manual rules out, and the manual says

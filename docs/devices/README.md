@@ -50,6 +50,7 @@ cite the Blackfin+ Programming Reference.
 | `rcu` | RCU0: boot mode, `SVECT0`, `MSG`/`BCODE` across resets, system reset requests | [rcu.md](rcu.md) |
 | `wdog` | WDOG0: counting on the timeline, expiry to SEC source 3 and the RCU | [wdog.md](wdog.md) |
 | `rtc` | RTC0: the field counter, delayed write completion with SID 0x3d | [rtc.md](rtc.md) |
+| `can` | CAN0/1 at rest on the OS board: the control registers' repeats, the version words, `CANTX`, the unimplemented-address status bit; no controller | [can.md](can.md) |
 | `usb` | USB0 controller, peripheral mode: registers, EP0 and bulk endpoints, DMA, SIDs 0x4d/0x4e, a scripted host peer; the host stack with CDC ACM, MSC (BOT/SCSI) and USB-MIDI bridges (`usb::host`) | [usb.md](usb.md) |
 | (none) | MMRs the OS touches that no device claims: benign stubs and open items | [os_stubs.md](os_stubs.md) |
 | `crc` | CRC0/1 engines: copy with byte mirroring, fill, compute, compare, LUTDONE | [crc.md](crc.md) |
