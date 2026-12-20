@@ -13,6 +13,16 @@ ignores `INEN` (the bootloader reads PA2 = 1 with its `INEN` clear; HRM, "Input 
 the flip-flop, 0); `INEN`/`INEN_SET`/`INEN_CLR` are three stored registers (it reads `INEN` = 0
 after an `INEN_SET` of 0x80; HRM: one register, 0x80).
 
+**Hardware-true rules** (`gpio::PortRules`, each behind a board key under `[strict]`,
+[board.md](../board.md); off by default):
+
+- `inen_one` (`port_inen_hardware`): `INEN`, `INEN_SET` and `INEN_CLR` are one register.
+  `INEN_SET` sets bits of `INEN`, `INEN_CLR` clears them, all three read `INEN` (HRM Tables 20-18
+  to 20-20). A unit agrees: on every port of the master and on the slave's port C, all three
+  read the same word (the hardware sweep's read passes: port A `0xc0`, B `0x400`, C `0x34` on
+  the master, C `0x4000` on the slave). With it on, the reference replay differs where the
+  reference read `INEN` after an `INEN_SET` ([measured.md](measured.md), "Hardware-true keys").
+
 **Modelled:** `DATA` reads `(data & dir) | (input & !dir)`; `DIR` reads the direction; the
 set/clear/toggle writes update the model and the aliases read as above; every write is also
 stored (so `INEN`, `MUX` read back). Inputs change only by injection: a scheduled event (`Gpio::input_token`)
@@ -27,7 +37,8 @@ ready); PC5 the slave's attention line (high = nothing finished); PC11 the maste
 to the slave; PA8 the display reset; PA12 the slave's `SPT0_AFS`, whose `FER` bit SPORT0 is told
 of as a pin listener ([sport.md](sport.md)). Scenario inputs: port A `0x4`, port C `0x20`.
 
-**Not modelled:** pin multiplexing, input enables, polarity (one stored register under its
+**Not modelled:** pin multiplexing, input enables (stored, or one register with `inen_one`; they
+do not gate `DATA`), polarity (one stored register under its
 three addresses; it does not invert the input), `LOCK`, `TRIG_TGL`; the pins' electrical side.
 
 **Tests:** `gpio::tests`; the replay matches every `DATA` read (the slave boot stream polls PA6

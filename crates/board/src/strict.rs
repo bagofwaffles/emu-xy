@@ -26,6 +26,7 @@ pub const STRICT_KEYS: &[&str] = &[
     "emmc_idmac_lag_ns",
     "gp_timer_hardware",
     "dma_stat_hardware",
+    "port_inen_hardware",
 ];
 
 /// The `[strict]` table as read.
@@ -104,6 +105,10 @@ pub struct StrictSection {
     /// always, RUN 2 while running (`devices::dma::Dma::set_stat_hardware`). Off: as the reference
     /// boot emulator's, no bus widths and RUN 1.
     pub dma_stat_hardware: bool,
+    /// `port_inen_hardware`: each port's `INEN`, `INEN_SET` and `INEN_CLR` are one register
+    /// (`devices::gpio::PortRules::inen_one`). Off: three stored registers, as the reference
+    /// boot emulator's.
+    pub port_inen_hardware: bool,
 }
 
 impl StrictSection {
@@ -161,6 +166,7 @@ impl StrictSection {
             emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
             gp_timer_hardware: flag("gp_timer_hardware")?,
             dma_stat_hardware: flag("dma_stat_hardware")?,
+            port_inen_hardware: flag("port_inen_hardware")?,
         })
     }
 
@@ -186,6 +192,7 @@ impl StrictSection {
             (self.emmc_stream, b"strict emmc_stream"),
             (self.gp_timer_hardware, b"strict gp_timer_hardware"),
             (self.dma_stat_hardware, b"strict dma_stat_hardware"),
+            (self.port_inen_hardware, b"strict port_inen_hardware"),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -271,6 +278,14 @@ impl StrictSection {
         c.timer_rules = self.timer_rules();
         c.uart_strict = self.uart();
         c.dma_stat_hardware = self.dma_stat_hardware;
+        c.port_rules = self.port_rules();
+    }
+
+    /// The ports' rule set, for both chips' device subsets.
+    pub fn port_rules(&self) -> devices::gpio::PortRules {
+        devices::gpio::PortRules {
+            inen_one: self.port_inen_hardware,
+        }
     }
 
     /// The eMMC card's latencies into its configuration.
@@ -455,6 +470,7 @@ mod tests {
             "emmc_idmac_lag_ns = 500",
             "gp_timer_hardware = true",
             "dma_stat_hardware = true",
+            "port_inen_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
@@ -475,6 +491,12 @@ mod tests {
         let mut c = devices::bootloader::Config::new();
         off.strict.devices(&mut c);
         assert!(!c.dma_stat_hardware);
+        assert_eq!(c.port_rules, devices::gpio::PortRules::default());
+        let pi = BoardFile::parse(
+            "[os]\n[strict]\nport_inen_hardware = true\n",
+            Path::new("/"),
+        );
+        assert!(pi.unwrap().strict.port_rules().inen_one);
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(

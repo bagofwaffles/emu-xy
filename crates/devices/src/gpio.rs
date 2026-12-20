@@ -19,7 +19,10 @@
 //!   pin state only where `INEN` enables the input driver and the flip-flop elsewhere. Line 420
 //!   reads port A `DATA` = 4 (the PA2 strap) while PA2's `INEN` is clear and its flip-flop 0.
 //! - `PORT_INEN`, `INEN_SET` and `INEN_CLR` are three stored registers, not one: line 338
-//!   reads port A `INEN` = 0 after line 238's `INEN_SET` 0x80 (the HRM would give 0x80).
+//!   reads port A `INEN` = 0 after line 238's `INEN_SET` 0x80 (the HRM would give 0x80). With
+//!   [`PortRules::inen_one`] (the board's `[strict] port_inen_hardware`) they are one register,
+//!   as the HRM (Tables 20-18 to 20-20) and a unit (all three read the same word on every port of
+//!   both chips, the hardware sweep's read passes) have it.
 //!
 //! Behaviour, from the reference's source, lines 276–280 (reads), 338–348 (writes) and 585–589
 //! (`setInput`):
@@ -88,6 +91,12 @@ pub const DIR: u32 = 0x18;
 pub const DIR_SET: u32 = 0x1c;
 /// `PORT_DIR_CLR`.
 pub const DIR_CLR: u32 = 0x20;
+/// `PORT_INEN`.
+pub const INEN: u32 = 0x24;
+/// `PORT_INEN_SET`.
+pub const INEN_SET: u32 = 0x28;
+/// `PORT_INEN_CLR`.
+pub const INEN_CLR: u32 = 0x2c;
 /// `PORT_MUX` (two bits per pin, the peripheral function a set FER bit selects; stored).
 pub const MUX: u32 = 0x30;
 /// `PORT_DATA_TGL`.
@@ -164,6 +173,17 @@ pub fn retell_token(port: u8) -> u64 {
     RETELL_TOKEN | u64::from(port & 3)
 }
 
+/// Where the ports follow a unit and the HRM rather than the reference boot emulator, each off by
+/// default (reference-compatible; the board's `[strict]` keys, `docs/board.md`). Configuration,
+/// not state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortRules {
+    /// `INEN`, `INEN_SET` and `INEN_CLR` are one register: `INEN_SET` sets bits of `INEN`,
+    /// `INEN_CLR` clears them, and all three read `INEN` (HRM Tables 20-18 to 20-20; a unit's
+    /// read passes). Off: three stored registers, each reading what it was written.
+    pub inen_one: bool,
+}
+
 /// The ports.
 pub struct Gpio {
     data: [u32; PORTS],
@@ -177,6 +197,7 @@ pub struct Gpio {
     listeners: Vec<DeviceId>,
     /// Told when a pin of `mask` on `port` changes level or FER: (port, mask, device).
     pin_listeners: Vec<(usize, u32, DeviceId)>,
+    rules: PortRules,
 }
 
 impl Gpio {
@@ -192,7 +213,13 @@ impl Gpio {
             set_listeners: Vec::new(),
             listeners: Vec::new(),
             pin_listeners: Vec::new(),
+            rules: PortRules::default(),
         }
+    }
+
+    /// The rule set ([`PortRules`]).
+    pub fn set_rules(&mut self, rules: PortRules) {
+        self.rules = rules;
     }
 
     /// Tell `device` of every value or FER change with a [`pin_token`].
@@ -339,6 +366,10 @@ impl Device for Gpio {
             DIR | DIR_SET | DIR_CLR => self.dir[p],
             FER | FER_SET | FER_CLR => self.fer[p],
             POL | POL_SET | POL_CLR => ctx.backing_u32(reg(p as u8, POL)),
+            // HRM Tables 20-18..20-20, a unit's read passes: one register
+            INEN | INEN_SET | INEN_CLR if self.rules.inen_one => {
+                ctx.backing_u32(reg(p as u8, INEN))
+            }
             // observed: INEN, INEN_SET and INEN_CLR read back what each was written (mmr.log
             // line 338 `r 20040024/4=0` after line 238 `w 20040028/4=80`); the HRM makes them
             // one register (Tables 20-18..20-20)
@@ -378,6 +409,16 @@ impl Device for Gpio {
             POL_CLR => {
                 let pol = ctx.backing_u32(reg(p as u8, POL));
                 ctx.set_backing_u32(reg(p as u8, POL), pol & !v);
+            }
+            INEN_SET | INEN_CLR if self.rules.inen_one => {
+                let inen = ctx.backing_u32(reg(p as u8, INEN));
+                let inen = if addr & (PORT_STRIDE - 1) == INEN_SET {
+                    inen | v
+                } else {
+                    inen & !v
+                };
+                ctx.set_backing_u32(reg(p as u8, INEN), inen);
+                return MmrWrite::Handled;
             }
             _ => {}
         }
@@ -502,6 +543,34 @@ mod tests {
         let mut g2 = Gpio::new([0; 3]);
         g2.restore(&mut s.as_slice()).unwrap();
         assert_eq!(g2.value(2), 0x820);
+    }
+
+    /// `INEN`, `INEN_SET`, `INEN_CLR`: three stored registers by default (the reference's: the
+    /// hold run reads `INEN` 0 after an `INEN_SET` of 0x80); one register with
+    /// `PortRules::inen_one` (HRM Tables 20-18 to 20-20, a unit's read passes).
+    #[test]
+    fn inen_is_three_registers_or_one() {
+        for one in [false, true] {
+            let (mut b, _log) = bus();
+            let mut g = Gpio::new([0; 3]);
+            g.set_rules(PortRules { inen_one: one });
+            add(&mut b, g);
+            w32(&mut b, reg(PORT_A, INEN), 0x40);
+            w32(&mut b, reg(PORT_A, INEN_SET), 0x80);
+            w32(&mut b, reg(PORT_B, INEN_SET), 0x400);
+            w32(&mut b, reg(PORT_B, INEN_CLR), 0x401);
+            let read = |b: &mut bus::SystemBus, p: u8| {
+                [INEN, INEN_SET, INEN_CLR].map(|r| r32(b, reg(p, r)))
+            };
+            if one {
+                assert_eq!(read(&mut b, PORT_A), [0xc0; 3]);
+                assert_eq!(read(&mut b, PORT_B), [0; 3]);
+            } else {
+                assert_eq!(read(&mut b, PORT_A), [0x40, 0x80, 0]);
+                assert_eq!(read(&mut b, PORT_B), [0, 0x400, 0x401]);
+            }
+            assert_eq!(read(&mut b, PORT_C), [0; 3], "port C untouched");
+        }
     }
 
     /// The reference's `modelWrite`: a `DATA_SET` that includes a watched bit (the master releasing

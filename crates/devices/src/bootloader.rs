@@ -64,6 +64,8 @@ pub struct Config {
     /// DMA `STAT` reads as a unit's ([`crate::dma::Dma::set_stat_hardware`]; the reference's by
     /// default).
     pub dma_stat_hardware: bool,
+    /// The ports' rule set ([`crate::gpio::PortRules`]; reference-compatible by default).
+    pub port_rules: crate::gpio::PortRules,
     /// Where the guest keeps the teserial CRC-8 table.
     pub crc_table_addr: u32,
     /// DMA completion delay in core cycles.
@@ -113,6 +115,7 @@ impl Config {
             sec_nest: false,
             timer_rules: crate::timer::TimerRules::ReferenceCompatible,
             dma_stat_hardware: false,
+            port_rules: crate::gpio::PortRules::default(),
             crc_table_addr: crate::uart::DEFAULT_CRC_TABLE_ADDR,
             dma_done_cycles: crate::dma::DEFAULT_DONE_CYCLES,
             dma_pacing: None,
@@ -239,6 +242,7 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     }
 
     let mut gpio = Gpio::new(cfg.inputs);
+    gpio.set_rules(cfg.port_rules);
     for l in &cfg.input_labels {
         gpio.add_label(l);
     }
