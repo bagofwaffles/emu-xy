@@ -19,7 +19,11 @@
 //! `mmr.log`): a running channel reads RUN = 1 (`0x100`, "descriptor fetch") where the HRM gives 2
 //! (data transfer) for an autobuffer ring (line 5150442 reads DMA11 `STAT` = `0x100`), and the
 //! bus-width fields read 0 where every channel 0–13 is 32-bit on both sides (MBWID 1, PBWID 2:
-//! `0x6000`; line 5149953 reads DMA4 `STAT` = 1 after completion).
+//! `0x6000`; line 5149953 reads DMA4 `STAT` = 1 after completion). With [`Dma::set_stat_hardware`]
+//! (the board's `[strict] dma_stat_hardware`) `STAT` reads as a unit's master did instead: the
+//! bus-width fields always (`0x6000`, every channel 0-17 at rest) and RUN 2 while the channel runs
+//! (`0x6200`, the running UART receive ring), the hardware sweep's read pass; the W1C bits are
+//! the same under both.
 //!
 //! Behaviour, from the reference's source, lines 154–236 (`dmaStart`), 249–256 (completion),
 //! 270–271 and 311–318 (`STAT`, `CFG`):
@@ -187,6 +191,21 @@ pub fn write_keeps(reg: u32) -> Option<u32> {
 pub const STAT_RUN: u32 = 0x100;
 /// `STAT.IRQDONE`.
 pub const STAT_IRQDONE: u32 = 0x1;
+/// `STAT.RUN` = 2, "Data Transfer" (HRM Table 19-30), what a running channel reads with
+/// [`Dma::set_stat_hardware`] (`// observed:` a unit's master reads `0x6200` from its running UART
+/// receive ring).
+pub const STAT_RUN_DATA: u32 = 0x200;
+/// `STAT.MBWID` 1 and `PBWID` 2 (four bytes each side, HRM Table 19-30, Figure 19-15's reset
+/// value), read-only: what every channel 0-17 of a unit's master reads at rest, with
+/// [`Dma::set_stat_hardware`].
+pub const STAT_BUSWIDTH: u32 = 0x6000;
+
+/// `STAT` as the hardware reads it from the model's `stat`: the bus widths, RUN 2 for any
+/// running state, the W1C bits as they are.
+pub const fn hardware_stat(stat: u32) -> u32 {
+    let run = if stat & 0x700 != 0 { STAT_RUN_DATA } else { 0 };
+    (stat & 7) | run | STAT_BUSWIDTH
+}
 
 /// The register `reg` of channel `ch` (0–17; channels 18–21 are `crate::mdma::reg`).
 pub const fn reg(ch: u8, reg: u32) -> u32 {
@@ -475,6 +494,8 @@ pub struct Dma {
     pio: Option<DeviceId>,
     link: Option<crate::link::LinkCapture>,
     uart_strict: UartStrict,
+    /// `STAT` reads as the hardware's ([`Dma::set_stat_hardware`]).
+    stat_hardware: bool,
     sclk0_hz: u64,
     /// MDMA0's rate, when paced ([`DmaPacing`]).
     pacing: Option<DmaPacing>,
@@ -507,6 +528,7 @@ impl Dma {
             pio: None,
             link: None,
             uart_strict: UartStrict::default(),
+            stat_hardware: false,
             pacing: None,
             sclk0_hz: DEFAULT_SCLK0_HZ,
         }
@@ -515,6 +537,13 @@ impl Dma {
     /// The UARTs' strict behaviours ([`UartStrict`]).
     pub fn set_uart_strict(&mut self, s: UartStrict) {
         self.uart_strict = s;
+    }
+
+    /// `STAT` reads as a unit's did ([`hardware_stat`]: the bus-width fields, RUN 2 while
+    /// running); off, as the reference boot emulator's (no bus widths, RUN 1). Configuration,
+    /// not state: the model's `STAT` words are the same either way.
+    pub fn set_stat_hardware(&mut self, on: bool) {
+        self.stat_hardware = on;
     }
 
     /// UART `u`'s `CTL` and `IMSK`.
@@ -937,7 +966,13 @@ impl Device for Dma {
     fn read(&mut self, _ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width) -> MmrRead {
         let ch = ((addr - DMA_BASE) / CH_STRIDE) as usize;
         if addr & (CH_STRIDE - 1) == STAT {
-            MmrRead::Value(u64::from(self.stat[ch] & !STAT_HELD))
+            let s = self.stat[ch] & !STAT_HELD;
+            let s = if self.stat_hardware {
+                hardware_stat(s)
+            } else {
+                s
+            };
+            MmrRead::Value(u64::from(s))
         } else {
             MmrRead::Backing
         }
@@ -1113,10 +1148,17 @@ mod tests {
     }
 
     fn setup_with(strict: UartStrict) -> (bus::SystemBus, Log, DeviceId, Rc<RefCell<Vec<u8>>>) {
+        setup_dma(|d| d.set_uart_strict(strict))
+    }
+
+    /// The test rig with `f` applied to the channels before they are installed.
+    fn setup_dma(
+        f: impl FnOnce(&mut Dma),
+    ) -> (bus::SystemBus, Log, DeviceId, Rc<RefCell<Vec<u8>>>) {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
         let mut d = Dma::with_default_clock(sec);
-        d.set_uart_strict(strict);
+        f(&mut d);
         d.set_sid(10, 0x31);
         d.set_sid(4, 0x26);
         let sink = Rc::new(RefCell::new(Vec::new()));
@@ -1287,6 +1329,61 @@ mod tests {
         run_events(&mut b, 30_000);
         assert_eq!(model_lines(&log), ["dma10 r11800100+7", "dma10 done"]);
         assert_eq!(sink.borrow().len(), 14);
+    }
+
+    /// `STAT` under both rule sets: the reference's (no bus widths, RUN 1) by default, the
+    /// unit's with `set_stat_hardware` (HRM Table 19-30: MBWID 1 and PBWID 2 always, read-only,
+    /// RUN 2 while running), at rest, running, done, after the W1C, as an autobuffer ring and as a
+    /// held transmit; the model's `STAT` words are the same under both.
+    #[test]
+    fn stat_reads_the_reference_or_the_hardware_fields() {
+        for hw in [false, true] {
+            let (mut b, _log, _dma, _sink) = setup_dma(|d| {
+                d.set_uart_strict(UartStrict {
+                    baud: false,
+                    gate: true,
+                });
+                d.set_stat_hardware(hw);
+            });
+            let (width, run) = if hw {
+                (STAT_BUSWIDTH, STAT_RUN_DATA)
+            } else {
+                (0, STAT_RUN)
+            };
+            for ch in 0..CLAIMED_CHANNELS as u8 {
+                assert_eq!(
+                    r32(&mut b, reg(ch, STAT)),
+                    width,
+                    "dma{ch} at rest, hw {hw}"
+                );
+                w32(&mut b, reg(ch, STAT), 0xffff_ffff);
+                assert_eq!(r32(&mut b, reg(ch, STAT)), width, "dma{ch} read-only");
+            }
+            // register mode with an interrupt: running, then done with IRQDONE, then cleared
+            w32(&mut b, reg(4, ADDRSTART), 0x1180_0100);
+            w32(&mut b, reg(4, XCNT), 4);
+            w32(&mut b, reg(4, CFG), 0x10_0005);
+            assert_eq!(r32(&mut b, reg(4, STAT)), width | run, "hw {hw}");
+            run_events(&mut b, 10_000);
+            assert_eq!(r32(&mut b, reg(4, STAT)), width | STAT_IRQDONE);
+            w32(&mut b, reg(4, STAT), 1);
+            assert_eq!(r32(&mut b, reg(4, STAT)), width);
+            // the UART receive ring runs until stopped
+            w32(&mut b, reg(11, ADDRSTART), 0x1180_0200);
+            w32(&mut b, reg(11, XCNT), 0x40);
+            w32(&mut b, reg(11, CFG), 0x1007);
+            assert_eq!(r32(&mut b, reg(11, STAT)), width | run);
+            w32(&mut b, reg(11, CFG), 0);
+            assert_eq!(r32(&mut b, reg(11, STAT)), width);
+            // a held transmit (uart_gate) runs; its model-only bit is never read
+            w32(&mut b, reg(10, ADDRSTART), 0x1180_0100);
+            w32(&mut b, reg(10, XCNT), 3);
+            w32(&mut b, reg(10, CFG), 0x10_0005);
+            assert_eq!(r32(&mut b, reg(10, STAT)), width | run);
+        }
+        assert_eq!(hardware_stat(STAT_RUN | STAT_IRQDONE | 4), 0x6205);
+        assert_eq!(hardware_stat(STAT_RUN_DATA), 0x6200);
+        assert_eq!(hardware_stat(0), 0x6000);
     }
 
     /// HRM Table 19-30 (`DMA_STAT.IRQDONE`): set when the channel "has detected completion

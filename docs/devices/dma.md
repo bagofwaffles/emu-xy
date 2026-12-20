@@ -7,13 +7,23 @@
 (Table 19-26): EN bit 0, WNR bit 1, MSIZE bits 8–10, FLOW bits 12–14 (0 stop, 1 autobuffer, 4
 list, 5 array, 6/7 on-demand), NDSIZE bits 16–18, INT bits 20–21, TWOD bit 26. `STAT` (Table
 19-30): IRQDONE bit 0 (W1C bits 0–2), RUN bits 8–10, PBWID 12–13, MBWID 14–15; IRQDONE is set
-only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2. **Kept as
-observed:** a running channel reads RUN = 1 (`0x100`; HRM: 2 for a data transfer; the bootloader's
-reads of DMA11) and the bus widths read 0 (HRM: 32-bit both sides, `0x6000`; DMA4 reads 1).
-A unit's master reads `0x6000` from every idle channel 0-17 and `0x6200` (RUN 2) from the
-running UART receive ring (the hardware sweep's read pass); the replay test compares every
-`STAT` read with the reference's, so the change waits on a decision ([measured.md](measured.md),
-"What a write keeps").
+only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2.
+
+**`STAT`, two rule sets** (`Dma::set_stat_hardware`, the board's `[strict] dma_stat_hardware`,
+[board.md](../board.md)):
+
+| | Reference-compatible (default) | Hardware-true (`dma_stat_hardware = true`) |
+| --- | --- | --- |
+| at rest | 0 | `0x6000`: MBWID 1, PBWID 2 (four bytes each side), read-only |
+| running (any flow, a held UART transmit too) | RUN 1, `0x100` | RUN 2, data transfer, `0x200` |
+| IRQDONE, W1C bits 0-2 | the same | the same |
+| evidence | the reference boot emulator (bootloader's reads of DMA11 `0x100`, DMA4 1 after completion); the replay compares every `STAT` read | a unit's master: `0x6000` from every idle channel 0-17 and `0x6200` from the running UART receive ring (the hardware sweep's read and mask passes); HRM Table 19-30 and Figure 19-15's reset value |
+
+The rule set changes only what a read returns: the model's `STAT` words, the snapshot and every
+transfer are the same. Not modelled under either: RUN 1, 3 and 4 (descriptor fetch, waiting for
+a trigger, draining), IRQERR and `ERRC`, PIRQ, `FIFOFILL`, `TWAIT` (read 0). With the key on, the
+replay of `hold_ui3/orig` shows the `STAT` reads of DMA4, 5 and 10 to 13 as mismatches
+([measured.md](measured.md), "Hardware-true keys").
 
 **Modelled:** `CFG` with EN starts a transfer. Autobuffer: `STAT` = RUN, `XCNT_CUR`/`ADDR_CUR`
 reset, line `dma<n> autobuffer <addr>+<count>`, nothing arrives by itself. Other flows run at

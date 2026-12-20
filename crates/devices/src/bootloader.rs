@@ -61,6 +61,9 @@ pub struct Config {
     pub sec_nest: bool,
     /// The GP timers' rule set ([`crate::timer::TimerRules`]; reference-compatible by default).
     pub timer_rules: crate::timer::TimerRules,
+    /// DMA `STAT` reads as a unit's ([`crate::dma::Dma::set_stat_hardware`]; the reference's by
+    /// default).
+    pub dma_stat_hardware: bool,
     /// Where the guest keeps the teserial CRC-8 table.
     pub crc_table_addr: u32,
     /// DMA completion delay in core cycles.
@@ -109,6 +112,7 @@ impl Config {
             sec_redeliver: true,
             sec_nest: false,
             timer_rules: crate::timer::TimerRules::ReferenceCompatible,
+            dma_stat_hardware: false,
             crc_table_addr: crate::uart::DEFAULT_CRC_TABLE_ADDR,
             dma_done_cycles: crate::dma::DEFAULT_DONE_CYCLES,
             dma_pacing: None,
@@ -267,6 +271,7 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     dma.set_done_cycles(cfg.dma_done_cycles);
     dma.set_pacing(cfg.dma_pacing);
     dma.set_uart_strict(cfg.uart_strict);
+    dma.set_stat_hardware(cfg.dma_stat_hardware);
     for (&ch, &sid) in &cfg.dma_sid {
         dma.set_sid(ch, sid);
     }

@@ -25,6 +25,7 @@ pub const STRICT_KEYS: &[&str] = &[
     "emmc_stream",
     "emmc_idmac_lag_ns",
     "gp_timer_hardware",
+    "dma_stat_hardware",
 ];
 
 /// The `[strict]` table as read.
@@ -99,6 +100,10 @@ pub struct StrictSection {
     /// the reference boot emulator differ (`devices::timer::TimerRules::HardwareTrue`). Off:
     /// reference-compatible.
     pub gp_timer_hardware: bool,
+    /// `dma_stat_hardware`: DMA `STAT` of channels 0-17 reads as a unit's: the bus-width fields
+    /// always, RUN 2 while running (`devices::dma::Dma::set_stat_hardware`). Off: as the reference
+    /// boot emulator's, no bus widths and RUN 1.
+    pub dma_stat_hardware: bool,
 }
 
 impl StrictSection {
@@ -155,6 +160,7 @@ impl StrictSection {
             emmc_stream: flag("emmc_stream")?,
             emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
             gp_timer_hardware: flag("gp_timer_hardware")?,
+            dma_stat_hardware: flag("dma_stat_hardware")?,
         })
     }
 
@@ -179,6 +185,7 @@ impl StrictSection {
             (self.emmc_ri_enabled, b"strict emmc_ri_enabled"),
             (self.emmc_stream, b"strict emmc_stream"),
             (self.gp_timer_hardware, b"strict gp_timer_hardware"),
+            (self.dma_stat_hardware, b"strict dma_stat_hardware"),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -255,6 +262,15 @@ impl StrictSection {
         } else {
             devices::timer::TimerRules::ReferenceCompatible
         }
+    }
+
+    /// The device subset's share, for both chips: SEC nesting, the timer rules, the UARTs' and
+    /// the DMA's behaviours.
+    pub fn devices(&self, c: &mut devices::bootloader::Config) {
+        c.sec_nest = self.self_nest;
+        c.timer_rules = self.timer_rules();
+        c.uart_strict = self.uart();
+        c.dma_stat_hardware = self.dma_stat_hardware;
     }
 
     /// The eMMC card's latencies into its configuration.
@@ -438,6 +454,7 @@ mod tests {
             "emmc_stream = true",
             "emmc_idmac_lag_ns = 500",
             "gp_timer_hardware = true",
+            "dma_stat_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
@@ -451,6 +468,13 @@ mod tests {
             off.strict.timer_rules(),
             devices::timer::TimerRules::ReferenceCompatible
         );
+        let ds = BoardFile::parse("[os]\n[strict]\ndma_stat_hardware = true\n", Path::new("/"));
+        let mut c = devices::bootloader::Config::new();
+        ds.unwrap().strict.devices(&mut c);
+        assert!(c.dma_stat_hardware);
+        let mut c = devices::bootloader::Config::new();
+        off.strict.devices(&mut c);
+        assert!(!c.dma_stat_hardware);
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(

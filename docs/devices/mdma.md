@@ -24,7 +24,9 @@ expect it. The firmware is unaffected: it
 polls `STAT & 0x700 == 0` (RUN, any value) and its no-interrupt fills poll RUN only; the
 bootloader's DMA19 clear (`INT` 2) logs `sec raise 39 (masked)` when its source is not
 enabled. Tests: `irqdone_only_when_an_interrupt_is_issued` for (1)–(3),
-`stat_reads_the_bus_widths` for (4).
+`stat_reads_the_bus_widths` for (4). These channels read so under both of DMA0-17's `STAT` rule
+sets (`[strict] dma_stat_hardware`, [dma.md](dma.md)): no reference log constrains them (the
+replay does not install `mdma`), so they keep the HRM's fields whatever the key.
 
 **Modelled:** register mode. 2-D: `XCNT` elements of `MSIZE` bytes per row, `XMOD` after each
 element, `YMOD` instead after a row's last, `YCNT` rows (1 when TWOD is clear or `YCNT` is 0).
