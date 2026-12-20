@@ -36,7 +36,8 @@
 //!   (`OE`, `PE`, `FE`, `BI`, `TFI`, `ASTKY`, `SCTS`) are kept in the backing store and a write
 //!   clears the ones written, as before; `TFI` and `OE` are the ones the model sets. With the
 //!   `STAT` model the [`crate::defaults`] `read_or` of `0xa0` is redundant: it gives the same
-//!   bits.
+//!   bits. `CTS` (bit 16) reads set while the UART is enabled with `FCPOL` clear, and `SCTS`
+//!   latches when a `CTL` write enables it so (`cts`, measured).
 //! - **The receive buffer** (pp. 1046 and 1054): a reply that lands while the UART's RX DMA
 //!   ring is not running ([`crate::dma::Pio::Rx`]; `uart<n> rx <k> bytes to rbr`) goes onto the
 //!   line, and its characters complete one character time apart (`CLK`'s divisor and `EDBO`,
@@ -125,6 +126,14 @@ pub const STAT_LINE_ERRORS: u32 = 0x1e;
 /// `STAT.RFCS`: the receive buffer holds at least the `CTL.RFIT` threshold (bit 17, read-only,
 /// Table 25-17, p. 1077).
 pub const STAT_RFCS: u32 = 1 << 17;
+/// `STAT.SCTS`: `CTS` rose (sticky, W1C; bit 12, Table 25-17).
+pub const STAT_SCTS: u32 = 1 << 12;
+/// `STAT.CTS`: clear to send (bit 16, read-only, Table 25-17).
+pub const STAT_CTS: u32 = 1 << 16;
+/// `CTL.EN`: the UART's clock (bit 0, Table 25-9).
+pub const CTL_EN: u32 = 1;
+/// `CTL.FCPOL`: active-high `CTS`/`RTS` (bit 22, Table 25-9).
+pub const CTL_FCPOL: u32 = 1 << 22;
 /// `CTL.RFIT`: the `RFCS` threshold is seven words rather than four (bit 29, Table 25-9,
 /// p. 1060).
 pub const CTL_RFIT: u32 = 1 << 29;
@@ -307,6 +316,16 @@ pub const CTL: u32 = 0x04;
 /// `UART_CLK`.
 pub const CLK: u32 = 0x10;
 
+/// Whether `STAT.CTS` reads set under `CTL` = `ctl`. `// observed:` a unit's master reads
+/// `CTS` and `SCTS` set on both UARTs while they are enabled (`CTL` 0x301 and 0x18000301,
+/// `ACTS` and `FCPOL` clear), and the slave, whose UARTs stay disabled, reads neither. Taken
+/// as the `CTS` input low (no pin carries the function on this board) read through the
+/// active-low polarity once the UART is enabled; the HRM gives the bit only with `ACTS`
+/// (Table 25-9) and a reset value of 0 (Figure 25-20).
+fn cts(ctl: u32) -> bool {
+    ctl & CTL_EN != 0 && ctl & CTL_FCPOL == 0
+}
+
 impl Device for Uart {
     fn name(&self) -> &str {
         "uart"
@@ -336,7 +355,12 @@ impl Device for Uart {
                     STAT_DR
                 };
                 let rfcs = if self.rfcs(ctx, n) { STAT_RFCS } else { 0 };
-                MmrRead::Value(u64::from(flags | STAT_THRE | STAT_TEMT | dr | rfcs))
+                let cts = if cts(ctx.backing_u32(base + CTL)) {
+                    STAT_CTS
+                } else {
+                    0
+                };
+                MmrRead::Value(u64::from(flags | STAT_THRE | STAT_TEMT | dr | rfcs | cts))
             }
             // HRM Table 25-13 and p. 1081: a read takes the byte and clears DR
             RBR => {
@@ -356,6 +380,10 @@ impl Device for Uart {
         let base = addr & !(UART_STRIDE - 1);
         let n = ((base - UART_BASE) / UART_STRIDE) as u8;
         let v = value as u32;
+        if addr - base == CTL && width == Width::B4 && !cts(ctx.backing_u32(addr)) && cts(v) {
+            // CTS rose: SCTS latches (Table 25-17)
+            ctx.set_backing_u32(base + STAT, ctx.backing_u32(base + STAT) | STAT_SCTS);
+        }
         if let (true, Some(dma), CTL | IMSK | IMSK_SET | IMSK_CLR) =
             (self.gate, self.dma, addr - base)
         {
@@ -730,6 +758,30 @@ mod tests {
             assert_eq!(r32(&mut b, reg(1, off)), 0x22, "offset {off:#x}");
         }
         assert_eq!(r32(&mut b, reg(0, IMSK)), 0);
+    }
+
+    /// `// observed:` an enabled UART with `FCPOL` clear reads `CTS` and `SCTS` (the master's
+    /// read pass, `0x111a0`); a disabled one neither (the slave's, `0xa0`). `SCTS` is W1C and
+    /// latches again at the next enable; `CTS` follows `CTL`.
+    #[test]
+    fn cts_reads_set_while_enabled() {
+        let (mut b, _log) = bus();
+        add(&mut b, Uart::new());
+        let idle = STAT_THRE | STAT_TEMT;
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle);
+        w32(&mut b, reg(0, CTL), 0x301);
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle | STAT_CTS | STAT_SCTS);
+        assert_eq!(r32(&mut b, reg(1, STAT)), idle);
+        w32(&mut b, reg(0, STAT), 0x1e);
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle | STAT_CTS | STAT_SCTS);
+        w32(&mut b, reg(0, STAT), STAT_SCTS);
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle | STAT_CTS);
+        w32(&mut b, reg(0, CTL), 0);
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle);
+        w32(&mut b, reg(0, CTL), 0x301);
+        assert_eq!(r32(&mut b, reg(0, STAT)), idle | STAT_CTS | STAT_SCTS);
+        w32(&mut b, reg(1, CTL), 0x301 | CTL_FCPOL);
+        assert_eq!(r32(&mut b, reg(1, STAT)), idle);
     }
 
     #[test]

@@ -16,6 +16,10 @@ reads THRE (bit 5) and TEMT (bit 7) always set (the byte leaves at once; also th
 `0xa0`), TFI (bit 8, sticky TEMT, W1C) set by each `THR` write, DR (bit 0) while the receive
 buffer holds a character, RFCS (bit 17) while it holds four or more (seven with `CTL.RFIT`,
 bit 29; Table 25-9's field enumeration, p. 1060), and the W1C flags from the backing store.
+CTS (bit 16) reads set while `CTL.EN` is set with `FCPOL` clear, and SCTS (bit 12, W1C) latches
+when a `CTL` write makes it so: `// observed:` a unit's master reads both on its two enabled
+UARTs (`ACTS` clear), its slave, whose UARTs stay disabled, neither. Taken as the `CTS` input low
+through the active-low polarity; the HRM ties the bit to `ACTS` (Table 25-9) and resets it to 0.
 
 *Receive buffer and overrun* (pp. 1046, 1054, 1081). A reply that lands while the RX ring is not
 running (`dma::Pio::Rx`, line `uart<n> rx <k> bytes to rbr`) goes onto the line; its characters

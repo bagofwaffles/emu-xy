@@ -79,16 +79,14 @@ addr	width	kind	mask	reason	removes	setting
 20057064	32	value	47ffffff	SPI2 (the flash's memory-mapped mode): MMRDH, MMTOP and RWC are the chains' settings (the factory chain against emu-xy's own), and STAT bit 0 is set on the unit	an emulator pass through the factory chain
 2005d000	32	value	30	SMC0: an unlisted word at +00 reads 30 and B1CTL-B3CTL read 01000000 on the unit (not the HRM reset value 0: a chain value or an undocumented reset value)	reading them at the unit after each boot stage
 2005d01c-2005d03c/10	32	value	1000000	SMC0: an unlisted word at +00 reads 30 and B1CTL-B3CTL read 01000000 on the unit (not the HRM reset value 0: a chain value or an undocumented reset value)	reading them at the unit after each boot stage
-2005f000	32	value	40	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f008	32	value	11000	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f030	32	value	200	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f034	32	value	1	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f038	32	value	2c	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f400	32	value	40	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f408	32	value	11000	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f430	32	value	200	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f434	32	value	1	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
-2005f438	32	value	2c	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and STAT bits 12 and 16 and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f000	32	value	40	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f030	32	value	200	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f034	32	value	1	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f038	32	value	2c	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f400	32	value	40	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f430	32	value	200	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f434	32	value	1	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
+2005f438	32	value	2c	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
 2006c004	32	value	ff	CAN0/1: the control registers alias at +000 and +100 of +200 (c), and GIS/INT/the error counters hold status the HRM reset values do not give; emu-xy keeps storage	a CAN model of the aliases and status
 2006c088	32	value	8	CAN0/1: the control registers alias at +000 and +100 of +200 (c), and GIS/INT/the error counters hold status the HRM reset values do not give; emu-xy keeps storage	a CAN model of the aliases and status
 2006c08c	32	value	80	CAN0/1: the control registers alias at +000 and +100 of +200 (c), and GIS/INT/the error counters hold status the HRM reset values do not give; emu-xy keeps storage	a CAN model of the aliases and status
