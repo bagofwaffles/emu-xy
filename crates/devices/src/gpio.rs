@@ -23,6 +23,9 @@
 //!   [`PortRules::inen_one`] (the board's `[strict] port_inen_hardware`) they are one register,
 //!   as the HRM (Tables 20-18 to 20-20) and a unit (all three read the same word on every port of
 //!   both chips, the hardware sweep's read passes) have it.
+//! - `DATA_SET` and `DATA_CLR` read as `DATA` (HRM Tables 20-9, 20-10). A unit reads the output
+//!   latch there, as `DATA_TGL`: with [`PortRules::data_set_clr_latch`] (`[strict]
+//!   port_data_set_clr_hardware`) the model does too.
 //!
 //! Behaviour, from the reference's source, lines 276–280 (reads), 338–348 (writes) and 585–589
 //! (`setInput`):
@@ -182,6 +185,12 @@ pub struct PortRules {
     /// `INEN_CLR` clears them, and all three read `INEN` (HRM Tables 20-18 to 20-20; a unit's
     /// read passes). Off: three stored registers, each reading what it was written.
     pub inen_one: bool,
+    /// `DATA_SET` and `DATA_CLR` read the output latch, as `DATA_TGL` does, where a unit's master
+    /// and slave read it on every port the read passes covered (an input pin's level shows in
+    /// `DATA` only). Off: they read as `DATA` (HRM Tables 20-9, 20-10 and p. 20-45: "reads from
+    /// the PORT_DATA, PORT_DATA_SET, and PORT_DATA_CLR registers return the state of the
+    /// respective GPIO pins"), as the reference boot emulator has them.
+    pub data_set_clr_latch: bool,
 }
 
 /// The ports.
@@ -360,6 +369,8 @@ impl Device for Gpio {
             // HRM Tables 20-8..20-10: DATA, DATA_SET and DATA_CLR read alike.
             // observed: mixed by DIR, ignoring INEN (mmr.log line 420 `r 2004000c/4=4` with
             // PA2's INEN clear; the HRM gives the flip-flop, 0, there)
+            // a unit: SET and CLR read the latch, as DATA_TGL (the hardware sweep's read passes)
+            DATA_SET | DATA_CLR if self.rules.data_set_clr_latch => self.data[p],
             DATA | DATA_SET | DATA_CLR => self.value(p),
             // HRM Table 20-11: the output flip-flop, not the input
             DATA_TGL => self.data[p],
@@ -553,7 +564,10 @@ mod tests {
         for one in [false, true] {
             let (mut b, _log) = bus();
             let mut g = Gpio::new([0; 3]);
-            g.set_rules(PortRules { inen_one: one });
+            g.set_rules(PortRules {
+                inen_one: one,
+                ..PortRules::default()
+            });
             add(&mut b, g);
             w32(&mut b, reg(PORT_A, INEN), 0x40);
             w32(&mut b, reg(PORT_A, INEN_SET), 0x80);
@@ -570,6 +584,29 @@ mod tests {
                 assert_eq!(read(&mut b, PORT_B), [0, 0x400, 0x401]);
             }
             assert_eq!(read(&mut b, PORT_C), [0; 3], "port C untouched");
+        }
+    }
+
+    /// `DATA_SET` and `DATA_CLR` read as `DATA` by default (HRM Tables 20-9, 20-10), the output
+    /// latch with `PortRules::data_set_clr_latch`: the shape of a unit's master port A in the read
+    /// pass (`DATA` 0x2160, `DATA_SET`/`CLR`/`TGL` 0x2120, PA6 an input held high).
+    #[test]
+    fn data_set_and_clr_read_data_or_the_latch() {
+        for latch in [false, true] {
+            let (mut b, _log) = bus();
+            let mut g = Gpio::new([0x40, 0, 0]);
+            g.set_rules(PortRules {
+                data_set_clr_latch: latch,
+                ..PortRules::default()
+            });
+            add(&mut b, g);
+            w32(&mut b, reg(PORT_A, DIR), 0xa128);
+            w32(&mut b, reg(PORT_A, DATA_SET), 0x2120);
+            assert_eq!(r32(&mut b, reg(PORT_A, DATA)), 0x2160);
+            assert_eq!(r32(&mut b, reg(PORT_A, DATA_TGL)), 0x2120);
+            let want = if latch { 0x2120 } else { 0x2160 };
+            assert_eq!(r32(&mut b, reg(PORT_A, DATA_SET)), want, "latch {latch}");
+            assert_eq!(r32(&mut b, reg(PORT_A, DATA_CLR)), want, "latch {latch}");
         }
     }
 

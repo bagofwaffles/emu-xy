@@ -27,6 +27,7 @@ pub const STRICT_KEYS: &[&str] = &[
     "gp_timer_hardware",
     "dma_stat_hardware",
     "port_inen_hardware",
+    "port_data_set_clr_hardware",
 ];
 
 /// The `[strict]` table as read.
@@ -109,6 +110,10 @@ pub struct StrictSection {
     /// (`devices::gpio::PortRules::inen_one`). Off: three stored registers, as the reference
     /// boot emulator's.
     pub port_inen_hardware: bool,
+    /// `port_data_set_clr_hardware`: each port's `DATA_SET` and `DATA_CLR` read the output
+    /// latch, as `DATA_TGL` (`devices::gpio::PortRules::data_set_clr_latch`). Off: as `DATA`, the
+    /// HRM's and the reference boot emulator's.
+    pub port_data_set_clr_hardware: bool,
 }
 
 impl StrictSection {
@@ -167,6 +172,7 @@ impl StrictSection {
             gp_timer_hardware: flag("gp_timer_hardware")?,
             dma_stat_hardware: flag("dma_stat_hardware")?,
             port_inen_hardware: flag("port_inen_hardware")?,
+            port_data_set_clr_hardware: flag("port_data_set_clr_hardware")?,
         })
     }
 
@@ -193,6 +199,10 @@ impl StrictSection {
             (self.gp_timer_hardware, b"strict gp_timer_hardware"),
             (self.dma_stat_hardware, b"strict dma_stat_hardware"),
             (self.port_inen_hardware, b"strict port_inen_hardware"),
+            (
+                self.port_data_set_clr_hardware,
+                b"strict port_data_set_clr_hardware",
+            ),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -285,6 +295,7 @@ impl StrictSection {
     pub fn port_rules(&self) -> devices::gpio::PortRules {
         devices::gpio::PortRules {
             inen_one: self.port_inen_hardware,
+            data_set_clr_latch: self.port_data_set_clr_hardware,
         }
     }
 
@@ -471,6 +482,7 @@ mod tests {
             "gp_timer_hardware = true",
             "dma_stat_hardware = true",
             "port_inen_hardware = true",
+            "port_data_set_clr_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
@@ -496,7 +508,14 @@ mod tests {
             "[os]\n[strict]\nport_inen_hardware = true\n",
             Path::new("/"),
         );
-        assert!(pi.unwrap().strict.port_rules().inen_one);
+        let pi = pi.unwrap().strict.port_rules();
+        assert!(pi.inen_one && !pi.data_set_clr_latch);
+        let pd = BoardFile::parse(
+            "[os]\n[strict]\nport_data_set_clr_hardware = true\n",
+            Path::new("/"),
+        );
+        let pd = pd.unwrap().strict.port_rules();
+        assert!(pd.data_set_clr_latch && !pd.inen_one);
         let pc = BoardFile::parse("[os]\n[strict]\npeer_crc = true\n", Path::new("/")).unwrap();
         assert!(pc.strict.peer_crc && !off.strict.peer_crc);
         assert_ne!(

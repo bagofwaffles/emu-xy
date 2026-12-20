@@ -22,6 +22,22 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
   read the same word (the hardware sweep's read passes: port A `0xc0`, B `0x400`, C `0x34` on
   the master, C `0x4000` on the slave). With it on, the reference replay differs where the
   reference read `INEN` after an `INEN_SET` ([measured.md](measured.md), "Hardware-true keys").
+- `data_set_clr_latch` (`port_data_set_clr_hardware`): `DATA_SET` and `DATA_CLR` read the
+  output latch, as `DATA_TGL` does. The HRM says they read as `DATA`, the pins' state where the
+  input driver is enabled (p. 20-45, Tables 20-9 and 20-10), which is the model's default. A unit
+  reads the latch: in every port the read passes covered, `DATA_SET` and `DATA_CLR` read what
+  `DATA_TGL` reads, and differ from `DATA` exactly in the input pins that read high:
+
+  | Port | `DATA` | `DATA_SET`, `DATA_CLR`, `DATA_TGL` | `DIR` | `INEN` | Differing bit |
+  | --- | --- | --- | --- | --- | --- |
+  | master A | `0x2160` | `0x2120` | `0xa128` | `0xc0` | PA6 (the slave's ready line) |
+  | master B | `0x400` | 0 | 0 | `0x400` | PB10 |
+  | master C | `0x820` | `0x800` | `0x800` | `0x34` | PC5 (the slave's attention line) |
+  | slave C | `0x4004` | `0x4` | `0x4` | `0x4000` | PC14 (the headphone DAC's interrupt) |
+
+  Four ports, two chips, four different pins: the evidence is consistent. It cannot tell the
+  latch from `DATA & DIR` or `DATA & !INEN` (in all four the latch has no bit outside `DIR` and
+  `INEN`); the latch is the reading `DATA_TGL` is documented to give, and the three read alike.
 
 **Modelled:** `DATA` reads `(data & dir) | (input & !dir)`; `DIR` reads the direction; the
 set/clear/toggle writes update the model and the aliases read as above; every write is also
