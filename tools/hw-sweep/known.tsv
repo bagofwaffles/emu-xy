@@ -81,8 +81,7 @@ addr	width	kind	mask	reason	removes	setting
 20057040	32	value	1	SPI2 (the flash's memory-mapped mode): MMRDH, MMTOP and RWC are the chains' settings (the factory chain against emu-xy's own), and STAT bit 0 is set on the unit	an emulator pass through the factory chain
 20057060	32	value	303	SPI2 (the flash's memory-mapped mode): MMRDH, MMTOP and RWC are the chains' settings (the factory chain against emu-xy's own), and STAT bit 0 is set on the unit	an emulator pass through the factory chain
 20057064	32	value	47ffffff	SPI2 (the flash's memory-mapped mode): MMRDH, MMTOP and RWC are the chains' settings (the factory chain against emu-xy's own), and STAT bit 0 is set on the unit	an emulator pass through the factory chain
-2005d000	32	value	30	SMC0: an unlisted word at +00 reads 30 and B1CTL-B3CTL read 01000000 on the unit (not the HRM reset value 0: a chain value or an undocumented reset value)	reading them at the unit after each boot stage
-2005d01c-2005d03c/10	32	value	1000000	SMC0: an unlisted word at +00 reads 30 and B1CTL-B3CTL read 01000000 on the unit (not the HRM reset value 0: a chain value or an undocumented reset value)	reading them at the unit after each boot stage
+2005d000	32	value	30	SMC0: an unlisted word at +00 reads 30 on the unit (probably a revision ID; the HRM lists no register there)	a manual that names it
 2005f000	32	value	40	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
 2005f030	32	value	200	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters
 2005f034	32	value	1	UART0/1: an unlisted word at +00 reads 40 (probably a revision ID), and the RSR/TXCNT/RXCNT counters hold the unit's run	a UART model of those bits and counters

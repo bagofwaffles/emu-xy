@@ -8,7 +8,10 @@ RDYABTEN 14, PGSZ 21:20; `B0ETIM` Table 10-4 (pp. 349–350), `B0TIM` Table 10-5
 timing, stored but not modelled (`// observed:` the bootloader writes `B0TIM = 0x3c700241`,
 `B0ETIM = 0x200`, then `B0CTL = 1`, before its DMA21 fill). Reset
 values (register diagrams, pp. 347–351): `B0CTL` `0x0100_0000` (Figure 10-13; bit 24 reserved,
-set; EN clear), `B0ETIM` `0x0002_0200` (Figure 10-14), `B0TIM` `0x0101_0101` (Figure 10-15). The
+set; EN clear), `B0ETIM` `0x0002_0200` (Figure 10-14), `B0TIM` `0x0101_0101` (Figure 10-15). Banks 1
+to 3's `CTL` read `0x0100_0000` too on a unit's two chips, where their own diagrams (Figures 10-16,
+10-19, 10-22) and Appendix A give 0; the OS board presets them from `bus::measured`'s
+`reset_values_hand.tsv` ([measured.md](measured.md)), the model itself only bank 0's. The
 bank 0 window `0x70000000` and its size
 are not in the HRM ("The processor data sheet shows the address range allocated to each bank",
 p. 332): the 64 MB `bus::memmap` region stays the BF60x figure, assumed (outside this module).

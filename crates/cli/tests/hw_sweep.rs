@@ -376,6 +376,40 @@ fn the_slave_tables_agree_with_the_fixture() {
     }
 }
 
+/// Each hand-edited reset value is what each core it applies to read: the master's read pass,
+/// and the slave's where it read the word (it must have read one of them for a slave row).
+#[test]
+fn the_hand_reset_values_agree_with_the_fixtures() {
+    let master = records(&fixture());
+    let slave = records(&fixture_named("slave-p2-read"));
+    let hand = bus::measured::reset_values_hand();
+    assert!(!hand.is_empty());
+    for &(a, v, cores) in hand {
+        let key = (a, 32, "r".to_string());
+        let mut seen = 0;
+        for (core, f) in [(0, &master), (1, &slave)] {
+            let Some((res, val, _)) = f.rows.get(&key) else {
+                assert!(
+                    core == 1,
+                    "{a:08x}: the master's read pass reads every register"
+                );
+                continue;
+            };
+            if !cores.has(core) {
+                continue;
+            }
+            assert_eq!(res, "ok", "{a:08x} core {core}");
+            assert_eq!(
+                u32::from_str_radix(val, 16).unwrap(),
+                v,
+                "{a:08x} core {core}"
+            );
+            seen += 1;
+        }
+        assert!(seen > 0, "{a:08x}: no fixture read it");
+    }
+}
+
 /// Each measured write mask keeps every bit the unit kept of the ones write in mask tier 2 (the
 /// unit kept none outside it, and kept nothing of the zeros write); a manual row is a register
 /// the pass did not write.

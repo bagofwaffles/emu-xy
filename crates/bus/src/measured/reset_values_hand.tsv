@@ -1,0 +1,11 @@
+# Reset values that the generated tables (reset_values.tsv, reset_values_slave.tsv) cannot take,
+# because the HRM's register list (Appendix A) gives another value or none: edited by hand.
+# Each is what a unit's read pass read (crates/cli/tests/hw_sweep.rs checks it against the
+# master's and, where it read the word, the slave's fixture), on registers the boot chain the
+# fixtures name does not write. `cores`: both, master or slave. `from`: measured (only the unit
+# gives the value), manual (a register diagram of the HRM or PRM gives it too), public (a named
+# public register description gives it too). docs/devices/measured.md says more of each.
+addr	value	name	cores	from	source
+2005d01c	01000000	SMC0_B1CTL	both	measured	bit 24 set, as HRM Figure 10-13 (p. 10-19) prints it for SMC_B0CTL; Figure 10-16 (p. 10-25) and Appendix A (Table A-52) give B1CTL 0; read on both chips
+2005d02c	01000000	SMC0_B2CTL	both	measured	as SMC0_B1CTL; Figure 10-19 (p. 10-31) and Appendix A give B2CTL 0; read on both chips
+2005d03c	01000000	SMC0_B3CTL	both	measured	as SMC0_B1CTL; Figure 10-22 (p. 10-37) and Appendix A give B3CTL 0; read on both chips

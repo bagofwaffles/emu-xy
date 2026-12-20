@@ -576,7 +576,8 @@ pub struct OsSection {
     /// come out of power-on as 0, as before the measurement. The default: those whose reset
     /// value the HRM gives and a unit showed start with it, each core with what its own read
     /// pass showed (`bus::measured::reset_values`, `reset_values_slave`,
-    /// `docs/devices/measured.md`).
+    /// `docs/devices/measured.md`), and those of `bus::measured::reset_values_hand`, where the
+    /// unit's reading and a register diagram or a public description agree.
     pub no_reset_values: bool,
     /// `write_masks = false` (this field `true`): a write to an MMR that falls to the backing
     /// store keeps every bit, as before the measurement. The default: the registers of
@@ -1777,6 +1778,14 @@ impl OsBoard {
             }
             for &(a, v) in bus::measured::reset_values_slave() {
                 sb.mmr_init(a, v);
+            }
+            for &(a, v, cores) in bus::measured::reset_values_hand() {
+                if cores.has(0) {
+                    mb.mmr_init(a, v);
+                }
+                if cores.has(1) {
+                    sb.mmr_init(a, v);
+                }
             }
         }
         if !os.no_write_masks {

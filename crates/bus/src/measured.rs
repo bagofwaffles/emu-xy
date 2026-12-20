@@ -398,6 +398,94 @@ pub fn reset_values_slave() -> &'static [(u32, u32)] {
     })
 }
 
+/// Which cores a row of `reset_values_hand.tsv` applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cores {
+    /// Both chips.
+    Both,
+    /// The master only.
+    Master,
+    /// The slave only.
+    Slave,
+}
+
+impl Cores {
+    /// Whether the row applies to core `core` (0 the master, 1 the slave).
+    pub fn has(self, core: usize) -> bool {
+        match self {
+            Cores::Both => true,
+            Cores::Master => core == 0,
+            Cores::Slave => core == 1,
+        }
+    }
+}
+
+/// The hand-edited reset values (`measured/reset_values_hand.tsv`): `(address, value, cores)`,
+/// parsed on first use.
+pub fn reset_values_hand() -> &'static [(u32, u32, Cores)] {
+    static T: OnceLock<Vec<(u32, u32, Cores)>> = OnceLock::new();
+    T.get_or_init(|| {
+        parse_reset_values_hand(include_str!("measured/reset_values_hand.tsv"))
+            .expect("reset_values_hand.tsv")
+    })
+}
+
+/// `addr<TAB>value<TAB>name<TAB>cores<TAB>from<TAB>source` rows after that header, hex word
+/// addresses, sorted; `cores` is `both`, `master` or `slave`; `from` is `measured` (only a
+/// unit's read pass gives the value), `manual` (the HRM or PRM gives it too) or `public` (a
+/// named public register description gives it too). `#` lines are comments.
+pub fn parse_reset_values_hand(text: &str) -> Result<Vec<(u32, u32, Cores)>, String> {
+    let mut out: Vec<(u32, u32, Cores)> = Vec::new();
+    let mut head = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if !head {
+            if f != ["addr", "value", "name", "cores", "from", "source"] {
+                return Err(format!(
+                    "line {}: the header is `addr value name cores from source`",
+                    n + 1
+                ));
+            }
+            head = true;
+            continue;
+        }
+        let bad = || {
+            format!(
+                "line {}: `{line}` is not `addr value name cores from source`",
+                n + 1
+            )
+        };
+        let [a, v, _, cores, from, _] = f[..] else {
+            return Err(bad());
+        };
+        let a = u32::from_str_radix(a, 16).map_err(|_| bad())?;
+        let v = u32::from_str_radix(v, 16).map_err(|_| bad())?;
+        let cores = match cores {
+            "both" => Cores::Both,
+            "master" => Cores::Master,
+            "slave" => Cores::Slave,
+            _ => return Err(format!("line {}: cores is both, master or slave", n + 1)),
+        };
+        if !matches!(from, "measured" | "manual" | "public") {
+            return Err(format!(
+                "line {}: from is measured, manual or public",
+                n + 1
+            ));
+        }
+        if a % 4 != 0 || out.last().is_some_and(|&(p, _, _)| p >= a) {
+            return Err(format!(
+                "line {}: {a:08x} is not a word after the previous",
+                n + 1
+            ));
+        }
+        out.push((a, v, cores));
+    }
+    Ok(out)
+}
+
 /// The span [`WriteMasks`] covers: the system MMRs.
 const WM_BASE: u32 = 0x2000_0000;
 const WM_END: u32 = 0x2040_0000;
@@ -645,6 +733,45 @@ mod tests {
         // none is a measured fault: a register that reads cannot fault
         let f = MeasuredReads::bf703_master(true, true);
         assert!(reset_values().iter().all(|&(a, _)| !f.faults(a)));
+    }
+
+    #[test]
+    fn hand_reset_values_parse() {
+        let h = "# c\naddr\tvalue\tname\tcores\tfrom\tsource\n\
+                 2005d01c\t01000000\tX\tboth\tmeasured\ts\n2005d02c\t1\tY\tslave\tmanual\ts\n";
+        let v = parse_reset_values_hand(h).unwrap();
+        assert_eq!(
+            v,
+            [
+                (0x2005_d01c, 0x0100_0000, Cores::Both),
+                (0x2005_d02c, 1, Cores::Slave)
+            ]
+        );
+        assert!(Cores::Slave.has(1) && !Cores::Slave.has(0) && Cores::Both.has(0));
+        for bad in [
+            "addr\tvalue\tname\tcores\tfrom\tsource\n2005d01e\t1\tX\tboth\tmanual\ts\n",
+            "addr\tvalue\tname\tcores\tfrom\tsource\n2005d01c\t1\tX\tall\tmanual\ts\n",
+            "addr\tvalue\tname\tcores\tfrom\tsource\n2005d01c\t1\tX\tboth\tguess\ts\n",
+            "addr\tvalue\tname\tcores\tfrom\tsource\n2005d02c\t1\tX\tboth\tmanual\ts\n\
+             2005d01c\t1\tX\tboth\tmanual\ts\n",
+            "addr\tvalue\tname\n",
+        ] {
+            assert!(parse_reset_values_hand(bad).is_err(), "{bad}");
+        }
+        // SMC0's bank 1 to 3 control words (HRM Figure 10-13 for bank 0; the unit on both chips)
+        let t = reset_values_hand();
+        for a in [0x2005_d01c, 0x2005_d02c, 0x2005_d03c] {
+            assert!(t.contains(&(a, 0x0100_0000, Cores::Both)), "{a:08x}");
+        }
+        // none is a measured fault, and none is also in a generated table
+        let f = MeasuredReads::bf703_master(true, true);
+        for &(a, _, _) in t {
+            assert!(!f.faults(a), "{a:08x}");
+            assert!(reset_values()
+                .iter()
+                .chain(reset_values_slave())
+                .all(|&(b, _)| b != a));
+        }
     }
 
     #[test]

@@ -225,6 +225,12 @@ hash in `os_report.txt` changed: the slave's chain writes `UART0_CLK` and the SC
 touches before reading them, and its reads of `TIMER0_STAT_IMSK` and `TRG_MSK` come after its own
 writes, as on the master.
 
+`reset_values_hand.tsv` (edited by hand) holds the reset values these rules cannot take, where
+the HRM's register list gives another value or none and the unit's reading is backed by a
+register diagram, a public description or both chips ("Words a manual or a public source
+explains" below); `crates/cli/tests/hw_sweep.rs` checks each against the master's and the
+slave's read passes.
+
 `[os] reset_values = false` leaves them at 0 from power-on on both cores, as before.
 
 ## What a write keeps (the mask pass)
@@ -325,7 +331,7 @@ in `known-slave.tsv` with why:
   for the reference replay, [dma.md](dma.md)), the pin levels of port C, PADS0 and the PINTs,
   CAN `INT.CANTX`, the DDR controller's status, the L2 controller's status, RCU0's `STAT` bit
   13, `SVECT1` and `MSG` bit 22, CRC1's last result, DMA18's last address, SMC0's bank 1 to 3
-  control words (01000000 where the HRM gives 0), the SMPUs' `SECURECTL` (500), and seven core
+  control words (01000000 where the HRM gives 0, now presets, below), the SMPUs' `SECURECTL` (500), and seven core
   words (the first word of the core block, a read fault recorded at address 0xC,
   `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the counter beside
   `BP_CFG`). The SPU, SMPU and L2 controller values and `MSG` bit 22 have since been explained
@@ -368,6 +374,16 @@ copied).
   read `0x8000` at the monitor. `cpu-bf`'s CEC now resets it so on both cores
   ([interpreter.md](../interpreter.md)); `RAISE 1` still vectors through EVT1, since the RCU's
   vector has no source in the model.
+- **SMC0 `B1CTL` to `B3CTL` (`0x2005D01C`, `2C`, `3C`) reset to `0x01000000`** (measured): both
+  chips read it; the slave's chain never touches the SMC and the master's writes only bank 0
+  (`B0CTL` reads 1 there, the display model's). The manual disagrees with itself: bank 0's
+  diagram prints bit 24 as 1 (HRM Figure 10-13, p. 10-19), and Appendix A gives `B0CTL`
+  `0x01000000`, but banks 1 to 3's own diagrams (Figures 10-16, 10-19, 10-22, pp. 10-25, 10-31,
+  10-37) and Appendix A (Table A-52) give 0. The unit reads bank 0's value on all four, so bit 24
+  is taken as a reset value of every bank. The generated tables take only the Appendix's values,
+  so these three are in `reset_values_hand.tsv` (edited by hand: address, value, cores, `from`
+  measured, manual or public, and the source), preset on both cores with the generated ones,
+  under `[os] reset_values`. Whether bit 24 is writable is not measured; a write is stored.
 
 ## Status and set/clear registers the models now read as the manual says
 
