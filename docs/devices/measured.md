@@ -157,7 +157,8 @@ and the ROM table at `0x20010000` lists the other eleven pages. Read by their pe
 | `0x2001B000` | SWO (ARM part 0x914) |
 
 `constants.tsv` (edited by hand) holds the registers whose value a public specification
-fixes and the unit showed: 177 words.
+fixes and the unit showed, and the revision IDs below ("Words a manual or a public source
+explains"): 257 words.
 
 - the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
 - each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
@@ -384,6 +385,35 @@ copied).
   so these three are in `reset_values_hand.tsv` (edited by hand: address, value, cores, `from`
   measured, manual or public, and the source), preset on both cores with the generated ones,
   under `[os] reset_values`. Whether bit 24 is writable is not measured; a write is stored.
+
+- **Revision IDs the HRM's register lists leave out, now read-only constants** (`constants.tsv`,
+  80 words). The unit read each at a block's edge where the HRM lists no register; a public
+  register header of the BF60x family (Linux v4.16, `arch/blackfin/mach-bf609/include/mach/
+  defBF60x_base.h`, dual licensed Clear BSD or GPL-2+; offsets only) names five of the kinds:
+
+  | Word | Value | Name | From |
+  | --- | --- | --- | --- |
+  | TIMER0 +`0x000` | `0x40` | `TIMER_REVID` | public source and measured |
+  | UART0, UART1 +`0x000` | `0x40` | `UARTn_REVID` | public source and measured |
+  | CRC0, CRC1 +`0x060` | `0x11` | `CRCn_REVID` | public source and measured |
+  | PORTA, B, C +`0x07C` | 1 | `PORTx_REVID` | public source and measured |
+  | SPI0, SPI1, SPI2 +`0x000` | `0x41` | `revid` (Linux v4.16 `include/linux/spi/adi_spi3.h`, the SPI register block) | public source and measured |
+  | SMC0 +`0x000`, CNT0 +`0x0F0`, RTC0 +`0x2A0`, TRU0 +`0x7F0`, DMC0 +`0x000` | `0x30`, `0x20`, `0x0C`, 1, `0x10` | none | measured only |
+  | SPORT0, SPORT1: +`0x07C` of every `0x80` of the page (64 words) | `0x40` | none | measured only |
+
+  The SPORT words: the page's two half-SPORTs fill `+0x000` to `+0x0FF`; past that every word
+  faults but the last of each `0x80`, which reads `0x40` as the halves' own `+0x07C` do. The
+  register files do not repeat there (their words fault), so this is not an alias of the
+  half-SPORT: only the identification word repeats. Linux's BF60x SPORT register struct has a
+  `revid` member, at another offset, so no source places it. The SPI words are read-only
+  constants on SPI pages the read pass read safely; no SPI register is touched. Two of the PORT
+  words (`0x2004007C`, `0x200400FC`) had been put down to the chains' pin levels; they are the
+  ports' revision IDs.
+
+  No firmware chain writes any of them: the MMR audits of 30 s of both chains (both settings)
+  and the logs of their first 1.5 s from reset (the bootloaders) show no access to these words.
+  A write to one changes nothing a read sees; whether the silicon ignores writes too is not
+  measured.
 
 ## Status and set/clear registers the models now read as the manual says
 

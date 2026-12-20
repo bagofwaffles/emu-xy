@@ -75,3 +75,10 @@ three addresses; it does not invert the input), `LOCK`, `TRIG_TGL`; the pins' el
 
 **Tests:** `gpio::tests`; the replay matches every `DATA` read (the slave boot stream polls PA6
 per byte) and the injected `bridge pa6` and `bridge attention` edges and their lines.
+
+## Revision ID
+
+Each port's word at `+0x07C`, which the HRM's register list leaves out, reads 1 on a unit (a
+revision ID, `PORT_REVID` in a public BF60x header). The OS board serves it as a read-only constant
+before the port model sees the access ([measured.md](measured.md), "Words a manual or a public
+source explains").

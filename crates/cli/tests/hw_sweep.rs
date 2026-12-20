@@ -477,12 +477,35 @@ fn the_measured_tables_agree_with_the_fixture() {
         assert_eq!(res, "ok", "{a:08x}");
         assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
     }
-    // L1DM_SRAM_BASE_ADDR (PRM Table 7-27) alone: the dense pass did not read the core page
-    assert_eq!(
-        from_read,
-        [0x1fc0_0000],
-        "constants the dense pass did not read"
-    );
+    // L1DM_SRAM_BASE_ADDR (PRM Table 7-27), and the identification words of register pages
+    // the dense pass did not read (revision IDs the HRM's lists leave out, a word at +07c of
+    // every 0x80 of the two SPORT pages): the read pass read them
+    let mut want = vec![
+        0x1fc0_0000,
+        0x2000_17f0,
+        0x2004_007c,
+        0x2004_00fc,
+        0x2004_017c,
+        0x2004_3000,
+    ];
+    for base in [0x2004_d000u32, 0x2004_e000] {
+        want.extend((0..32).map(|k| base + 0x80 * k + 0x7c));
+    }
+    want.extend([
+        0x2005_5000,
+        0x2005_6000,
+        0x2005_7000,
+        0x2005_d000,
+        0x2005_f000,
+        0x2005_f400,
+        0x2007_00f0,
+        0x200b_0060,
+        0x200b_1060,
+        0x200c_0000,
+        0x200d_12a0,
+    ]);
+    want.sort_unstable();
+    assert_eq!(from_read, want, "constants the dense pass did not read");
     let Some(dir) = scratch("measured") else {
         return;
     };

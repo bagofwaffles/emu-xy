@@ -61,3 +61,10 @@ its gating of data requests, sub-word data.
 a ones seed equals `images::crc32` for 4–1024 bytes and through the byte path, COMP/CMPERR; the
 display's copy and fill set-ups, LUTDONE, FDSEL off, register read-back, snapshot; INEN set/clear, verify against COMP with DCNTCAP, transfer-mode
 compare and auto-clear at expiry).
+
+## Revision ID
+
+Each CRC's word at `+0x060`, which the HRM's register list leaves out, reads `0x11` on a unit (a
+revision ID, `CRC_REVID` in a public BF60x header). The OS board serves it as a read-only constant
+before the CRC model sees the access ([measured.md](measured.md), "Words a manual or a public source
+explains").

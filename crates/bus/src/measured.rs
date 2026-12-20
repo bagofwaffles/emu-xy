@@ -9,7 +9,8 @@
 //! - `constants.tsv` (edited by hand, checked against the dense and read pass fixtures):
 //!   registers that read a fixed value the unit showed and a public specification identifies
 //!   (the CoreSight components' identification registers, the core's `DSPID` and
-//!   `L1DM_SRAM_BASE_ADDR`).
+//!   `L1DM_SRAM_BASE_ADDR`), and identification words the HRM's register lists leave out
+//!   (revision IDs), each row saying whether a public register description names it.
 //!
 //!   [`MeasuredReads`] parses both once per process into one page table: per 4 KiB page of
 //!   `0x1FC00000..0x30000000` nothing, all faulting, or a map of its words (faulting, constant),
@@ -811,6 +812,22 @@ mod tests {
         let c = MeasuredReads::bf703_master(false, true);
         assert!(c.ranges().is_empty() && !c.faults(0x2001_1010));
         assert_eq!(c.check(0x1FC0_5000), MeasuredRead::Constant(0xE505_0000));
+        // revision IDs at offsets the HRM's lists leave out: TIMER0, UART0, SPI2 at +000, CRC0
+        // at +060, PORTB at +07c (named by public headers), SPORT0's +07c words (measured)
+        for (a, v) in [
+            (0x2004_3000, 0x40),
+            (0x2005_f000, 0x40),
+            (0x2005_7000, 0x41),
+            (0x200b_0060, 0x11),
+            (0x2004_00fc, 1),
+            (0x2004_d07c, 0x40),
+            (0x2004_dffc, 0x40),
+        ] {
+            assert_eq!(t.check(a), MeasuredRead::Constant(v), "{a:08x}");
+        }
+        // the registers beside them are the devices'
+        assert_eq!(t.check(0x2004_3004), MeasuredRead::Plain, "TIMER0_RUN");
+        assert_eq!(t.check(0x2005_7004), MeasuredRead::Plain, "SPI2_CTL");
     }
 
     #[test]

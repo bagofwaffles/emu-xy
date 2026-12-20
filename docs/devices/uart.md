@@ -86,3 +86,10 @@ up with a 40-byte reply, a tenth lost with OE sticky and W1C, the status interru
 ELSI/ERFCI, the line rate from `CLK`/`CTL`, characters on the line across a snapshot); `bootloader::tests` (the installed UART raising
 `0x30` on an overrun only once `ELSI` is set); the replay matches every
 peer frame and `rx` line, and `uart0_tx.bin` is identical.
+
+## Revision ID
+
+Each UART's word at `+0x000`, which the HRM's register list leaves out, reads `0x40` on a unit (a
+revision ID, `UART_REVID` in a public BF60x header). The OS board serves it as a read-only constant
+before the UART model sees the access ([measured.md](measured.md), "Words a manual or a public
+source explains").

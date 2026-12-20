@@ -137,3 +137,10 @@ case: `the_count_runs_one_to_the_period_and_holds_after_a_stop` (T1, T2),
 `the_snapshot_keeps_the_new_state_only_when_needed`. The hardware sweep's case pass against the
 unit's record (`crates/cli/tests/hw_sweep.rs`, hardware-true rules, timed tier). The replay
 matches every tick in sequence (reference-compatible rules).
+
+## Revision ID
+
+TIMER0's word at `+0x000`, which the HRM's register list leaves out, reads `0x40` on a unit (a
+revision ID, `TIMER_REVID` in a public BF60x header). The OS board serves it as a read-only constant
+before the timer model sees the access ([measured.md](measured.md), "Words a manual or a public
+source explains").

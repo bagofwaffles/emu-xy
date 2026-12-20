@@ -77,3 +77,10 @@ other than 0, converging from 40, 1 and 0 with exactly `64 − v` hold-offs and 
 `sport::tests` also hold the frames held off while PA12 is a GPIO (the codec's clock runs on, both
 halves resume where they stopped, the block ends three frames later) and the halves not on the
 pin (`FSMUXSEL` clear, an internal sync) running on.
+
+## Identification words
+
+The last word of every `0x80` of each SPORT page (`+0x07C`, `+0x0FC`, ... `+0xFFC`) reads `0x40` on
+a unit, where the HRM lists no register; past `+0x100` every other word faults. Probably a revision
+ID; no public source places it. The OS board serves the 32 words of each page as read-only constants
+([measured.md](measured.md), "Words a manual or a public source explains").

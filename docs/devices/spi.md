@@ -163,3 +163,10 @@ slave with DMA (the pin deasserts as the pipe breaches the level and the DMA can
 - **Tests:** `spi::tests::slave_twc_counts_down_to_tf`, `tur_and_tc_latch_and_clear_by_writing_one`.
 - The factory OS's slave runs with TEN on while it receives, and TUR is latched a few times in
   a boot; it never reads it into its path.
+
+## Revision ID
+
+Each SPI's word at `+0x000`, which the HRM's register list leaves out, reads `0x41` on a unit (a
+revision ID, named in a public SPI register block description). The OS board serves it as a
+read-only constant before any SPI model sees the access ([measured.md](measured.md), "Words a manual
+or a public source explains").
