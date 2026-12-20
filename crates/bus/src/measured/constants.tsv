@@ -258,6 +258,8 @@ addr	value	name	source
 2005f000	00000040	UART0_REVID	public: Linux v4.16 arch/blackfin/mach-bf609/include/mach/defBF60x_base.h (BF60x, Clear BSD or GPL-2+, facts only) names UARTn_REVID at +000; read on the unit
 2005f400	00000040	UART1_REVID	public: as UART0_REVID
 200700f0	00000020	CNT0 +0f0 (unnamed)	measured only: an unlisted word, probably a revision ID; no public source names it
+2007606c	5342270a	MSI0 VERID	the DesignWare MMC host (Linux drivers/mmc/host/dw_mmc.h, offsets only): the version ID register at +06c, read-only; low half 270a, version 2.70a; read on the master
+20076070	00c42c81	MSI0 HCON	the DesignWare MMC host (Linux drivers/mmc/host/dw_mmc.h, offsets only): the hardware configuration register at +070, read-only: one slot, 32-bit host bus, internal DMA (the fields as the header reads them); read on the master
 200b0060	00000011	CRC0_REVID	public: Linux v4.16 arch/blackfin/mach-bf609/include/mach/defBF60x_base.h (BF60x, Clear BSD or GPL-2+, facts only) names CRCn_REVID at +060; read on the unit
 200b1060	00000011	CRC1_REVID	public: as CRC0_REVID
 200c0000	00000010	DMC0 +000 (unnamed)	measured only: an unlisted word at the block's start, probably a revision ID; no public source names it

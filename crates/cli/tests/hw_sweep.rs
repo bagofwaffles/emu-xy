@@ -377,7 +377,8 @@ fn the_slave_tables_agree_with_the_fixture() {
 }
 
 /// Each hand-edited reset value is what each core it applies to read: the master's read pass,
-/// and the slave's where it read the word (it must have read one of them for a slave row).
+/// and the slave's where it read the word; a slave row the slave's pass did not read agrees with
+/// the master's read (the same part).
 #[test]
 fn the_hand_reset_values_agree_with_the_fixtures() {
     let master = records(&fixture());
@@ -403,6 +404,17 @@ fn the_hand_reset_values_agree_with_the_fixtures() {
                 u32::from_str_radix(val, 16).unwrap(),
                 v,
                 "{a:08x} core {core}"
+            );
+            seen += 1;
+        }
+        if seen == 0 && !cores.has(0) {
+            // a slave row the slave's pass did not read: the master's read of the same part
+            let (res, val, _) = &master.rows[&key];
+            assert_eq!(res, "ok", "{a:08x}");
+            assert_eq!(
+                u32::from_str_radix(val, 16).unwrap(),
+                v,
+                "{a:08x} on the master"
             );
             seen += 1;
         }
@@ -479,7 +491,8 @@ fn the_measured_tables_agree_with_the_fixture() {
     }
     // L1DM_SRAM_BASE_ADDR (PRM Table 7-27), and the identification words of register pages
     // the dense pass did not read (revision IDs the HRM's lists leave out, a word at +07c of
-    // every 0x80 of the two SPORT pages): the read pass read them
+    // every 0x80 of the two SPORT pages, MSI0's version and configuration words): the read pass
+    // read them
     let mut want = vec![
         0x1fc0_0000,
         0x2000_17f0,
@@ -499,6 +512,8 @@ fn the_measured_tables_agree_with_the_fixture() {
         0x2005_f000,
         0x2005_f400,
         0x2007_00f0,
+        0x2007_606c,
+        0x2007_6070,
         0x200b_0060,
         0x200b_1060,
         0x200c_0000,

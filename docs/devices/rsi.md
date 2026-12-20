@@ -28,6 +28,27 @@ plus a per-sector overlay of writes and erases (the snapshot carries the overlay
 `CardStore::contents` is the image with the overlay applied, which the OS board writes to
 `card.emmc` at the end of a run with `[os] emmc` ([cli.md](../cli.md) "Outputs").
 
+**At rest.** The words a unit reads before any eMMC traffic (the master's read pass; the
+master's MSI0 is unused, the slave's pass did not read MSI0), on the slave's model and the
+master's storage alike:
+
+| Word | Value | Where | From |
+| --- | --- | --- | --- |
+| `TMOUT`, `BLKSIZ`, `BYTCNT`, `STAT`, `FIFOTH`, `DEBNCE` | `0xFFFFFF40`, `0x200`, `0x200`, `0x106`, `0x00FF0000`, `0x00FFFFFF` | backing-store presets (`reset_values.tsv` on the master, `reset_values_hand.tsv` on the slave) | manual (HRM Table A-36) and measured |
+| `CMD` | `0x20000000` (`USEHOLDREG`) | the model's `CMD`, `CMD_RESET` | manual and measured |
+| `USRID` (+`0x068`) | `0x07967797` | backing-store preset (`reset_values_hand.tsv`) | public source (the offset) and measured |
+| `VERID` (+`0x06C`) | `0x5342270A`, version 2.70a | read-only constant (`constants.tsv`) | public source and measured |
+| `HCON` (+`0x070`) | `0x00C42C81`: one slot, 32-bit host bus, internal DMA | read-only constant (`constants.tsv`) | public source and measured |
+| `RST_N` (+`0x078`) | 1, card reset released | backing-store preset (`reset_values_hand.tsv`) | public source (the offset) and measured |
+
+The offsets of the four words the HRM leaves out, and that `VERID` and `HCON` are read-only,
+come from Linux's DesignWare MMC header (`drivers/mmc/host/dw_mmc.h`, offsets and field
+positions only). The firmware reads none of them; on the slave it reads `STAT` (the bootloader's
+busy poll, bit 9, clear in `0x106` as in 0) and writes the others before reading them, so the
+presets change no firmware run. `ISTAT` reads `0x00010001` on the master's unit (card detect and
+bit 16) and stays listed in `known.tsv`: it is the master's unused controller's latched status.
+Nothing about data transfer changed: there is still no data FIFO and no PIO path.
+
 **Cache and flush.** Sources: JEDEC JESD84-B51 (eMMC 5.1) was not consulted; its cache text is
 read as reproduced in a vendor data sheet (ISSI IS21/22TF16G-128G eMMC 5.1, Rev. A9, §8.5 "Write Cache", §8.6 "Cache
 Enhancement Barrier", §8.3 "Power Off Notification", and its EXT_CSD table). Everything marked

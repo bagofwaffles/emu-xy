@@ -158,7 +158,7 @@ and the ROM table at `0x20010000` lists the other eleven pages. Read by their pe
 
 `constants.tsv` (edited by hand) holds the registers whose value a public specification
 fixes and the unit showed, and the revision IDs below ("Words a manual or a public source
-explains"): 267 words.
+explains"): 269 words.
 
 - the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
 - each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
@@ -444,6 +444,16 @@ copied).
   write: they stay in `known.tsv` under these names until a read before any boot stage, or a
   write and read back, says whether 1 and `0x7F` are reset values. `PADS0` +`0x020` (`0x2AAA`)
   and +`0x024` (`0x0A`) have no public name.
+
+- **MSI0 at rest** (`devices::rsi`, [rsi.md](rsi.md) "At rest"; manual, public source and
+  measured). The DesignWare MMC host's version (`VERID`, +`0x06C`, `0x5342270A`) and hardware
+  configuration (`HCON`, +`0x070`, `0x00C42C81`) are read-only constants on both cores; its
+  user ID (+`0x068`, `0x07967797`) and card reset (`RST_N`, +`0x078`, 1) are presets on both
+  (`reset_values_hand.tsv`): the HRM lists none of the four, Linux's `dw_mmc.h` gives their
+  offsets. The slave's model gets the HRM's reset values the master's storage had already
+  (`TMOUT`, `BLKSIZ`, `BYTCNT`, `STAT`, `FIFOTH`, `DEBNCE` as presets, `CMD` in the model).
+  `ISTAT` (`0x00010001` on the master) stays listed. The survey's suggestion to make `USRID` a
+  constant is not taken: no source read here makes it read-only.
 
 ## Status and set/clear registers the models now read as the manual says
 

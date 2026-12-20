@@ -764,14 +764,20 @@ mod tests {
         for a in [0x2005_d01c, 0x2005_d02c, 0x2005_d03c] {
             assert!(t.contains(&(a, 0x0100_0000, Cores::Both)), "{a:08x}");
         }
-        // none is a measured fault, and none is also in a generated table
+        // MSI0's at-rest words: the slave's, which its generated table leaves out, and the
+        // two the HRM leaves out on both
+        assert!(t.contains(&(0x2007_6048, 0x106, Cores::Slave)), "MSI0_STAT");
+        assert!(
+            t.contains(&(0x2007_6068, 0x0796_7797, Cores::Both)),
+            "MSI0_USRID"
+        );
+        // none is a measured fault, and none is also in the generated table of a core it is for
         let f = MeasuredReads::bf703_master(true, true);
-        for &(a, _, _) in t {
+        for &(a, _, cores) in t {
             assert!(!f.faults(a), "{a:08x}");
-            assert!(reset_values()
-                .iter()
-                .chain(reset_values_slave())
-                .all(|&(b, _)| b != a));
+            let gen = |table: &[(u32, u32)]| table.iter().any(|&(b, _)| b == a);
+            assert!(!(cores.has(0) && gen(reset_values())), "{a:08x}");
+            assert!(!(cores.has(1) && gen(reset_values_slave())), "{a:08x}");
         }
     }
 
@@ -839,6 +845,18 @@ mod tests {
             "TPIU current size"
         );
         assert_eq!(t.check(0x202c_4040), MeasuredRead::Plain, "wr_tidemark");
+        // MSI0's version and configuration words; its user ID and card reset are reset values
+        assert_eq!(
+            t.check(0x2007_606c),
+            MeasuredRead::Constant(0x5342_270a),
+            "VERID"
+        );
+        assert_eq!(
+            t.check(0x2007_6070),
+            MeasuredRead::Constant(0x00c4_2c81),
+            "HCON"
+        );
+        assert_eq!(t.check(0x2007_6068), MeasuredRead::Plain, "USRID");
         // the registers beside them are the devices'
         assert_eq!(t.check(0x2004_3004), MeasuredRead::Plain, "TIMER0_RUN");
         assert_eq!(t.check(0x2005_7004), MeasuredRead::Plain, "SPI2_CTL");

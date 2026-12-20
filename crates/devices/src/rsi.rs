@@ -98,6 +98,12 @@
 //!   Reliable and forced-programming writes go through (assumed). Every CMD6 and every loss is an
 //!   `EmmcEvent` in the store's log, `emmc.log`.
 //!
+//! At rest (`docs/devices/rsi.md`, "At rest"): `CMD` resets to `0x20000000`, `USEHOLDREG` set
+//! (HRM Table A-36). The other reset values the HRM gives (`TMOUT`, `BLKSIZ`, `BYTCNT`, `STAT`,
+//! `FIFOTH`, `DEBNCE`) and the user ID and card reset words it leaves out are backing-store
+//! presets of the OS board (`bus::measured::reset_values_hand`); the version and configuration
+//! words are read-only constants the bus answers before this model (`constants.tsv`).
+//!
 //! Not modelled: the data FIFO and PIO, the FIFO thresholds, stream commands, boot mode
 //! (CMD0 with `0xFFFFFFFA`), RPMB and general-purpose partitions, write protection, HS200
 //! tuning, response CRCs (always good), the card-detect and debounce logic, the clock enable's
@@ -129,6 +135,9 @@ pub const IMSK: u32 = 0x24;
 pub const CMDARG: u32 = 0x28;
 pub const CMD: u32 = 0x2c;
 pub const RESP0: u32 = 0x30;
+/// `CMD`'s reset value: `USEHOLDREG` (bit 29) set (HRM Appendix A, Table A-36; the master reads
+/// it at rest).
+pub const CMD_RESET: u32 = 1 << 29;
 pub const MSKISTAT: u32 = 0x40;
 pub const ISTAT: u32 = 0x44;
 pub const CDETECT: u32 = 0x50;
@@ -772,7 +781,7 @@ impl Rsi {
             ctl: 0,
             istat: 0,
             imsk: 0,
-            cmd: 0,
+            cmd: CMD_RESET,
             resp: [0; 4],
             pending: None,
             istat_pending: 0,
@@ -1995,6 +2004,16 @@ mod tests {
         let st = r32(b, MSI0_BASE + ISTAT);
         w32(b, MSI0_BASE + ISTAT, st);
         (st, r32(b, MSI0_BASE + RESP0))
+    }
+
+    /// At rest `CMD` reads its reset value, `USEHOLDREG` set (HRM Table A-36, and the unit);
+    /// a write without START replaces it, as before.
+    #[test]
+    fn cmd_reads_its_reset_value() {
+        let (mut b, _log, _card) = setup(RsiConfig::default());
+        assert_eq!(r32(&mut b, MSI0_BASE + CMD), 0x2000_0000);
+        w32(&mut b, MSI0_BASE + CMD, 0x41);
+        assert_eq!(r32(&mut b, MSI0_BASE + CMD), 0x41);
     }
 
     /// `cmd_ns` delays every command with a response and `data_ns` a read's data phase, not
