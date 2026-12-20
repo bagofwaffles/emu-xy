@@ -71,9 +71,12 @@ RESULT_NAMES = {ST_OK: 'ok', ST_HWERR: 'hwerr', ST_REFUSED: 'refused', ST_IVHW: 
 PLAN2_MAGIC = 0x32535748        # "HWS2"
 ST_NOEXC, ST_BUSY, ST_RFAIL, ST_CLEAR, ST_MDATA = 5, 6, 7, 8, 9
 ARG_CLEAR, ARG_ARMED = 1 << 18, 1 << 19
-MODES = {'fault-status': 1, 'mask': 2, 'mask-2': 2}
+MODES = {'fault-status': 1, 'mask': 2, 'mask-2': 2, 'mask-bits': 2}
 # the mask pass's tiers: each its own pass name (plan, routine, session and record file)
 MASK_PASSES = {'mask': '1', 'mask-2': '2'}
+# the single-bit pass (mask-bits): tier 2's routine and list, a plan of one bit a write; it runs
+# with the owner's go for tier 2. Its name is not a tier of `--pass mask --tier`.
+MASK_PASSES['mask-bits'] = '2'
 PASSES = ['read', 'dense', 'fault-status', 'mask', 'case-timer']   # case-*: CASE_TIERS
 
 # The core MMR pages read word by word (L1 data and instruction control with the CPLBs, the
@@ -1436,7 +1439,9 @@ def mask_facts(rows):
 
 def mask_facts_text(path):
     """A table of a mask record file's derived facts."""
-    _, rows = read_records(path)
+    hdr, rows = read_records(path)
+    if hdr.get('pass') == 'mask-bits':
+        return bits_facts_text(rows)
     facts = mask_facts(rows)
     lines = ['%-8s %-8s %-8s %-8s %-8s %-8s %-8s %-8s %-8s %s' % (
         'addr', 'saved', 'pattern', 'ones', 'zeros', 'restore', 'writable', 'w1c?', 'w1s?',
@@ -1448,6 +1453,125 @@ def mask_facts_text(path):
             h(f.get('writable')), h(f.get('w1c')), h(f.get('w1s')),
             'yes' if f['restored'] else 'NO (%s)' % f['result']))
     return '\n'.join(lines) + '\n'
+
+
+# --- The single-bit pass (mask-bits) ---------------------------------------------------------
+#
+# Tier 2 left six registers with bits kept that the HRM's field tables do not explain
+# (known-mask-2.tsv): which bit is real storage, and whether a bit read back is that bit or
+# another, shows only when each is written alone. The pass is the mask routine (passes.S MODE
+# 2) built with tier 2's whole list, so its binary is the same as mask-2's; its plan writes one
+# register a block, one bit an entry (save, the bit, 0, the saved value back), never a kept-clear
+# bit. It runs with the owner's go for tier 2.
+
+BITS_REGS = [(0x2004D028, 'SPORT0_CTL2_A: bits 2:0 kept, the HRM has 1:0'),
+             (0x2004D0A8, 'SPORT0_CTL2_B: bits 2:0 kept, the HRM has 1:0'),
+             (0x2006304C, 'EPPI0_CTL2: bits 1:0 kept, the HRM has bit 1'),
+             (0x20070000, 'CNT0_CFG: 0001bffe kept, reserved bits among them'),
+             (0x20070004, 'CNT0_IMSK: bits 14:0 kept, the HRM has 10:0'),
+             (0x20070010, 'CNT0_DEBNCE: 0000801f kept, the HRM has 4:0')]
+
+
+def bits_plan(allow, regs=None):
+    """The single-bit pass's blocks (one a register of BITS_REGS) and plan image: for each bit
+    the tier's row does not keep clear an entry writing that bit alone. `allow` is tier 2's
+    list (mask_registers); a register not on it stops here."""
+    by = {a: (n, i, k) for a, n, i, _, k in allow}
+    groups = []
+    for a, why in (regs or BITS_REGS):
+        if a not in by:
+            sys.exit('mask-bits: %08x is not on tier 2\'s list' % a)
+        name, _, keep = by[a]
+        groups.append((name, [(a, 4, None, {'name': name, 'pattern': 1 << b, 'keep': keep,
+                                             'bit': b, 'reason': why})
+                              for b in range(32) if not keep >> b & 1]))
+    n = sum(len(lst) for _, lst in groups)
+    data = struct.pack('<5I', PLAN2_MAGIC, VERSION, MODES['mask-bits'], len(groups), n)
+    first = 0
+    for _, lst in groups:
+        data += struct.pack('<2I', first, len(lst))
+        first += len(lst)
+    for _, lst in groups:
+        data += b''.join(struct.pack('<3I', a, 4, r['pattern']) for a, _, _, r in lst)
+    if len(data) > PLAN_MAX:
+        sys.exit('the plan is %d bytes, over its %d' % (len(data), PLAN_MAX))
+    return [('bits %s' % name, lst) for name, lst in groups], data
+
+
+def bits_rows(blocks, recs):
+    """mask_rows' rows with each step named for its bit (`b05.save`, `b05.ones`, `b05.zeros`,
+    `b05.restore`): one register is written once a bit, so the step tells the rows apart."""
+    rows = mask_rows(blocks, recs)
+    entries = [r for _, lst in blocks for _, _, _, r in lst]
+    out, k = [], -1
+    for a, n, step, res, val, cls in rows:
+        if step == 'save':
+            k += 1
+        out.append((a, n, 'b%02d.%s' % (entries[k]['bit'], step), res, val, cls))
+    return out
+
+
+def bits_facts(rows):
+    """{addr: {bit: facts}} of a single-bit pass's rows: per bit `held` (the bit read back set
+    after it was written alone), `others` (other bits the read-back showed that the saved value
+    did not have), `zeros` (the read-back after writing 0), `restored`."""
+    out = {}
+    for (a, w, step), (res, val, cls) in rows.items():
+        b, _, st = step.partition('.')
+        if not b.startswith('b') or not st:
+            continue
+        f = out.setdefault(a, {}).setdefault(int(b[1:]), {})
+        f[st] = int(val, 16) if res == 'ok' else None
+        if st == 'restore':
+            f['restored'] = 'restore=held' in cls
+        if st == 'save':
+            f['result'] = res
+    for a, bits in out.items():
+        for b, f in bits.items():
+            o, s = f.get('ones'), f.get('save')
+            f['held'] = None if o is None else bool(o >> b & 1)
+            f['others'] = None if o is None or s is None else o & ~(1 << b) & ~s & 0xFFFFFFFF
+    return out
+
+
+def bits_facts_text(rows):
+    """A table of a single-bit pass's facts: per register the bits that held alone, then per bit
+    whose read-back showed another bit, or did not restore, a line."""
+    facts = bits_facts(rows)
+    lines = ['%-8s %-8s %-8s %s' % ('addr', 'written', 'held', 'notes')]
+    for a in sorted(facts):
+        bits = facts[a]
+        wrote = held = 0
+        notes = []
+        for b in sorted(bits):
+            f = bits[b]
+            wrote |= 1 << b
+            if f.get('held'):
+                held |= 1 << b
+            if f.get('others'):
+                notes.append('bit %d also set %08x' % (b, f['others']))
+            if f.get('zeros'):
+                notes.append('bit %d: 0 read back %08x' % (b, f['zeros']))
+            if not f.get('restored'):
+                notes.append('bit %d NOT restored (%s)' % (b, f.get('result', '?')))
+        lines.append('%08x %08x %08x %s' % (a, wrote, held, '; '.join(notes) or '-'))
+    return '\n'.join(lines) + '\n'
+
+
+def bits_lines(spec):
+    """What the single-bit pass writes, printed before anything is opened."""
+    out = ['tier 2 of writes.tsv: the routine is mask-2\'s (the same list of %d registers, the '
+           'same binary); it refuses any other address and any kept-clear bit' % len(spec['allow']),
+           'the plan WRITES only these %d registers, one bit at a time (save, the bit alone, 0, '
+           'the saved value back and read back):' % len(spec['blocks'])]
+    for _, lst in spec['blocks']:
+        a, _, _, r = lst[0]
+        bits = 0
+        for _, _, _, x in lst:
+            bits |= x['pattern']
+        out.append('  %08x %-16s bits %08x, %d writes of one bit (keeps %08x clear)  %s'
+                   % (a, r['name'], bits, len(lst), r['keep'], r['reason']))
+    return out
 
 
 # --- The second routine, and the passes as one description ----------------------------------
@@ -1518,8 +1642,8 @@ def pass_spec(name, core='master', records=None, clear=False, only=None):
         elif name in MASK_PASSES:
             allow = mask_registers(core, tier=MASK_PASSES[name])
             info = build_pass(name, core, allow=allow)
-            blocks, plan_data = mask_plan(allow)
-            rows = mask_rows
+            blocks, plan_data = bits_plan(allow) if name == 'mask-bits' else mask_plan(allow)
+            rows = bits_rows if name == 'mask-bits' else mask_rows
         else:
             sys.exit('no pass %s' % name)
         with open(os.path.join(BUILD, info_stem(name) + '.bin'), 'rb') as f:
@@ -1679,6 +1803,8 @@ def pass_lines(spec):
             out.append('no register is written (the status clear is off; --clear-status would '
                        'write: %s)' % ', '.join('%s %08x <- %08x' % (n, a, v)
                                                 for a, v, n, _ in STATUS_CLEAR))
+    elif name == 'mask-bits':
+        out += bits_lines(spec)
     elif name in MASK_PASSES:
         out.append('tier %s of writes.tsv' % MASK_PASSES[name])
         out.append('the routine WRITES each of these %d registers (all ones but the kept-clear '
@@ -1820,6 +1946,7 @@ CASE_TIERS['case-timer6'] = dict(
                                  'timer 6')])
 CASE_TIER_NAMES = list(CASE_TIERS)
 PASSES += [t for t in CASE_TIERS if t not in PASSES]
+PASSES.append('mask-bits')                  # the single-bit pass: bits_plan
 
 
 def case_names(tier):
@@ -4945,7 +5072,7 @@ def mask_pass_of(pass_, tier, go):
     if go is not None and go != tier:
         sys.exit('%s %s, but the pass is tier %s: nothing was built or opened'
                  % (OWNERS_GO, go, tier))
-    return {t: n for n, t in MASK_PASSES.items()}[tier]
+    return next(n for n, t in MASK_PASSES.items() if t == tier)   # mask-2, not mask-bits
 
 
 def unit(a):
@@ -5756,7 +5883,7 @@ def main():
                          'this session; without it the mask pass opens nothing. unit --pass '
                          'case-timer: go for tier case-timer arms the cases that write; '
                          'without it only the read-only cases run')
-    ap.add_argument('--tier', choices=sorted(MASK_PASSES.values()),
+    ap.add_argument('--tier', choices=sorted(set(MASK_PASSES.values())),
                     help='--pass mask: the tier of writes.tsv (default 1, or the tier the owner\'s '
                          'go names); tier 2 is its own plan, session and record file (mask-2)')
     ap.add_argument('--repeat', type=int, default=1,

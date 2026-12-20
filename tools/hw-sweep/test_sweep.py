@@ -1258,6 +1258,122 @@ class MaskTier2(SessionCase):
             self.assertTrue(v & k == 0 or v == 0, 'no kept-clear bit written as 1')
 
 
+class MaskBits(MaskTier2):
+    """The single-bit pass (mask-bits): tier 2's routine and list, one bit a write."""
+
+    def spec(self):
+        allow = self.regs()
+        blocks, data = sweep.bits_plan(allow)
+        return dict(name='mask-bits', info=INFO, image=IMAGE, blocks=blocks, plan=data,
+                    rows=sweep.bits_rows, flags=sweep.ARG_ARMED, plan_hash='0' * 16,
+                    allow=allow, clear=False)
+
+    def with_fake_build(self, fn):
+        def refuse(*a, **k):
+            raise AssertionError('a device was opened')
+        spec = self.spec()
+        saved = sweep.UnitLink, sweep.testos_mon, sweep.pass_spec
+        sweep.UnitLink = sweep.testos_mon = refuse
+        sweep.pass_spec = lambda *a, **k: spec
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fn()
+        except AssertionError as e:
+            code = str(e)
+        finally:
+            sweep.UnitLink, sweep.testos_mon, sweep.pass_spec = saved
+        return code, out.getvalue(), err.getvalue(), spec['allow']
+
+    def unit_args(self, **kw):
+        return super().unit_args(**dict(dict(pass_='mask-bits'), **kw))
+
+    def test_the_routine_is_mask_2s(self):
+        allow = self.regs()
+        self.assertEqual(sweep.MODES['mask-bits'], sweep.MODES['mask-2'])
+        self.assertEqual(sweep.pass_tables('mask-bits', allow), sweep.pass_tables('mask-2', allow))
+        self.assertEqual(sweep.MASK_PASSES['mask-bits'], '2')
+        self.assertIn('mask-bits', sweep.PASSES)
+        _, data = sweep.mask_plan(allow)
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:16], 'bfcea64154e94582')
+
+    def test_the_plan(self):
+        blocks, data = sweep.bits_plan(self.regs())
+        self.assertEqual([lst[0][0] for _, lst in blocks],
+                         [0x2004D028, 0x2004D0A8, 0x2006304C, 0x20070000, 0x20070004,
+                          0x20070010])
+        for _, lst in blocks:
+            a, _, _, r = lst[0]
+            self.assertEqual(len({x[0] for x in lst}), 1, 'one register a block')
+            pats = [x[3]['pattern'] for x in lst]
+            self.assertTrue(all(bin(p).count('1') == 1 for p in pats), 'one bit a write')
+            self.assertFalse(any(p & r['keep'] for p in pats), 'never a kept-clear bit')
+            self.assertEqual(len(pats), 32 - bin(r['keep']).count('1'))
+        cfg = [lst for _, lst in blocks if lst[0][0] == 0x20070000][0]
+        self.assertNotIn(1, [x[3]['pattern'] for x in cfg], 'CNT0_CFG.EN never written')
+        magic, _, mode, groups, n = struct.unpack_from('<5I', data)
+        self.assertEqual((magic, mode, groups, n), (sweep.PLAN2_MAGIC, 2, 6, 191))
+        with self.assertRaises(SystemExit):
+            sweep.bits_plan(self.regs(), regs=[(0x20004010, 'SEC0_FCTL')])   # not on tier 2
+
+    def test_the_pass_names(self):
+        self.assertEqual(sweep.mask_pass_of('mask', '2', None), 'mask-2')
+        self.assertEqual(sweep.mask_pass_of('mask', None, '2'), 'mask-2')
+        self.assertEqual(sweep.mask_pass_of('mask-bits', None, '2'), 'mask-bits')
+        with self.assertRaises(SystemExit):
+            sweep.mask_pass_of('mask-bits', '2', None)
+
+    def test_it_will_not_start_without_the_go_for_tier_2(self):
+        for go in (None, '1'):
+            code, out, err, allow = self.with_fake_build(
+                lambda: sweep.unit(self.unit_args(owners_go=go)))
+            self.assertEqual(code, 2)
+            self.assertIn('%s 2' % sweep.OWNERS_GO, err)
+            self.assertIn('nothing was opened', err)
+        code, out, err, allow = self.with_fake_build(
+            lambda: sweep.unit(self.unit_args(owners_go='2')))
+        self.assertEqual(code, 'a device was opened')
+
+    def test_the_dry_run_lists_every_register_and_opens_nothing(self):
+        code, out, _, allow = self.with_fake_build(
+            lambda: sweep.unit(self.unit_args(dry_run=True)))
+        self.assertEqual(code, 0)
+        self.assertIn('the routine is mask-2\'s', out)
+        self.assertIn('the plan WRITES only these 6 registers, one bit at a time', out)
+        self.assertIn('20070000 CNT0_CFG         bits fffffffe, 31 writes of one bit', out)
+        self.assertIn('no device was opened', out)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 6)
+
+    def test_a_tier_2_session_with_the_stand_in(self):
+        spec = self.spec()
+        allow = spec['allow']
+        regs = {a: 0 for a, *_ in allow}
+        # CNT0_DEBNCE keeps bits 15 and 4:0, IMSK 14:0, as the unit showed
+        fake = sweep.FakeMonitor(regs=regs, allow=allow,
+                                 ro={0x20070010: 0xFFFF7FE0, 0x20070004: 0xFFFF8000})
+        s = sweep.Session(sweep.ChannelLink(fake), IMAGE, INFO, spec['plan'], spec['blocks'],
+                          os.path.join(self.d, 'b'), os.path.join(self.d, 'b.tsv'),
+                          dict(META, pass_='mask-bits'), say=self.said.append,
+                          pass_='mask-bits', rows=sweep.bits_rows, flags=sweep.ARG_ARMED)
+        out = s.run()
+        _, rows = sweep.read_records(out)
+        self.assertEqual(rows[(0x20070010, 32, 'b15.ones')][1], '00008000')
+        self.assertEqual(rows[(0x20070010, 32, 'b16.ones')][1], '00000000')
+        self.assertEqual(rows[(0x20070000, 32, 'b01.save')][2], ['pattern=00000002'])
+        self.assertNotIn((0x20070000, 32, 'b00.save'), rows)
+        self.assertEqual(len([k for k in rows if k[2].endswith('.restore')]), 191)
+        self.assertTrue(all(v[2][0] == 'restore=held' for k, v in rows.items()
+                            if k[2].endswith('.restore')))
+        written = {a for a, _ in fake.writes}
+        self.assertEqual(written, {lst[0][0] for _, lst in spec['blocks']})
+        for a, v in fake.writes:
+            self.assertTrue(bin(v).count('1') <= 1, 'one bit or 0 (the saved value is 0)')
+        text = sweep.mask_facts_text(out)
+        self.assertIn('20070010 ffffffff 0000801f -', text)
+        self.assertIn('20070004 ffffffff 00007fff -', text)
+
+
 FRAME_LINE = re.compile(r'^ *\d+ (ping|last|peek|poke|srun) ')
 
 

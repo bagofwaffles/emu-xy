@@ -928,3 +928,60 @@ Watch for the same messages as `case-timer`: `BLOCK N DID NOT ANSWER` (power swi
 (power switch; do not run again until it is understood: the message names the register and both
 values), and a routine error before any write (`a timer is running`, the pin check): nothing was
 written, stop and report.
+
+## Single-bit masks (`--pass mask-bits`)
+
+Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+
+Tier 2 left six registers keeping bits the HRM's field tables do not explain
+(`known-mask-2.tsv`): `SPORT0_CTL2_A` and `_B` (bits 2:0, the HRM has 1:0), `EPPI0_CTL2` (1:0,
+the HRM has 1), `CNT0_CFG` (`0001bffe`, reserved bits among them), `CNT0_IMSK` (14:0, the HRM has
+10:0) and `CNT0_DEBNCE` (`0000801f`, the HRM has 4:0). An all-ones word cannot tell a bit that
+is storage from one that reads back because another bit was written. This pass writes each bit
+alone: per register and bit, save, the bit alone, read back, 0, read back, the saved value back
+and read back. One block a register, 191 writes of one bit in 6 RUNs.
+
+It is the mask routine (`passes.S` MODE 2) built with tier 2's whole list, so its binary is
+byte for byte mask-2's (`b0c3812c4abdc5ea`; the build is `build/pass-mask-bits.bin`): the routine
+itself refuses any register not on tier 2's list and any pattern with a kept-clear bit. Only
+the plan is new (`bits_plan` in `sweep.py`): it never writes a kept-clear bit (`CNT0_CFG`'s `EN`,
+bit 0, is never written). Mask-2's routine, plan (`bfcea64154e94582`) and fixture are unchanged.
+The record file's steps carry the bit (`b05.save`, `b05.ones`, `b05.zeros`, `b05.restore`), and
+`mask-facts` prints per register the bits written and the bits that held alone, with a note for
+a bit whose read-back showed another bit, a 0 write that did not read 0, or a failed restore.
+
+Why it is safe: every word written is one bit of the ones word tier 2 wrote to the same
+register on this unit on 2026-12-19, restored and read back each time, or 0. The six registers
+read 0 at rest, and their blocks are disabled: `SPORT0_CTL_A`/`_B`, `EPPI0_CTL` and `CNT0_CFG`
+read 0 (no enable) and this pass does not write them; waffle-boot has no SPORT0, EPPI or CNT
+driver and the blocks' SEC sources are not enabled. `CNT0_IMSK` is an interrupt mask of a
+disabled counter whose source is not enabled; `CNT0_DEBNCE` the prescale of its input filter.
+The pass runs only with the owner's go for tier 2 (`--i-have-the-owners-go-for-tier 2`); it is not
+a tier of `--pass mask --tier` (which still means mask-2).
+
+In emu-xy (`sweep.py emu --pass mask-bits --bootloader waffle-boot.ldr --testos
+waffle-test-mon.ldr`, about 40 s): every register is restored. The six registers are
+unmodelled storage there (`emu=unmapped`), so every bit holds alone; the unit's answer will
+differ where its tier 2 read-back did.
+
+`test_sweep.py`'s `MaskBits` checks the plan (one register a block, one bit a write, no
+kept-clear bit, a register not on tier 2 refused), that the tables compiled in are mask-2's,
+the pass names, the go for tier 2, the dry run, and a session with the stand-in (bits kept as the
+unit showed, every register restored).
+
+### At the unit (not yet run)
+
+After steps 1 to 3 of "On a unit", and only with the owner's go for tier 2:
+
+1. `sweep.py unit --pass mask-bits --dry-run`: prints the routine (mask-2's sha256), the six
+   registers with the bits each will write alone, and every frame; opens nothing.
+2. `sweep.py unit --pass mask-bits --i-have-the-owners-go-for-tier 2 --first-block-only
+   --bootloader waffle-boot.ldr --testos waffle-test-mon.ldr`: `SPORT0_CTL2_A` alone, 32 writes
+   of one bit; expect `block 0 bits SPORT0_CTL2_A 65 records` (64 plus the marker).
+3. The same with `--resume`: the other five blocks. Writes `build/unit-master-p2-mask-bits.tsv`.
+4. `sweep.py mask-facts build/unit-master-p2-mask-bits.tsv`: per register the bits that held
+   alone. Expect them to equal tier 2's `ones` read-back (`00000007`, `00000007`, `00000003`,
+   `0001bffe`, `00007fff`, `0000801f`); a note on a bit is the finding.
+
+Watch for the same messages as tier 2: `A RESTORE FAILED` (power switch; do not run again until
+understood), `BLOCK N DID NOT ANSWER` (power switch, "On a unit" steps 1 to 3, `--resume`).
