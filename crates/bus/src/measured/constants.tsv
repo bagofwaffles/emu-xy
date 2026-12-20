@@ -1,8 +1,11 @@
 # Read-only constants of the master's MMRs: registers a unit read in pages no HRM register is on,
-# identified by the public specification each names, that never change. Edited by hand; each
-# value is what the unit read (crates/cli/tests/hw_sweep.rs checks it against the dense pass
-# fixture), and the identification registers name what each component is (docs/devices/measured.md).
+# identified by the public specification each names, that never change, and read-only core
+# registers whose value the PRM gives and the unit read. Edited by hand; each value is what the
+# unit read (crates/cli/tests/hw_sweep.rs checks it against the dense pass fixture, or the read
+# pass fixture for a word the dense pass did not read), and the identification registers name
+# what each component is (docs/devices/measured.md).
 addr	value	name	source
+1fc00000	11800000	L1DM_SRAM_BASE_ADDR	Blackfin+ Programming Reference, L1DM_SRAM_BASE_ADDR (Figure 7-22, Table 7-27): ADDR (bits 31:22, R/NW) the L1 SRAM base latched at reset, 0x11800000 in the figure's reset value; read on both chips by the read pass
 1fc05000	e5050000	DSPID	Blackfin+ Programming Reference, DSPID (Figure 9-1, Table 9-7): COMPANY 0xE5 (Analog Devices), MAJOR 5 (Blackfin+), COREID 0 (the master)
 20010000	00001003	ROM table entry 0	CoreSight ROM table entry (ARM IHI 0031, ADIv5, which HRM ch. 37 names): present, 32-bit format, the component at +1000
 20010004	00002003	ROM table entry 1	CoreSight ROM table entry (ARM IHI 0031, ADIv5, which HRM ch. 37 names): present, 32-bit format, the component at +2000

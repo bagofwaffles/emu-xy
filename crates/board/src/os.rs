@@ -567,10 +567,10 @@ pub struct OsSection {
     /// measured and keeps storage either way.
     pub no_read_faults: bool,
     /// `id_registers = false` (this field `true`): the measured read-only constants (the
-    /// CoreSight components' identification registers, `DSPID`) read storage, as before the
-    /// measurement. The default: they read the values a unit's master showed, on both cores
-    /// (`bus::measured`, `constants.tsv`; the slave is a BF703 of its own and read the same
-    /// `DSPID`).
+    /// CoreSight components' identification registers, `DSPID`, `L1DM_SRAM_BASE_ADDR`) read
+    /// storage, as before the measurement. The default: they read the values a unit's master
+    /// showed, on both cores (`bus::measured`, `constants.tsv`; the slave is a BF703 of its own
+    /// and read the same `DSPID` and `L1DM_SRAM_BASE_ADDR`).
     pub no_id_registers: bool,
     /// `reset_values = false` (this field `true`): the MMRs that no device model gives a value
     /// come out of power-on as 0, as before the measurement. The default: those whose reset

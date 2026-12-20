@@ -6,9 +6,10 @@
 //!
 //! - `read_faults.tsv` (`sweep.py read-faults`, from the read and dense pass fixtures in
 //!   `crates/cli/tests/hw_sweep/`): byte ranges whose reads raised EXCAUSE 0x2E on the unit.
-//! - `constants.tsv` (edited by hand, checked against the dense pass fixture): registers that
-//!   read a fixed value the unit showed and a public specification identifies (the CoreSight
-//!   components' identification registers, the core's `DSPID`).
+//! - `constants.tsv` (edited by hand, checked against the dense and read pass fixtures):
+//!   registers that read a fixed value the unit showed and a public specification identifies
+//!   (the CoreSight components' identification registers, the core's `DSPID` and
+//!   `L1DM_SRAM_BASE_ADDR`).
 //!
 //!   [`MeasuredReads`] parses both once per process into one page table: per 4 KiB page of
 //!   `0x1FC00000..0x30000000` nothing, all faulting, or a map of its words (faulting, constant),
@@ -660,6 +661,13 @@ mod tests {
             MeasuredRead::Constant(0xE505_0000),
             "DSPID"
         );
+        assert_eq!(
+            t.check(0x1FC0_0000),
+            MeasuredRead::Constant(0x1180_0000),
+            "L1DM_SRAM_BASE_ADDR"
+        );
+        // the words beside it are the core's or storage
+        assert_eq!(t.check(0x1FC0_0004), MeasuredRead::Plain);
         assert_eq!(t.check(0x2001_0FFC), MeasuredRead::Constant(0xB1), "CIDR3");
         assert_eq!(
             t.check(0x2001_0FFE),

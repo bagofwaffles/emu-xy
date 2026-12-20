@@ -157,7 +157,7 @@ and the ROM table at `0x20010000` lists the other eleven pages. Read by their pe
 | `0x2001B000` | SWO (ARM part 0x914) |
 
 `constants.tsv` (edited by hand) holds the registers whose value a public specification
-fixes and the unit showed: 176 words.
+fixes and the unit showed: 177 words.
 
 - the ROM table's eleven entries (ARM IHI 0031, ADIv5, which HRM ch. 37 names);
 - each component's `DEVID` and `DEVTYPE` (`+FC8`, `+FCC`) and peripheral and component
@@ -165,9 +165,14 @@ fixes and the unit showed: 176 words.
   `0x20201000` (ARM part 0x301);
 - the core's `DSPID` at `0x1FC05000`: `0xE5050000`, COMPANY 0xE5 (Analog Devices), MAJOR 5
   (Blackfin+), COREID 0 (the master), as the PRM's DSPID figure gives (Figure 9-1, Table 9-7).
+- the core's `L1DM_SRAM_BASE_ADDR` at `0x1FC00000`: `0x11800000`, the L1 SRAM base the core
+  latches at reset, read-only (PRM Figure 7-22 gives that reset value, Table 7-27 the `ADDR`
+  field, bits 31:22, R/NW). The dense pass did not read the core page; the read pass did, on
+  both chips, and the check takes this one word from it.
 
 A master read of one gets its value before any device sees it, at any width; a write changes
-nothing a read sees. `crates/cli/tests/hw_sweep.rs` checks each value against the dense fixture.
+nothing a read sees. `crates/cli/tests/hw_sweep.rs` checks each value against the dense fixture,
+and `L1DM_SRAM_BASE_ADDR`, the one word the dense pass did not read, against the read pass's.
 The other readable words of these pages are left as storage and listed in
 `tools/hw-sweep/known-dense.tsv` with what each probably is: the lock, claim and authentication
 registers change with what is written to them, the control registers read their reset values
@@ -175,9 +180,10 @@ but are read/write, the integration registers read input levels, and some words 
 documentation at all (the core debug component's, a word of core page `0x1FC09000`, a word in
 three SCB pages).
 
-The slave read pass read one of them, `DSPID`, and got the same value (each core is a BF703 of
-its own, COREID 0 in each). The board gives the slave the same constants. On 2026-12-19 the
-real firmware chains read none of them on either core in their first 30 s.
+The slave read pass read two of them, `DSPID` and `L1DM_SRAM_BASE_ADDR`, and got the same values
+(each core is a BF703 of its own, COREID 0 in each). The board gives the slave the same
+constants. On 2026-12-19 the real firmware chains read none of them on either core in their
+first 30 s.
 
 `[os] id_registers = false` turns them off on both cores: those reads return the backing store
 again.
@@ -323,7 +329,8 @@ in `known-slave.tsv` with why:
   words (the first word of the core block, a read fault recorded at address 0xC,
   `EVT_OVERRIDE`, `IMASK` bits 4:0, the word of page `0x1FC09000`, the counter beside
   `BP_CFG`). The SPU, SMPU and L2 controller values and `MSG` bit 22 have since been explained
-  as the boot ROM's preboot (below).
+  as the boot ROM's preboot (below), and the first word of the core block is
+  `L1DM_SRAM_BASE_ADDR`, now a constant (above).
 
 None is a model bug the pass could show cheaply: the core words and SMC0's are not yet
 explained, and reading them at the unit after each boot stage would say which come from the

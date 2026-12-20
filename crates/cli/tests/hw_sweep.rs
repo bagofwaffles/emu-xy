@@ -357,20 +357,23 @@ fn the_slave_fixture_is_whole_and_masked() {
     assert!(f.rows.keys().all(|(_, w, step)| *w == 32 && step == "r"));
 }
 
-/// The slave's reset values are what its read pass read, and so is its `DSPID` (the constant the
-/// slave gets too).
+/// The slave's reset values are what its read pass read, and so are its `DSPID` and
+/// `L1DM_SRAM_BASE_ADDR` (constants the slave gets too).
 #[test]
 fn the_slave_tables_agree_with_the_fixture() {
     let slave = records(&fixture_named("slave-p2-read"));
     let rv = bus::measured::reset_values_slave();
     assert!(rv.len() > 100);
     let consts = bus::MeasuredReads::bf703_master(false, true);
-    for (a, v) in rv.iter().copied().chain([(0x1fc0_5000, 0xe505_0000)]) {
+    let core = [(0x1fc0_0000, 0x1180_0000), (0x1fc0_5000, 0xe505_0000)];
+    for (a, v) in rv.iter().copied().chain(core) {
         let (res, val, _) = &slave.rows[&(a, 32, "r".to_string())];
         assert_eq!(res, "ok", "{a:08x}");
         assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
     }
-    assert_eq!(consts.constant(0x1fc0_5000), Some(0xe505_0000));
+    for (a, v) in core {
+        assert_eq!(consts.constant(a), Some(v), "{a:08x}");
+    }
 }
 
 /// Each measured write mask keeps every bit the unit kept of the ones write in mask tier 2 (the
@@ -423,14 +426,29 @@ fn the_measured_tables_agree_with_the_fixture() {
         assert_eq!(res, "ok", "{a:08x}");
         assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
     }
-    // every constant is what the unit read, in a page no HRM register is on
+    // every constant is what the unit read: the dense pass's reading where it read the word
+    // (the pages no HRM register is on), the read pass's for a core register only it read
     let consts = bus::MeasuredReads::bf703_master(false, true).constants();
     assert!(consts.len() > 100);
+    let mut from_read = Vec::new();
     for &(a, v) in consts {
-        let (res, val, _) = &dense.rows[&(a, 32, "r".to_string())];
+        let key = (a, 32, "r".to_string());
+        let (res, val, _) = match dense.rows.get(&key) {
+            Some(row) => row,
+            None => {
+                from_read.push(a);
+                &f.rows[&key]
+            }
+        };
         assert_eq!(res, "ok", "{a:08x}");
         assert_eq!(u32::from_str_radix(val, 16).unwrap(), v, "{a:08x}");
     }
+    // L1DM_SRAM_BASE_ADDR (PRM Table 7-27) alone: the dense pass did not read the core page
+    assert_eq!(
+        from_read,
+        [0x1fc0_0000],
+        "constants the dense pass did not read"
+    );
     let Some(dir) = scratch("measured") else {
         return;
     };
