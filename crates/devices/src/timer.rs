@@ -570,11 +570,21 @@ impl Timer {
         self.buf[t as usize][r] = 0;
     }
 
-    /// An unmasked data request latches `DATA_ILAT` bit `t` and raises the timer's source.
+    /// An unmasked data request latches `DATA_ILAT` bit `t` and raises the timer's source. The
+    /// latched bit is the source's input line as the SEC sees it (`crate::sec`, "Source
+    /// inputs"): asserted from the latch to the write of 1 that clears it.
     fn request(&mut self, ctx: &mut DeviceCtx<'_>, t: u32) {
         if ctx.backing_u32(DATA_IMSK) & (1 << t) == 0 {
+            let rose = self.ilat & (1 << t) == 0;
             self.ilat |= 1 << t;
             ctx.notify(self.sec, Request::Raise(TIMER0_SID + t).encode());
+            if rose {
+                let input = Request::Input {
+                    sid: TIMER0_SID + t,
+                    asserted: true,
+                };
+                ctx.notify(self.sec, input.encode());
+            }
         }
     }
 
@@ -764,7 +774,15 @@ impl Device for Timer {
             STOP_CFG_SET => ctx.set_backing_u32(STOP_CFG, ctx.backing_u32(STOP_CFG) | v),
             STOP_CFG_CLR => ctx.set_backing_u32(STOP_CFG, ctx.backing_u32(STOP_CFG) & !v),
             DATA_ILAT => {
+                let fell = self.ilat & v & 0xff;
                 self.ilat &= !v;
+                for t in (0..TIMERS).filter(|t| fell & (1 << t) != 0) {
+                    let input = Request::Input {
+                        sid: TIMER0_SID + t,
+                        asserted: false,
+                    };
+                    ctx.notify(self.sec, input.encode());
+                }
                 return MmrWrite::Backing;
             }
             _ => return MmrWrite::Backing,

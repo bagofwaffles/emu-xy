@@ -98,8 +98,27 @@ configuration (HRM Table 36-5: faults enabled for WDOG and others, `FDLY` = `FSR
 is not modelled either: the guest's own writes arm the path.
 
 **Software raise:** a write to `SEC0_RAISE` raises the source in its `SID` field (bits 7:0,
-HRM Table 8-25, p. 306: "the SEC raises the source's event status to pending") as a peripheral
-would: the same enables, the same `sec raise <sid>` line.
+HRM Table 8-25, p. 306: "the SEC raises the source's event status to pending"), with the same
+`sec raise <sid>` line. With the board's `[strict] sec_hardware` (on by default,
+`Sec::set_hardware`) it pends the source whatever `SCTL.SEN` holds, and `RAISE` reads back the
+value written: a unit's case-sec S1 (2026-12-21) pended source 18 with `SCTL18` 0 and read
+`RAISE` back as `0x12`, as Table 8-26 has `SEN` gate only the source's input signal; the value
+stays (the unit's read-only S0 after the armed cases read `0x12`). The enables past pending
+(IEN, GCTL, CCTL) apply as to any source. Off (reference-compatible): a raise with `SEN` clear
+is dropped, as a peripheral's, and `RAISE` reads 0.
+
+**Source inputs** (with `sec_hardware`): a peripheral that reports its request line's level
+(`Request::Input`; GP timer `n`'s latched request, `DATA_ILAT` bit `n` with its `DATA_IMSK` bit
+clear, for source `TIMER0_TMRn`, `crate::timer`) lets the SEC see the input as a unit's case S4
+showed it on source 18 (timer 7): a write of 1 to `PND` of a level source (`SCTL.ES` clear) with
+`SEN` set leaves it pending while the input is asserted (steps 24 and 27), and sticks once the
+timer's latch is cleared; an edge source's write sticks at once (step 44); setting `SEN` while
+the input is asserted pends the source, edge (step 63, where the plan had predicted nothing) or
+level (step 65). Each request still raises the source as before. Not measured, not modelled:
+whether a level source pends again after its `SEC0_END` while the input stays asserted. An
+asserted input makes the snapshot `SEC5` (the inputs added to `SEC4`'s fields); a SEC without
+one snapshots as before. `SEC0_END` of a source pending and not active changes nothing visible,
+as modelled (S5: `SSTAT18` stays `0x100`, `END` reads back `0x12`).
 
 **Not modelled:** `CPND`/`CACT`/`CPMSK`/`CGMSK`/`CPLVL`
 (stored), `GSTAT`'s summary of the source errors, nesting against the active source's priority, `CSTAT`'s R/NW and W1C bits
@@ -109,7 +128,9 @@ reads `CCTL0`/`CSTAT0`/`GCTL`/`SCTL` back. `GSTAT` is storage except ADRERR (bit
 Table 8-24): on the OS board's master the bus sets it when a read of a SEC0 hole is refused and
 keeps it write-one-to-clear (measured on a unit, [measured.md](measured.md)).
 
-**Tests:** `sec::tests` (latch, the software raise, lowest SID, retire, re-raise on/off, conditional raise,
+**Tests:** `sec::tests` (latch, the software raise and its unit reading
+(`a_software_raise_pends_a_source_whose_sen_is_clear_on_a_unit`), the level inputs
+(`a_level_source_stays_pending_while_its_input_is_asserted`), lowest SID, retire, re-raise on/off, conditional raise,
 listeners, snapshot; `csid0_reads_the_issued_source_and_a_write_only_acknowledges`, a dispatcher
 that reads `SEC0_CSID0` instead of `CEC_SID`; SEN/IEN held and forwarded, held while GCTL/CCTL0
 disabled, `END` bits 7:0, priority then SID; `SSTAT`'s `PND`/`ACT` from the model, its W1C bits
