@@ -195,3 +195,65 @@ start	end	core	rule	tier	clear	reason	set
 20043010	20043013	master	case	case-coretimer	ffffffff	TIMER0_STOP_CFG: put back only; the routine's stop at the end of every case sets timer 6's bit through STOP_CFG_SET	ffffffff
 20043014	20043017	master	case	case-coretimer	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only, the routine's own stop (GP timer 6 is not started by this tier)	-
 2004300c	2004300f	master	case	case-coretimer	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only, the routine's own stop	-
+# Case tier case-mdma0 (master): memory DMA stream 0, DMA16 (source) and DMA17 (destination)
+# (cases/mdma0.case). The test OS leaves MDMA0 alone (its display takes MDMA2, its CRC MDMA1);
+# DMA16/17's and SEC0's deny rows above hold for every other pass and tier, and this tier lifts
+# them for these rows only (CASE_TIERS deny_lifted), with the owner's go for its own tier. Every
+# address the channels can reach is in the load region's top 128 KiB, above the results area:
+# the start registers keep a 4 KiB start range in their window and the counts and steps are
+# bounded so that no work unit leaves its 32 KiB window (README). The descriptor words are
+# scratch memory, checked by the routine before every start and not put back. MDMA0's SEC
+# sources 54 and 55 may set pending (SEN) but are never enabled to a core or the fault path.
+# Rows in restore order, last first: the timer stop, both CFGs (the channels stop), the two
+# sources' SCTL, the address, count and pointer registers, then the latches acknowledged.
+89ff0000	89ff0003	master	case	case-mdma0	7600ffff	LSRC_NXT: descriptor word, this set's own address only (a list never goes on: its CFG word is stop flow)	89ff0000
+89ff0004	89ff0007	master	case	case-mdma0	7601f000	LSRC_ADDR: descriptor word, a start in the first 4 KiB of the source window	89fe0000
+89ff0008	89ff000b	master	case	case-mdma0	f9cffcca	LSRC_CFG: descriptor word, FLOW stop and NDSIZE 0 (no further fetch), WNR clear (memory read); as the CFG register otherwise	-
+89ff000c	89ff000f	master	case	case-mdma0	fffffe00	LSRC_XCNT: descriptor word, 1 to 511 (0 refused at a start)	-
+89ff0010	89ff0013	master	case	case-mdma0	fffffff0	LSRC_XMOD: descriptor word, 0 to 15 bytes	-
+89ff0014	89ff0017	master	case	case-mdma0	fffffffc	LSRC_YCNT: descriptor word, 1 to 3 (0 refused at a start)	-
+89ff0018	89ff001b	master	case	case-mdma0	fffffc00	LSRC_YMOD: descriptor word, 0 to 1023 bytes	-
+89ff0040	89ff0043	master	case	case-mdma0	7600ffbf	LDST_NXT: descriptor word, this set's own address only (a list never goes on: its CFG word is stop flow)	89ff0040
+89ff0044	89ff0047	master	case	case-mdma0	76017000	LDST_ADDR: descriptor word, a start in the first 4 KiB of the destination window	89fe8000
+89ff0048	89ff004b	master	case	case-mdma0	f9cffcc8	LDST_CFG: descriptor word, FLOW stop and NDSIZE 0 (no further fetch), WNR set (memory write); as the CFG register otherwise	00000002
+89ff004c	89ff004f	master	case	case-mdma0	fffffe00	LDST_XCNT: descriptor word, 1 to 511 (0 refused at a start)	-
+89ff0050	89ff0053	master	case	case-mdma0	fffffff0	LDST_XMOD: descriptor word, 0 to 15 bytes	-
+89ff0054	89ff0057	master	case	case-mdma0	fffffffc	LDST_YCNT: descriptor word, 1 to 3 (0 refused at a start)	-
+89ff0058	89ff005b	master	case	case-mdma0	fffffc00	LDST_YMOD: descriptor word, 0 to 1023 bytes	-
+89ff0080	89ff0083	master	case	case-mdma0	7601f000	ASRC_ADDR: descriptor word, a start in the first 4 KiB of the source window	89fe0000
+89ff0084	89ff0087	master	case	case-mdma0	f9cffcca	ASRC_CFG: descriptor word, FLOW stop and NDSIZE 0 (no further fetch), WNR clear (memory read); as the CFG register otherwise	-
+89ff0088	89ff008b	master	case	case-mdma0	fffffe00	ASRC_XCNT: descriptor word, 1 to 511 (0 refused at a start)	-
+89ff008c	89ff008f	master	case	case-mdma0	fffffff0	ASRC_XMOD: descriptor word, 0 to 15 bytes	-
+89ff0090	89ff0093	master	case	case-mdma0	fffffffc	ASRC_YCNT: descriptor word, 1 to 3 (0 refused at a start)	-
+89ff0094	89ff0097	master	case	case-mdma0	fffffc00	ASRC_YMOD: descriptor word, 0 to 1023 bytes	-
+89ff00c0	89ff00c3	master	case	case-mdma0	76017000	ADST_ADDR: descriptor word, a start in the first 4 KiB of the destination window	89fe8000
+89ff00c4	89ff00c7	master	case	case-mdma0	f9cffcc8	ADST_CFG: descriptor word, FLOW stop and NDSIZE 0 (no further fetch), WNR set (memory write); as the CFG register otherwise	00000002
+89ff00c8	89ff00cb	master	case	case-mdma0	fffffe00	ADST_XCNT: descriptor word, 1 to 511 (0 refused at a start)	-
+89ff00cc	89ff00cf	master	case	case-mdma0	fffffff0	ADST_XMOD: descriptor word, 0 to 15 bytes	-
+89ff00d0	89ff00d3	master	case	case-mdma0	fffffffc	ADST_YCNT: descriptor word, 1 to 3 (0 refused at a start)	-
+89ff00d4	89ff00d7	master	case	case-mdma0	fffffc00	ADST_YMOD: descriptor word, 0 to 1023 bytes	-
+2008c030	2008c033	master	case	case-mdma0	fffffff8	DMA16_STAT: write 1 to clear IRQDONE, IRQERR and PIRQ only (HRM Table 19-30), acknowledged after every armed case	-
+2008d030	2008d033	master	case	case-mdma0	fffffff8	DMA17_STAT: write 1 to clear IRQDONE, IRQERR and PIRQ only (HRM Table 19-30), acknowledged after every armed case	-
+200049b4	200049b7	master	case	case-mdma0	fffffcfd	SEC0_SSTAT54: write 1 to clear ERR, PND and ACT only (HRM Table 8-27), acknowledged after every armed case	-
+200049bc	200049bf	master	case	case-mdma0	fffffcfd	SEC0_SSTAT55: write 1 to clear ERR, PND and ACT only (HRM Table 8-27), acknowledged after every armed case	-
+2008c000	2008c003	master	case	case-mdma0	7600ffff	DMA16_DSCPTR_NXT: 89ff0000 only, the source list set	89ff0000
+2008c004	2008c007	master	case	case-mdma0	7601f000	DMA16_ADDRSTART: a start in the first 4 KiB of the source window (89fe0000 to 89fe0fff)	89fe0000
+2008c00c	2008c00f	master	case	case-mdma0	fffffe00	DMA16_XCNT: 1 to 511 (0 refused at a start: HRM p. 819 makes it a configuration error)	-
+2008c010	2008c013	master	case	case-mdma0	fffffff0	DMA16_XMOD: 0 to 15 bytes, no negative step	-
+2008c014	2008c017	master	case	case-mdma0	fffffffc	DMA16_YCNT: 1 to 3 (0 refused at a start)	-
+2008c018	2008c01b	master	case	case-mdma0	fffffc00	DMA16_YMOD: 0 to 1023 bytes, no negative step	-
+2008c024	2008c027	master	case	case-mdma0	7600ff7f	DMA16_DSCPTR_CUR: 89ff0080 only, the source array set	89ff0080
+2008d000	2008d003	master	case	case-mdma0	7600ffbf	DMA17_DSCPTR_NXT: 89ff0040 only, the destination list set	89ff0040
+2008d004	2008d007	master	case	case-mdma0	76017000	DMA17_ADDRSTART: a start in the first 4 KiB of the destination window (89fe8000 to 89fe8fff)	89fe8000
+2008d00c	2008d00f	master	case	case-mdma0	fffffe00	DMA17_XCNT: 1 to 511 (0 refused at a start: HRM p. 819 makes it a configuration error)	-
+2008d010	2008d013	master	case	case-mdma0	fffffff0	DMA17_XMOD: 0 to 15 bytes, no negative step	-
+2008d014	2008d017	master	case	case-mdma0	fffffffc	DMA17_YCNT: 1 to 3 (0 refused at a start)	-
+2008d018	2008d01b	master	case	case-mdma0	fffffc00	DMA17_YMOD: 0 to 1023 bytes, no negative step	-
+2008d024	2008d027	master	case	case-mdma0	7600ff3f	DMA17_DSCPTR_CUR: 89ff00c0 only, the destination array set	89ff00c0
+200049b0	200049b3	master	case	case-mdma0	fffffff3	SEC0_SCTL54: SEN and ES only; IEN, FEN, ERREN, PRIO, GRP, CTG and LOCK always clear, so the source may set pending but is never sent to a core or the fault path (HRM Table 8-26); put back to 0	-
+200049b8	200049bb	master	case	case-mdma0	fffffff3	SEC0_SCTL55: SEN and ES only; IEN, FEN, ERREN, PRIO, GRP, CTG and LOCK always clear, so the source may set pending but is never sent to a core or the fault path (HRM Table 8-26); put back to 0	-
+2008c008	2008c00b	master	case	case-mdma0	f9c8acca	DMA16_CFG: EN, WNR, SYNC, PSIZE 0 to 3, MSIZE 0 to 3, INT, DESCIDCPY and TWOD only; CADDR (it would start from ADDR_CUR), TWAIT, TRIG, TOVEN, PDRF and the reserved bits always clear (HRM Table 19-26); WNR clear (MDMA0 source, memory read); FLOW 0, 4 or 5 and NDSIZE below 7 checked by the compiler; put back to 0 first of the channel's registers (EN clear: the channel stops)	-
+2008d008	2008d00b	master	case	case-mdma0	f9c8acc8	DMA17_CFG: EN, WNR, SYNC, PSIZE 0 to 3, MSIZE 0 to 3, INT, DESCIDCPY and TWOD only; CADDR (it would start from ADDR_CUR), TWAIT, TRIG, TOVEN, PDRF and the reserved bits always clear (HRM Table 19-26); WNR set (MDMA0 destination, memory write); FLOW 0, 4 or 5 and NDSIZE below 7 checked by the compiler; put back to 0 first of the channel's registers (EN clear: the channel stops)	00000002
+20043010	20043013	master	case	case-mdma0	ffffffff	TIMER0_STOP_CFG: put back only; the routine's stop at the end of every case sets timer 6's bit through STOP_CFG_SET	ffffffff
+20043014	20043017	master	case	case-mdma0	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only, the routine's own stop (GP timer 6 is not started by this tier)	-
+2004300c	2004300f	master	case	case-mdma0	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only, the routine's own stop	-

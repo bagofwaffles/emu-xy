@@ -1,0 +1,455 @@
+# hw-sweep behaviour cases: memory DMA stream 0 (tier case-mdma0). Format: README.md, "Behaviour
+# cases"; this tier: "MDMA0 memory to memory". DMA16 is MDMA0's source channel (memory read),
+# DMA17 its destination (memory write) (HRM Table 19-5, p. 754). HRM references are to the
+# ADSP-BF70x HRM, chapter 19 (DMA) unless named: CFG Table 19-26 (pp. 805-812), STAT Table
+# 19-30 (pp. 816-818), the descriptor sets Tables 19-14 and 19-15 (p. 779), the start-up rules
+# pp. 768-769, the stop rules pp. 773-774, the errors p. 775; SEC chapter 8 for SCTL (Table 8-26)
+# and SSTAT (Table 8-27).
+# Every address either channel can reach is in the windows above the results area: source
+# 89fe0000 to 89fe7fff, destination 89fe8000 to 89feffff, descriptor sets from 89ff0000 (LSRC,
+# LDST: list sets; ASRC, ADST: array sets). writes.tsv's rows bound each start, count and step;
+# the routine refuses a start (a CFG write with EN set) unless every guarded word holds a value
+# of its masks, so every armed case writes the whole set first (blocks regs and slots).
+# The source holds words seed 03020100 + 04040404 i (block prep); the destination is zeroed.
+# Before the core reads the destination it is flushed (FLUSHINV): the data cache holds DDR
+# (DCPLB write-through, PRM Table 7-21) and would otherwise give back the lines it had.
+# The routine's timer is 6 (its stop at the end of a case; no GP timer runs). Cycles are core
+# cycles (400 MHz); `time` rules count SCLK0 (100 MHz), a quarter of them.
+tier case-mdma0
+timer 6
+
+block save
+  save DMA16_DSCPTR_NXT
+  save DMA16_ADDRSTART
+  save DMA16_XCNT
+  save DMA16_XMOD
+  save DMA16_YCNT
+  save DMA16_YMOD
+  save DMA16_DSCPTR_CUR
+  save DMA16_CFG
+  save DMA17_DSCPTR_NXT
+  save DMA17_ADDRSTART
+  save DMA17_XCNT
+  save DMA17_XMOD
+  save DMA17_YCNT
+  save DMA17_YMOD
+  save DMA17_DSCPTR_CUR
+  save DMA17_CFG
+  save SEC0_SCTL54
+  save SEC0_SCTL55
+endblock
+
+# Every descriptor word, safe defaults: stop flow, NDSIZE 0, 64 words of 4 bytes.
+block slots
+  wr LSRC_NXT 0x89ff0000
+  wr LSRC_ADDR 0x89fe0000
+  wr LSRC_CFG 0x00000221                # EN | PSIZE 4 bytes | MSIZE 4 bytes
+  wr LSRC_XCNT 64
+  wr LSRC_XMOD 4
+  wr LSRC_YCNT 1
+  wr LSRC_YMOD 0
+  wr LDST_NXT 0x89ff0040
+  wr LDST_ADDR 0x89fe8000
+  wr LDST_CFG 0x00100223                # EN | WNR | PSIZE 4 | MSIZE 4 | INT on X count
+  wr LDST_XCNT 64
+  wr LDST_XMOD 4
+  wr LDST_YCNT 1
+  wr LDST_YMOD 0
+  wr ASRC_ADDR 0x89fe0100
+  wr ASRC_CFG 0x00000221
+  wr ASRC_XCNT 64
+  wr ASRC_XMOD 4
+  wr ASRC_YCNT 1
+  wr ASRC_YMOD 0
+  wr ADST_ADDR 0x89fe8400
+  wr ADST_CFG 0x00100223
+  wr ADST_XCNT 64
+  wr ADST_XMOD 4
+  wr ADST_YCNT 1
+  wr ADST_YMOD 0
+  flush 0x89ff0000 256
+endblock
+
+# Both channels' registers, register mode, 64 words of 4 bytes from the window bases.
+block regs
+  wr DMA16_DSCPTR_NXT 0x89ff0000
+  wr DMA16_DSCPTR_CUR 0x89ff0080
+  wr DMA16_ADDRSTART 0x89fe0000
+  wr DMA16_XCNT 64
+  wr DMA16_XMOD 4
+  wr DMA16_YCNT 1
+  wr DMA16_YMOD 0
+  wr DMA17_DSCPTR_NXT 0x89ff0040
+  wr DMA17_DSCPTR_CUR 0x89ff00c0
+  wr DMA17_ADDRSTART 0x89fe8000
+  wr DMA17_XCNT 64
+  wr DMA17_XMOD 4
+  wr DMA17_YCNT 1
+  wr DMA17_YMOD 0
+endblock
+
+# The source pattern and a zeroed destination, both written to memory.
+block prep
+  fill MSRC 1024 0x03020100 0x04040404
+  fill MDST 1024 0 0
+  flush MSRC 4096
+  flush MDST 4096
+endblock
+
+# MDMA0's two SEC sources may set pending (SEN), level-sensitive; never enabled to a core
+# (IEN clear) or to the fault path (FEN clear): the rows keep both clear.
+block sec
+  wr SEC0_SCTL54 0x4
+  wr SEC0_SCTL55 0x4
+endblock
+
+# Both channels disabled again (EN clear; WNR stays set on the destination).
+block off
+  wr DMA17_CFG 0x2
+  wr DMA16_CFG 0
+endblock
+
+block setup
+  include save
+  include slots
+  include regs
+  include prep
+endblock
+
+case M0
+  predict reads only: MDMA0 idle as the read pass saw it (CFG 0; STAT 00006000: RUN 0, PBWID
+  predict 4 bytes, MBWID 4 bytes, Table 19-30); SEC sources 54 and 55 neither enabled nor pending
+  predict (SCTL and SSTAT 0); SEC0_FCTL 0. WDOG0_STAT counts down at SCLK0: slope -0.25 per core
+  predict cycle, the clock cross-check of the `time` rules.
+  emu as the read pass's fixture.
+  rd DMA16_CFG ; exact value=00000000
+  rd DMA16_STAT ; exact value=00006000
+  rd DMA16_DSCPTR_NXT ; report
+  rd DMA16_ADDRSTART ; report
+  rd DMA16_XCNT ; report
+  rd DMA16_DSCPTR_CUR ; report
+  rd DMA16_ADDR_CUR ; report
+  rd DMA16_XCNT_CUR ; report
+  rd DMA17_CFG ; exact value=00000000
+  rd DMA17_STAT ; exact value=00006000
+  rd DMA17_DSCPTR_NXT ; report
+  rd DMA17_ADDRSTART ; report
+  rd DMA17_XCNT ; report
+  rd DMA17_DSCPTR_CUR ; report
+  rd DMA17_ADDR_CUR ; report
+  rd DMA17_XCNT_CUR ; report
+  rd SEC0_SCTL54 ; exact value=00000000
+  rd SEC0_SSTAT54 ; exact value=00000000
+  rd SEC0_SCTL55 ; exact value=00000000
+  rd SEC0_SSTAT55 ; exact value=00000000
+  rd SEC0_FCTL ; exact value=00000000
+  sample WDOG0_STAT 16 4000 ; slope per=-0.25 tol=0.001
+end
+
+case M1
+  predict register mode, 1-D, 4-byte words, 1 KiB. The destination is enabled first and waits
+  predict for its data; the stream runs once both are enabled (pp. 765-766; p. 792-793 enables the
+  predict source first, M11 keeps that order). The time runs from the source's start. While running the destination's CFG reads as written and STAT.RUN is 2 (data
+  predict transfer). Done: RUN 0, IRQDONE set on the destination only (INT on X count; the source
+  predict has INT 0 and raises none); EN stays set (the channel idles until disabled, p. 792).
+  predict The destination holds the source's 256 words and nothing past them. The done interrupt
+  predict sets SEC0_SSTAT55.PND with SEN set and IEN clear (Table 8-26: IEN does not stop pending);
+  predict PND stays after STAT.IRQDONE is cleared (only an acknowledge or a W1C clears it, Table
+  predict 8-27) and clears on W1C. The manual gives no duration, only MDMA0's ceiling (400 MB/s,
+  predict p. 767: 256 SCLK0 counts for 1 KiB); the time rule's 768 counts is emu-xy's choice, the
+  predict unit bench's MDMA0 rate (3 core cycles a byte), within 128 counts (README).
+  emu emu-xy's MDMA0 pairing in register mode, paced on the timed tier.
+  include setup
+  wr DMA16_XCNT 256
+  wr DMA17_XCNT 256
+  include sec
+  rd DMA17_STAT ; exact value=00006000
+  wr DMA17_CFG 0x00100223             # EN | WNR | PSIZE 4 | MSIZE 4 | INT on X count
+  rd DMA17_STAT ; report
+  cli 800000
+  wr DMA16_CFG 0x00000221 @start      # EN | PSIZE 4 | MSIZE 4, memory read
+  rd DMA17_CFG ; exact value=00100223
+  rd DMA17_STAT ; exact value=00006200
+  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=768 tol=128
+  sti
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA16_STAT ; exact value=00006000
+  rd DMA17_CFG ; exact value=00100223
+  rd DMA16_CFG ; exact value=00000221
+  rd DMA17_ADDR_CUR ; report
+  rd DMA17_XCNT_CUR ; report
+  rd DMA16_ADDR_CUR ; report
+  rd DMA16_XCNT_CUR ; report
+  rd SEC0_SSTAT55 ; exact value=00000100
+  rd SEC0_SSTAT54 ; exact value=00000000
+  flush MDST 1056
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe8004 ; exact value=07060504
+  rd 0x89fe8200 ; exact value=05040300
+  rd 0x89fe83fc ; exact value=030200fc
+  rd 0x89fe8400 ; exact value=00000000
+  wr DMA17_STAT 0x1
+  rd DMA17_STAT ; exact value=00006000
+  rd SEC0_SSTAT55 ; exact value=00000100
+  wr SEC0_SSTAT55 0x100
+  rd SEC0_SSTAT55 ; exact value=00000000
+  include off
+  rd DMA17_CFG ; exact value=00000002
+  rd DMA17_STAT ; exact value=00006000
+end
+
+case M2
+  predict 2-D destination (TWOD): 3 rows of 16 words, XMOD 4, YMOD 68, so the rows start 128
+  predict bytes apart (the step after a row's last word is YMOD, Table 19-36); the source 1-D, 48
+  predict words. INT on Y count: one IRQDONE, at the end. The gap between the rows stays 0.
+  emu emu-xy's MDMA0 pairing walks the destination's 2-D pattern.
+  include setup
+  wr DMA16_XCNT 48
+  wr DMA17_XCNT 16
+  wr DMA17_YCNT 3
+  wr DMA17_YMOD 68
+  wr DMA17_CFG 0x04200223             # EN | WNR | PSIZE 4 | MSIZE 4 | INT on Y | TWOD
+  wr DMA16_CFG 0x00000221 @start
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA16_STAT ; exact value=00006000
+  rd DMA17_ADDR_CUR ; report
+  rd DMA17_XCNT_CUR ; report
+  rd DMA17_YCNT_CUR ; report
+  flush MDST 1024
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe803c ; exact value=3f3e3d3c
+  rd 0x89fe8040 ; exact value=00000000
+  rd 0x89fe807c ; exact value=00000000
+  rd 0x89fe8080 ; exact value=43424140
+  rd 0x89fe8100 ; exact value=83828180
+  rd 0x89fe813c ; exact value=bfbebdbc
+  rd 0x89fe8140 ; exact value=00000000
+  include off
+end
+
+case M3
+  predict 1-byte words (MSIZE 1, PSIZE 1 on both channels, as p. 765 requires), 64 bytes, the
+  predict destination starting one byte in (no alignment rule for bytes, Table 19-10): every byte
+  predict lands one byte up; the byte below and the byte after stay 0.
+  emu emu-xy's MDMA0 pairing at byte size.
+  include setup
+  wr DMA16_XMOD 1
+  wr DMA17_XMOD 1
+  wr DMA17_ADDRSTART 0x89fe8001
+  wr DMA17_CFG 0x00100003             # EN | WNR | PSIZE 1 | MSIZE 1 | INT on X count
+  wr DMA16_CFG 0x00000001 @start      # EN | PSIZE 1 | MSIZE 1
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA17_ADDR_CUR ; report
+  flush MDST 128
+  rd 0x89fe8000 ; exact value=02010000
+  rd 0x89fe8004 ; exact value=06050403
+  rd 0x89fe803c ; exact value=3e3d3c3b
+  rd 0x89fe8040 ; exact value=0000003f
+  rd 0x89fe8044 ; exact value=00000000
+  include off
+end
+
+case M4
+  predict 2-byte words (MSIZE 2, PSIZE 2), 32 halfwords, the destination two bytes in (aligned
+  predict for halfwords, Table 19-10): each halfword lands two bytes up.
+  emu emu-xy's MDMA0 pairing at halfword size.
+  include setup
+  wr DMA16_XCNT 32
+  wr DMA16_XMOD 2
+  wr DMA17_XCNT 32
+  wr DMA17_XMOD 2
+  wr DMA17_ADDRSTART 0x89fe8002
+  wr DMA17_CFG 0x00100113
+  wr DMA16_CFG 0x00000111 @start      # EN | PSIZE 2 | MSIZE 2
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  flush MDST 128
+  rd 0x89fe8000 ; exact value=01000000
+  rd 0x89fe8004 ; exact value=05040302
+  rd 0x89fe803c ; exact value=3d3c3b3a
+  rd 0x89fe8040 ; exact value=00003f3e
+  rd 0x89fe8044 ; exact value=00000000
+  include off
+end
+
+case M5
+  predict 8-byte memory words (MSIZE 8; PSIZE 4, the bus width, Table 19-30 PBWID), 511 of them,
+  predict XMOD 8: 4088 bytes copied as they are (MDMA supports the full range of MSIZE, p. 765).
+  predict Long enough for the stream's rate to show past any start-up cost: at least 1022 SCLK0
+  predict counts at MDMA0's ceiling (p. 767); the time rule's 3066 counts is emu-xy's choice, the
+  predict unit bench's rate (3 core cycles a byte), within 256 counts (README).
+  emu emu-xy's MDMA0 pairing at 8-byte memory size, paced on the timed tier.
+  include setup
+  wr DMA16_XCNT 511
+  wr DMA16_XMOD 8
+  wr DMA17_XCNT 511
+  wr DMA17_XMOD 8
+  wr DMA17_CFG 0x00100323             # EN | WNR | PSIZE 4 | MSIZE 8 | INT on X count
+  cli 800000
+  wr DMA16_CFG 0x00000321 @start      # EN | PSIZE 4 | MSIZE 8
+  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=3066 tol=256
+  sti
+  rd DMA17_STAT ; exact value=00006001
+  flush MDST 4128
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe8004 ; exact value=07060504
+  rd 0x89fe8ff0 ; exact value=030200f0
+  rd 0x89fe8ff4 ; exact value=070604f4
+  rd 0x89fe8ff8 ; exact value=00000000
+  include off
+end
+
+case M6
+  predict a stop mid-transfer: 511 words (2044 bytes, at least 511 SCLK0 counts at MDMA0's
+  predict ceiling), the destination's EN cleared about 400 core cycles after the source's start,
+  predict then the source's. EN 1 to 0 stops the channel; RUN may read 4 (waiting for the write ACK) before
+  predict 0 (p. 773). No work unit completes: IRQDONE stays clear. The words before the stop are
+  predict written and the last word is not. Where it stopped (ADDR_CUR, XCNT_CUR) is reported.
+  emu emu-xy's MDMA0 pairing stopped by a CFG write.
+  include setup
+  wr DMA16_XCNT 511
+  wr DMA17_XCNT 511
+  fill MSRC 512 0x03020100 0x04040404
+  flush MSRC 2048
+  wr DMA17_CFG 0x00100223
+  cli 800000
+  wr DMA16_CFG 0x00000221 @start
+  wait 400
+  wr DMA17_CFG 0x2 @stop
+  wr DMA16_CFG 0
+  rd DMA17_STAT ; report
+  poll DMA17_STAT 0x700 0 20000 continue ; report
+  sti
+  rd DMA17_STAT ; exact value=00006000
+  rd DMA16_STAT ; report
+  rd DMA17_ADDR_CUR ; report
+  rd DMA17_XCNT_CUR ; report
+  rd DMA16_ADDR_CUR ; report
+  flush MDST 2048
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe87f8 ; exact value=00000000
+  rd SEC0_SSTAT55 ; report
+end
+
+case M7
+  predict descriptor list (FLOW 4, NDSIZE 4: five words NXT, ADDRSTART, CFG, XCNT, XMOD, Table
+  predict 19-15) on both channels from DSCPTR_NXT (p. 780). The fetched CFG (stop flow) takes
+  predict over: CFG reads the descriptor's word; DSCPTR_NXT the fetched NXT; DSCPTR_CUR points
+  predict past the set, base + 20 (p. 768). 64 words copied; IRQDONE from the destination's
+  predict descriptor CFG (INT on X count).
+  emu emu-xy's descriptor flows (dma.rs): a work unit run at once; MDMA0 pairs only register
+  emu mode, so a memory-write descriptor unit moves no data.
+  include setup
+  wr DMA17_CFG 0x00044223             # EN | WNR | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
+  wr DMA16_CFG 0x00044221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA17_CFG ; exact value=00100223
+  rd DMA16_CFG ; exact value=00000221
+  rd DMA17_DSCPTR_NXT ; exact value=89ff0040
+  rd DMA17_DSCPTR_CUR ; exact value=89ff0054
+  rd DMA16_DSCPTR_CUR ; exact value=89ff0014
+  rd DMA17_DSCPTR_PRV ; report
+  rd DMA17_ADDRSTART ; exact value=89fe8000
+  rd DMA17_XCNT ; exact value=00000040
+  flush MDST 288
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe80fc ; exact value=fffefdfc
+  rd 0x89fe8100 ; exact value=00000000
+  include off
+end
+
+case M8
+  predict descriptor array (FLOW 5, NDSIZE 3: four words ADDRSTART, CFG, XCNT, XMOD, Table
+  predict 19-14) from DSCPTR_CUR (p. 769: no copy of DSCPTR_NXT). DSCPTR_CUR ends at base + 16.
+  predict The source set starts at source word 64, the destination set at 400 bytes in: the
+  predict destination's 64 words from there are source words 64 to 127.
+  emu emu-xy's descriptor flows, as M7.
+  include setup
+  wr DMA17_CFG 0x00035223
+  wr DMA16_CFG 0x00035221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW array | NDSIZE 3
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA17_CFG ; exact value=00100223
+  rd DMA17_DSCPTR_CUR ; exact value=89ff00d0
+  rd DMA16_DSCPTR_CUR ; exact value=89ff0090
+  rd DMA17_DSCPTR_NXT ; exact value=89ff0040
+  rd DMA17_ADDRSTART ; exact value=89fe8400
+  flush MDST 1312
+  rd 0x89fe8400 ; exact value=04030200
+  rd 0x89fe84fc ; exact value=00fffefc
+  rd 0x89fe8500 ; exact value=00000000
+  rd 0x89fe8000 ; exact value=00000000
+  include off
+end
+
+case M9
+  predict an alignment error: the destination starts two bytes in with 4-byte memory words
+  predict (Table 19-10: ADDR[1:0] must be 0). The channel flags IRQERR with ERRC 2 (address
+  predict alignment, Table 19-30) and stops (RUN 0): STAT 00006022; nothing is written. Whether
+  predict the error sets the SEC source's pending, and what the stalled source reads, is reported.
+  predict A W1C of IRQERR clears it; ERRC is reported after.
+  emu emu-xy's DMA16/17 do not check alignment (dma.rs): no error.
+  include setup
+  include sec
+  wr DMA17_ADDRSTART 0x89fe8002
+  wr DMA17_CFG 0x00100223
+  wr DMA16_CFG 0x00000221 @start
+  poll DMA17_STAT 0x702 0x002 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006022
+  rd DMA16_STAT ; report
+  rd SEC0_SSTAT55 ; report
+  rd SEC0_SSTAT54 ; report
+  flush MDST 64
+  rd 0x89fe8000 ; exact value=00000000
+  rd 0x89fe8004 ; exact value=00000000
+  wr DMA17_STAT 0x2
+  rd DMA17_STAT ; report
+  include off
+end
+
+case M10
+  predict a configuration error: INT on Y count in 1-D mode (Table 19-26, INT). IRQERR with ERRC
+  predict 0 (configuration), RUN 0: STAT 00006002; nothing is written.
+  emu emu-xy's DMA16/17 do not check INT against TWOD (dma.rs): the transfer runs.
+  include setup
+  wr DMA17_CFG 0x00200223             # INT on Y count, TWOD clear
+  wr DMA16_CFG 0x00000221 @start
+  poll DMA17_STAT 0x702 0x002 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006002
+  rd DMA16_STAT ; report
+  flush MDST 64
+  rd 0x89fe8000 ; exact value=00000000
+  wr DMA17_STAT 0x2
+  rd DMA17_STAT ; report
+  include off
+end
+
+case M11
+  predict the manual's order (p. 792-793): the source enabled first, the destination about
+  predict 30000 core cycles later (the routine's guard alone takes most of that). A
+  predict memory-to-memory transfer needs both channels enabled (pp. 765-766): the source fills
+  predict its FIFO and waits, so it has not completed when the destination starts (no
+  predict IRQDONE, RUN not 0: STAT 00006200 is the data-transfer state, Table 19-30); then the 1
+  predict KiB copies as in M1.
+  emu emu-xy's MDMA0 source runs as a generic channel and completes alone (dma.rs), so the
+  emu destination then waits for a source that has finished.
+  include setup
+  wr DMA16_XCNT 256
+  wr DMA17_XCNT 256
+  wr DMA16_CFG 0x00000221 @src
+  wait 4000
+  rd DMA16_STAT ; exact value=00006200
+  wr DMA17_CFG 0x00100223 @start
+  rd DMA16_STAT ; report
+  poll DMA17_STAT 0x701 0x001 200000 continue ; report
+  rd DMA17_STAT ; exact value=00006001
+  rd DMA16_STAT ; exact value=00006000
+  flush MDST 1056
+  rd 0x89fe8000 ; exact value=03020100
+  rd 0x89fe83fc ; exact value=030200fc
+  rd 0x89fe8400 ; exact value=00000000
+  include off
+end

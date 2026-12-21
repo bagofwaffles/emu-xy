@@ -1218,3 +1218,126 @@ With the test OS started from RAM as under "On a unit", steps 1 to 3.
 
 Watch for error 11 before any write (IVG6 unmasked or the core timer on: nothing written, stop
 and report) and the same messages as `case-timer`.
+
+## MDMA0 memory to memory (`--pass case-mdma0`)
+
+Not yet run on a unit. A case pass of its own (`cases/mdma0.case`, `build/cases-case-mdma0.bin`,
+routine `69773c2a4586f4b1`, plan `742c7d69b2254826`, M0 alone `c6e1d570a42af6cf`) on memory DMA
+stream 0: DMA16 its source (memory read), DMA17 its destination (memory write) (HRM Table 19-5).
+The other tiers' rows, routines and plans are unchanged (their builds are byte for byte as
+before; the new code is in this tier's build only). The expectations are the ADSP-BF70x HRM's,
+chapter 19: `CFG` Table 19-26, `STAT` Table 19-30, the descriptor sets Tables 19-14 and 19-15, the
+start-up and stop rules pp. 768-769 and 773-774, the errors p. 775, the register-mode procedure
+pp. 792-793; `SEC0_SCTL` and `SEC0_SSTAT` Tables 8-26 and 8-27. Each case's `predict` lines give
+its source; where the manual leaves a choice open, the line says it is emu-xy's choice.
+
+| Case | Measures | The manual says |
+| --- | --- | --- |
+| M0 | reads only, not armed: both channels' registers, `SEC0_SCTL54`/`55`, `SSTAT54`/`55`, `SEC0_FCTL`, the timers, `WDOG0` | the read pass's fixture: `CFG` 0, `STAT` `6000` (the bus widths), the SEC rows 0, `FCTL` 0 |
+| M1 | register mode, 1-D, 32-bit, 1 KiB; `CFG` and `STAT` while running; the time to `IRQDONE`; `SSTAT55`'s pending bit with `SEN` set and `IEN` clear; the write-1-to-clears | `STAT` `6200` running, `6001` done; destination as the source, nothing past it; `PND` set and kept after `IRQDONE` is cleared, cleared by a write of 1; at least 256 SCLK0 counts (MDMA0's ceiling, p. 767); 768 within 128 is emu-xy's choice (the unit bench's 3 cycles a byte) |
+| M2 | 2-D destination: 3 rows of 16 words, `YMOD` 68, so the rows start 128 bytes apart | the rows land with the gaps between them untouched; one `IRQDONE`, at the end (`INT` on Y) |
+| M3 | 8-bit elements, 64 bytes, to a destination one byte in | every byte one up; the byte below and the byte after stay 0 |
+| M4 | 16-bit elements to a destination two bytes in | as M3 |
+| M5 | `MSIZE` 8, 4088 bytes, timed | the bytes as they are; at least 1022 counts; 3066 within 256 is emu-xy's choice |
+| M6 | a stop: the destination's `EN` cleared about 400 cycles after the start of a 2044-byte copy | no `IRQDONE`; the copy stops short (its last word not written) |
+| M7 | descriptor list (`FLOW` 4, `NDSIZE` 4) on both channels | the descriptors' `CFG` loaded, `DSCPTR_CUR` past the set, the 256 bytes copied |
+| M8 | descriptor array (`FLOW` 5, `NDSIZE` 3) | as M7, the destination's start from its descriptor (+`400`) |
+| M9 | a 32-bit destination at `+2` | an alignment error: `STAT` `6022` (`IRQERR`, `ERRC` 2), nothing written |
+| M10 | `INT` 2 (on Y) in a 1-D transfer | a configuration error: `STAT` `6002`, nothing written |
+| M11 | the manual's own order: the source enabled first, the destination about 30000 cycles later | the source waits for its partner (`STAT` `6200`), then the copy as M1 |
+
+Why this is safe on the test OS. The test OS does not use MDMA0: its display path is MDMA2
+(DMA20/21) and its CRC is on MDMA1 (DMA18); the unit's read pass has DMA16/17 idle (`CFG` 0,
+`STAT` `6000`), their SEC sources 54 and 55 disabled (`SCTL` 0) and the fault path off
+(`SEC0_FCTL` 0). The guards:
+
+- The routine's armed pre-flight (`PRECHECK`, this tier's build only) refuses with error 11,
+  nothing written, unless both `CFG`s read 0, neither `STAT` shows `RUN` or a latch, both `SCTL`s
+  read 0 and neither `SSTAT` shows pending or active.
+- `writes.tsv`'s `case-mdma0` rows (51): the two channels' address, count, step and pointer
+  registers with every start bounded to a 4 KiB range at the bottom of its window and every
+  count and step bounded so that the furthest byte stays inside it; the descriptor pointers
+  exact; `CFG` with `CADDR`, `TWAIT`, `TRIG`, `TOVEN`, `PDRF` and the reserved bits kept clear and
+  `WNR` kept set on DMA17 and clear on DMA16; `SCTL54`/`55` with `IEN`, `FEN`, `ERREN`, the
+  priority, group and lock kept clear (only `SEN` and `ES` may be set: the source may pend, it is
+  never delivered to the core and never faults); `STAT` and `SSTAT` acknowledged only through
+  their write-1-to-clear bits. The descriptor words in memory are on the list the same way (26
+  slots, the same masks). `FLOW` 1 (autobuffer, which would never stop) and `NDSIZE` 7 are refused
+  by the compiler (the masks cannot exclude a single value).
+- A start (`EN` written to either `CFG`) is refused (error 7, the case aborts into its restore)
+  unless the case itself wrote every guarded word: both channels' registers and every
+  descriptor word, the counts nonzero. A start can never use a value left from before the case.
+- MDMA0 is the one DMA that may reach system MMR space (p. 767). With the masks above no
+  register or descriptor can hold an address outside the windows.
+- The restore, on every path: DMA17's `CFG` then DMA16's put back (0: stopped), then the SEC
+  rows (`SEN` off), then the address and count registers, then the `SSTAT` and `STAT` latches
+  acknowledged. `ADDR_CUR`, `XCNT_CUR`, `YCNT_CUR` and `DSCPTR_PRV` are written by the DMA, not put
+  back; they are left as the last case left them.
+
+`writes.tsv` denies DMA16/17 (`2008c000`-`2008dfff`), the SEC (`20004000`-`20004fff`) and the
+load region (`89f00000`-`89ffffff`) to every pass; this tier alone lifts those rows, and only
+for its own `case` rows. The scratch windows, `89fe0000`-`89feffff` for the data and
+`89ff0000`-`89ff00ff` for the descriptor sets, are above the results area in the test OS's load
+region; they are not put back. The data cache is on (`L1DM_DCTL` `20f`, DDR write-through):
+every case flushes (`FLUSHINV`) its source before the start and its destination before reading
+it, two ops this tier's build adds (`fill`, `flush`; only inside the windows). The routine's timer
+is 6, never started (its stop at the end of each case, PA_11 checked as in `case-timer6`).
+
+`selftest --pass case-mdma0` runs the real routine under `emu-xy cost call` (the checks of
+`case-timer` with this tier's refusals: a start past its range, `WNR` clear on DMA17, `CADDR`,
+`IEN`, DMA18, a start before the guarded words are written, a fill or flush outside the windows;
+then every guarded word written in bounds and a start that goes through, the same with one
+descriptor word left as a wild value and refused, and a fill's pattern). `test_sweep.py`'s
+`Mdma0` covers the list and the lifted rows, every address a case can reach, the compiler's
+refusals, the guard table, the other tiers' builds, the stand-in sessions (unarmed M0 only;
+every case armed and put back; a stale word refused; a busy channel or a source in use refused
+before any write) and the dry run.
+
+In emu-xy (`sweep.py emu --pass case-mdma0 --timed`, about 45 s, and with
+`--reference-compatible`; two runs of each give the same records): every case `done`, every
+register put back. Against the manual:
+
+- M0, M2, M3, M4: as the manual.
+- M1: as the manual but the time: `IRQDONE` 1041 counts after the start. On the board `sweep.py`
+  runs, MDMA0 completes 4000 core cycles after its start whatever its length (the paced rate
+  applies only when both cores keep exact memory time, `DmaPacing` in `crates/devices/src/dma.rs`).
+- M5: the same, 1033 counts for 4088 bytes.
+- M6: the copy is not stopped: emu-xy moves the whole stream at the destination's start, so
+  `IRQDONE` is set and the last word written.
+- M7, M8: descriptor modes are not paired as MDMA0: each channel loads nothing, `CFG` reads as
+  written, `DSCPTR_CUR` stays at the set's start, nothing is copied.
+- M9, M10: no alignment or configuration error: `STAT` `6001` and the bytes copied.
+- M11: emu-xy's source runs alone as a generic channel and completes at once (`STAT` `6000` before
+  the destination starts); the destination then waits for a source that has finished (`6200`),
+  and nothing is copied.
+- With `--reference-compatible` also: `STAT` reads without its bus-width fields (`0000` for
+  `6000`, `0001` for `6001`, `0100` for `6200`), as the reference.
+
+### At the unit (not yet run)
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3 (it must be build
+`b11e9a21`, the one the fixtures name). About five minutes with the owner at the unit.
+
+1. `sweep.py unit --pass case-mdma0 --dry-run --i-have-the-owners-go-for-tier case-mdma0`: prints
+   the 51 rows and their kept bits, the pre-flight, the guard, the windows, the 12 cases, the
+   frames. Nothing is opened. Without the go only M0 is in the plan.
+2. `sweep.py unit --pass case-mdma0 --session build/unit-session-mdma0-m0 --out
+   build/unit-master-p2-case-mdma0-unarmed.tsv --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`: M0 unarmed, writes nothing. Check both `CFG` rows 0, both `STAT` rows
+   `6000`, `SEC0_SCTL54`/`55` and `SSTAT54`/`55` 0 and `SEC0_FCTL` 0. If any is not so, stop: the
+   test OS is using MDMA0 or its sources, or the fault path is armed.
+3. Only with the owner's go for tier `case-mdma0`: M1 alone, `sweep.py unit --pass case-mdma0
+   --i-have-the-owners-go-for-tier case-mdma0 --cases M1 --session
+   build/unit-session-mdma0-m1 --out build/unit-master-p2-case-mdma0-m1.tsv ...` (a 1 KiB copy,
+   a few microseconds). Expect `M1.end done`, `held` on every restore row, `DMA16_CFG` and
+   `DMA17_CFG` put back to 0.
+4. The whole pass with the go, `--first-case-only`, then `--resume`: 12 RUNs, writes
+   `build/unit-master-p2-case-mdma0.tsv`.
+5. `sweep.py emu --pass case-mdma0 --timed ...`, then `compare` the two files.
+
+Watch for error 11 before any write (a channel busy or a source in use: nothing written, stop
+and report), error 7 in an abort row (a start refused by the guard: the case aborted into its
+restore; report it, it is a plan fault), and the same messages as `case-timer`. If a case does
+not answer (`BLOCK N DID NOT ANSWER`): switch the unit off with the power switch and on again
+(the DMA stops with the chip), "On a unit" steps 1 to 3, then step 2 above again (M0 must read
+idle) before `--resume`, which leaves the hung case out.

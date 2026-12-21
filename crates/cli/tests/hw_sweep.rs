@@ -1064,3 +1064,107 @@ fn the_emulator_stage_passes_match_the_unit_reference_compatible() {
     let a = ["emu", "--stage", "bootloader", "--core", "slave"];
     emulator_matches_2026_12_20("slave-stage-bootloader", &a, true);
 }
+
+/// The case passes written for the next unit session and not yet run on a unit: (pass, the
+/// routine's SHA-256 prefix, the plan's), as the README's session commands name them. A change
+/// to either is a change to what the owner is asked to run.
+const NOT_YET_RUN: [(&str, &str, &str); 1] =
+    [("case-mdma0", "69773c2a4586f4b1", "742c7d69b2254826")];
+
+/// `sweep.py emu --pass PASS --timed` (and `--reference-compatible`) into `dir`: the record
+/// file, or None (SKIPPED) without the images, the toolchain or python3, or with images other
+/// than the ones the unit runs (the coretimer fixture's chain).
+fn emulator_case_run(pass: &str, reference: bool, dir: &Path, name: &str) -> Option<Records> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let (Some(bootloader), Some(testos), Some(_)) = (
+        env("HW_SWEEP_BOOTLOADER"),
+        env("HW_SWEEP_TESTOS"),
+        env("BFIN_GNU_BIN"),
+    ) else {
+        eprintln!("SKIPPED: needs HW_SWEEP_BOOTLOADER, HW_SWEEP_TESTOS and BFIN_GNU_BIN");
+        return None;
+    };
+    if Command::new("python3").arg("-V").output().is_err() {
+        eprintln!("SKIPPED: needs python3");
+        return None;
+    }
+    let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
+    let out = dir.join(format!("{name}.tsv"));
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I")
+        .arg(root().join("tools/hw-sweep/sweep.py"))
+        .args(["emu", "--pass", pass, "--timed"]);
+    if reference {
+        cmd.arg("--reference-compatible");
+    }
+    let o = cmd
+        .arg("--bootloader")
+        .arg(&bootloader)
+        .arg("--testos")
+        .arg(&testos)
+        .arg("--out")
+        .arg(&out)
+        .arg("--run-dir")
+        .arg(dir.join(format!("run-{name}")))
+        .env("EMU_XY", &exe)
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "sweep.py emu --pass {pass}: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let f = records(&out);
+    let unit = records(&fixture_named("master-p2-case-coretimer"));
+    for image in ["waffle-boot", "testos"] {
+        if chain_sha(&f.head["chain"], image) != chain_sha(&unit.head["chain"], image) {
+            eprintln!("SKIPPED: {image} is not the image the unit runs");
+            return None;
+        }
+    }
+    Some(f)
+}
+
+/// Each pass not yet run on a unit, under emu-xy's default and with the reference's readings,
+/// twice each on one build: its routine and plan are the pinned ones, the two runs give the same
+/// records, every case runs to its end, the routine's stop holds and every register it keeps is
+/// put back.
+#[test]
+fn the_case_passes_not_yet_run_are_pinned_and_run_in_the_emulator() {
+    let _one = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    for (pass, routine, plan) in NOT_YET_RUN {
+        for reference in [false, true] {
+            let dir = scratch(&format!("unrun-{pass}-{reference}")).expect("a scratch directory");
+            let Some(a) = emulator_case_run(pass, reference, &dir, "a") else {
+                return;
+            };
+            let b = emulator_case_run(pass, reference, &dir, "b").expect("the second run");
+            assert_eq!(a.head["pass"], pass);
+            assert_eq!(
+                a.head["probe"],
+                format!("{routine} v1"),
+                "{pass}: the routine"
+            );
+            assert_eq!(a.head["plan"], format!("{pass} {plan}"), "{pass}: the plan");
+            assert_eq!(a.head["cpu"], "timed", "{pass}");
+            assert!(a.rows == b.rows, "{pass}: two runs differ");
+            let mut ends = 0;
+            for ((addr, _, step), (res, _, _)) in &a.rows {
+                let ok = match step.split('.').nth(1).unwrap_or("") {
+                    "end" => {
+                        ends += 1;
+                        res == "done"
+                    }
+                    "restore" => res == "held",
+                    "stop" => res == "stopped",
+                    _ => matches!(res.as_str(), "ok" | "wrote" | "saved" | "timeout"),
+                };
+                assert!(ok, "{pass} reference={reference} {addr:08x} {step}: {res}");
+            }
+            assert!(ends > 1, "{pass}: {ends} cases");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

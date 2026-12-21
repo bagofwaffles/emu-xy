@@ -1847,17 +1847,22 @@ ABORTS = {0: 'none', A_EXC: 'exception', A_REFUSED: 'write-refused', A_READ: 're
           A_TIMEOUT: 'poll-timeout', A_CHECK: 'check-failed', A_CLI: 'interrupts-off-bound',
           A_CASE: 'case-bound', A_BADOP: 'bad-op', A_FULL: 'results-full'}
 # Why a write was refused (the abort's value).
-RF_ARMED, RF_LIST, RF_CLEAR, RF_SET, RF_DENY, RF_SAVE = range(1, 7)
+RF_ARMED, RF_LIST, RF_CLEAR, RF_SET, RF_DENY, RF_SAVE, RF_GUARD = range(1, 8)
 REFUSALS = {RF_ARMED: 'the run is not armed', RF_LIST: 'not on the routine\'s allow list',
             RF_CLEAR: 'sets a kept-clear bit', RF_SET: 'clears a kept-set bit',
-            RF_DENY: 'on the never-read list', RF_SAVE: 'not a register the routine keeps'}
+            RF_DENY: 'on the never-read list', RF_SAVE: 'not a register the routine keeps',
+            RF_GUARD: 'a start with a guarded word out of its bounds'}
 RS_VALUE = 0x10                 # a restore's aux: the read-back differs (else the abort code)
 PIN_STEP, STOP_STEP, RESTORE_STEP = 0xFFFD, 0xFFFE, 0xFFFF
 KIND_ACTION, KIND_STATE, KIND_W1C = 0, 1, 2
 CASE_OPS = {'rd': (1, 1), 'wr': (2, 2), 'sample': (3, 3), 'poll': (4, 4), 'wait': (5, 1),
             'stamp': (6, 0), 'cli': (7, 1), 'sti': (8, 0), 'loop': (9, 1), 'next': (10, 0),
-            'check': (11, 3), 'save': (12, 1), 'end': (13, 0)}
+            'check': (11, 3), 'save': (12, 1), 'end': (13, 0),
+            # the tiers with a scratch window only (CASE_TIERS `fill`, `flush`): their builds
+            # carry the two ops; the other tiers' routines end their table at END (OP_MAX 13)
+            'fill': (14, 4), 'flush': (15, 2)}
 OP_NAMES = {v[0]: k for k, v in CASE_OPS.items()}
+OP_MAX_BASE = 13
 CASE_ERRORS = {
     7: 'the case writes and the run is not armed: the routine did nothing',
     9: 'the case\'s timer is not in the routine\'s pin table: refused, nothing written',
@@ -1980,6 +1985,73 @@ CASE_TIERS['case-coretimer'] = dict(
     deny_lifted={0x1FC00000: 'the core timer\'s four registers and ILAT bit 6 only'},
     precheck=[(0x1FC02104, 0x40), (0x1FC03000, 0x2)],      # IVG6 masked, the core timer off
     first_check=(0x1FC02104, 0x40, 0))
+
+
+# Memory DMA stream 0 (cases/mdma0.case, README "MDMA0 memory to memory"): DMA16 (the source,
+# memory read) and DMA17 (the destination, memory write), which the test OS leaves alone (its
+# display takes MDMA2, its CRC MDMA1). Every byte either channel may touch is in the top 128 KiB
+# of the monitor's load region, above the results area: the source window, the destination
+# window, and four descriptor sets. Masks bound each address and count register so that no
+# start address plus extent leaves its window (README), and a start of either channel (a CFG
+# write with EN set) is refused by the routine itself unless every guarded word (both channels'
+# address, count and pointer registers and every descriptor word) holds a value of its masks, the
+# counts nonzero (`guard`). The fill and flush ops write and invalidate only those windows.
+MDMA_SRC, MDMA_DST, MDMA_DESC = 0x89FE0000, 0x89FE8000, 0x89FF0000
+MDMA_WIN = 0x8000                       # each data window, bytes
+MDMA_DESC_END = MDMA_DESC + 0x100
+MDMA_LIST = ('NXT', 'ADDR', 'CFG', 'XCNT', 'XMOD', 'YCNT', 'YMOD')     # HRM Table 19-15
+MDMA_ARRAY = MDMA_LIST[1:]                                              # HRM Table 19-14
+MDMA_SETS = (('LSRC', MDMA_DESC, MDMA_LIST), ('LDST', MDMA_DESC + 0x40, MDMA_LIST),
+             ('ASRC', MDMA_DESC + 0x80, MDMA_ARRAY), ('ADST', MDMA_DESC + 0xC0, MDMA_ARRAY))
+MDMA_NAMES = {'MSRC': MDMA_SRC, 'MDST': MDMA_DST}
+for _set, _base, _words in MDMA_SETS:
+    for _k, _w in enumerate(_words):
+        MDMA_NAMES['%s_%s' % (_set, _w)] = _base + 4 * _k
+DMA_REGS = ('DSCPTR_NXT', 'ADDRSTART', 'XCNT', 'XMOD', 'YCNT', 'YMOD', 'DSCPTR_CUR')
+_mdma_kinds = {'TIMER0_RUN_CLR': (KIND_ACTION, 0, None),
+               'TIMER0_STOP_CFG': (KIND_STATE, 0xFF, 'TIMER0_STOP_CFG'),
+               'TIMER0_STOP_CFG_SET': (KIND_ACTION, 0, 'TIMER0_STOP_CFG')}
+for _ch in (16, 17):
+    for _r in DMA_REGS + ('CFG',):
+        _n = 'DMA%d_%s' % (_ch, _r)
+        _mdma_kinds[_n] = (KIND_STATE, 0xFFFFFFFF, _n)
+    _mdma_kinds['DMA%d_STAT' % _ch] = (KIND_W1C, 0x7, None)      # IRQDONE, IRQERR, PIRQ
+for _s in (54, 55):
+    _mdma_kinds['SEC0_SCTL%d' % _s] = (KIND_STATE, 0xFFFFFFFF, 'SEC0_SCTL%d' % _s)
+    _mdma_kinds['SEC0_SSTAT%d' % _s] = (KIND_W1C, 0x302, None)  # ERR, PND, ACT
+for _n in MDMA_NAMES:
+    if _n not in ('MSRC', 'MDST'):
+        _mdma_kinds[_n] = (KIND_ACTION, 0, None)    # scratch RAM: guarded, not put back
+_mdma_guard = {}
+for _ch in (16, 17):
+    for _r in DMA_REGS:
+        _mdma_guard['DMA%d_%s' % (_ch, _r)] = _r in ('XCNT', 'YCNT')
+for _n in MDMA_NAMES:
+    if _n not in ('MSRC', 'MDST'):
+        _mdma_guard[_n] = _n.endswith(('_XCNT', '_YCNT'))
+CASE_TIERS['case-mdma0'] = dict(
+    CASE_TIERS['case-timer6'], file='cases/mdma0.case',
+    reads=[(0x20043000, 0x200431FF, 'TIMER0: the routine\'s pre-checks and its stop'),
+           (0x20040000, 0x2004017F, 'PORTA-C: the pin check'),
+           (0x20046000, 0x2004600B, 'WDOG0 CTL, CNT, STAT: the clock cross-check'),
+           (0x20004010, 0x20004013, 'SEC0_FCTL'),
+           (0x200049B0, 0x200049BF, 'SEC0 SCTL and SSTAT 54 and 55: MDMA0\'s two sources'),
+           (0x2008C000, 0x2008C04F, 'DMA16 (MDMA0 source)'),
+           (0x2008D000, 0x2008D04F, 'DMA17 (MDMA0 destination)'),
+           (MDMA_SRC, MDMA_DESC_END - 1, 'the scratch windows and descriptor sets')],
+    kinds=_mdma_kinds,
+    deny_lifted={0x2008C000: 'DMA16/17: MDMA0, its own rows only',
+                 0x20004000: 'SEC0: SCTL and SSTAT of sources 54 and 55 only',
+                 0x89F00000: 'the load region: the descriptor words above the results area'},
+    # MDMA0 idle and unused, its two SEC sources unused and their statuses clear
+    precheck=[(0x2008C008, 0xFFFFFFFF), (0x2008D008, 0xFFFFFFFF), (0x2008C030, 0x707),
+              (0x2008D030, 0x707), (0x200049B0, 0xFFFFFFFF), (0x200049B8, 0xFFFFFFFF),
+              (0x200049B4, 0x302), (0x200049BC, 0x302)],
+    names=MDMA_NAMES, guard=_mdma_guard, guard_on=(0x2008C008, 0x2008D008),
+    fill=(MDMA_SRC, MDMA_DESC), flush=(MDMA_SRC, MDMA_DESC_END), fill_max=0x2000,
+    # DMA_CFG.FLOW values a case may write: stop, descriptor list, descriptor array (Table 19-26)
+    flows={'DMA16_CFG': (0, 4, 5), 'DMA17_CFG': (0, 4, 5)},
+    op_max=15, ack='mask', r_case='M0')
 CASE_TIER_NAMES = list(CASE_TIERS)
 PASSES += [t for t in CASE_TIERS if t not in PASSES]
 PASSES.append('mask-bits')                  # the single-bit pass: bits_plan
@@ -2004,6 +2076,7 @@ def case_names(tier):
         out['SEC0_SSTAT%d' % n] = 0x20004804 + 8 * n
     for k, a in CORE_TIMER.items():
         out.setdefault(k, a)
+    out.update(CASE_TIERS.get(tier, {}).get('names', {}))
     return out
 
 
@@ -2018,6 +2091,8 @@ def reg_name(addr, _cache={}):
             for x in ('CFG', 'CNT', 'PER', 'WID', 'DLY'):
                 r[tmr(n, x)] = 'TMR%d_%s' % (n, x)
         for k, a in CORE_TIMER.items():
+            r.setdefault(a, k)
+        for k, a in MDMA_NAMES.items():
             r.setdefault(a, k)
         _cache['r'] = r
     return _cache['r'].get(addr, '%08x' % addr)
@@ -2040,6 +2115,9 @@ def case_allow(tier, core='master', writes_path=None, regs=None):
         if e - s != 3 or s % 4:
             sys.exit('writes.tsv: a %s row is one 32-bit register, not %08x-%08x' % (tier, s, e))
         name = reg_name(s)
+        if name not in t['kinds']:          # another name of the address (SEC0_SSTATn)
+            name = next((n for n, a in sorted(case_names(tier).items()) if a == s and
+                         n in t['kinds']), name)
         kind = t['kinds'].get(name)
         if kind is None:
             sys.exit('writes.tsv: %s (%08x) is in %s but the tier says nothing of how it is put '
@@ -2124,8 +2202,8 @@ def read_cases(path, tier):
             elif k == 'include':
                 if p[1] not in blocks:
                     raise CaseError('no block %s' % p[1])
-                cur['ops'] += [dict(o, line=where + ' (from %s)' % o['line'])
-                               for o in blocks[p[1]]]
+                (blk if blk is not None else cur['ops']).extend(
+                    dict(o, line=where + ' (from %s)' % o['line']) for o in blocks[p[1]])
             elif k == 'end' and blk is None:
                 cur['ops'].append(dict(op='end', args=[], rule=None, label=None, line=where))
                 cur = None
@@ -2202,7 +2280,9 @@ def compile_cases(tier, path=None, allow=None, only=None):
             addr = None
             rec = 0
             cost = 20
-            if op in ('rd', 'wr', 'sample', 'poll', 'check', 'save'):
+            if op in ('fill', 'flush') and op not in t:
+                raise CaseError('%s: %s: the tier has no scratch window' % (o['line'], op))
+            if op in ('rd', 'wr', 'sample', 'poll', 'check', 'save', 'fill', 'flush'):
                 addr = addr_of(a[0], o)
                 ins.append(addr)
             if op in ('rd', 'sample', 'poll', 'check', 'save'):
@@ -2229,11 +2309,39 @@ def compile_cases(tier, path=None, allow=None, only=None):
                         t['tmodes']:
                     raise CaseError('%s: %s <- %08x: TMODE %d is not one the tier allows (%s)'
                                     % (o['line'], name, v, v & 0xF, t['tmodes']))
+                if v == 0 and t.get('guard', {}).get(name):
+                    raise CaseError('%s: %s <- 0: a count of 0 (the routine refuses a start with '
+                                    'one)' % (o['line'], name))
+                if name in t.get('flows', {}) and ((v >> 12) & 7 not in t['flows'][name] or
+                                                   (v >> 16) & 7 == 7):
+                    raise CaseError('%s: %s <- %08x: FLOW %d or NDSIZE %d is not one the tier '
+                                    'allows (FLOW %s, NDSIZE 0 to 6)'
+                                    % (o['line'], name, v, (v >> 12) & 7, (v >> 16) & 7,
+                                       t['flows'][name]))
                 if save_as and save_as not in saved:
                     raise CaseError('%s: a write to %s with no `save %s` before it: its '
                                     'restore would be missing' % (o['line'], name, save_as))
                 writes = True
                 rec, cost = 1, 22 + 20
+            elif op == 'fill':
+                cnt, seed, inc = (case_value(x, timer) for x in a[1:4])
+                lo, hi = t['fill']
+                if addr % 4 or not lo <= addr or not 0 < cnt <= t['fill_max'] or \
+                        addr + 4 * cnt > hi:
+                    raise CaseError('%s: fill %08x of %d words: outside the scratch windows '
+                                    '%08x to %08x (at most %d words)'
+                                    % (o['line'], addr, cnt, lo, hi, t['fill_max']))
+                ins += [cnt, seed, inc]
+                writes = True
+                rec, cost = 1, 4 * cnt + 60
+            elif op == 'flush':
+                cnt = case_value(a[1], timer)
+                lo, hi = t['flush']
+                if not lo <= addr or not 0 < cnt <= hi - lo or addr + cnt > hi:
+                    raise CaseError('%s: flush %08x of %d bytes: outside %08x to %08x'
+                                    % (o['line'], addr, cnt, lo, hi))
+                ins.append(cnt)
+                rec, cost = 1, 12 * (cnt // 32 + 2) + 60
             elif op == 'save':
                 ent = by_addr.get(addr)
                 if ent is None or ent[4] == KIND_ACTION:
@@ -2369,7 +2477,8 @@ def constants3(tier):
              A_READ=A_READ, A_TIMEOUT=A_TIMEOUT, A_CHECK=A_CHECK, A_CLI=A_CLI, A_CASE=A_CASE,
              A_BADOP=A_BADOP, A_FULL=A_FULL, RF_ARMED=RF_ARMED, RF_LIST=RF_LIST,
              RF_CLEAR=RF_CLEAR, RF_SET=RF_SET, RF_DENY=RF_DENY, RF_SAVE=RF_SAVE,
-             RS_VALUE=RS_VALUE, KIND_W1C=KIND_W1C, OP_MAX=max(OP_NAMES), ENTRY_BYTES=20,
+             RS_VALUE=RS_VALUE, KIND_W1C=KIND_W1C, OP_MAX=t.get('op_max', OP_MAX_BASE),
+             ENTRY_BYTES=20,
              PIN_BYTES=20, PIN_INFO=PIN_STEP << 16 | ST_PIN, STOP_INFO=STOP_STEP << 16,
              RESTORE_INFO=RESTORE_STEP << 16, CLI_CAP=t['cli_cap'], CASE_CAP=t['case_cap'],
              STOP_READS=t['stop_reads'], TIMER_RUN=TIMER0 + 4, TIMER_RUN_CLR=TIMER0 + 0xC,
@@ -2390,7 +2499,91 @@ def case_tables(tier, allow, pins=None, reads=None):
             'PINS': ['\t.long %d' % len(pins)] + ['\t.long %d, %#x, %#x, %#x, %#x' % (
                 n, fer, bit, mux, field) for n, (_, fer, bit, mux, field) in sorted(pins.items())],
             'RALLOW': ['\t.long %d' % len(reads)] + ['\t.long %#x, %#x' % r for r in reads],
-            'PRECHECK': precheck_lines(t.get('precheck', ()))}
+            'PRECHECK': precheck_lines(t.get('precheck', ())),
+            # write-1-to-clear acknowledge: the timer's bit (the tiers before case-mdma0, whose
+            # builds stay as they were), or the latch's bits that read set under its mask
+            'ACKVAL': ['\tR1 = [P5 + V_TBIT];'] if t.get('ack') != 'mask' else ['\tR1 = R0;'],
+            'GUARD': guard_lines(t),
+            'EXTRAOPS': extra_ops(t),
+            'EXTRATAB': ['\t.long _op_fill, _op_flush'] if 'fill' in t else [],
+            'GTAB': guard_table(t, allow)}
+
+
+def guard_table(t, allow):
+    """The guarded words, {address, keep clear, keep set, nonzero}: each must hold a value of
+    its writes.tsv masks (and not 0 when marked) for the routine to let a start through. The
+    allow list's own masks, so the table and the write checks cannot disagree."""
+    g = t.get('guard')
+    if not g:
+        return []
+    rows = [(a, clear, keep, 1 if g[name] else 0) for a, name, clear, keep, *_ in allow
+            if name in g]
+    if len(rows) != len(g):
+        sys.exit('writes.tsv: the guarded words %s have no row of the tier'
+                 % ', '.join(sorted(set(g) - {n for _, n, *_ in allow})))
+    return ['\t.global _gtab', '_gtab:', '\t.long %d' % len(rows)] + [
+        '\t.long %#x, %#x, %#x, %d' % r for r in rows]
+
+
+def guard_lines(t):
+    """cases.S's _wr, a case's write (not a restore) after its mask checks: a write with EN
+    (bit 0) set to one of the tier's `guard_on` registers calls _guard first; refused
+    (RF_GUARD) unless every guarded word holds a value of its masks."""
+    if not t.get('guard_on'):
+        return []
+    out = ['\tCC = BITTST(R5, 0);', '\tIF !CC JUMP 9f;']
+    for a in t['guard_on']:
+        out += ['\tLDI R0, %#x' % a, '\tCC = R4 == R0;', '\tIF CC JUMP 8f;']
+    out += ['\tJUMP 9f;', '8:\tCALL _guard;', '\tR7 = %d;' % RF_GUARD, '\tIF !CC JUMP 4f;', '9:']
+    return out
+
+
+def extra_ops(t):
+    """The fill and flush ops and _guard, for a tier with a scratch window. FILL addr n seed
+    step: n words seed, seed + step, ... from addr, armed only, inside the fill window; FLUSH
+    addr bytes: FLUSHINV of each 32-byte line from addr, inside the flush window (a dirty line
+    is written back, every line dropped, so the core's next read sees memory)."""
+    if 'fill' not in t:
+        return []
+    (flo, fhi), (xlo, xhi), most = t['fill'], t['flush'], t['fill_max']
+    ops = ['_op_fill:', '\t[--SP] = RETS;', '\t[--SP] = (R7:4, P5:3);', '\tLDA P5, _var',
+           '\tP3 = [P5 + V_PC];', '\tR4 = [P3++];', '\tR5 = [P3++];', '\tR6 = [P3++];',
+           '\tR3 = [P3++];', '\t[P5 + V_PC] = P3;', '\tR7 = RF_ARMED;',
+           '\tR0 = [P5 + V_ARMED];', '\tCC = R0 == 0;', '\tIF CC JUMP 8f;', '\tR7 = RF_LIST;',
+           '\tLDI R0, %#x' % flo, '\tCC = R4 < R0 (IU);', '\tIF CC JUMP 8f;', '\tR0 = 3;',
+           '\tR0 = R0 & R4;', '\tCC = R0 == 0;', '\tIF !CC JUMP 8f;', '\tCC = R5 == 0;',
+           '\tIF CC JUMP 8f;', '\tLDI R0, %#x' % most, '\tCC = R0 < R5 (IU);',
+           '\tIF CC JUMP 8f;', '\tR0 = R5 << 2;', '\tR0 = R0 + R4;', '\tLDI R1, %#x' % fhi,
+           '\tCC = R1 < R0 (IU);', '\tIF CC JUMP 8f;', '\tP0 = R4;', '\tP1 = R5;',
+           '1:\t[P0++] = R6;', '\tR6 = R6 + R3;', '\tP1 += -1;', '\tCC = P1 == 0;',
+           '\tIF !CC JUMP 1b;', '\tSSYNC;', '\tR0 = R4;', '\tR1 = ST_WROTE;', '\tR2 = R5;',
+           '\tCALL _rec;', '\tIF !CC JUMP _ret_full;', '\tJUMP _ret_ok;',
+           '8:\tLDA P5, _var', '\tR0 = A_REFUSED;', '\t[P5 + V_ABORT] = R0;',
+           '\t[P5 + V_ABORTA] = R4;', '\t[P5 + V_ABORTV] = R7;', '\tJUMP _ret_fail;', '',
+           '_op_flush:', '\t[--SP] = RETS;', '\t[--SP] = (R7:4, P5:3);', '\tLDA P5, _var',
+           '\tP3 = [P5 + V_PC];', '\tR4 = [P3++];', '\tR5 = [P3++];', '\t[P5 + V_PC] = P3;',
+           '\tR7 = RF_LIST;', '\tLDI R0, %#x' % xlo, '\tCC = R4 < R0 (IU);', '\tIF CC JUMP 8f;',
+           '\tCC = R5 == 0;', '\tIF CC JUMP 8f;', '\tLDI R0, %#x' % (xhi - xlo),
+           '\tCC = R0 < R5 (IU);', '\tIF CC JUMP 8f;', '\tR6 = R4 + R5;', '\tLDI R1, %#x' % xhi,
+           '\tCC = R1 < R6 (IU);', '\tIF CC JUMP 8f;', '\tR0 = -32 (X);', '\tR0 = R0 & R4;',
+           '\tP0 = R0;', '1:\tFLUSHINV [P0++];', '\tR0 = P0;', '\tCC = R0 < R6 (IU);',
+           '\tIF CC JUMP 1b;', '\tSSYNC;', '\tR0 = R4;', '\tR1 = ST_OK;', '\tR2 = R5;',
+           '\tCALL _rec;', '\tIF !CC JUMP _ret_full;', '\tJUMP _ret_ok;',
+           '8:\tLDA P5, _var', '\tR0 = A_REFUSED;', '\t[P5 + V_ABORT] = R0;',
+           '\t[P5 + V_ABORTA] = R4;', '\t[P5 + V_ABORTV] = R7;', '\tJUMP _ret_fail;', '']
+    if t.get('guard'):
+        ops += ['/* _guard: CC set when every word of _gtab holds a value of its masks (and not',
+                ' * 0 when marked). Uses R0-R3, P0-P2 (through _rd). */',
+                '_guard:', '\t[--SP] = RETS;', '\t[--SP] = (R7:4, P5:3);', '\tLDA P3, _gtab',
+                '\tR7 = [P3++];', '1:\tCC = R7 == 0;', '\tIF CC JUMP 3f;', '\tR7 += -1;',
+                '\tR0 = [P3];', '\tCALL _rd;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 4];',
+                '\tR1 = R1 & R0;', '\tCC = R1 == 0;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 8];',
+                '\tR2 = R1 & R0;', '\tCC = R2 == R1;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 12];',
+                '\tCC = R1 == 0;', '\tIF CC JUMP 2f;', '\tCC = R0 == 0;', '\tIF CC JUMP 4f;',
+                '2:\tP3 += 16;', '\tJUMP 1b;', '3:\tCC = R0 == R0;', '\tJUMP 5f;',
+                '4:\tCC = R0 < R0;', '5:\t(R7:4, P5:3) = [SP++];', '\tRETS = [SP++];', '\tRTS;',
+                '']
+    return ops
 
 
 def precheck_lines(checks):
@@ -2802,6 +2995,24 @@ def case_lines(spec):
                    % (n, pin, fer, bit, mux))
     out.append('interrupts off at most %d cycles at a time; a case at most %d cycles; armed '
                'cases only with every timer stopped' % (t['cli_cap'], t['case_cap']))
+    if t.get('precheck'):
+        names = {}
+        for k, a in case_names(spec['tier']).items():
+            if '_' in k:
+                names.setdefault(a, k)
+        out.append('armed, before any write: error 11 and nothing written unless %s' % ', '.join(
+            '%s & %08x reads 0' % (names.get(a, '%08x' % a), m) for a, m in t['precheck']))
+    if t.get('guard'):
+        out.append('a write of EN to %s is refused (error 7, the case aborts into its restore) '
+                   'unless the case itself wrote each of these %d words within its bounds, and '
+                   'these with a nonzero value: %s' % (
+                       ' or '.join(reg_name(a) for a in t['guard_on']), len(t['guard']),
+                       ' '.join(n for n, nz in t['guard'].items() if nz)))
+    if t.get('fill'):
+        (lo, hi), (flo, fhi) = t['fill'], t['flush']
+        out.append('fill writes RAM only in %08x-%08x (at most %d words), flush only in '
+                   '%08x-%08x; the windows are scratch in the test OS\'s load region and are not '
+                   'put back' % (lo, hi - 1, t['fill_max'], flo, fhi - 1))
     for k, c in enumerate(spec['cases']):
         out.append('case %2d %-18s timer %d  %s, at most %d records and %d cycles' % (
             k, c['name'], c['timer'], 'WRITES' if c['writes'] else 'reads only',
@@ -2921,8 +3132,29 @@ def selftest_cases(tier='case-timer'):
         return {r[0]: r for r in recs if r[1] == RESTORE_STEP}
     pokes = [(t, 0x5A5A5A5A), (t + 8, 0), (t + 0x10, 0x10), (t + 0x14, 0)]
     cfg, per = tmr(n, 'CFG'), tmr(n, 'PER')
+    pval = 0x1234
     core = 'first_check' in CASE_TIERS[tier]    # the core timer's tier: its own registers
-    if core:
+    mdma = 'guard' in CASE_TIERS[tier]          # MDMA0's tier: its own registers and windows
+    if mdma:
+        per, pval = 0x2008C00C, 0x12            # DMA16_XCNT, inside its bounds
+        refusals = (
+            ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
+            ('DMA16_ADDRSTART past its 4 KiB', [op('save', 0x2008C004),
+                                                op('wr', 0x2008C004, MDMA_SRC + 0x1000)],
+             RF_CLEAR),
+            ('DMA17_CFG with WNR clear', [op('save', 0x2008D008),
+                                          op('wr', 0x2008D008, 0x221)], RF_SET),
+            ('DMA16_CFG with CADDR', [op('save', 0x2008C008), op('wr', 0x2008C008, 0x229)],
+             RF_CLEAR),
+            ('SEC0_SCTL55 with IEN', [op('save', 0x200049B8), op('wr', 0x200049B8, 0x5)],
+             RF_CLEAR),
+            ('DMA18_CFG (not on the list)', [op('wr', 0x200A0008, 0)], RF_LIST),
+            ('a start before the guarded words are written',
+             [op('save', 0x2008C008), op('wr', 0x2008C008, 0x221)], RF_GUARD),
+            ('a fill in the results area', [op('fill', RES_ADDR + 0x1000, 4, 1, 1)], RF_LIST),
+            ('a fill over the descriptor sets', [op('fill', MDMA_DESC, 4, 1, 1)], RF_LIST),
+            ('a flush outside its window', [op('flush', RES_ADDR, 32)], RF_LIST))
+    elif core:
         per = CORE_TIMER['TPERIOD']
         refusals = (
             ('a RAM word, not on the list', [op('wr', t, 1)], RF_LIST),
@@ -2942,7 +3174,7 @@ def selftest_cases(tier='case-timer'):
             ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 1 << n)], RF_LIST))
 
     # 1 unarmed
-    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    data = plan((n, 1, [op('save', per), op('wr', per, pval), op('wr', t, 1), op('end')]))
     got, ret, recs = run('1 unarmed, a case that writes', info, 'cases-selftest', data,
                          ARG_EMPTY, pokes)
     ok &= check('error 7, no record', ret == ERR_BASE + 7 and not recs)
@@ -2966,14 +3198,14 @@ def selftest_cases(tier='case-timer'):
                                              for r in recs))
         ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 4 the pin check
-    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('wr', t, 1), op('end')]))
+    data = plan((n, 1, [op('save', per), op('wr', per, pval), op('wr', t, 1), op('end')]))
     got, ret, recs = run('4 the pin\'s FER bit set', info_pin, 'cases-selftest-pin', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
     ok &= check('error 10 after the pin record', ret == ERR_BASE + 10 and len(recs) == 1
                 and recs[0][3] == ST_PIN and recs[0][4] == 0x10)
     ok &= check('the RAM word untouched', got.get(t) == 0x5A5A5A5A)
     # 5 an exception after a write
-    data = plan((n, 1, [op('save', per), op('wr', per, 0x1234), op('rd', per),
+    data = plan((n, 1, [op('save', per), op('wr', per, pval), op('rd', per),
                         op('rd', 0x20004002), op('wr', t, 1), op('end')]))
     got, ret, recs = run('5 a misaligned read after a write', info, 'cases-selftest', data,
                          ARG_EMPTY | ARG_ARMED, pokes)
@@ -3019,6 +3251,48 @@ def selftest_cases(tier='case-timer'):
             p = [x for x in recs if x[3] == ST_TIMEOUT]
             ok &= check('the poll recorded timeout after %d reads' % (p[0][2] if p else -1),
                         p and p[0][2] > 1)
+    if mdma:
+        ok &= selftest_mdma(tier, info, op, plan, run, check, abort_of, pokes)
+    return ok
+
+
+def selftest_mdma(tier, info, op, plan, run, check, abort_of, pokes):
+    """case-mdma0's own: 8 every guarded word written within its bounds, then a start goes
+    through; one word out of them and the start is refused; 9 a fill writes its pattern and a
+    flush runs; neither leaves its window."""
+    ok = True
+    n = CASE_TIERS[tier]['timers'][0]
+    allow = case_allow(tier)
+    g = CASE_TIERS[tier]['guard']
+    sets = []
+    for a, name, clear, keep, *_ in allow:
+        if name in g:
+            sets.append((a, keep | (1 if g[name] else 0)))
+    saves = [op('save', a) for a, name, _, _, kind, *_ in allow if kind == KIND_STATE]
+    good = saves + [op('wr', a, v) for a, v in sets]
+    data = plan((n, 1, good + [op('wr', 0x2008C008, 0x221), op('end')]))
+    got, ret, recs = run('8 every guarded word in bounds, then a start', info, 'cases-selftest',
+                         data, ARG_EMPTY | ARG_ARMED, pokes, n=160)
+    ok &= check('no abort, the start written', abort_of(recs) == (None, None) and any(
+        r[0] == 0x2008C008 and r[3] == ST_WROTE and r[4] == 0x221 for r in recs))
+    ok &= check('every register put back', ret == len(recs))
+    bad = [o for o in good if not (o[0] & 0xFF == CASE_OPS['wr'][0] and o[1] == sets[1][0])]
+    data = plan((n, 1, bad + [op('wr', 0x2008C008, 0x221), op('end')]))
+    pk = pokes + [(sets[1][0], 0x40000000)]            # a wild word left in a descriptor
+    got, ret, recs = run('8 one descriptor word not written (it holds 40000000)', info,
+                         'cases-selftest', data, ARG_EMPTY | ARG_ARMED, pk, n=160)
+    ok &= check('refused: %s' % REFUSALS[RF_GUARD], abort_of(recs) == (A_REFUSED, RF_GUARD))
+    lo = CASE_TIERS[tier]['fill'][0]
+    data = plan((n, 1, [op('fill', lo, 4, 0x03020100, 0x04040404),
+                        op('flush', lo, 64), op('end')]))
+    got, ret, recs = run('9 a fill and a flush', info, 'cases-selftest', data,
+                         ARG_EMPTY | ARG_ARMED, pokes + [(lo + 16, 0x5A5A5A5A)])
+    ok &= check('no abort', abort_of(recs) == (None, None))
+    got = cost_run('cases-selftest', info, ARG_EMPTY | ARG_ARMED, data,
+                   pokes + [(lo + 16, 0x5A5A5A5A)], 8, [(lo, 5)])
+    ok &= check('the pattern, and the word after it untouched',
+                [got.get(lo + 4 * k) for k in range(5)] ==
+                [0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C, 0x5A5A5A5A])
     return ok
 
 def row_addrs(text, width):
@@ -4208,6 +4482,14 @@ class FakeMonitor:
                     return fail(A_REFUSED, a, RF_CLEAR)
                 if val & ent[3] != ent[3]:
                     return fail(A_REFUSED, a, RF_SET)
+                if val & 1 and a in t.get('guard_on', ()):
+                    for g, gname, gclear, gset, *_ in allow:
+                        if gname not in t['guard']:
+                            continue
+                        good, gv = rd(g)
+                        if not good or gv & gclear or gv & gset != gset or (
+                                t['guard'][gname] and not gv):
+                            return fail(A_REFUSED, a, RF_GUARD)
             if 0x20075000 <= a <= 0x20075FFF or 0x40000000 <= a <= 0x4FFFFFFF or any(
                     s <= a <= e for s, e in self.deny):
                 return fail(A_REFUSED, a, RF_DENY)
@@ -4378,6 +4660,28 @@ class FakeMonitor:
                         put(a, step, 0, ST_SAVED, val)
             elif op == 13:
                 done = True
+            elif op == 14 and 'fill' in t:
+                a, n, seed, inc = words[pc:pc + 4]
+                pc += 4
+                lo, hi = t['fill']
+                if not armed:
+                    ok = fail(A_REFUSED, a, RF_ARMED)
+                elif a % 4 or a < lo or not 0 < n <= t['fill_max'] or a + 4 * n > hi:
+                    ok = fail(A_REFUSED, a, RF_LIST)
+                else:
+                    for k in range(n):
+                        self.regs[a + 4 * k] = (seed + k * inc) & 0xFFFFFFFF
+                    self.cyc += 4 * n
+                    put(a, step, 0, ST_WROTE, n)
+            elif op == 15 and 'flush' in t:
+                a, n = words[pc:pc + 2]
+                pc += 2
+                lo, hi = t['flush']
+                if a < lo or not 0 < n <= hi - lo or a + n > hi:
+                    ok = fail(A_REFUSED, a, RF_LIST)
+                else:
+                    self.cyc += 12 * (n // 32 + 1)
+                    put(a, step, 0, ST_OK, n)
             else:
                 ok = fail(A_BADOP)
             if not ok:
@@ -4416,7 +4720,7 @@ class FakeMonitor:
                     want = 0
                     ok, cur = rd(a)
                     if ok and cur & vmask:
-                        ok = wr(a, tbit)
+                        ok = wr(a, cur & vmask if t.get('ack') == 'mask' else tbit)
                 else:
                     ok = wr(a, kept, restore=True)
                 back = 0
@@ -4468,6 +4772,9 @@ class FakeMonitor:
 
     def timer_wr(self, a, val):
         self.timer_now()
+        if self.case_tier == 'case-mdma0':
+            self.mdma_wr(a, val)
+            return
         if a == CORE_TIMER['ILAT']:
             # write 1 to clear, as in supervisor mode (PRM); nothing counts in the stand-in
             self.writes.append((a, val))
@@ -4509,12 +4816,78 @@ class FakeMonitor:
             return
         self.wr(a, val)
 
+    def mdma_wr(self, a, val):
+        """MDMA0's stand-in: the latches write-1-to-clear; a CFG write that leaves both
+        channels enabled runs the stream at once (register mode, 1-D or 2-D, or one descriptor
+        set of the list or array), sets IRQDONE where INT asks and the SEC source's pending
+        where SEN is set. No error, no timing."""
+        self.writes.append((a, val))
+        w1c = {0x2008C030: 0x7, 0x2008D030: 0x7, 0x200049B4: 0x302, 0x200049BC: 0x302}
+        if a in w1c:
+            self.regs[a] = self.regs.get(a, 0) & ~(val & w1c[a])
+            return
+        self.regs[a] = val
+        if a not in (0x2008C008, 0x2008D008) or not (val & 1):
+            return
+        if not (self.regs.get(0x2008C008, 0) & 1 and self.regs.get(0x2008D008, 0) & 1):
+            return
+        walks = []
+        for base in (0x2008C000, 0x2008D000):
+            g = lambda off: self.regs.get(base + off, 0)
+            cfg = g(8)
+            flow, nd = (cfg >> 12) & 7, (cfg >> 16) & 7
+            if flow in (4, 5):
+                if flow == 4:
+                    self.regs[base + 0x24] = g(0)
+                order = MDMA_LIST if flow == 4 else MDMA_ARRAY
+                cur = g(0x24)
+                offs = {'NXT': 0, 'ADDR': 4, 'CFG': 8, 'XCNT': 0xC, 'XMOD': 0x10,
+                        'YCNT': 0x14, 'YMOD': 0x18}
+                for k in range(min(nd + 1, len(order))):
+                    self.regs[base + offs[order[k]]] = self.value(cur + 4 * k, 4)
+                self.regs[base + 0x24] = cur + 4 * min(nd + 1, len(order))
+                cfg = g(8)
+            size = 1 << ((cfg >> 8) & 7)
+            xc, xm, yc, ym = g(0xC), g(0x10), g(0x14), g(0x18)
+            rows = yc if cfg & (1 << 26) else 1
+            addrs, p = [], g(4)
+            for r in range(rows):
+                for k in range(xc):
+                    addrs.append(p)
+                    p += xm if k < xc - 1 or r == rows - 1 else ym
+            walks.append((base, cfg, size, addrs, p))
+        (_, _, ssize, saddr, _), (_, _, dsize, daddr, _) = walks
+        data = [self.byte(x + k) for x in saddr for k in range(ssize)]
+        k = 0
+        for x in daddr:
+            for j in range(dsize):
+                if k < len(data):
+                    self.set_byte(x + j, data[k])
+                k += 1
+        for (base, cfg, _, addrs, p), sid in zip(walks, (54, 55)):
+            done = 1 if (cfg >> 20) & 3 else 0
+            self.regs[base + 0x30] = 0x6000 | done
+            self.regs[base + 0x2C] = p
+            self.regs[base + 0x34] = 0
+            if done and self.regs.get(0x20004800 + 8 * sid, 0) & 4:
+                self.regs[0x20004804 + 8 * sid] = self.regs.get(0x20004804 + 8 * sid, 0) | 0x100
+
+    def byte(self, a):
+        return (self.value(a & ~3, 4) >> 8 * (a & 3)) & 0xFF
+
+    def set_byte(self, a, v):
+        w = self.value(a & ~3, 4)
+        sh = 8 * (a & 3)
+        self.regs[a & ~3] = (w & ~(0xFF << sh) | v << sh) & 0xFFFFFFFF
+
+
 def case_regs():
     """The registers a case pass reads, with the values the unit's read pass saw: the
     stand-in monitor's starting point for the case routine."""
     r = {TIMER0 + 0x1C: 0xFF, TIMER0 + 0x20: 0xFF, TIMER0 + 0x24: 0xFF,
          0x20040000: 0x4040, 0x20040030: 0x30002000, 0x20046004: 0x0BEBC200,
-         CORE_TIMER['IMASK']: 0x881F, CORE_TIMER['IPEND']: 0x8000, CORE_TIMER['ILAT']: 0}
+         CORE_TIMER['IMASK']: 0x881F, CORE_TIMER['IPEND']: 0x8000, CORE_TIMER['ILAT']: 0,
+         0x2008C030: 0x6000, 0x2008D030: 0x6000}
     r.update((CORE_TIMER[k], 0) for k in ('TCNTL', 'TPERIOD', 'TSCALE', 'TCOUNT'))
     for n in range(8):
         r[tmr(n, 'CNT')] = 1

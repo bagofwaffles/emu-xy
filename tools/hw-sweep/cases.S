@@ -27,6 +27,11 @@
  * - Interrupts are masked only between CLI and STI, for at most the CLI's operand and never
  *   more than CLI_CAP cycles: every op, and every wait and poll inside one, checks the window and
  *   aborts the case when it ends. A whole case is bounded by CASE_CAP cycles the same way.
+ * - A tier with a guard table (GUARD, _gtab; case-mdma0 only, the other tiers' builds are byte
+ *   for byte as before): a write of EN to a guarded start register (MDMA0's two CFGs) is refused
+ *   (RF_GUARD) unless every guarded word, the channels' registers and the descriptor words in
+ *   memory, was written by this case and holds a value its list entry allows (and, for a count,
+ *   not 0): a start never runs on a value left from before the case.
  * - Every probe load and store is one 16-bit instruction at a label the exception handler
  *   knows (_c_rd, _c_wr); an exception there is recorded and stepped over, and aborts the case
  *   into its restore. Any other exception goes back to the OS's handler, as in sweep.S.
@@ -59,6 +64,11 @@
  *  12 SAVE addr                  {addr, ST_SAVED, value}: a register of the allow list that the
  *                                routine keeps and restores (the case's own statement of it)
  *  13 END
+ * In a tier with scratch windows (EXTRAOPS; case-mdma0 only):
+ *  14 FILL addr n first step     n words first, first + step, ...: an allow-list check per word
+ *                                (the windows are on it), {addr, ST_WROTE, n}
+ *  15 FLUSH addr bytes           FLUSHINV each 32-byte line, {addr, ST_OK, bytes}; only inside
+ *                                the windows (the data cache is on: a DMA's bytes are read past it)
  * Records (four words, the read routine's results area): {address, step << 16 | aux << 8 |
  * status, value, cycles since the case started}. Before the ops: {FER address, PIN_STEP,
  * ST_PIN, FER, MUX}. An abort: {address, step, aux reason, ST_ABORT, value}. At the end, armed:
@@ -68,7 +78,8 @@
  *
  * Sources: Blackfin+ PRM (chapter 4: EVT, ILAT, IMASK, SEQSTAT, CLI, STI, RTX; CYCLES);
  * ADSP-BF70x HRM chapter 21 (TIMER: Tables 21-28 to 21-36, p. 960-972), chapter 20 (PORT_FER,
- * PORT_MUX), Appendix A for addresses.
+ * PORT_MUX), chapter 19 (DMA: Tables 19-26 and 19-30, the register-mode procedure p. 792-793),
+ * chapter 8 (SEC0_SCTL, SEC0_SSTAT: Tables 8-26 and 8-27), Appendix A for addresses.
  */
 
 	.section .text.entry, "ax"
@@ -735,6 +746,7 @@ _ret_ok:
 	RETS = [SP++];
 	CC = R0 == R0;
 	RTS;
+	EXTRAOPS
 
 /* --- Helpers -------------------------------------------------------------------------------- */
 
@@ -919,6 +931,7 @@ _wr:
 	R7 = RF_SET;
 	CC = R0 == R1;
 	IF !CC JUMP 4f;
+	GUARD
 1:	R0 = R4;
 	CALL _refused;
 	R7 = RF_DENY;
@@ -1183,11 +1196,13 @@ _restore_all:
 	CC = R0 == 0;
 	IF CC JUMP 3f;
 	LDA P5, _var
-	R1 = [P5 + V_TBIT];
+	ACKVAL
 	R0 = [P3];
 	R2 = 0;
 	CALL _wr;				/* the acknowledge, a checked write: the timer's bit
-						   only, no other timer's latch is touched */
+						   only, no other timer's latch is touched (ACKVAL:
+						   case-mdma0 writes the bits read under the verify
+						   mask, its list's kept-clear bits still checked) */
 	IF !CC JUMP 6f;
 	JUMP 3f;
 2:	R0 = [P3];
@@ -1281,6 +1296,7 @@ _probe_list:
 _optab:
 	.long 0, _op_rd, _op_wr, _op_sample, _op_poll, _op_wait, _op_stamp, _op_cli, _op_sti
 	.long _op_loop, _op_next, _op_check, _op_save, _op_end
+	EXTRATAB
 	.global _var
 _var:
 	.space VAR3_BYTES
@@ -1299,3 +1315,4 @@ _pins:
 	.global _rallow
 _rallow:
 	RALLOW
+	GTAB

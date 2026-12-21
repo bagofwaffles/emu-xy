@@ -2441,6 +2441,278 @@ class CoreTimer(SessionCase):
         self.assertEqual(len(sweep.case_allow('case-timer')), 16)
 
 
+MDMA_SAVES = ''.join('  save %s\n' % r for r in (
+    ['DMA%d_%s' % (c, x) for c in (16, 17) for x in sweep.DMA_REGS + ('CFG',)] +
+    ['SEC0_SCTL54', 'SEC0_SCTL55']))
+
+
+class Mdma0(SessionCase):
+    """MDMA0's tier, case-mdma0: its rows, the windows every address and count is bounded to,
+    the routine's guard on a start, the fill and flush ops, and the other tiers unchanged."""
+
+    spec = CaseSecondSet.spec
+    session = CaseSecondSet.session
+    rows = CasePass.rows
+    unit_args = CasePass.unit_args
+    run_unit = CasePass.run_unit
+
+    def fake(self, **kw):
+        return CaseSecondSet.fake(self, tier='case-mdma0', **kw)
+
+    def compileM(self, body, saves=MDMA_SAVES):
+        p = write(self.d, 't.case', 'tier case-mdma0\ntimer 6\ncase X\n' + saves + body +
+                  'end\n')
+        return sweep.compile_cases('case-mdma0', path=p)
+
+    def refusedM(self, body, text):
+        with self.assertRaises(sweep.CaseError) as cm:
+            self.compileM(body)
+        self.assertIn(text, str(cm.exception))
+
+    def file_body(self, block):
+        """The ops of a block of cases/mdma0.case, as case-file lines."""
+        with open(os.path.join(sweep.HERE, 'cases', 'mdma0.case')) as f:
+            text = f.read()
+        body = text.split('block %s\n' % block)[1].split('endblock')[0]
+        return body
+
+    def test_the_cases_compile(self):
+        cases, data = sweep.compile_cases('case-mdma0')
+        self.assertEqual([c['name'] for c in cases],
+                         ['M0'] + ['M%d' % k for k in range(1, 12)])
+        self.assertFalse(cases[0]['writes'])
+        self.assertTrue(all(c['writes'] for c in cases[1:]))
+        self.assertIn('case-mdma0', sweep.PASSES)
+
+    def test_every_reachable_byte_is_in_the_windows(self):
+        """The rows' masks: the largest start plus the largest extent of a work unit (2-D,
+        every count and step at its largest) stays inside each 32 KiB window, and every
+        descriptor pointer is one exact word of the descriptor area."""
+        allow = {name: (a, clear, keep) for a, name, clear, keep, *_ in
+                 sweep.case_allow('case-mdma0')}
+
+        def most(name):
+            a, clear, keep = allow[name]
+            return ~clear & 0xFFFFFFFF
+
+        def least(name):
+            return allow[name][2]
+        for ch, base in ((16, sweep.MDMA_SRC), (17, sweep.MDMA_DST)):
+            for pre in ('DMA%d_' % ch, ('LSRC_' if ch == 16 else 'LDST_'),
+                        ('ASRC_' if ch == 16 else 'ADST_')):
+                a = pre + ('ADDRSTART' if pre.startswith('DMA') else 'ADDR')
+                lo, hi = least(a), most(a)
+                self.assertEqual(lo, base, a)
+                xc, xm = most(pre + 'XCNT'), most(pre + 'XMOD')
+                yc, ym = most(pre + 'YCNT'), most(pre + 'YMOD')
+                extent = yc * (xc * xm + ym) + 8         # an 8-byte word at the last address
+                self.assertLess(hi + extent, base + sweep.MDMA_WIN, a)
+                self.assertGreaterEqual(xm, 0)
+                for neg in (pre + 'XMOD', pre + 'YMOD'):
+                    self.assertTrue(allow[neg][1] & 0x80000000, '%s: no negative step' % neg)
+        for name, (a, clear, keep) in allow.items():
+            if name.endswith(('_NXT', '_CUR')) and 'XCNT' not in name and 'ADDR' not in name:
+                self.assertEqual(clear | keep, 0xFFFFFFFF, name)        # one value only
+                self.assertTrue(sweep.MDMA_DESC <= keep < sweep.MDMA_DESC_END, name)
+        # CADDR (start from ADDR_CUR), TWAIT, TRIG and the reserved bits are kept clear in
+        # every CFG; a descriptor's CFG is stop flow with NDSIZE 0
+        for name in ('DMA16_CFG', 'DMA17_CFG', 'LSRC_CFG', 'LDST_CFG', 'ASRC_CFG', 'ADST_CFG'):
+            clear = allow[name][1]
+            self.assertEqual(clear & 0xF9C08CC8, 0xF9C08CC8, name)
+            if not name.startswith('DMA'):
+                self.assertEqual(clear & 0x77000, 0x77000, name)
+        self.assertTrue(allow['DMA16_CFG'][1] & 2, 'the source never writes memory')
+        self.assertEqual(allow['DMA17_CFG'][2], 2, 'the destination never reads it')
+        # SEC: SEN and ES only
+        self.assertEqual(allow['SEC0_SCTL55'][1], 0xFFFFFFF3)
+
+    def test_the_lifted_deny_rows_are_this_tiers_alone(self):
+        allow = sweep.case_allow('case-mdma0')
+        addrs = {a for a, *_ in allow}
+        self.assertFalse([a for a in addrs if 0x20080000 <= a < 0x2008C000 or
+                          0x2008E000 <= a < 0x200B0000], 'no other DMA channel')
+        self.assertFalse([a for a in addrs if 0x20004000 <= a < 0x20005000 and
+                          a not in (0x200049B0, 0x200049B4, 0x200049B8, 0x200049BC)])
+        self.assertFalse([a for a in addrs if 0x20055000 <= a < 0x20058000], 'no SPI')
+        self.assertFalse([a for a in addrs if 0x89F00000 <= a < sweep.MDMA_DESC])
+        for t in ('case-timer', 'case-timer2', 'case-timer6', 'case-coretimer'):
+            w = os.path.join(self.d, 'w.tsv')
+            with open(os.path.join(sweep.HERE, 'writes.tsv')) as f:
+                text = f.read()
+            with open(w, 'w') as f:
+                f.write(text + '2008c008\t2008c00b\tmaster\tcase\t%s\tfffffffe\tx\t-\n' % t)
+            with self.assertRaises(SystemExit) as cm:
+                sweep.case_allow(t, writes_path=w)
+            self.assertIn('touches a deny row', str(cm.exception))
+
+    def test_the_compiler_refusals(self):
+        r = self.refusedM
+        r('  wr DMA16_ADDRSTART 0x89fe1000\n', 'sets kept-clear bits 00001000')
+        r('  wr DMA17_ADDRSTART 0x89fe0000\n', 'clears kept-set bits 00008000')
+        r('  wr DMA16_ADDRSTART 0x20004000\n', 'sets kept-clear bits')
+        r('  wr DMA16_XCNT 512\n', 'sets kept-clear bits 00000200')
+        r('  wr DMA16_XCNT 0\n', 'a count of 0')
+        r('  wr DMA17_YCNT 0\n', 'a count of 0')
+        r('  wr DMA16_XMOD 0xfffffffc\n', 'sets kept-clear bits')
+        r('  wr DMA16_DSCPTR_NXT 0x89ff0040\n', 'sets kept-clear bits')
+        r('  wr DMA16_CFG 0x00000223\n', 'sets kept-clear bits 00000002')       # WNR
+        r('  wr DMA17_CFG 0x00000221\n', 'clears kept-set bits 00000002')
+        r('  wr DMA16_CFG 0x00000229\n', 'sets kept-clear bits 00000008')       # CADDR
+        r('  wr DMA16_CFG 0x00008221\n', 'sets kept-clear bits 00008000')       # TWAIT
+        r('  wr DMA16_CFG 0x00001221\n', 'FLOW 1')                              # autobuffer
+        r('  wr DMA16_CFG 0x00074221\n', 'NDSIZE 7')
+        r('  wr LSRC_CFG 0x00004221\n', 'sets kept-clear bits 00004000')        # a list goes on
+        r('  wr LSRC_NXT 0x89ff0040\n', 'sets kept-clear bits')
+        r('  wr DMA4_CFG 0\n', "not in writes.tsv's case-mdma0 rows")
+        r('  wr DMA18_CFG 0\n', "not in writes.tsv's case-mdma0 rows")
+        r('  wr SEC0_SCTL55 0x5\n', 'sets kept-clear bits 00000001')          # IEN
+        r('  wr SEC0_SCTL55 0x6\n', 'sets kept-clear bits 00000002')          # FEN
+        r('  wr SEC0_SCTL48 0x0\n', "not in writes.tsv's case-mdma0 rows")    # UART0
+        r('  wr SEC0_FCTL 0\n', "not in writes.tsv's case-mdma0 rows")
+        r('  wr 0x89f10000 0\n', "not in writes.tsv's case-mdma0 rows")       # results
+        r('  fill 0x89f10000 4 0 0\n', 'outside the scratch windows')
+        r('  fill 0x89ff0000 4 0 0\n', 'outside the scratch windows')          # descriptors
+        r('  fill 0x89fefffc 2 0 0\n', 'outside the scratch windows')
+        r('  fill MSRC 0x2001 0 0\n', 'outside the scratch windows')
+        r('  flush 0x89f10000 32\n', 'outside')
+        r('  flush 0x89ff00f0 32\n', 'outside')
+        self.compileM('  fill MSRC 8192 0 1\n  flush MSRC 0x10100\n')
+        with self.assertRaises(sweep.CaseError) as cm:
+            p = write(self.d, 'x.case', 'tier case-timer6\ntimer 6\ncase X\n  flush 0x89fe0000 '
+                      '32\nend\n')
+            sweep.compile_cases('case-timer6', path=p)
+        self.assertIn('no scratch window', str(cm.exception))
+
+    def test_the_plan_contents(self):
+        cases, data = sweep.compile_cases('case-mdma0')
+        m1 = cases[1]
+        fills = [o for o in m1['ops'] if o['op'] == 'fill']
+        self.assertEqual(fills[0]['words'][1:], [sweep.MDMA_SRC, 1024, 0x03020100, 0x04040404])
+        self.assertEqual(fills[0]['words'][0] & 0xFF, 14)
+        flush = [o for o in m1['ops'] if o['op'] == 'flush']
+        self.assertEqual(flush[0]['words'][0] & 0xFF, 15)
+        # the start of each channel comes after every guarded word was written in the case
+        start = next(k for k, o in enumerate(m1['ops']) if o['op'] == 'wr' and
+                     o['addr'] == 0x2008C008)
+        written = {o['addr'] for o in m1['ops'][:start] if o['op'] == 'wr'}
+        g = {a for a, name, *_ in sweep.case_allow('case-mdma0')
+             if name in sweep.CASE_TIERS['case-mdma0']['guard']}
+        self.assertEqual(g - written, set())
+        self.assertEqual(len(g), 40)
+        tables = sweep.case_tables('case-mdma0', sweep.case_allow('case-mdma0'))
+        self.assertEqual(tables['GTAB'][2], '\t.long 40')
+        self.assertEqual(tables['EXTRATAB'], ['\t.long _op_fill, _op_flush'])
+        self.assertEqual(tables['ACKVAL'], ['\tR1 = R0;'])
+        self.assertEqual(sweep.constants3('case-mdma0')['OP_MAX'], 15)
+
+    def test_the_other_tiers_build_as_before(self):
+        for t in ('case-timer', 'case-timer2', 'case-timer6', 'case-coretimer'):
+            tables = sweep.case_tables(t, sweep.case_allow(t))
+            self.assertEqual(tables['ACKVAL'], ['\tR1 = [P5 + V_TBIT];'], t)
+            for k in ('GUARD', 'EXTRAOPS', 'EXTRATAB', 'GTAB'):
+                self.assertEqual(tables[k], [], (t, k))
+            self.assertEqual(sweep.constants3(t)['OP_MAX'], 13, t)
+            with self.assertRaises(sweep.CaseError):
+                p = write(self.d, 'f.case', 'tier %s\ntimer %d\ncase X\n  fill 0x89fe0000 1 0 '
+                          '0\nend\n' % (t, sweep.CASE_TIERS[t]['timers'][0]))
+                sweep.compile_cases(t, path=p)
+        # the plans of the tiers before this one: the same bytes as their unit fixtures ran
+        for t, h in (('case-timer', '68a169db553898a4'), ('case-timer2', '50c078f33c4333b5'),
+                     ('case-timer6', 'be1505691dfe3a5c'), ('case-coretimer', '0aa93a144af5d364')):
+            _, data = sweep.compile_cases(t)
+            self.assertEqual(hashlib.sha256(data).hexdigest()[:16], h, t)
+
+    def test_armed_every_case_runs_and_is_put_back(self):
+        spec = self.spec(armed=True, tier='case-mdma0')
+        fake = self.fake()
+        before = dict(fake.regs)
+        out = self.session(fake, spec, name='m').run()
+        allow = {a for a, *_ in spec['allow']}
+        self.assertTrue(fake.writes)
+        self.assertTrue(all(a in allow or sweep.MDMA_SRC <= a < sweep.MDMA_DESC
+                            for a, _ in fake.writes))
+        for a, name, clear, keep, kind, *_ in spec['allow']:
+            if kind == sweep.KIND_STATE and a in before:
+                self.assertEqual(fake.regs.get(a), before[a], name)
+            if kind == sweep.KIND_STATE and a not in before:
+                self.assertEqual(fake.regs.get(a, 0), 0, name)
+        for a in (0x2008C030, 0x2008D030):
+            self.assertEqual(fake.regs[a] & 7, 0, 'latches acknowledged')
+        self.assertEqual(fake.regs.get(0x200049BC, 0) & 0x302, 0)
+        _, rows = sweep.case_file_rows(out)
+        ends = {r[0]: r[4] for r in rows if r[1] == 'end'}
+        self.assertEqual(set(ends.values()), {'done'}, ends)
+        # the stand-in copies in register mode: M1's destination words
+        m1 = {(r[1], r[2]): r[5] for r in rows if r[0] == 'M1'}
+        self.assertIn('03020100', m1.values())
+
+    def test_the_guard_refuses_a_start_with_a_stale_word(self):
+        """A start before every guarded word holds a value of its masks: refused by the
+        routine (its stand-in here), the case aborts into its restore, nothing runs."""
+        p = write(self.d, 't.case', 'tier case-mdma0\ntimer 6\ncase X\n' + MDMA_SAVES +
+                  self.file_body('regs') + '  wr DMA16_CFG 0x221\nend\n')
+        spec = self.spec(path=p, tier='case-mdma0')
+        fake = self.fake(regs={0x89FF0004: 0x40000000})      # a wild descriptor word
+        out = self.session(fake, spec).run()
+        self.case = 'X'
+        abort = [v for k, v in self.rows(out).items() if k.startswith('abort')][0]
+        self.assertEqual(abort[6]['reason'], 'write-refused')
+        self.assertIn('guarded', abort[6]['refusal'])
+        self.assertNotIn((0x2008C008, 0x221), fake.writes)
+        # with every word written first it goes through
+        p = write(self.d, 'u.case', 'tier case-mdma0\ntimer 6\ncase X\n' + MDMA_SAVES +
+                  self.file_body('slots') + self.file_body('regs') +
+                  '  wr DMA16_CFG 0x221\nend\n')
+        spec = self.spec(path=p, tier='case-mdma0')
+        fake = self.fake(regs={0x89FF0004: 0x40000000})
+        self.session(fake, spec, name='u').run()
+        self.assertIn((0x2008C008, 0x221), fake.writes)
+
+    def test_mdma0_busy_or_its_sources_in_use_refuses_before_any_write(self):
+        for regs in ({0x2008C008: 1}, {0x2008D030: 0x6200}, {0x200049B8: 0x405},
+                     {0x200049BC: 0x100}):
+            spec = self.spec(armed=True, only=['M1'], tier='case-mdma0')
+            fake = self.fake(regs=regs)
+            e = self.stop(self.session(fake, spec, name='b%x' % min(regs)))
+            self.assertIn('refused, nothing written', str(e))
+            self.assertEqual(fake.writes, [], regs)
+
+    def test_unarmed_only_m0(self):
+        spec = self.spec(armed=False, tier='case-mdma0')
+        self.assertEqual([c['name'] for c in spec['cases']], ['M0'])
+        fake = self.fake()
+        self.session(fake, spec).run()
+        self.assertEqual(fake.writes, [])
+
+    def test_an_unarmed_fill_is_refused(self):
+        p = write(self.d, 't.case', 'tier case-mdma0\ntimer 6\ncase X\n'
+                  '  fill MSRC 4 1 1\nend\n')
+        spec = self.spec(path=p, tier='case-mdma0')
+        fake = self.fake()
+        e = self.stop(self.session(fake, spec, flags=0))
+        self.assertIn('not armed', str(e))
+        self.assertEqual(fake.writes, [])
+        self.assertNotIn(sweep.MDMA_SRC, fake.regs)
+
+    def test_the_dry_run_prints_and_opens_nothing(self):
+        code, out, err = self.run_unit(pass_='case-mdma0', dry_run=True, owners_go='case-mdma0')
+        self.assertEqual(code, 0, err)
+        self.assertIn('no device was opened', out)
+        self.assertIn('%-22s keep clear 7601f000 keep set 89fe0000' % 'DMA16_ADDRSTART', out)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 12)
+        code, out, err = self.run_unit(pass_='case-mdma0', owners_go='case-coretimer')
+        self.assertEqual(code, 2)
+        code, out, err = self.run_unit(pass_='case-mdma0', cases='M1')
+        self.assertEqual(code, 2)
+
+    @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
+                         'needs BFIN_GNU_BIN and EMU_XY')
+    def test_the_case_routine_in_emu_xy(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(sweep.selftest_cases('case-mdma0'), out.getvalue())
+
+
 class StagePass(SessionCase):
     """The boot stage's read pass (unit --stage bootloader) against a stand-in held mode."""
 
