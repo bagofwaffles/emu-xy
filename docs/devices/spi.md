@@ -36,12 +36,43 @@ capture of every byte sent (`spi0_tx.bin`); traces `spi0 burst <n>` and
 
 **Not modelled:** chip-select gating of the data path, CPOL/CPHA, LSB-first, the data-request
 watermarks and sources (TDR, RDR, TUWM, TRWM), `TXCTL.TDU`, the `TWCR` reload, the error
-sources (`0x24`/`0x2c`; TUR and TC are latched in `STAT`, the other error bits are not), MIO
-modes, the memory-mapped window (the master's flash stays on the subset's `spi2`).
+sources (`0x24`/`0x2c`; TUR and TC are latched in `STAT`, the other error bits are not), of
+the MIO modes everything but their timing (below), the memory-mapped window (the master's flash
+stays on the subset's `spi2`).
 
 **Tests:** `tests/bridge_link.rs` (see [bridge.md](bridge.md); `register_driven_ends_poll_rfe_and_tff` drives
 both ends by registers); the `bridge` unit test for the polled path
 through `LinkPeer`.
+
+**Multi-I/O timing.** `CTL.MIOM` (bits 21:20, Table 29-17, p. 29-39): 0 off, 1 dual I/O
+(DIOM), 2 quad I/O (QIOM), 3 reserved, changed only while EN is clear. In DIOM, MOSI and MISO
+both carry data in one direction and 2 bits move on each edge; in QIOM, `SPI_D3:0` carry 4 (pp.
+29-2, 29-12, 29-13). So a word takes its bits over 1, 2 or 4 clocks: 8, 16 or 32 clocks single,
+half that dual, a quarter quad (`spi::clocks_per_word`, the one place the model derives it), and
+a DMA-fed burst lasts `words × clocks × (CLK + 1)` SCLK0 periods (`BAUD`, Table 29-16, p.
+29-36).
+
+- **Where it applies.** Only the master's burst has a length: the transmit DMA burst, the
+  receive-initiated burst with the RX DMA running, and a burst cut short by `SPI_RDY` (the word
+  in flight is a quad word). The slave is told of the words when the burst ends, so its side
+  follows. Polled words with no DMA running are clocked at once whatever the mode, as before.
+- **Assumed** (the HRM is silent): the master drives the clock, so its MIOM times the burst
+  and the slave's is not consulted; a pair whose modes differ still passes whole words both
+  ways. MIOM 3 (reserved) counts as single I/O. The one-channel rule (only transmit or receive
+  enabled in DIOM and QIOM, pp. 29-12/29-13), `SOSI` (bit 22, Table 29-17, p. 29-38: which pin
+  carries the first bit) and the pins are not modelled; the data path is the same in every mode.
+- **Not measured.** The timing is the manual's; no SPI register is written on a unit, so it has
+  not been checked against one.
+- `// observed:` the factory bootloader and OS run the bridge in quad I/O from the link check
+  on (the master's `CTL |= 0x240000`, MIOM 2 and FMODE, written with EN clear; the slave's
+  `0x206511`, `0x222511`, `0x206510`, `0x222510`); waffle-boot's link switches to quad I/O for
+  the OS copy and back. Their DMA bursts on the link take a quarter of the time they took
+  before the mode was timed, which moves a factory boot's first OS screen about 0.28 s earlier.
+  The factory slave writes MIOM with EN set (`0x6511` to `0x206511`), which Table 29-17 says is
+  not allowed; the model stores it, and the slave's mode times nothing.
+- **Tests:** `spi::tests::clocks_per_word_follows_size_and_miom`; `tests/bridge_link.rs`
+  `mio_words_take_half_and_a_quarter_of_the_clocks` (both directions by DMA, each mode, and
+  ends that disagree) and `quad_dma_burst_stops_after_the_word_in_flight`.
 
 **`STAT.SPIF`.** The HRM gives SPIF as "a single word transfer is complete", R/NW (Table
 29-31, p. 29-74), and `STAT` resets to `0x00440001` (Figure 29-35), so SPIF is 1 when the

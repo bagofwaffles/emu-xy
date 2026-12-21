@@ -62,8 +62,17 @@ table priced as fitted (a master cache hit at 0), the master's words reach the s
 stopped its bridge and the boot stalls; `EST-DATA-HIT` defaults to 12 instead, a working point
 chosen by trial (`docs/timing_model.md`, item 7), not a measurement. The outcome is not monotonic
 in that price, so any change to the timed tier's costs is checked with a boot from reset. The
-model also clocks the bridge's quad I/O words one bit at a time (`spi.md`, MIO modes not
-modelled), four times slower than the HRM's QIOM.
+bridge's quad I/O words take a quarter of the single-I/O clocks, as the HRM's QIOM shifts 4
+bits on each edge (`spi.md`, "Multi-I/O timing"; from the manual, not measured on a unit).
+That moves this race too, and the timed tier's factory boot from reset at the default fine
+quantum now stalls at the RELEASE exchange (open): the master's 2-word read of the reply ends
+320 ns after it starts instead of 1280 ns, before the slave's DMA-done path has disabled SPI2,
+so the slave takes `STAT.TF` for the reply, re-arms for another header and stays in its
+bootloader while the master starts its OS. Before the change the timed tier stalled the same
+way with `fine_quantum_ns = 25`; the interpreter and translator tiers boot both chains, and the
+timed tier boots waffle-boot's. The model's 8-word TX FIFO is one suspect: the slave's reply DMA
+finishes before the master clocks any of it, where the HRM's 8-byte FIFO would hold the DMA
+until the reply's words have gone.
 
 The OS board therefore runs a fine quantum (`[os] fine_quantum_ns`, default 50 ns) while the
 bridge may have an edge in flight, and 10 µs otherwise (`board::os::QuantumPolicy`). Two
@@ -250,7 +259,9 @@ firmware's ISRs drive it (the acceptance test `tests/bridge_link.rs` performs ea
    lead the next reply.
 4. **Word size** from `CTL` bits 10:9 (SIZE, Table 29-17) (0 → 8-bit, 2 → 32-bit): `0x510` in the bridge, none in
    the byte-wise boot stream.
-5. **Timing:** a DMA-fed burst takes `words × bits × (CLK + 1) / SCLK0` with SCLK0 100 MHz;
+5. **Timing:** a DMA-fed burst takes `words × clocks × (CLK + 1) / SCLK0` with SCLK0 100 MHz,
+   a word's clocks being its bits over the data lines the master's `CTL.MIOM` uses (one, two in
+   dual I/O, four in quad; [spi.md](spi.md), "Multi-I/O timing"; the HRM's, not measured);
    polled words (`TFIFO` writes with no DMA) clock at once. The wire delays default to 0.
 6. **The idle answer** is `ff` while the slave's SPI is disabled or the boot ROM receives, 0
    once the slave controller is enabled (it preloads a zero word; the reference emulator pads
@@ -289,7 +300,9 @@ bootloader-subset SPI0.
 
 **Not modelled:** the chip-select signals' effect on the data path (the handshake orders the
 transfers), clock phase and polarity, LSB-first, the FIFO watermarks and data-request sources
-(the bridge's DMA sources are the channels' completions), the error sources, MIO modes.
+(the bridge's DMA sources are the channels' completions), the error sources, of the MIO modes
+everything but their timing (quad and dual I/O words take a quarter and half the clocks, from
+the HRM, not measured; [spi.md](spi.md), "Multi-I/O timing").
 
 **Tests:** `spi`/`bridge` unit tests (the boot stream through `LinkPeer` and `RomLink`, PA4 to
 PA6 through the mirror, the link snapshot); `tests/bridge_link.rs` (the exchange above on two

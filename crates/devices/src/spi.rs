@@ -33,7 +33,8 @@
 //!   past the count, so a DMA longer than `TWC` by less than that completes) or the receive side initiates (REN and RTI, what is left of `RWC`).
 //!   Words written to `TFIFO` with no DMA running are clocked at once (the polled boot stream:
 //!   `// observed:` `bfs_spi_send` writes `TFIFO`, polls `STAT.TF`, clears it and reads
-//!   `RFIFO`); a DMA-fed burst completes after `words × bits × (CLK + 1) / SCLK0`. At
+//!   `RFIFO`); a DMA-fed burst completes after `words × clocks × (CLK + 1) / SCLK0`, where a
+//!   word's clocks are its bits over the data lines `CTL.MIOM` uses ([`clocks_per_word`]). At
 //!   completion the words go to the link, the slave's queued words (or its idle word) come
 //!   back into the RX FIFO or the paced RX DMA channel when REN, the counters advance, TF
 //!   latches when `TWC` is reached (or after every burst with `TWC` zero), RF when `RWC` is,
@@ -127,7 +128,18 @@
 //! handshake orders the transfers; the GPIO pins are mirrored by `bridge::PinMirror`), the
 //! clock phase and polarity, LSB-first, the data-request watermarks and sources (TDR, RDR,
 //! TUWM, TRWM), `TXCTL.TDU`, the `TWCR` reload (`TWCR` reads the words clocked), the error
-//! sources (`0x24`/`0x2c`) and the other error bits, MIO modes.
+//! sources (`0x24`/`0x2c`) and the other error bits; of the MIO modes, everything but their
+//! timing (the one-channel rule, `SOSI`'s bit order, the pins).
+//!
+//! - **Multi-I/O timing** (`CTL.MIOM`, bits 21:20, Table 29-17, p. 29-39; pp. 29-2, 29-12 and
+//!   29-13): dual I/O shifts 2 bits on each edge and quad I/O 4, so a word takes half or a
+//!   quarter of its single-I/O clocks ([`clocks_per_word`]). Only the master's burst is timed, on
+//!   every path (TX DMA, receive-initiated with RX DMA, a burst cut by `SPI_RDY`), so its `CTL`
+//!   decides; the slave's MIOM is not consulted, and a pair whose modes differ still passes whole
+//!   words (assumed: the HRM does not say what a mismatch does). From the HRM, not measured.
+//!   `// observed:` the factory bootloader and OS run the bridge in quad I/O from the link check
+//!   on (the master's `CTL |= 0x240000`, the slave's `0x222510`); waffle-boot uses it for the OS
+//!   copy.
 
 use crate::bridge::{SlaveFc, SpiLinkHandle};
 use crate::sec::Request;
@@ -213,6 +225,41 @@ pub const SLAVE_RDY_PIN_MUX: u32 = 2;
 pub const BURST_WORDS: usize = 1024;
 /// SCLK0 (observed after the INIT stage: 100 MHz).
 pub const DEFAULT_SCLK_HZ: u64 = 100_000_000;
+
+/// `CTL.MIOM`, multiple I/O mode (bits 21:20, Table 29-17, p. 29-39): 0 off, 1 dual I/O (DIOM),
+/// 2 quad I/O (QIOM), 3 reserved; changed only while EN is clear.
+pub const CTL_MIOM_SHIFT: u32 = 20;
+
+/// The bytes of a word at `CTL.SIZE` (bits 10:9): 1, 2 or 4 (3, reserved, as 4).
+fn ctl_word_bytes(ctl: u32) -> u8 {
+    match (ctl >> 9) & 3 {
+        0 => 1,
+        1 => 2,
+        _ => 4,
+    }
+}
+
+/// The data lines a word is shifted over at `CTL.MIOM`: 1, 2 in DIOM, 4 in QIOM. The HRM (pp.
+/// 29-12 and 29-13) has DIOM shift 2 bits and QIOM 4 bits on each edge, over MOSI and MISO, or
+/// `SPI_D3:0`, all in one direction. MIOM 3 is reserved; the model takes it as 1 (assumed).
+pub fn ctl_lanes(ctl: u32) -> u64 {
+    match (ctl >> CTL_MIOM_SHIFT) & 3 {
+        1 => 2,
+        2 => 4,
+        _ => 1,
+    }
+}
+
+/// The SPI clocks one word takes at this `CTL`: the word's bits (SIZE) over the data lines MIOM
+/// uses ([`ctl_lanes`]): 8, 16 or 32 clocks in single I/O, half that in DIOM, a quarter in QIOM.
+/// The one place the model derives a word's length; the burst times are this times `CLK + 1`
+/// SCLK0 periods (`BAUD`, Table 29-16, p. 29-36). From the HRM, not measured on a unit. A transfer is timed only
+/// at the master, which drives the clock, so a slave whose MIOM differs changes nothing: its words
+/// still go both ways whole (the HRM does not say what a mismatch does on the wires; the model's
+/// assumption).
+pub fn clocks_per_word(ctl: u32) -> u64 {
+    8 * u64::from(ctl_word_bytes(ctl)) / ctl_lanes(ctl)
+}
 
 /// Which end of the link this controller is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,11 +450,7 @@ impl Spi {
     }
 
     fn word_bytes(&self, ctx: &DeviceCtx<'_>) -> u8 {
-        match (ctx.backing_u32(self.reg(CTL)) >> 9) & 3 {
-            0 => 1,
-            1 => 2,
-            _ => 4,
-        }
+        ctl_word_bytes(ctx.backing_u32(self.reg(CTL)))
     }
 
     fn stat(&self, ctx: &DeviceCtx<'_>) -> u32 {
@@ -589,11 +632,13 @@ impl Spi {
         self.burst = Some((k, h));
     }
 
-    /// The time `n` words take at the `CTL` word size and the `CLK` rate.
+    /// The time `n` words take: [`clocks_per_word`] of this controller's `CTL` (word size and
+    /// MIOM) at the `CLK` rate. Only the master's burst is timed: it drives the clock, so its
+    /// `CTL` decides, whatever the slave's says (assumed, see [`clocks_per_word`]).
     fn burst_ns(&self, ctx: &DeviceCtx<'_>, n: u32) -> u64 {
-        let bits = 8 * u64::from(self.word_bytes(ctx));
+        let clocks = clocks_per_word(ctx.backing_u32(self.reg(CTL)));
         let clk = u64::from(ctx.backing_u32(self.reg(CLK)) & 0xffff) + 1;
-        (u128::from(n) * u128::from(bits) * u128::from(clk) * 1_000_000_000
+        (u128::from(n) * u128::from(clocks) * u128::from(clk) * 1_000_000_000
             / u128::from(self.cfg.sclk_hz.max(1))) as u64
     }
 
@@ -1217,6 +1262,31 @@ mod tests {
         };
         b.fire(id, token.encode());
         words
+    }
+
+    /// The clocks a word takes (HRM Table 29-17, p. 29-39): SIZE's 8, 16 or 32 bits in single
+    /// I/O, half in dual I/O (MIOM 1), a quarter in quad I/O (MIOM 2); MIOM 3 (reserved) as
+    /// single (assumed). The firmware's values: the factory master's `0x00242592`, the slaves'
+    /// `0x00222510` and `0x00206510`, all quad with 32-bit words.
+    #[test]
+    fn clocks_per_word_follows_size_and_miom() {
+        for (size, bits) in [(0u32, 8u64), (1, 16), (2, 32)] {
+            let ctl = size << 9;
+            assert_eq!(clocks_per_word(ctl), bits);
+            assert_eq!(clocks_per_word(ctl | 1 << CTL_MIOM_SHIFT), bits / 2);
+            assert_eq!(clocks_per_word(ctl | 2 << CTL_MIOM_SHIFT), bits / 4);
+            assert_eq!(clocks_per_word(ctl | 3 << CTL_MIOM_SHIFT), bits);
+            // the other bits (EN, MSTR, FCEN, FMODE, SOSI) do not change it
+            assert_eq!(
+                clocks_per_word(ctl | 2 << CTL_MIOM_SHIFT | 0x0045_e003),
+                bits / 4
+            );
+        }
+        for ctl in [0x0024_2592, 0x0022_2510, 0x0020_6510] {
+            assert_eq!(clocks_per_word(ctl), 8, "{ctl:#x}");
+        }
+        assert_eq!(clocks_per_word(0x2592), 32, "the OS before the link check");
+        assert_eq!(clocks_per_word(0x12), 8, "the boot stream's bytes");
     }
 
     /// waffle-boot's dual/quad I/O slave send, described (not its code): the controller in

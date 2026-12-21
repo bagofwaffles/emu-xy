@@ -1312,3 +1312,148 @@ fn words_held_past_the_rx_program_keep_ready_asserted() {
     );
     assert!(!lines.iter().any(|l| l.contains("ready deassert")));
 }
+
+/// One DMA-fed burst of eight 32-bit words at `CLK` = 1 (20 ns a clock) with the master's and the
+/// slave's `CTL.MIOM` as given; `master_sends` picks the master's transmit DMA (DMA4 into the
+/// slave's DMA9) or a receive-initiated master (DMA5, `RWC`, from the slave's `TFIFO`). Returns
+/// the burst's length as the link shows it (pending from the enabling `CTL` write to its end,
+/// read every 10 ns quantum), what the receiving end got, and the receiving end's word counter.
+fn mio_burst(master_miom: u32, slave_miom: u32, master_sends: bool) -> (u64, Vec<u32>, u32) {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let link = SpiLink::new();
+    let mut m = Machine::new(10);
+    for core in [M, S] {
+        let bus = build_bus(core, &link, &log);
+        let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
+        m.add_core(Box::new(cpu), bus, 400_000_000);
+    }
+    m.reset_devices();
+    let data: Vec<u32> = (0..8).map(|k| 0x9000 + k).collect();
+    // MIOM changes only while EN is clear (Table 29-17), so each CTL is written without EN first
+    let s_ctl = 0x510 | (slave_miom << spi::CTL_MIOM_SHIFT);
+    let m_ctl = 0x512 | (master_miom << spi::CTL_MIOM_SHIFT);
+    w(&mut m, S, SPI2 + spi::CTL, s_ctl);
+    w(&mut m, M, SPI0 + spi::CTL, m_ctl);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    if master_sends {
+        // the slave receives into DMA9; only its receive channel on (one channel in MIO modes)
+        words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 8, 4]);
+        w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+        w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+        w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+        w(&mut m, S, SPI2 + spi::CTL, s_ctl | 1);
+        words(&mut m, M, REQ, &data);
+        words(&mut m, M, DESC + 0x10, &[REQ, 0x0013_0221, 8, 4]);
+        w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC + 0x10);
+        w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+        w(&mut m, M, SPI0 + spi::TWC, 8);
+        w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    } else {
+        // the slave's words wait in its TX FIFO; the master receives into DMA5
+        w(&mut m, S, SPI2 + spi::CTL, s_ctl | 1);
+        w(&mut m, S, SPI2 + spi::TXCTL, 1);
+        for &x in &data {
+            w(&mut m, S, SPI2 + spi::TFIFO, x);
+        }
+        words(&mut m, M, DESC + 0x10, &[REPLY, 0x0013_0223, 8, 4]);
+        w(&mut m, M, dma::reg(5, dma::DSCPTR_CUR), DESC + 0x10);
+        w(&mut m, M, dma::reg(5, dma::CFG), 0x3_5023);
+        w(&mut m, M, SPI0 + spi::RWC, 8);
+        w(&mut m, M, SPI0 + spi::RXCTL, 0x1001d);
+    }
+    let t0 = m.now_ns();
+    w(&mut m, M, SPI0 + spi::CTL, m_ctl | 1);
+    assert!(link.borrow().burst_pending(), "burst scheduled");
+    let mut t = t0;
+    while link.borrow().burst_pending() {
+        t += 10;
+        assert!(t < t0 + 20_000, "the burst ends");
+        m.run_until(t);
+    }
+    let (got, count) = if master_sends {
+        (ram(&mut m, S, HDR_RX, 8), r(&mut m, S, SPI2 + spi::RWCR))
+    } else {
+        (ram(&mut m, M, REPLY, 8), r(&mut m, M, SPI0 + spi::RWCR))
+    };
+    // the slave was told of the words in the same batch as the burst's end
+    let told = log.borrow().iter().any(|l| l == "1 spi2 clocked 8");
+    assert!(told, "the slave saw the clocks");
+    assert_eq!(got, data);
+    (t - t0, got, count)
+}
+
+/// Multi-I/O timing (HRM Table 29-17, p. 29-39, `CTL.MIOM`; pp. 29-12 and 29-13): a word in dual
+/// I/O takes half the clocks, in quad I/O a quarter, so a burst of eight 32-bit words at 20 ns a
+/// clock takes 5120 ns single, 2560 dual, 1280 quad, in either direction, the master transmitting
+/// by DMA or receiving by DMA. The master drives the clock, so its mode decides; a slave in
+/// another mode changes neither the time nor the data (assumed, the HRM is silent).
+#[test]
+fn mio_words_take_half_and_a_quarter_of_the_clocks() {
+    for master_sends in [true, false] {
+        for (miom, ns) in [(0, 5120), (1, 2560), (2, 1280)] {
+            let (took, _, count) = mio_burst(miom, miom, master_sends);
+            assert_eq!(took, ns, "MIOM {miom}, master sends {master_sends}");
+            assert_eq!(count, 8);
+        }
+        // the ends disagree: the master's mode times the burst, the words arrive whole
+        assert_eq!(mio_burst(2, 0, master_sends).0, 1280);
+        assert_eq!(mio_burst(0, 2, master_sends).0, 5120);
+        assert_eq!(mio_burst(1, 2, master_sends).0, 2560);
+    }
+}
+
+/// [`dma_burst_stops_after_the_word_in_flight`] in quad I/O on both ends (MIOM 2, HRM Table
+/// 29-17): a 32-bit word at `CLK` = 1 takes 8 clocks, 160 ns, so when the slave drops ready 1 µs
+/// into the burst six words are done and the seventh is in flight; it completes and the eighth
+/// goes when ready returns.
+#[test]
+fn quad_dma_burst_stops_after_the_word_in_flight() {
+    let (mut m, log, link) = flow_controlled_pair();
+    let sent: Vec<u32> = (0..8).map(|k| 0xe000 + k).collect();
+    words(&mut m, S, DESC, &[HDR_RX, 0x0013_0223, 8, 4]);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    w(&mut m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0x3_5023);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10015);
+    w(&mut m, S, SPI2 + spi::CTL, 0x22_2510);
+    w(&mut m, S, SPI2 + spi::CTL, 0x22_2511);
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "slave armed");
+    words(&mut m, M, REQ, &sent);
+    words(&mut m, M, DESC, &[REQ, 0x0013_0221, 8, 4]);
+    w(&mut m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+    w(&mut m, M, dma::reg(4, dma::CFG), 0x3_5021);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    w(&mut m, M, SPI0 + spi::TWC, 8);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x20_2592);
+    let t0 = m.now_ns();
+    w(&mut m, M, SPI0 + spi::CTL, 0x20_2593);
+    assert!(link.borrow().burst_pending(), "burst scheduled");
+    assert_eq!(t0 % 1_000, 0, "on a quantum boundary");
+    m.run_until(t0 + 1_000);
+    slave_ready(&mut m, false);
+    m.run_until(t0 + 20_000);
+    assert!(!link.borrow().burst_pending(), "the cut burst ended");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 7, "six done, one in flight");
+    assert_eq!(ram(&mut m, S, HDR_RX, 7), sent[..7]);
+    slave_ready(&mut m, true);
+    step(&mut m, &log, "ready again");
+    assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 8);
+    assert_eq!(ram(&mut m, S, HDR_RX, 8), sent);
+    let bursts: Vec<String> = log
+        .borrow()
+        .iter()
+        .filter(|l| l.contains("spi0 burst") || l.contains("rdy"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        bursts,
+        [
+            "0 spi0 rdy stall",
+            "0 spi0 burst 7",
+            "0 spi0 rdy resume",
+            "0 spi0 burst 1",
+        ]
+    );
+}
