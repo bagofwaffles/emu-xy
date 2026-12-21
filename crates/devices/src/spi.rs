@@ -588,15 +588,17 @@ impl Spi {
         })
     }
 
-    /// Publish the slave's `SPI_RDY` output on the link; when the pin level changes, have the GPIO
-    /// re-tell the ready pin's port so the mirror carries it to the master, and wake a master that
-    /// stopped at the budget once there is room.
-    fn publish_fc(&mut self, ctx: &mut DeviceCtx<'_>) {
+    /// Publish the slave's `SPI_RDY` output on the link; when the pin level changes, or the
+    /// controller's enable changed since `was_enabled` (a disabled SPI2 leaves the pin undriven,
+    /// which the master reads high, `bridge.md` assumption 1), have the GPIO re-tell the ready
+    /// pin's port so the mirror carries it to the master, and wake a master that stopped at the
+    /// budget once there is room.
+    fn publish_fc(&mut self, ctx: &mut DeviceCtx<'_>, was_enabled: bool) {
         if !matches!(self.role, Role::Slave) {
             return;
         }
         let fc = self.slave_fc(ctx);
-        let (old, wake) = {
+        let (old, wake, en_changed) = {
             let mut l = self.link.borrow_mut();
             let old = l.slave_fc();
             l.set_slave_fc(fc);
@@ -605,7 +607,7 @@ impl Spi {
             } else {
                 None
             };
-            (old, wake)
+            (old, wake, l.slave_enabled() != was_enabled)
         };
         let was = old.is_some_and(|f| f.deasserted);
         let now = fc.is_some_and(|f| f.deasserted);
@@ -613,7 +615,7 @@ impl Spi {
             let what = if now { "deassert" } else { "assert" };
             ctx.log_fmt(format_args!("{} ready {what}", self.cfg.name));
         }
-        if old.map(|f| f.high) != fc.map(|f| f.high) {
+        if en_changed || old.map(|f| f.high) != fc.map(|f| f.high) {
             if let Some((g, port)) = self.rdy_gpio {
                 ctx.notify(g, crate::gpio::retell_token(port));
             }
@@ -1063,8 +1065,9 @@ impl Spi {
                 ctx.log_fmt(format_args!("{} tx underrun {}", self.cfg.name, n - taken));
             }
         }
+        let was_enabled = self.link.borrow().slave_enabled();
         self.slave_update(ctx);
-        self.publish_fc(ctx);
+        self.publish_fc(ctx, was_enabled);
         self.irq(ctx);
     }
 
@@ -1073,8 +1076,9 @@ impl Spi {
         match self.role {
             Role::Master { .. } => self.master_update(ctx),
             Role::Slave => {
+                let was_enabled = self.link.borrow().slave_enabled();
                 self.slave_update(ctx);
-                self.publish_fc(ctx);
+                self.publish_fc(ctx, was_enabled);
             }
         }
     }

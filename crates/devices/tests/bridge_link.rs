@@ -10,7 +10,7 @@
 use bus::{CoreId, DeviceId, Machine, MemoryMap, SystemBus};
 use cpu_api::null::{NullCpu, Op};
 use cpu_api::{Bus, MmrEvent, Width};
-use devices::bridge::{Mirror, MirrorKind, PinMirror, SpiLink, SpiLinkHandle};
+use devices::bridge::{Mirror, MirrorKind, PinMirror, SpiLink, SpiLinkHandle, UNDRIVEN_RISE_NS};
 use devices::dma::{self, Dma};
 use devices::gpio::{self, Gpio};
 use devices::sec::{self, Sec, SCTL_SEN_IEN};
@@ -50,6 +50,17 @@ fn build_bus(core: CoreId, link: &SpiLinkHandle, log: &Log) -> SystemBus {
 /// [`build_bus`]; with `slave_rdy`, the slave's SPI2 drives its `SPI_RDY` output onto PA4 and the
 /// mirror carries it to the master's PA6, as the OS board wires them.
 fn build_bus_with(core: CoreId, link: &SpiLinkHandle, log: &Log, slave_rdy: bool) -> SystemBus {
+    build_bus_rise(core, link, log, slave_rdy, UNDRIVEN_RISE_NS)
+}
+
+/// [`build_bus_with`] with the slave mirror's undriven ready line rising in `rise_ns`.
+fn build_bus_rise(
+    core: CoreId,
+    link: &SpiLinkHandle,
+    log: &Log,
+    slave_rdy: bool,
+    rise_ns: u64,
+) -> SystemBus {
     let master = core == M;
     let mut b = SystemBus::new(core, MemoryMap::bf703_with_ddr(0x10_0000));
     b.set_mmr_hook(Some(hook(log, core.0)));
@@ -125,7 +136,7 @@ fn build_bus_with(core: CoreId, link: &SpiLinkHandle, log: &Log, slave_rdy: bool
             },
         ]
     };
-    let mut mirror = PinMirror::new("mirror", mirrors);
+    let mut mirror = PinMirror::new("mirror", mirrors).with_rise_ns(rise_ns);
     if slave_rdy && !master {
         mirror = mirror.with_spi_rdy(link.clone(), spi::SLAVE_RDY_PIN_MUX);
     }
@@ -817,11 +828,15 @@ fn flow_controlled_pair() -> (Machine, Log, SpiLinkHandle) {
 }
 
 fn pair_with(slave_rdy: bool) -> (Machine, Log, SpiLinkHandle) {
+    pair_rise(slave_rdy, UNDRIVEN_RISE_NS)
+}
+
+fn pair_rise(slave_rdy: bool, rise_ns: u64) -> (Machine, Log, SpiLinkHandle) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let link = SpiLink::new();
     let mut m = Machine::new(1_000);
     for core in [M, S] {
-        let bus = build_bus_with(core, &link, &log, slave_rdy);
+        let bus = build_bus_rise(core, &link, &log, slave_rdy, rise_ns);
         let cpu = NullCpu::new(vec![Op::Delay(100), Op::Jump(0)]);
         m.add_core(Box::new(cpu), bus, 400_000_000);
     }
@@ -1482,4 +1497,472 @@ fn quad_dma_burst_stops_after_the_word_in_flight() {
             "0 spi0 burst 1",
         ]
     );
+}
+
+/// [`slave_rdy_pair`] as the OS board has it: the master's PA6 a plain GPIO input (the factory
+/// OS does not route it to `SPI0_RDY`).
+fn os_pair() -> (Machine, Log, SpiLinkHandle) {
+    let (mut m, log, link) = slave_rdy_pair();
+    w(
+        &mut m,
+        M,
+        gpio::reg(gpio::PORT_A, gpio::FER_CLR),
+        spi::RDY_PIN_MASK,
+    );
+    (m, log, link)
+}
+
+/// The master's PA6 in each state of the slave's PA4 (`bridge.md` assumption 1). As a GPIO the
+/// pin's level. Handed to SPI2 (FER set, `PORT_MUX` function 2, `SPI2_RDY`): an enabled slave with
+/// FCEN drives its flow-control output (low armed, high at the watermark); a disabled SPI2
+/// drives nothing and the master reads high (measured on a unit: the master's PA6 read high
+/// with PA4 handed to a disabled SPI2). The states neither the HRM nor a measurement settles
+/// keep the observed low: enabled without FCEN, enabled in master mode, and the pin handed to
+/// another function with SPI2 disabled. Each change of SPI2's enable alone moves the line.
+#[test]
+fn pa6_follows_pa4_in_each_state() {
+    let (mut m, log, _link) = os_pair();
+    let ctl = |m: &mut Machine, v: u32, what: &str| {
+        w(m, S, SPI2 + spi::CTL, v);
+        let t = m.now_ns() + 10_000;
+        m.run_until(t);
+        let _ = what;
+    };
+    let fer = |m: &mut Machine, on: bool| {
+        let r = if on { gpio::FER_SET } else { gpio::FER_CLR };
+        w(m, S, gpio::reg(gpio::PORT_A, r), 0x10);
+        let t = m.now_ns() + 10_000;
+        m.run_until(t);
+    };
+    // a GPIO: its output level (high from `pair_with`, then low, then high)
+    step(&mut m, &log, "gpio");
+    assert!(pa6_high(&mut m), "GPIO high");
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_CLR), 0x10);
+    step(&mut m, &log, "gpio low");
+    assert!(!pa6_high(&mut m), "GPIO low");
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_SET), 0x10);
+    step(&mut m, &log, "gpio high");
+    assert!(pa6_high(&mut m), "GPIO high");
+    // handed to a disabled SPI2 (CTL 0): undriven, high (measured)
+    ctl(&mut m, 0, "disabled");
+    fer(&mut m, true);
+    assert!(pa6_high(&mut m), "disabled SPI2: high");
+    // the same with the GPIO's output low: the GPIO does not drive a pin handed over
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_CLR), 0x10);
+    step(&mut m, &log, "gpio low under the FER");
+    assert!(pa6_high(&mut m), "disabled SPI2, GPIO low: still high");
+    // an enabled slave with RX flow control (the bridge's 0x2_2511), FIFO empty: asserted, low
+    ctl(&mut m, 0x2_2510, "fcen, disabled");
+    assert!(pa6_high(&mut m), "FCEN but disabled: high");
+    ctl(&mut m, 0x2_2511, "fcen, enabled");
+    assert!(!pa6_high(&mut m), "armed with FCEN: low");
+    // its enable alone moves the line: off (high) and on (low) again
+    ctl(&mut m, 0x2_2510, "fcen, disabled again");
+    assert!(pa6_high(&mut m), "disabled again: high");
+    ctl(&mut m, 0x2_2511, "fcen, enabled again");
+    assert!(!pa6_high(&mut m), "enabled again: low");
+    // TX flow control with an empty TX FIFO: deasserted, high (the FIFO's output)
+    w(&mut m, S, SPI2 + spi::TXCTL, 1);
+    ctl(&mut m, 0x6511, "tx fc, empty");
+    assert!(pa6_high(&mut m), "TX FIFO empty: deasserted, high");
+    w(&mut m, S, SPI2 + spi::TXCTL, 0);
+    // enabled without FCEN: no output; the observed low, as before (not measured)
+    ctl(&mut m, 0x511, "enabled, no fcen");
+    assert!(!pa6_high(&mut m), "enabled without FCEN: low (kept)");
+    // enabled in master mode (MSTR): no slave output; low, as before (not measured)
+    ctl(&mut m, 0x2513, "enabled master");
+    assert!(!pa6_high(&mut m), "enabled master: low (kept)");
+    // disabled once more, then the pin multiplexed to another function: low, as before
+    ctl(&mut m, 0, "disabled");
+    assert!(pa6_high(&mut m), "disabled: high");
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::MUX), 0);
+    fer(&mut m, false);
+    fer(&mut m, true);
+    assert!(
+        !pa6_high(&mut m),
+        "another function, SPI2 disabled: low (kept)"
+    );
+    w(
+        &mut m,
+        S,
+        gpio::reg(gpio::PORT_A, gpio::MUX),
+        spi::SLAVE_RDY_PIN_MUX << 8,
+    );
+    fer(&mut m, false);
+    assert!(!pa6_high(&mut m), "a GPIO again, its output low");
+    fer(&mut m, true);
+    assert!(pa6_high(&mut m), "back to SPI2_RDY, disabled: high");
+    let pa6: Vec<String> = log
+        .borrow()
+        .iter()
+        .filter(|l| l.contains("bridge pa6"))
+        .cloned()
+        .collect();
+    // one line per change, none for a write that leaves the level: GPIO low and high; FCEN
+    // enabled low, disabled high, enabled low; the TX FIFO's deassert high; without FCEN low;
+    // disabled high; a GPIO low; back to the disabled SPI2 high
+    assert_eq!(
+        pa6,
+        [
+            "0 bridge pa6 low",
+            "0 bridge pa6 high",
+            "0 bridge pa6 low",
+            "0 bridge pa6 high",
+            "0 bridge pa6 low",
+            "0 bridge pa6 high",
+            "0 bridge pa6 low",
+            "0 bridge pa6 high",
+            "0 bridge pa6 low",
+            "0 bridge pa6 high",
+        ]
+    );
+}
+
+/// The RELEASE (0x07) exchange in the order the timed tier takes with quad I/O timing: the
+/// master reads the slave's reply before the slave has shut its bridge down. The slave then
+/// takes its ready line back, re-arms for a header when CS rises and hands PA4 to SPI2 again,
+/// and its shutdown disables DMA8, DMA9 and SPI2 with PA4 still handed over (`bridge.md`, "The
+/// quantum near the bridge"). PA6 rises at that disable (assumption 1, measured), so the master,
+/// which sends a request only while PA6 is low, waits until the slave's OS takes the line and
+/// arms its own bridge; the request then lands in the slave's RAM. Before, PA6 stayed low after
+/// the disable and the master clocked its request into the disabled SPI2.
+#[test]
+fn release_read_first_then_the_master_waits_for_the_slave() {
+    let (mut m, log, link) = os_pair();
+    // init: PB2 high (no attention), CS high, both controllers in quad I/O with flow control on
+    // the slave (the factory slave's 0x22_2510 and the master's 0x24_2592)
+    w(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DATA_SET), 0x4);
+    w(&mut m, S, gpio::reg(gpio::PORT_B, gpio::DIR_SET), 0x4);
+    w(&mut m, S, SPI2 + spi::CTL, 0x22_2510);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10101);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DIR_SET), 0x800);
+    w(&mut m, M, SPI0 + spi::CTL, 0x24_2592);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x10010 | 8);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x10018);
+    w(&mut m, M, SPI0 + spi::CLK, 1);
+    step(&mut m, &log, "init");
+    let arm_header = |m: &mut Machine| {
+        words(m, S, DESC, &[HDR_RX, 0x0013_0223, 3, 4]);
+        w(m, S, dma::reg(9, dma::CFG), 0);
+        w(m, S, dma::reg(9, dma::STAT), 1);
+        w(m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+        w(m, S, dma::reg(9, dma::CFG), 0x3_5023);
+        w(m, S, SPI2 + spi::RXCTL, 0x10015);
+        w(m, S, SPI2 + spi::CTL, 0x22_2511);
+        w(m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    };
+    let send_header = |m: &mut Machine, req: &[u32; 3]| {
+        words(m, M, REQ, req);
+        words(m, M, DESC + 0x10, &[REQ, 0x0013_0221, 3, 4]);
+        w(m, M, gpio::reg(gpio::PORT_C, gpio::DATA_CLR), 0x800);
+        w(m, M, SPI0 + spi::STAT, 0xffff_ffff);
+        w(m, M, dma::reg(4, dma::STAT), 1);
+        w(m, M, dma::reg(4, dma::DSCPTR_CUR), DESC + 0x10);
+        w(m, M, dma::reg(4, dma::CFG), 0x3_5021);
+        w(m, M, SPI0 + spi::TWC, 3);
+        w(m, M, SPI0 + spi::TXCTL, 0x1001d);
+        w(m, M, SPI0 + spi::CTL, 0x24_2593);
+    };
+    // the slave arms; the master sends RELEASE
+    arm_header(&mut m);
+    step(&mut m, &log, "slave armed");
+    assert!(!pa6_high(&mut m));
+    send_header(&mut m, &[0x07, 0, 0]);
+    step(&mut m, &log, "release sent");
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), [0x07, 0, 0]);
+    // the master's TF handler; the slave's DMA9 ISR parks the reply and takes PA4 back
+    w(&mut m, M, dma::reg(4, dma::STAT), 1);
+    w(&mut m, M, SPI0 + spi::STAT, 0x800);
+    w(&mut m, M, SPI0 + spi::TXCTL, 0x10018);
+    w(&mut m, M, SPI0 + spi::CTL, 0x24_2592);
+    w(&mut m, S, dma::reg(9, dma::STAT), 1);
+    words(&mut m, S, HDR_TX, &[0x07, 1]);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::CTL, 0x22_2510);
+    w(&mut m, S, SPI2 + spi::RXCTL, 0x10014);
+    step(&mut m, &log, "slave parked");
+    assert!(pa6_high(&mut m));
+    // CS rises; the slave's PB15 ISR stages the reply (TWC 2 and a pad), sets `released` and
+    // hands PA4 to SPI2
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    step(&mut m, &log, "cs released");
+    words(
+        &mut m,
+        S,
+        DESC,
+        &[HDR_TX, 0x0003_5321, 1, 8, PAD, 0x0013_0321, 1, 8],
+    );
+    w(&mut m, S, SPI2 + spi::CTL, 0x20_6510);
+    w(&mut m, S, SPI2 + spi::STAT, 0xffff_ffff);
+    w(&mut m, S, dma::reg(8, dma::STAT), 1);
+    w(&mut m, S, dma::reg(8, dma::DSCPTR_CUR), DESC);
+    w(&mut m, S, dma::reg(8, dma::CFG), 0x3_5021);
+    w(&mut m, S, SPI2 + spi::TWC, 2);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10115);
+    w(&mut m, S, SPI2 + spi::CTL, 0x20_6511);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    step(&mut m, &log, "reply armed");
+    assert!(!pa6_high(&mut m));
+    // the master reads first: the 2-word reply, before the slave's shutdown
+    words(&mut m, M, DESC + 0x10, &[REPLY, 0x0013_0323, 1, 8]);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_CLR), 0x800);
+    w(&mut m, M, dma::reg(5, dma::DSCPTR_CUR), DESC + 0x10);
+    w(&mut m, M, dma::reg(5, dma::CFG), 0x3_5023);
+    w(&mut m, M, SPI0 + spi::RWC, 2);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x1001d);
+    w(&mut m, M, SPI0 + spi::CTL, 0x24_2593);
+    step(&mut m, &log, "reply read");
+    assert_eq!(ram(&mut m, M, REPLY, 2), [0x07, 1]);
+    assert_eq!(r(&mut m, S, SPI2 + spi::ILAT) & spi::STAT_TF, spi::STAT_TF);
+    // the slave's TF handler takes PA4 back; the master's RX ISR raises CS
+    w(&mut m, S, dma::reg(8, dma::STAT), 1);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10114);
+    w(&mut m, S, SPI2 + spi::STAT, 0x800);
+    w(&mut m, S, dma::reg(8, dma::CFG), 0x3_5020);
+    w(&mut m, M, dma::reg(5, dma::STAT), 1);
+    w(&mut m, M, SPI0 + spi::RXCTL, 0x1001c);
+    w(&mut m, M, SPI0 + spi::CTL, 0x24_2592);
+    w(&mut m, M, gpio::reg(gpio::PORT_C, gpio::DATA_SET), 0x800);
+    step(&mut m, &log, "reply done");
+    assert!(pa6_high(&mut m));
+    // the slave re-arms for a header (CS is high) and hands PA4 over: the master's OS starts
+    arm_header(&mut m);
+    step(&mut m, &log, "slave re-armed");
+    assert!(!pa6_high(&mut m));
+    // the slave's shutdown: DMA8, DMA9 and SPI2 off, PA4 still handed over
+    w(&mut m, S, dma::reg(8, dma::CFG), 0);
+    w(&mut m, S, dma::reg(9, dma::CFG), 0);
+    w(&mut m, S, SPI2 + spi::CTL, 0);
+    step(&mut m, &log, "slave shut down");
+    assert!(pa6_high(&mut m), "a disabled SPI2 leaves PA6 high");
+    // the master's OS sends only while PA6 is low: it waits while the slave loads its OS
+    let words_before = link.borrow().words_m2s;
+    for _ in 0..10 {
+        step(&mut m, &log, "master waits");
+        assert!(pa6_high(&mut m));
+    }
+    assert_eq!(link.borrow().words_m2s, words_before, "nothing clocked");
+    // the slave's OS takes PA4 as a GPIO (busy, high), sets up its bridge and arms
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DIR_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::CTL, 0x22_2510);
+    w(&mut m, S, SPI2 + spi::TFIFO, 0);
+    w(&mut m, S, SPI2 + spi::TXCTL, 0x10101);
+    step(&mut m, &log, "slave os bridge up");
+    assert!(pa6_high(&mut m));
+    for x in ram(&mut m, S, HDR_RX, 3) {
+        assert_eq!(x, if x == 0x07 { 0x07 } else { 0 }, "the old header");
+    }
+    arm_header(&mut m);
+    step(&mut m, &log, "slave os armed");
+    assert!(!pa6_high(&mut m), "ready");
+    // now the master sends its first request, which lands
+    send_header(&mut m, &[0x0a, 0x1234_5678, 0]);
+    step(&mut m, &log, "first request");
+    assert_eq!(ram(&mut m, S, HDR_RX, 3), [0x0a, 0x1234_5678, 0]);
+    assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
+    let hs: Vec<String> = handshake(&log.borrow())
+        .into_iter()
+        .filter(|l| l != "-- master waits")
+        .collect();
+    assert_eq!(
+        hs,
+        [
+            "-- init",
+            "-- slave armed",
+            "0 bridge pa6 low",
+            "-- release sent",
+            "1 bridge pb15 low",
+            "-- slave parked",
+            "0 bridge pa6 high",
+            "-- cs released",
+            "1 bridge pb15 high",
+            "-- reply armed",
+            "0 bridge pa6 low",
+            "-- reply read",
+            "1 bridge pb15 low",
+            "-- reply done",
+            "0 bridge pa6 high",
+            "1 bridge pb15 high",
+            "-- slave re-armed",
+            "0 bridge pa6 low",
+            "-- slave shut down",
+            "0 bridge pa6 high",
+            "-- slave os bridge up",
+            "-- slave os armed",
+            "0 bridge pa6 low",
+            "-- first request",
+            "1 bridge pb15 low",
+        ]
+    );
+}
+
+/// [`os_pair`] with a 10 µs rise (the 1 µs quantum resolves it), SPI2 an enabled slave with RX
+/// flow control and PA4 handed to it: PA6 low, driven.
+fn rise_pair() -> (Machine, Log, SpiLinkHandle) {
+    let (mut m, log, link) = pair_rise(true, 10_000);
+    w(
+        &mut m,
+        S,
+        gpio::reg(gpio::PORT_A, gpio::MUX),
+        spi::SLAVE_RDY_PIN_MUX << 8,
+    );
+    w(
+        &mut m,
+        M,
+        gpio::reg(gpio::PORT_A, gpio::FER_CLR),
+        spi::RDY_PIN_MASK,
+    );
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_CLR), 0x10);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    step(&mut m, &log, "driven low");
+    assert!(!pa6_high(&mut m));
+    log.borrow_mut().clear();
+    (m, log, link)
+}
+
+fn run_to(m: &mut Machine, t: u64) {
+    m.run_until(t);
+}
+
+fn pa6_lines(log: &Log) -> Vec<String> {
+    log.borrow()
+        .iter()
+        .filter(|l| l.contains("bridge pa6"))
+        .cloned()
+        .collect()
+}
+
+/// The undriven line's rise ([`UNDRIVEN_RISE_NS`], here 10 µs): when SPI2 is disabled with PA4
+/// handed to it, PA6 holds its level for the rise time and then reads high, once. The fall back
+/// to a driven low is immediate.
+#[test]
+fn an_undriven_ready_line_rises_after_the_settle_time() {
+    let (mut m, log, _link) = rise_pair();
+    let t0 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t0 + 9_000);
+    assert!(!pa6_high(&mut m), "still low inside the rise");
+    run_to(&mut m, t0 + 11_000);
+    assert!(pa6_high(&mut m), "high after it");
+    let t1 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    run_to(&mut m, t1 + 1_000);
+    assert!(!pa6_high(&mut m), "driven low at once");
+    assert_eq!(pa6_lines(&log), ["0 bridge pa6 high", "0 bridge pa6 low"]);
+}
+
+/// A pending rise is cancelled when the pin is driven again or changes owner: SPI2 re-enabled
+/// (driven low), PA4 taken back as a GPIO (its output level, at once), PA4 multiplexed to
+/// another function (the kept low). A new undriven spell starts its own rise.
+#[test]
+fn a_pending_rise_is_cancelled_when_the_pin_is_driven_or_changes_owner() {
+    // re-enabled 5 µs into the rise: low throughout, no line
+    let (mut m, log, _link) = rise_pair();
+    let t0 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t0 + 5_000);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    run_to(&mut m, t0 + 30_000);
+    assert!(!pa6_high(&mut m));
+    assert!(pa6_lines(&log).is_empty(), "{:?}", pa6_lines(&log));
+    // disabled again 8 µs in: the rise counts from then (18 µs), not from the first disable
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    let t1 = m.now_ns();
+    run_to(&mut m, t1 + 5_000);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2511);
+    run_to(&mut m, t1 + 8_000);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t1 + 17_000);
+    assert!(!pa6_high(&mut m), "the second spell's rise is not over");
+    run_to(&mut m, t1 + 19_000);
+    assert!(pa6_high(&mut m));
+    assert_eq!(pa6_lines(&log), ["0 bridge pa6 high"]);
+
+    // taken back as a GPIO (output low) 5 µs in: low, no rise later
+    let (mut m, log, _link) = rise_pair();
+    let t0 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t0 + 5_000);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_CLR), 0x10);
+    run_to(&mut m, t0 + 30_000);
+    assert!(!pa6_high(&mut m));
+    assert!(pa6_lines(&log).is_empty());
+    // the same with the GPIO's output high: high at once, from the GPIO
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_SET), 0x10);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    let t1 = m.now_ns();
+    run_to(&mut m, t1 + 1_000);
+    assert!(pa6_high(&mut m), "undriven, holding the GPIO's high");
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::DATA_CLR), 0x10);
+    run_to(&mut m, t1 + 2_000);
+    assert!(
+        pa6_high(&mut m),
+        "the GPIO does not drive a pin handed over"
+    );
+
+    // multiplexed to another function 5 µs in: the kept low, no rise
+    let (mut m, log, _link) = rise_pair();
+    let t0 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t0 + 5_000);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::MUX), 0);
+    w(&mut m, S, gpio::reg(gpio::PORT_A, gpio::FER_SET), 0x10);
+    run_to(&mut m, t0 + 30_000);
+    assert!(!pa6_high(&mut m));
+    assert!(pa6_lines(&log).is_empty());
+}
+
+/// A machine snapshot taken inside a rise carries it: restored into a machine built the same
+/// way, the line rises at the same time as in the run that went on. A mirror snapshot with no
+/// rise pending has the format from before the rise (the levels only), and such an older
+/// snapshot restores with nothing pending.
+#[test]
+fn a_rise_survives_a_snapshot_and_older_snapshots_restore() {
+    let (mut m, _log, _link) = rise_pair();
+    let quiet = m.with_bus(S, |b| {
+        let mut v = Vec::new();
+        b.device(DeviceId(3)).snapshot(&mut v).unwrap();
+        v
+    });
+    assert_eq!(quiet.len(), 4 + 2, "MIRR and one level per wire, as before");
+    let t0 = m.now_ns();
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2510);
+    run_to(&mut m, t0 + 4_000);
+    let pending = m.with_bus(S, |b| {
+        let mut v = Vec::new();
+        b.device(DeviceId(3)).snapshot(&mut v).unwrap();
+        v
+    });
+    assert!(pending.len() > quiet.len(), "the pending rise is saved");
+    let mut snap = Vec::new();
+    m.snapshot(&mut snap).unwrap();
+    let (mut m2, log2, _l2) = pair_rise(true, 10_000);
+    m2.restore(&mut snap.as_slice()).unwrap();
+    let again = m2.with_bus(S, |b| {
+        let mut v = Vec::new();
+        b.device(DeviceId(3)).snapshot(&mut v).unwrap();
+        v
+    });
+    assert_eq!(again, pending);
+    for mm in [&mut m, &mut m2] {
+        run_to(mm, t0 + 9_000);
+        assert!(!pa6_high(mm));
+        run_to(mm, t0 + 11_000);
+        assert!(pa6_high(mm));
+    }
+    assert_eq!(pa6_lines(&log2), ["0 bridge pa6 high"]);
+    // the older format (no rise state) restores into a mirror with a rise pending and clears it
+    m2.with_bus(S, |b| {
+        let d = b.device_mut(DeviceId(3));
+        d.restore(&mut pending.as_slice()).unwrap();
+        d.restore(&mut quiet.as_slice()).unwrap();
+        let mut v = Vec::new();
+        d.snapshot(&mut v).unwrap();
+        assert_eq!(v, quiet);
+    });
 }

@@ -22,8 +22,9 @@
 //!   sees it low (the reference: PA6 falls when the slave arms and rises when it is done). That
 //!   level is SPI2's flow-control output `SPI_RDY` whenever SPI2 drives one (`CTL` FCEN on an
 //!   enabled slave, HRM p. 29-9, Table 29-17) and PA4's `PORT_MUX` selects `SPI2_RDY`
-//!   ([`PinMirror::with_spi_rdy`], [`SlaveFc`]); otherwise the observed low (`bridge.md`,
-//!   assumption 1);
+//!   ([`PinMirror::with_spi_rdy`], [`SlaveFc`]); high while PA4 is routed to `SPI2_RDY` and SPI2
+//!   is disabled (the pin undriven; measured on a unit), after [`UNDRIVEN_RISE_NS`]; otherwise the
+//!   observed low (`bridge.md`, assumption 1);
 //! - the slave's PB2 is the attention line, read by the master on PC5 (low = a finished
 //!   asynchronous request waits for a `GetAsyncStatus` poll).
 
@@ -104,6 +105,11 @@ impl SpiLink {
     /// Route the master's words to the boot ROM (`true`) or the slave controller.
     pub fn set_boot_sink(&mut self, on: bool) {
         self.boot_sink = on;
+    }
+
+    /// Whether the slave controller is enabled (`CTL.EN`).
+    pub fn slave_enabled(&self) -> bool {
+        self.slave_enabled
     }
 
     /// The slave controller's enable.
@@ -439,7 +445,9 @@ pub enum MirrorKind {
     /// The pin's level while it is a GPIO, low while its FER bit hands it to a peripheral (the
     /// slave's PA4, `bridge.md` assumption 1). With [`PinMirror::with_spi_rdy`], while the FER is
     /// set and `PORT_MUX` selects the SPI's ready function, the level is the slave controller's
-    /// `SPI_RDY` output whenever it drives one, and low otherwise.
+    /// `SPI_RDY` output whenever it drives one, high while the controller is disabled (the pin
+    /// undriven, measured; it holds its level for [`UNDRIVEN_RISE_NS`] first), and low otherwise
+    /// (enabled but driving none: assumed, as before).
     LowWhenFer,
 }
 
@@ -499,6 +507,13 @@ impl BridgeWatch {
     }
 }
 
+/// How long the slave's ready line takes to read high at the master once SPI2 stops driving it:
+/// the rise of an undriven line through a pull-up. Not measured: the unit trace that showed the
+/// line high with PA4 handed to a disabled SPI2 (`bridge.md` assumption 1) resolves 1 ms, so it
+/// bounds the rise at under 1 ms; 1 µs is the model's choice in that range (`bridge.md` gives
+/// the boot's sensitivity to it). The fall is not delayed: a pin SPI2 drives is driven at once.
+pub const UNDRIVEN_RISE_NS: u64 = 1_000;
+
 /// A watched wire's bit in [`BridgeWatch`] and its rest level; `None`: not watched.
 pub type WireRest = Option<(u32, bool)>;
 
@@ -513,6 +528,15 @@ pub struct PinMirror {
     /// The link whose slave controller drives the `LowWhenFer` pins while they are handed to it,
     /// and the `PORT_MUX` function that routes them to `SPI_RDY`.
     rdy: Option<(SpiLinkHandle, u32)>,
+    /// Per mirror, when its pin was left undriven (handed to `SPI_RDY` with the slave controller
+    /// disabled), while that lasts: the level holds until [`UNDRIVEN_RISE_NS`] later, then reads
+    /// high. `None` while the pin is driven.
+    undriven_at: Vec<Option<u64>>,
+    /// The GPIO that reports to this mirror (the `from` of its notifications), re-told when a rise
+    /// comes due.
+    gpio: Option<DeviceId>,
+    /// The rise time; [`UNDRIVEN_RISE_NS`] (other values for tests).
+    rise_ns: u64,
 }
 
 impl PinMirror {
@@ -525,13 +549,23 @@ impl PinMirror {
             last: vec![None; n],
             watch: None,
             rdy: None,
+            undriven_at: vec![None; n],
+            gpio: None,
+            rise_ns: UNDRIVEN_RISE_NS,
         }
+    }
+
+    /// With an undriven ready line rising in `ns` instead of [`UNDRIVEN_RISE_NS`] (tests).
+    pub fn with_rise_ns(mut self, ns: u64) -> Self {
+        self.rise_ns = ns;
+        self
     }
 
     /// The `LowWhenFer` pins carry the slave controller's `SPI_RDY` output (published on `link`,
     /// [`SpiLink::slave_fc`]) while their FER is set and `PORT_MUX` selects function `mux` (PA4's
-    /// function 2 is `SPI2_RDY`, data sheet Table 8). The slave controller has the GPIO re-tell the
-    /// port when its output changes ([`gpio::retell_token`]).
+    /// function 2 is `SPI2_RDY`, data sheet Table 8), and read high there while the slave
+    /// controller is disabled. The slave controller has the GPIO re-tell the port when its output
+    /// or its enable changes ([`gpio::retell_token`]).
     pub fn with_spi_rdy(mut self, link: SpiLinkHandle, mux: u32) -> Self {
         self.rdy = Some((link, mux));
         self
@@ -574,18 +608,39 @@ impl Device for PinMirror {
         Vec::new()
     }
 
-    fn notify(&mut self, ctx: &mut DeviceCtx<'_>, _from: DeviceId, token: u64) {
+    /// A rise came due: have the GPIO re-tell the ports of the pins still undriven, so the level
+    /// is derived again (a pin driven again since has its pending rise cleared, and the event
+    /// changes nothing).
+    fn event(&mut self, ctx: &mut DeviceCtx<'_>, _token: u64) {
+        let Some(g) = self.gpio else {
+            return;
+        };
+        let mut ports: Vec<u8> = Vec::new();
+        for (m, u) in self.mirrors.iter().zip(&self.undriven_at) {
+            if u.is_some() && !ports.contains(&m.port) {
+                ports.push(m.port);
+            }
+        }
+        for port in ports {
+            ctx.notify(g, gpio::retell_token(port));
+        }
+    }
+
+    fn notify(&mut self, ctx: &mut DeviceCtx<'_>, from: DeviceId, token: u64) {
         let Some(gpio::Pins {
             port, value, fer, ..
         }) = decode_pin_token(token)
         else {
             return;
         };
+        self.gpio = Some(from);
+        let now = ctx.now_ns();
         for (i, m) in self.mirrors.iter().enumerate() {
             if m.port != port {
                 continue;
             }
             let bit = 1u32 << m.bit;
+            let mut undriven = false;
             let level = match m.kind {
                 MirrorKind::Level => value & bit != 0,
                 MirrorKind::LowWhenFer if fer & bit == 0 => {
@@ -601,11 +656,28 @@ impl Device for PinMirror {
                         let mut l = link.borrow_mut();
                         let out = l.slave_fc().filter(|_| routed);
                         l.set_rdy_wired(out.is_some());
-                        out.is_some_and(|fc| fc.high)
+                        match out {
+                            Some(fc) => fc.high,
+                            // measured: a disabled SPI2 leaves its SPI2_RDY pin undriven and the
+                            // master reads it high (`bridge.md` assumption 1), after the rise
+                            None if routed && !l.slave_enabled() => {
+                                undriven = true;
+                                let since = *self.undriven_at[i].get_or_insert_with(|| {
+                                    ctx.schedule(self.rise_ns, 0);
+                                    now
+                                });
+                                now >= since + self.rise_ns || self.last[i].unwrap_or(true)
+                            }
+                            None => false,
+                        }
                     }
                     None => false,
                 },
             };
+            if !undriven {
+                // driven, or handed to another owner: a pending rise is cancelled
+                self.undriven_at[i] = None;
+            }
             if self.last[i] == Some(level) {
                 continue;
             }
@@ -632,6 +704,14 @@ impl Device for PinMirror {
                 Some(v) => u8::from(*v),
             })?;
         }
+        // the pending rises, only while there is one, so a snapshot without (every one between
+        // transfers) is byte-identical to the format before them
+        if self.undriven_at.iter().any(Option::is_some) {
+            w.put_u32(self.gpio.map_or(u32::MAX, |g| g.0 as u32))?;
+            for u in &self.undriven_at {
+                w.put_u64(u.unwrap_or(u64::MAX))?;
+            }
+        }
         Ok(())
     }
 
@@ -643,6 +723,19 @@ impl Device for PinMirror {
                 1 => Some(true),
                 _ => None,
             };
+        }
+        // an older snapshot, or one with no rise pending, ends here
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest)?;
+        self.undriven_at.iter_mut().for_each(|u| *u = None);
+        if !rest.is_empty() {
+            let mut r = rest.as_slice();
+            let g = r.get_u32()?;
+            self.gpio = (g != u32::MAX).then_some(DeviceId(g as _));
+            for u in self.undriven_at.iter_mut() {
+                let t = r.get_u64()?;
+                *u = (t != u64::MAX).then_some(t);
+            }
         }
         self.sync_watch();
         Ok(())
