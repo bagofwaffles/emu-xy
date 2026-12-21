@@ -3,7 +3,7 @@
 **HRM:** chapter 35, "Reset Control Unit (RCU)", reviewed against the HRM Rev 1.0. Addresses,
 Table A-48 (PDF p. 2165): `RCU0_CTL` `0x20000000`, `STAT` `0x04`, `CRCTL` `0x08`, `CRSTAT`
 `0x0c`, `SIDIS` `0x10`, `SISTAT` `0x14`, `SVECT_LCK` `0x18`, `BCODE` `0x1c`, `SVECT0` `0x20`,
-`SVECT1` `0x24` (with the unlisted words up to `MSG` it reads `SVECT0`: a unit's read pass reads the chain's vector at each on both chips, the BF70x having one core and one vector, HRM Table 36-2; a write there is stored and not read back, what the chip does with it is not measured), `MSG` `0x60` (+set `0x64`/clr `0x68`), `REVID` `0x70`.
+`SVECT1` `0x24` (with the unlisted words up to `MSG` it reads `SVECT0`: a unit's read pass reads the chain's vector at each on both chips, the BF70x having one core and one vector, HRM Table 36-2; a write there is stored and not read back, what the chip does with it is not measured; with the board's `[strict] rcu_hardware`, on by default, `+0x24` reads instead the value of the RCU's previous 32-bit read: a unit's slave, read one word at a time on 2026-12-21, gave `+0x24` the value of `+0x20`, `+0x00`, `+0x04` and `+0x08` each time one was read just before it; measured on the slave only and in that one order pattern, the master's passes reading `+0x20` just before, where both readings agree; the snapshot is `RCU2` once there is such a value), `MSG` `0x60` (+set `0x64`/clr `0x68`), `REVID` `0x70`.
 `CTL`, Table 35-9 (p. 1856): SYSRST 0, RSTOUTASRT 1, RSTOUTDSRT 2 (R0/W), SRSTREQEN 8,
 CRSTREQEN 9, LOCK 31. `STAT`, Table 35-16 (p. 1866): HWRST 0, HBRST 1, SSRST 2, SWRST 3 (W1C),
 RSTOUT 5 (RO), BMODE 8–11, error bits 16–18 (W1C); reset row HWRST | RSTOUT | BMODE. System

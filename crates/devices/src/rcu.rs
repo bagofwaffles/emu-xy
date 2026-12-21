@@ -37,7 +37,14 @@
 //!   `SVECT1` (`0x24`) and the unlisted words after it up to `MSG` read `SVECT0`: a unit's read
 //!   pass reads the chain's vector at each of them on both chips, the BF70x having one core and
 //!   one vector register (HRM Table 36-2). A write there is stored and not read back (whether
-//!   it reaches `SVECT0` on the chip is not measured).
+//!   it reaches `SVECT0` on the chip is not measured). With [`Rcu::set_echo`] (the board's
+//!   `[strict] rcu_hardware`, on by default) `+0x24` reads instead the value of the RCU's
+//!   previous 32-bit read, whichever register that was: a unit's slave, read one word at a
+//!   time through its monitor, gave `+0x24` the value of `+0x20`, `+0x00`, `+0x04` and `+0x08`
+//!   each time one of them was read just before it (`docs/devices/measured.md`). Measured on
+//!   the slave only, and only in that order pattern (a read of another RCU0 register, then
+//!   `+0x24`); the master's passes read `+0x20` just before `+0x24`, where both rules agree. The
+//!   other words up to `MSG` still read `SVECT0`.
 //! - `SISTAT` reads `SIDIS` (an interface disable completes at once).
 //! - **System reset**, the RCU's part (the board performs the rest; `docs/board.md`, "Resets").
 //!   A request is put on the [`ResetSignal`], an output the board polls between quanta, with
@@ -254,6 +261,10 @@ pub struct Rcu {
     signal: ResetSignal,
     /// The SEC this unit takes system reset requests from (wiring).
     sec: Option<DeviceId>,
+    /// `+0x24` reads the previous read's value ([`Rcu::set_echo`]): configuration.
+    echo: bool,
+    /// The value of the last 32-bit read of the RCU's words, with `echo`.
+    last: u32,
 }
 
 impl Rcu {
@@ -273,7 +284,15 @@ impl Rcu {
             msg: 0,
             signal,
             sec: None,
+            echo: false,
+            last: 0,
         }
+    }
+
+    /// `+0x24` reads the value of the RCU's previous 32-bit read, as a unit's slave does
+    /// (module doc); off, `SVECT0` (the boards' `[strict] rcu_hardware = false`).
+    pub fn set_echo(&mut self, on: bool) {
+        self.echo = on;
     }
 
     /// Take the system reset request of the SEC `sec` (registered at every reset).
@@ -295,6 +314,29 @@ impl Rcu {
     /// `BCODE`.
     pub fn bcode(&self) -> u32 {
         self.bcode
+    }
+
+    /// The value of the register word `word`, `None` for a word the backing store serves.
+    fn value(&self, word: u32) -> Option<u32> {
+        Some(match word {
+            CTL => self.ctl,
+            STAT => self.stat(),
+            CRCTL => self.crctl,
+            CRSTAT => self.crstat,
+            SIDIS => self.sidis,
+            SISTAT => self.sidis,
+            SVECT_LCK => self.svect_lck,
+            BCODE => self.bcode,
+            SVECT0 => self.svect0,
+            // `SVECT1` and the words up to `MSG` read `SVECT0` on both of a unit's chips (the
+            // read pass): the BF70x has one core and one vector (HRM Table 36-2)
+            a if (SVECT1..MSG).contains(&a) => self.svect0,
+            MSG => self.msg,
+            // HRM Tables 35-11 and 35-12 (pp. 1861-1862): R0/W1C and R0/W1S, reading 0 (a
+            // unit reads 0 there, measured.md)
+            MSG_SET | MSG_CLR => 0,
+            _ => return None,
+        })
     }
 
     /// `STAT` as it reads.
@@ -358,27 +400,25 @@ impl Device for Rcu {
         }
     }
 
-    fn read(&mut self, _ctx: &mut DeviceCtx<'_>, addr: u32, width: Width) -> MmrRead {
-        let v = match addr & !3 {
-            CTL => self.ctl,
-            STAT => self.stat(),
-            CRCTL => self.crctl,
-            CRSTAT => self.crstat,
-            SIDIS => self.sidis,
-            SISTAT => self.sidis,
-            SVECT_LCK => self.svect_lck,
-            BCODE => self.bcode,
-            SVECT0 => self.svect0,
-            // `SVECT1` and the words up to `MSG` read `SVECT0` on both of a unit's chips (the
-            // read pass): the BF70x has one core and one vector (HRM Table 36-2)
-            a if (SVECT1..MSG).contains(&a) => self.svect0,
-            MSG => self.msg,
-            // HRM Tables 35-11 and 35-12 (pp. 1861-1862): R0/W1C and R0/W1S, reading 0 (a
-            // unit reads 0 there, measured.md)
-            MSG_SET | MSG_CLR => 0,
-            _ => return MmrRead::Backing,
-        };
-        MmrRead::Value((u64::from(v) >> (8 * (addr & 3))) & width.mask())
+    fn read(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width) -> MmrRead {
+        if self.echo {
+            // the unit's `+0x24`: the previous read's value (module doc)
+            let v = match addr & !3 {
+                SVECT1 => self.last,
+                a => match self.value(a) {
+                    Some(v) => v,
+                    None => ctx.backing_u32(a),
+                },
+            };
+            if width == Width::B4 {
+                self.last = v;
+            }
+            return MmrRead::Value((u64::from(v) >> (8 * (addr & 3))) & width.mask());
+        }
+        match self.value(addr & !3) {
+            Some(v) => MmrRead::Value((u64::from(v) >> (8 * (addr & 3))) & width.mask()),
+            None => MmrRead::Backing,
+        }
     }
 
     fn write(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, width: Width, value: u64) -> MmrWrite {
@@ -432,7 +472,8 @@ impl Device for Rcu {
     }
 
     fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
-        w.write_all(b"RCU1")?;
+        // `RCU2` adds the last read's value (`echo`), only when there is one
+        w.write_all(if self.last != 0 { b"RCU2" } else { b"RCU1" })?;
         for v in [
             self.ctl,
             self.cause,
@@ -447,19 +488,27 @@ impl Device for Rcu {
             w.put_u32(v)?;
         }
         match self.signal.peek() {
-            None => w.put_u8(0),
+            None => w.put_u8(0)?,
             Some(r) => {
                 w.put_u8(1)?;
                 let (kind, sid) = r.cause.code();
                 w.put_u8(kind)?;
                 w.put_u32(sid)?;
-                w.put_u64(r.at_ns)
+                w.put_u64(r.at_ns)?;
             }
         }
+        if self.last != 0 {
+            w.put_u32(self.last)?;
+        }
+        Ok(())
     }
 
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
-        r.expect_tag(b"RCU1", "rcu")?;
+        let mut tag = [0u8; 4];
+        r.read_exact(&mut tag)?;
+        if &tag != b"RCU1" && &tag != b"RCU2" {
+            return Err(cpu_api::snap::invalid("snapshot: bad rcu tag".to_string()));
+        }
         for v in [
             &mut self.ctl,
             &mut self.cause,
@@ -485,6 +534,7 @@ impl Device for Rcu {
             None
         };
         self.signal.set(pending);
+        self.last = if &tag == b"RCU2" { r.get_u32()? } else { 0 };
         Ok(())
     }
 }
@@ -664,5 +714,51 @@ mod tests {
         assert_eq!(r32(&mut b, CRCTL), 1, "CRCTL.CR0 survives a system reset");
         assert_eq!(r32(&mut b, SVECT_LCK), 0, "SVECT_LCK is reset");
         assert_eq!(r32(&mut b, BCODE), 0x10);
+    }
+
+    /// A unit's slave, read word by word through its monitor (2026-12-21): `+0x24` gave the value
+    /// of the RCU0 register read just before it, for `+0x20`, `+0x00`, `+0x04` and `+0x08`.
+    /// Without the echo (the reference's reading) it reads `SVECT0`. The snapshot keeps the
+    /// last value.
+    #[test]
+    fn plus_24_reads_the_previous_read_as_a_units_slave_did() {
+        let (mut b, _log) = bus();
+        let mut rcu = Rcu::new(2, ResetSignal::new());
+        rcu.set_echo(true);
+        rcu.set_power_on_cause(STAT_HWRST);
+        let id = add(&mut b, rcu);
+        w32(&mut b, SVECT0, 0x11a0_0000);
+        w32(&mut b, STAT, 0); // keep the cause bits: STAT is W1C
+        let stat = r32(&mut b, STAT);
+        assert_ne!(stat, 0);
+        for (a, want) in [
+            (SVECT0, 0x11a0_0000),
+            (CTL, 0),
+            (STAT, stat),
+            (CRCTL, 0),
+            (SVECT0, 0x11a0_0000),
+        ] {
+            assert_eq!(r32(&mut b, a), want, "{a:08x}");
+            assert_eq!(r32(&mut b, SVECT1), want, "+24 after {a:08x}");
+        }
+        // the other words up to MSG still read SVECT0
+        r32(&mut b, CTL);
+        assert_eq!(r32(&mut b, SVECT1 + 4), 0x11a0_0000);
+        r32(&mut b, STAT);
+        let mut v = Vec::new();
+        b.device(id).snapshot(&mut v).unwrap();
+        assert_eq!(&v[..4], b"RCU2");
+        let mut t = Rcu::new(2, ResetSignal::new());
+        t.restore(&mut v.as_slice()).unwrap();
+        assert_eq!(t.last, stat);
+        let mut again = Vec::new();
+        t.snapshot(&mut again).unwrap();
+        assert_eq!(v, again);
+        // the reference's reading
+        let (mut b, _log) = bus();
+        add(&mut b, Rcu::new(2, ResetSignal::new()));
+        w32(&mut b, SVECT0, 0x11a0_0000);
+        r32(&mut b, CTL);
+        assert_eq!(r32(&mut b, SVECT1), 0x11a0_0000);
     }
 }

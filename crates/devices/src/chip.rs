@@ -50,6 +50,9 @@ pub struct ChipConfig {
     pub te: (u64, u64),
     /// MDMA1/2's rates, when paced (`crate::dma::DmaPacing`; none by default).
     pub dma_pacing: Option<crate::dma::DmaPacing>,
+    /// RCU0's `+0x24` reads the previous read's value, as a unit's ([`Rcu::set_echo`]; on by
+    /// default, the board's `[strict] rcu_hardware`).
+    pub rcu_echo: bool,
 }
 
 impl Default for ChipConfig {
@@ -68,6 +71,7 @@ impl Default for ChipConfig {
                 crate::display::DEFAULT_TE_WIDTH_NS,
             ),
             dma_pacing: None,
+            rcu_echo: true,
         }
     }
 }
@@ -113,6 +117,7 @@ pub fn install(
     let reset = ResetSignal::new();
     let mut rcu = Rcu::new(cfg.bmode, reset.clone()).with_sec(sec);
     rcu.set_power_on_cause(cfg.power_on_cause);
+    rcu.set_echo(cfg.rcu_echo);
     let rcu = bus.add_device(Box::new(rcu))?;
     let mut wdog = Wdog::new(sec);
     wdog.set_sclk0_hz(cfg.sclk0_hz);
