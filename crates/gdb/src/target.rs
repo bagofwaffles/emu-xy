@@ -70,6 +70,13 @@ pub trait Target {
         ok
     }
 
+    /// Put `traps`, the stub's breakpoints without the one core `t` stands on, in that core's
+    /// `TrapSlot::Debug` for a step off it, or all of them back after it. A target that keeps
+    /// a record of what is done to its cores need not count this as a change.
+    fn lift_breakpoints(&mut self, t: usize, traps: Traps) {
+        self.cpu_mut(t).set_traps(TrapSlot::Debug, traps);
+    }
+
     /// Give every core the stub's data watchpoints (`Cpu::set_watches`; [`Watches::EMPTY`]
     /// removes them); whether every core took them.
     fn set_watches(&mut self, watches: &Watches) -> bool {
@@ -109,8 +116,10 @@ pub trait Target {
         false
     }
 
-    /// GDB's `bc`: back to the last time a core stopped at one of the stub's breakpoints (set
-    /// through [`Target::set_breakpoints`]) or watchpoints before now. `None`: not offered
+    /// GDB's `bc`: back to the last time a core stood at one of the stub's breakpoints (set
+    /// through [`Target::set_breakpoints`]) before now, or to before the last access to one of
+    /// its watchpoints, one the core has just made included: GDB compares the watched value
+    /// with the one it saw last, and expects to have gone back over the access. `None`: not offered
     /// (the stub answers with an empty reply).
     fn reverse_continue(&mut self) -> Option<Reversed> {
         None

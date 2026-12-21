@@ -15,6 +15,8 @@
 //!   `LINK` writes stops the core after the `LINK` with the old and new values, one reading the
 //!   slot `UNLINK` loads stops after the `UNLINK`.
 
+mod synth;
+
 use bus::{CoreId, Device, DeviceCtx, Machine, MemoryMap, MmrRead, MmrWrite, Progress, Range};
 use bus::{CoreState, SystemBus};
 use cpu_api::null::{NullCpu, Op};
@@ -26,6 +28,7 @@ use frontend::debug::{
 use frontend::metrics::Names;
 use frontend::sampling::{Runs, Sampler};
 use std::io::{Read, Write};
+use synth::{guest_machine_with, snapshot, Synth, COUNTER, TEXT};
 
 const CODE: u32 = 0x11a0_0000;
 const STACK: u32 = 0x1180_7ff0;
@@ -156,12 +159,6 @@ impl Runs for Run<'_> {
     fn machine(&mut self) -> &Machine {
         self.0
     }
-}
-
-fn snapshot(m: &Machine) -> Vec<u8> {
-    let mut v = Vec::new();
-    m.snapshot(&mut v).expect("snapshot");
-    v
 }
 
 const CORES: [(CoreId, &str); 2] = [(CoreId(0), "master"), (CoreId(1), "slave")];
@@ -427,150 +424,15 @@ fn a_step_over_a_watched_store_reports_it() {
 
 // ---- GDB in the window (`frontend::gdb_server`) ----
 
-use frontend::platform::{Frame, Input, Platform, PlatformError, Power, Saved, LEDS};
+use frontend::platform::{Platform, PlatformError};
 use frontend::runner::{Command, Driver, Engine, Published, RunConfig};
 use gdb::packet::{frame, Decoder, Event};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
-/// The synthetic machine as a window platform, its debugger side as `OsPlatform`'s (the
-/// breakpoints and watchpoints of `frontend::debug`, a stop kept for `take_break` and
-/// `take_watch`, the cores stepped off their breakpoints at the next run). The scripted slave
-/// takes neither: it accepts any list and holds none.
-struct Synth {
-    m: Machine,
-    bps: Breakpoints,
-    hit: Option<(usize, u32)>,
-    watch: Option<frontend::debug::WatchStop>,
-    leave: bool,
-}
-
-impl Synth {
-    fn new() -> Synth {
-        Synth {
-            m: machine(false),
-            bps: Breakpoints::new(2),
-            hit: None,
-            watch: None,
-            leave: false,
-        }
-    }
-}
-
-impl Platform for Synth {
-    fn name(&self) -> String {
-        "synthetic".into()
-    }
-    fn guest_ns(&self) -> u64 {
-        self.m.now_ns()
-    }
-    fn step(&mut self, ns: u64) -> Result<(), PlatformError> {
-        if std::mem::take(&mut self.leave) {
-            let left = self.bps.leave(&mut self.m);
-            if let Some(w) = take_watch_stop(&mut self.m) {
-                (self.watch, self.leave) = (Some(w), true);
-                return Ok(());
-            }
-            if let Some(Stop::Hit { core, pc }) = left {
-                (self.hit, self.leave) = (Some((core, pc)), true);
-                return Ok(());
-            }
-        }
-        let until = self.m.now_ns() + ns;
-        match self.m.run_until(until) {
-            Progress::Breakpoint { core, .. } => {
-                let core = usize::from(core.0);
-                if let Some(w) = take_watch_stop(&mut self.m) {
-                    (self.watch, self.leave) = (Some(w), true);
-                } else if let Some(pc) = self.bps.hit_at(&self.m, core) {
-                    (self.hit, self.leave) = (Some((core, pc)), true);
-                }
-                Ok(())
-            }
-            Progress::Stuck => Err(PlatformError::Failed("stuck".into())),
-            _ => Ok(()),
-        }
-    }
-    fn frame(&self) -> Frame {
-        frontend::fake::FakePlatform::new().frame()
-    }
-    fn leds(&self) -> [u16; LEDS] {
-        [0; LEDS]
-    }
-    fn power(&self) -> Power {
-        Power::default()
-    }
-    fn push_input(&mut self, _input: Input) {}
-    fn pull_audio(&mut self, _out: &mut Vec<[f32; 2]>) -> u32 {
-        0
-    }
-    fn set_breakpoints(&mut self, core: usize, addrs: &[u32]) -> Result<(), PlatformError> {
-        if core == 1 {
-            return Ok(());
-        }
-        self.bps
-            .set(&mut self.m, core, addrs)
-            .map_err(PlatformError::Failed)?;
-        self.leave = true;
-        Ok(())
-    }
-    fn step_instruction(&mut self, core: usize) -> Result<Option<(usize, u32)>, PlatformError> {
-        let s = self.bps.step(&mut self.m, core);
-        self.leave = true;
-        if let Some(w) = take_watch_stop(&mut self.m) {
-            self.watch = Some(w);
-            return Ok(None);
-        }
-        match s {
-            Stop::Stepped => Ok(None),
-            Stop::Hit { core, pc } => Ok(Some((core, pc))),
-            other => Err(PlatformError::Failed(format!("{other:?}"))),
-        }
-    }
-    fn take_break(&mut self) -> Option<(usize, u32)> {
-        self.hit.take()
-    }
-    fn set_watchpoints(&mut self, core: usize, l: &[WatchPoint]) -> Result<(), PlatformError> {
-        if core == 1 {
-            return Ok(());
-        }
-        set_watches(&mut self.m, core, l).map_err(PlatformError::Failed)
-    }
-    fn take_watch(&mut self) -> Option<frontend::debug::WatchStop> {
-        self.watch.take()
-    }
-    fn machine(&self) -> Option<&Machine> {
-        Some(&self.m)
-    }
-    fn machine_mut(&mut self) -> Option<&mut Machine> {
-        Some(&mut self.m)
-    }
-    // rewind: the machine's whole snapshot, the quantum a stop suspended, the leave
-    fn rewind_save(&mut self, _prev: Option<&Saved>) -> Result<Saved, PlatformError> {
-        let bytes = snapshot(&self.m);
-        Ok(Saved {
-            guest_ns: self.m.now_ns(),
-            bytes: bytes.len(),
-            new_bytes: bytes.len(),
-            data: Box::new((bytes, self.m.suspension(), self.leave)),
-        })
-    }
-    fn rewind_load(&mut self, s: &Saved) -> Result<(), PlatformError> {
-        type Data = (Vec<u8>, Option<bus::Suspension>, bool);
-        let (bytes, susp, leave) = s.data.downcast_ref::<Data>().expect("Synth's");
-        self.m
-            .restore(&mut bytes.as_slice())
-            .map_err(|e| PlatformError::Failed(e.to_string()))?;
-        self.m.set_suspension(*susp);
-        (self.leave, self.hit, self.watch) = (*leave, None, None);
-        Ok(())
-    }
-    fn rewind_position(&self) -> u64 {
-        (0..2).map(|c| self.m.core_cycles(CoreId(c))).sum()
-    }
-    fn rewind_landed(&mut self, at_stop: bool) {
-        self.leave = at_stop;
-    }
+/// The machine above as a platform; its slave is scripted.
+fn synth() -> Synth {
+    Synth::new(machine(false), true)
 }
 
 fn unthrottled() -> RunConfig {
@@ -585,7 +447,7 @@ fn unthrottled() -> RunConfig {
 fn driver() -> (Driver<Synth>, Sender<Command>, Arc<Mutex<Published>>) {
     let (tx, rx) = channel();
     let shared = Arc::new(Mutex::new(Published::default()));
-    let eng = Engine::new(Synth::new(), unthrottled(), None);
+    let eng = Engine::new(synth(), unthrottled(), None);
     (Driver::new(eng, rx, shared.clone(), None), tx, shared)
 }
 
@@ -808,7 +670,7 @@ fn a_gdb_client_connects_over_tcp() {
     let shared = Arc::new(Mutex::new(Published::default()));
     let (tx, rx) = channel();
     let h = frontend::runner::spawn_with(
-        |_| Ok(Synth::new()),
+        |_| Ok(synth()),
         unthrottled(),
         None,
         shared.clone(),
@@ -878,7 +740,7 @@ fn reloading_driver(
             return Err(PlatformError::Failed("no such image".into()));
         }
         *b.lock().unwrap() += 1;
-        Ok(Synth::new())
+        Ok(synth())
     };
     let first = build(frontend::runner::Start::First).unwrap();
     let eng = Engine::new(first, unthrottled(), None);
@@ -972,7 +834,7 @@ fn a_reload_boots_from_reset_with_the_breakpoints() {
         Ok(frontend::debugger::Action::Send(c)) if c == [Command::Reload]
     ));
     // an engine without the loop has nothing to build from
-    let mut e = Engine::new(Synth::new(), unthrottled(), None);
+    let mut e = Engine::new(synth(), unthrottled(), None);
     e.handle(Command::Reload);
     assert!(e.status().message.contains("unsupported"));
 }
@@ -1014,7 +876,7 @@ fn rewinding(every_ms: u64) -> Engine<Synth> {
         }),
         ..unthrottled()
     };
-    Engine::new(Synth::new(), cfg, None)
+    Engine::new(synth(), cfg, None)
 }
 
 fn debug(e: &mut Engine<Synth>, d: frontend::debug::DebugCommand) {
@@ -1069,7 +931,7 @@ fn a_rewind_replays_to_the_same_state() {
     );
     assert!(snapshot(&e.platform().m) == snapshot(&machine(false)));
     // off: refused, nothing moves
-    let mut off = Engine::new(Synth::new(), unthrottled(), None);
+    let mut off = Engine::new(synth(), unthrottled(), None);
     off.run_slice().expect("slice");
     debug(&mut off, DebugCommand::Rewind { ms: 1 });
     assert!(
@@ -1193,7 +1055,7 @@ fn reverse_continue_goes_back_to_the_last_hit() {
     assert!(snapshot(&e.platform().m) == here.1);
 }
 
-/// A step closes the log; the next slice starts a checkpoint at the stop (inside the quantum),
+/// After the window's step the next slice starts a checkpoint at the stop (inside the quantum),
 /// and a rewind to before the step still lands on the run's state.
 #[test]
 fn a_step_starts_a_new_checkpoint_at_the_stop() {
@@ -1333,7 +1195,7 @@ fn the_timeline_shows_the_ring_and_a_click_goes_back() {
     );
     assert_eq!(e.status().guest_ns, now);
     // without --rewind: none
-    let mut plain = Engine::new(Synth::new(), unthrottled(), None);
+    let mut plain = Engine::new(synth(), unthrottled(), None);
     plain.run_slice().expect("slice");
     plain.publish(&mut out, None);
     assert_eq!(out.status.timeline, None);
@@ -1443,4 +1305,192 @@ fn gdb_runs_backward_with_rewind() {
     assert!(!g.req(&mut d, "qSupported").contains("Reverse"));
     assert_eq!(g.req(&mut d, "bc"), "");
     assert_eq!(g.req(&mut d, "bs"), "");
+}
+
+/// The two-core guest (`synth::guest_machine`) with `--rewind`, a client attached before its
+/// first instruction. The sequences below are what GDB 18.1 sends (`gdb_real.rs` drives it).
+fn guest_session() -> (Driver<Synth>, Gdb, Sender<Command>) {
+    guest_session_with(false)
+}
+
+/// [`guest_session`], the cores' instruction counts drifting with `drift` (`synth::Drifting`).
+fn guest_session_with(drift: bool) -> (Driver<Synth>, Gdb, Sender<Command>) {
+    let cfg = RunConfig {
+        rewind: Some(frontend::rewind::RewindConfig {
+            every_ns: 10_000_000,
+            ..Default::default()
+        }),
+        ..unthrottled()
+    };
+    let e = Engine::new(Synth::new(guest_machine_with(drift), false), cfg, None);
+    let (tx, rx) = channel();
+    let mut d = Driver::new(e, rx, Arc::new(Mutex::new(Published::default())), None);
+    frontend::gdb_server::attach(&mut d, "test").expect("attach");
+    (d, Gdb::new(), tx)
+}
+
+/// `square`'s first breakpoint address (after its prologue).
+const IN_SQUARE: u32 = TEXT + 0x52;
+
+fn word(g: &mut Gdb, d: &mut Driver<Synth>, thread: usize, addr: u32) -> u32 {
+    assert_eq!(g.req(d, &format!("Hg{thread}")), "OK");
+    let h = g.req(d, &format!("m{addr:x},4"));
+    u32::from_le_bytes(
+        gdb::packet::from_hex(h.as_bytes()).unwrap()[..4]
+            .try_into()
+            .unwrap(),
+    )
+}
+
+/// `stepi` and `reverse-stepi` right after attaching, no slice run yet: the first step takes the
+/// checkpoint there is to go back to.
+#[test]
+fn gdb_steps_back_right_after_attaching() {
+    let (mut d, mut g, _tx) = guest_session();
+    let mut pcs = Vec::new();
+    for _ in 0..5 {
+        pcs.push(g.pc(&mut d, 1));
+        assert_eq!(g.req(&mut d, "vCont;s:1"), "T05thread:1;");
+    }
+    for pc in pcs.iter().rev() {
+        assert_eq!(g.req(&mut d, "bs"), "T05thread:1;");
+        assert_eq!(g.pc(&mut d, 1), *pc);
+    }
+    assert_eq!(g.req(&mut d, "bs"), "T05thread:1;replaylog:begin;");
+    assert_eq!(g.pc(&mut d, 1), TEXT);
+}
+
+/// `bc` to a watchpoint goes back over the store, one just made included, and stands before it
+/// with the memory it had: GDB compares the watched value with the one it saw last, and runs on
+/// when it has not changed.
+#[test]
+fn gdb_goes_back_over_a_watched_store() {
+    goes_back_over_a_watched_store(false);
+}
+
+/// The reverse steps and `bc` find where a core was by its clock, not its instruction count,
+/// which the translator does not repeat in a replay (on the OS board after a few seconds it
+/// differs by thousands; GDB's `reverse-stepi` then reached no instruction at all).
+#[test]
+fn gdb_goes_back_whatever_the_cores_count() {
+    goes_back_over_a_watched_store(true);
+    steps_back_off_a_breakpoint(true);
+}
+
+fn goes_back_over_a_watched_store(drift: bool) {
+    let (mut d, mut g, _tx) = guest_session_with(drift);
+    let total = COUNTER + 4;
+    assert_eq!(g.req(&mut d, &format!("Z2,{total:x},4")), "OK");
+    let mut met = Vec::new();
+    for _ in 0..4 {
+        let r = g.req(&mut d, "c");
+        let th = if r.starts_with("T05thread:1;") { 1 } else { 2 };
+        assert_eq!(r, format!("T05thread:{th};watch:{total:x};"));
+        assert_eq!(g.pc(&mut d, th), TEXT + 0x48, "after the store");
+        met.push((r, th, word(&mut g, &mut d, th, total)));
+    }
+    assert!(met.iter().any(|m| m.1 == 1) && met.iter().any(|m| m.1 == 2));
+    for k in (0..4).rev() {
+        let (r, th, _) = &met[k];
+        assert_eq!(&g.req(&mut d, "bc"), r, "stop {k}");
+        assert_eq!(g.pc(&mut d, *th), TEXT + 0x46, "before the store");
+        let was = met[..k]
+            .iter()
+            .rev()
+            .find(|m| m.1 == *th)
+            .map_or(0, |m| m.2);
+        assert_eq!(word(&mut g, &mut d, *th, total), was, "stop {k}");
+    }
+    assert!(g.req(&mut d, "bc").ends_with("replaylog:begin;"));
+    // and forward from there the first again
+    assert_eq!(g.req(&mut d, "c"), met[0].0);
+}
+
+/// A register GDB writes is part of the history from there on: a reverse step to after the write
+/// keeps it, one past it goes to the state before.
+#[test]
+fn gdb_steps_back_to_after_its_own_write() {
+    let (mut d, mut g, _tx) = guest_session();
+    assert_eq!(g.req(&mut d, &format!("Z0,{IN_SQUARE:x},2")), "OK");
+    assert_eq!(g.req(&mut d, "c"), "T05thread:1;swbreak:;");
+    assert_eq!(g.req(&mut d, "P5=4d000000"), "OK");
+    for _ in 0..2 {
+        assert_eq!(g.req(&mut d, "s"), "T05thread:1;");
+    }
+    for r5 in ["4d000000", "4d000000", "00000000"] {
+        assert_eq!(g.req(&mut d, "bs"), "T05thread:1;");
+        assert_eq!(g.req(&mut d, "p5"), r5);
+    }
+}
+
+/// A breakpoint whose condition does not hold, going back: GDB takes the breakpoint off, steps
+/// the thread back one instruction, puts it back and goes on. Every hit of either core is met
+/// all the same, in the order of `bc` alone.
+#[test]
+fn gdb_steps_back_off_a_breakpoint_and_misses_no_hit() {
+    steps_back_off_a_breakpoint(false);
+}
+
+fn steps_back_off_a_breakpoint(drift: bool) {
+    let z = |on: bool| format!("{}0,{IN_SQUARE:x},2", if on { 'Z' } else { 'z' });
+    let run = |off: bool| {
+        let (mut d, mut g, _tx) = guest_session_with(drift);
+        assert_eq!(g.req(&mut d, &z(true)), "OK");
+        for _ in 0..12 {
+            assert_eq!(
+                g.req(&mut d, "vCont;c"),
+                "T05thread:1;swbreak:;".replace(
+                    "thread:1",
+                    &format!("thread:{}", d.engine().status().hit.expect("hit").0 + 1),
+                )
+            );
+        }
+        let mut hits = Vec::new();
+        loop {
+            let r = g.req(&mut d, "bc");
+            let th = 1 + usize::from(r.starts_with("T05thread:2;"));
+            if r.contains("replaylog") {
+                return hits;
+            }
+            hits.push((r, word(&mut g, &mut d, th, COUNTER), {
+                g.req(&mut d, "p0")
+            }));
+            if off {
+                assert_eq!(g.req(&mut d, &z(false)), "OK");
+                assert_eq!(g.req(&mut d, &format!("Hc{th}")), "OK");
+                assert_eq!(g.req(&mut d, "bs"), format!("T05thread:{th};"));
+                assert_eq!(g.req(&mut d, &z(true)), "OK");
+                assert_eq!(g.req(&mut d, "Hc0"), "OK");
+            }
+        }
+    };
+    let plain = run(false);
+    assert_eq!(plain.len(), 11);
+    assert!(plain.iter().any(|h| h.0.contains(":1;")) && plain.iter().any(|h| h.0.contains(":2;")));
+    assert_eq!(run(true), plain);
+}
+
+/// Steps are in the history: after steps forward and some of them back, `bc` meets a breakpoint
+/// they passed, set only now, and then the ones before.
+#[test]
+fn gdb_meets_a_breakpoint_its_steps_passed() {
+    let (mut d, mut g, _tx) = guest_session();
+    assert_eq!(g.req(&mut d, "Hc1"), "OK");
+    let mut pcs = Vec::new();
+    for _ in 0..90 {
+        pcs.push(g.pc(&mut d, 1));
+        assert_eq!(g.req(&mut d, "s"), "T05thread:1;");
+    }
+    for _ in 0..10 {
+        assert_eq!(g.req(&mut d, "bs"), "T05thread:1;");
+    }
+    assert_eq!(g.pc(&mut d, 1), pcs[80]);
+    let n = pcs[..80].iter().filter(|&&pc| pc == IN_SQUARE).count();
+    assert!(n >= 2, "{n}");
+    assert_eq!(g.req(&mut d, &format!("Z0,{IN_SQUARE:x},2")), "OK");
+    for _ in 0..n {
+        assert_eq!(g.req(&mut d, "bc"), "T05thread:1;swbreak:;");
+        assert_eq!(g.pc(&mut d, 1), IN_SQUARE);
+    }
+    assert_eq!(g.req(&mut d, "bc"), "T05thread:1;replaylog:begin;");
 }

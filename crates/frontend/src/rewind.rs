@@ -14,14 +14,17 @@
 //!   the last one; with none there, the checkpoint before, and so on. With none in the ring the
 //!   guest is put back where it was;
 //! - GDB's reverse step (`bs`, [`Engine::reverse_step`]) puts a core back one instruction: the
-//!   log is replayed to the last slice boundary before the core had executed one instruction
-//!   fewer than now (each checkpoint holds the cores' instruction counts), and from there that
-//!   core is stepped to the count.
+//!   log is replayed to the last quantum in which the core executed something before now (by
+//!   the core's clock, which a replay repeats; its instruction count depends on how the
+//!   translator got there), and from there the core is stepped to before that instruction.
 //!
-//! A log holds only what replays exactly. A debugger step, a snapshot load, a replayed
-//! recording, GDB writing registers or memory, an input while a core stands at a stop, or a
-//! leave from a breakpoint that went beyond the stopped quantum close the log; the next slice
-//! starts a new checkpoint (one may be taken at a stop: the suspended quantum is part of it).
+//! A log holds only what replays exactly. Steps (the debugger's and GDB's) are in it: from a
+//! slice's end or a checkpoint they replay as the same steps; from a stop inside a slice, a
+//! step that stays in the stopped quantum is the slice's own instruction and needs no entry. A
+//! snapshot load, a replayed recording, GDB writing registers or memory, an input while a core
+//! stands at a stop, or a step or a leave from a stop that went beyond the stopped quantum
+//! close the log; the next slice or step starts a new checkpoint (one may be taken at a stop: the
+//! suspended quantum is part of it).
 //! Landing after a rewind drops the checkpoints after it and goes on recording from there.
 //!
 //! With `--rewind` off nothing here exists: no checkpoint, no log, the slices as before.
@@ -121,6 +124,9 @@ pub(crate) enum Op {
     Input(Input),
     /// USB MIDI sent.
     UsbMidi(Vec<u8>),
+    /// `core` stepped (`Platform::step_instruction`) until the platform's position was
+    /// `to_pos`.
+    Steps { core: usize, to_pos: u64 },
 }
 
 /// A checkpoint and the log after it.
@@ -131,8 +137,8 @@ struct Segment {
     ops: Vec<Op>,
     /// Where its log ends, when it has been closed or a newer checkpoint follows it.
     end_pos: Option<u64>,
-    /// Each core's instruction count at the checkpoint (`Cpu::instructions`), where known.
-    insns: Vec<Option<u64>>,
+    /// Each core's clock at the checkpoint (`Machine::core_cycles`), where there are cores.
+    clocks: Vec<u64>,
 }
 
 /// The ring and its log (`Engine`'s, with `--rewind`).
@@ -141,8 +147,13 @@ pub struct Rewind {
     segs: VecDeque<Segment>,
     /// The newest segment's log is being appended to.
     open: bool,
-    /// The last op was a slice that ended at a stop.
+    /// The last op was a slice that ended at a stop, and the guest is still inside the quantum
+    /// stopped: a replay with nothing armed runs through here. Otherwise, while the log is
+    /// open, its replay ends exactly where the guest is.
     at_stop: bool,
+    /// The next slice starts a new checkpoint, the log open or not, and there is no history on
+    /// demand here (after the window's steps, forward or back).
+    sealed: bool,
     /// Checkpoints taken, and their host time, for the report.
     pub taken: u64,
     pub save_secs: f64,
@@ -157,6 +168,26 @@ struct Met {
     nth: usize,
     hit: Option<(usize, u32)>,
     watch: Option<WatchStop>,
+    /// Met inside a step of another core, which had not moved yet: where that step began.
+    within: Option<StepStart>,
+}
+
+/// Where a step begins.
+#[derive(Clone, Copy, Debug)]
+struct StepStart {
+    pos: u64,
+    /// The quantum it runs in, by count: the one under way, else the next.
+    quantum: u64,
+}
+
+impl StepStart {
+    fn of<P: Platform>(p: &P) -> StepStart {
+        let mid = p.machine().is_some_and(|m| m.mid_quantum());
+        StepStart {
+            pos: p.rewind_position(),
+            quantum: quanta_of(p) + u64::from(!mid),
+        }
+    }
 }
 
 /// How far a replay goes.
@@ -164,14 +195,23 @@ struct Met {
 enum Goal {
     /// The first `n` ops, no stop armed.
     Ops(usize),
-    /// Every stop before `bound` (a position), noted.
-    Search { bound: u64 },
+    /// Every stop before `bound` (a position), noted; with `watch_at` a watched access just
+    /// before `bound` too (the core stands there after the access).
+    Search { bound: u64, watch_at: bool },
     /// To the stop of rank `nth`.
     Stop { nth: usize },
-    /// Up to the first op after which core `core` has executed more than `n` instructions.
-    Before { core: usize, n: u64 },
+    /// Through the first op that brings core `core`'s clock to `clock`.
+    Before { core: usize, clock: u64 },
     /// To the stop at position `pos` ([`Platform::rewind_position`]).
     At { pos: u64 },
+    /// Every time core `core` is about to execute the instruction at `pc` before its clock is
+    /// at `clock`, noted, or to the one of rank `nth`; that breakpoint alone is armed.
+    Arrive {
+        core: usize,
+        pc: u32,
+        clock: u64,
+        nth: Option<usize>,
+    },
 }
 
 /// What a replay met.
@@ -182,8 +222,20 @@ struct Replayed {
     landed: Option<Met>,
     /// A step that did not replay exactly ([`Platform::rewind_plain`]) ended it.
     inexact: bool,
-    /// [`Goal::Before`]: the ops replayed before the one that went past the count.
+    /// [`Goal::Before`]: the ops replayed before the one that brought the clock there.
     ops: usize,
+    /// [`Goal::Before`]: the last of those in which the core executed something.
+    active: Option<usize>,
+}
+
+/// What [`Engine::replay_to_before`] found in a segment.
+enum Back {
+    /// The core stands there: the segment's ops replayed whole, and the ops that lead on.
+    There(usize, Vec<Op>),
+    /// The core executed nothing in the segment before that time.
+    Nothing,
+    /// The segment's log does not lead to where it should.
+    Gap,
 }
 
 impl Rewind {
@@ -194,6 +246,7 @@ impl Rewind {
             segs: VecDeque::new(),
             open: false,
             at_stop: false,
+            sealed: false,
             taken: 0,
             save_secs: 0.0,
         }
@@ -227,10 +280,11 @@ impl Rewind {
     }
 
     /// The log after the newest checkpoint ends here: what comes next is not recorded until a
-    /// checkpoint is taken at the next slice.
+    /// checkpoint is taken at the next slice or step.
     pub fn close(&mut self) {
         self.open = false;
         self.at_stop = false;
+        self.sealed = false;
     }
 
     /// Everything goes (a reload: another platform).
@@ -265,6 +319,7 @@ impl Rewind {
     /// Whether a checkpoint is to be taken before a slice from `now`.
     fn due(&self, now: u64) -> bool {
         !self.open
+            || self.sealed
             || self
                 .segs
                 .back()
@@ -282,13 +337,13 @@ impl Rewind {
         if let Some(prev) = self.segs.back_mut() {
             prev.end_pos.get_or_insert(pos);
         }
-        let insns = insns_of(p);
+        let clocks = (0..cores_of(p)).filter_map(|c| clock_of(p, c)).collect();
         self.segs.push_back(Segment {
             saved,
             pos,
             ops: Vec::new(),
             end_pos: None,
-            insns,
+            clocks,
         });
         while self.segs.len() > self.cfg.keep.max(1)
             || (self.segs.len() > 1 && self.bytes() > self.cfg.budget)
@@ -297,21 +352,71 @@ impl Rewind {
         }
         self.open = true;
         self.at_stop = false;
+        self.sealed = false;
         Ok(())
+    }
+
+    /// A step of `core` came to position `to_pos`.
+    fn stepped(&mut self, core: usize, to_pos: u64) {
+        let Some(seg) = self.segs.back_mut().filter(|_| self.open) else {
+            return;
+        };
+        match seg.ops.last_mut() {
+            Some(Op::Steps { core: c, to_pos: p }) if *c == core => *p = to_pos,
+            _ => seg.ops.push(Op::Steps { core, to_pos }),
+        }
     }
 }
 
-/// Each core's instruction count (`Cpu::instructions`), where the platform has a machine.
-fn insns_of<P: Platform>(p: &P) -> Vec<Option<u64>> {
-    p.machine().map_or_else(Vec::new, |m| {
-        (0..m.core_count())
-            .map(|c| m.cpu(bus::CoreId(c as u8)).instructions())
-            .collect()
-    })
+/// The cores of the platform's machine (none without one).
+fn cores_of<P: Platform>(p: &P) -> usize {
+    p.machine().map_or(0, |m| m.core_count())
 }
 
-/// The most instructions a reverse step steps forward from a slice boundary.
+/// Core `core`'s clock (`Machine::core_cycles`): the same at the same point of every replay.
+fn clock_of<P: Platform>(p: &P, core: usize) -> Option<u64> {
+    let m = p.machine()?;
+    (core < m.core_count()).then(|| m.core_cycles(bus::CoreId(core as u8)))
+}
+
+/// Core `core`'s instruction count (`Cpu::instructions`), to tell whether it executed anything
+/// between two points of one replay. Not where it is: the translator's count of the same run
+/// differs from replay to replay.
+fn count_of<P: Platform>(p: &P, core: usize) -> u64 {
+    p.machine()
+        .and_then(|m| m.cpu(bus::CoreId(core as u8)).instructions())
+        .unwrap_or(0)
+}
+
+/// Core `core`'s registers but its cycle counters (which count on while it sleeps).
+fn regs_of<P: Platform>(p: &P, core: usize) -> Option<cpu_api::Regs> {
+    let mut r = p.machine()?.cpu(bus::CoreId(core as u8)).regs().clone();
+    (r.cycles, r.cycles2) = (0, 0);
+    Some(r)
+}
+
+/// Whether core `core` waits in `IDLE`.
+fn idle<P: Platform>(p: &P, core: usize) -> bool {
+    p.machine()
+        .is_some_and(|m| m.core_state(bus::CoreId(core as u8)) == bus::CoreState::Idle)
+}
+
+/// The most quanta, and then instructions, a reverse step goes forward from a slice boundary.
 const REVERSE_STEPS_MAX: u64 = 4_000_000;
+
+/// Quanta the platform's machine has started: a step that leaves the count alone stayed inside
+/// the quantum it began in.
+fn quanta_of<P: Platform>(p: &P) -> u64 {
+    p.machine().map_or(0, |m| m.stats().quanta)
+}
+
+/// What a replay's slice or step put out, dropped.
+fn drop_output<P: Platform>(p: &mut P) {
+    p.pull_audio(&mut Vec::new());
+    p.pull_midi_out(&mut Vec::new());
+    p.pull_usb_midi(&mut Vec::new());
+    let _ = p.take_message();
+}
 
 /// `secs` seconds as a guest-time span, ns.
 pub fn secs_ns(secs: f64) -> u64 {
@@ -354,7 +459,40 @@ impl<P: Platform> Engine<P> {
         r.at_stop = stopped;
     }
 
-    /// Something the log cannot replay happened (a step, a snapshot load, GDB's writes).
+    /// One instruction of `core` (`Platform::step_instruction`), in the log: from a slice's end,
+    /// a checkpoint or another step it replays as the same step; from a stop it is the stopped
+    /// slice's own instruction, or, when it went beyond the stopped quantum (whose end a step
+    /// does not see as a run does), the log closes after it. With the log closed a checkpoint is
+    /// taken first. `seal`: the next slice starts a new checkpoint all the same.
+    pub(crate) fn step_instruction(
+        &mut self,
+        core: usize,
+        seal: bool,
+    ) -> Result<Option<(usize, u32)>, PlatformError> {
+        if self.rewind.as_ref().is_some_and(|r| !r.open) {
+            if let Err(e) = self.rewind.as_mut().expect("on").checkpoint(&mut self.p) {
+                self.status.message = format!("rewind off: {e}");
+                self.rewind = None;
+            }
+        }
+        let quanta = quanta_of(&self.p);
+        let res = self.p.step_instruction(core);
+        let pos = self.p.rewind_position();
+        let same = quanta_of(&self.p) == quanta;
+        if let Some(r) = self.rewind.as_mut() {
+            match &res {
+                // the slice's own instruction
+                Ok(_) if r.at_stop && same => {}
+                Ok(None) if !r.at_stop => r.stepped(core, pos),
+                // beyond the stopped quantum, or cut short by another core's breakpoint
+                _ => r.close(),
+            }
+            r.sealed = seal && r.open;
+        }
+        res
+    }
+
+    /// Something the log cannot replay happened (a snapshot load, GDB's writes).
     pub(crate) fn rewind_close(&mut self) {
         if let Some(r) = self.rewind.as_mut() {
             r.close();
@@ -441,12 +579,17 @@ impl<P: Platform> Engine<P> {
             Goal::Ops(n) => n,
             _ => ops.len(),
         };
-        let count = |p: &P, core: usize| insns_of(p).get(core).copied().flatten();
-        let mut junk = Vec::new();
-        let mut midi = Vec::new();
+        let mut count = match goal {
+            Goal::Before { core, .. } => count_of(&self.p, core),
+            _ => 0,
+        };
         for (j, op) in ops.iter().take(n).enumerate() {
             if j == arm_from {
-                self.rewind_arm(true);
+                if let Goal::Arrive { core, pc, .. } = goal {
+                    self.p.set_breakpoints(core, &[pc])?;
+                } else {
+                    self.rewind_arm(true);
+                }
                 self.p.rewind_landed(false);
             }
             if j == hook_from {
@@ -461,12 +604,7 @@ impl<P: Platform> Engine<P> {
                         break;
                     }
                     self.p.step(limit - now)?;
-                    junk.clear();
-                    self.p.pull_audio(&mut junk);
-                    self.p.pull_midi_out(&mut midi);
-                    self.p.pull_usb_midi(&mut midi);
-                    midi.clear();
-                    let _ = self.p.take_message();
+                    drop_output(&mut self.p);
                     if !self.p.rewind_plain() {
                         out.inexact = true;
                         return Ok(out);
@@ -476,41 +614,165 @@ impl<P: Platform> Engine<P> {
                     if hit.is_none() && watch.is_none() {
                         break;
                     }
-                    let met = Met {
-                        op: j,
-                        nth: out.met.len(),
-                        hit,
-                        watch,
-                    };
-                    match goal {
-                        Goal::Search { bound } if self.p.rewind_position() >= bound => {
-                            return Ok(out);
-                        }
-                        Goal::Stop { nth } if met.nth == nth => {
-                            out.landed = Some(met);
-                            return Ok(out);
-                        }
-                        Goal::At { pos } if self.p.rewind_position() == pos => {
-                            out.landed = Some(met);
-                            return Ok(out);
-                        }
-                        _ => out.met.push(met),
+                    if self.replay_met(goal, &mut out, j, hit, watch, None) {
+                        return Ok(out);
                     }
                 },
+                Op::Steps { core, to_pos } => {
+                    // a run from here with the breakpoints armed would stop at once
+                    if j == arm_from {
+                        for c in 0..cores_of(&self.p) {
+                            let hit = self.replay_on_break(goal, c);
+                            if hit.is_some() && self.replay_met(goal, &mut out, j, hit, None, None)
+                            {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    // where the step under way began, and the other core to leave the
+                    // breakpoint it just met first: one instruction, so that it meets the
+                    // breakpoint again (a step lifts it for as long as the step lasts)
+                    let (mut began, mut off) = (None, None);
+                    while self.p.rewind_position() < *to_pos {
+                        let began_at = *began.get_or_insert_with(|| StepStart::of(&self.p));
+                        let who = off.take().unwrap_or(*core);
+                        let other = self.p.step_instruction(who)?;
+                        drop_output(&mut self.p);
+                        let watch = self.p.take_watch();
+                        let whole = who == *core
+                            && other.is_none()
+                            && watch.is_none_or(|w| usize::from(w.core) == *core);
+                        let within = (!whole).then_some(began_at);
+                        if watch.is_some()
+                            && self.replay_met(goal, &mut out, j, None, watch, within)
+                        {
+                            return Ok(out);
+                        }
+                        // a step ends on a breakpoint without stopping at it
+                        let on = if j >= arm_from && other.is_none() {
+                            self.replay_on_break(goal, who)
+                        } else {
+                            None
+                        };
+                        let hit = other.or(on);
+                        if hit.is_some() && self.replay_met(goal, &mut out, j, hit, None, within) {
+                            return Ok(out);
+                        }
+                        if whole {
+                            began = None;
+                        } else {
+                            off = hit.map(|h| h.0).filter(|c| c != core);
+                        }
+                    }
+                }
             }
-            if let Goal::Search { bound } = goal {
+            if let Goal::Search { bound, .. } = goal {
                 if self.p.rewind_position() >= bound {
                     break;
                 }
             }
-            if let Goal::Before { core, n } = goal {
-                if count(&self.p, core).is_none_or(|c| c > n) {
+            if let Goal::Before { core, clock } | Goal::Arrive { core, clock, .. } = goal {
+                if clock_of(&self.p, core).is_none_or(|c| c >= clock) {
                     return Ok(out);
+                }
+            }
+            if let Goal::Before { core, .. } = goal {
+                let n = count_of(&self.p, core);
+                if n != count {
+                    (count, out.active) = (n, Some(j));
                 }
             }
             out.ops = j + 1;
         }
         Ok(out)
+    }
+
+    /// The breakpoint core `c` stands at, of those a replay toward `goal` has armed.
+    fn replay_on_break(&self, goal: Goal, c: usize) -> Option<(usize, u32)> {
+        let pc = self.p.machine()?.cpu(bus::CoreId(c as u8)).regs().pc;
+        let on = match goal {
+            Goal::Arrive { core, pc: at, .. } => (core, at) == (c, pc),
+            _ => self.status.breaks.contains(&(c as u8, pc)),
+        };
+        on.then_some((c, pc))
+    }
+
+    /// A stop in a replay's op `op`: noted, or the one it goes to; whether the replay ends here.
+    fn replay_met(
+        &self,
+        goal: Goal,
+        out: &mut Replayed,
+        op: usize,
+        hit: Option<(usize, u32)>,
+        watch: Option<WatchStop>,
+        within: Option<StepStart>,
+    ) -> bool {
+        let met = Met {
+            op,
+            nth: out.met.len(),
+            hit,
+            watch,
+            within,
+        };
+        let pos = self.p.rewind_position();
+        let there = match goal {
+            Goal::Search { bound, watch_at } => {
+                if pos > bound || (pos == bound && !(watch_at && watch.is_some())) {
+                    return true;
+                }
+                false
+            }
+            Goal::Stop { nth } => met.nth == nth,
+            Goal::At { pos: at } => pos == at,
+            Goal::Arrive {
+                core, clock, nth, ..
+            } => {
+                if clock_of(&self.p, core).is_none_or(|c| c >= clock) {
+                    return true;
+                }
+                nth == Some(met.nth)
+            }
+            _ => false,
+        };
+        if there {
+            out.landed = Some(met);
+        } else {
+            out.met.push(met);
+        }
+        there
+    }
+
+    /// The guest is at stop `m` of segment `i`, met in a replay: recording goes on from there.
+    fn rewind_keep_stop(&mut self, i: usize, m: &Met) {
+        let r = self.rewind.as_ref().expect("rewind on");
+        let steps = match r.segs[i].ops.get(m.op) {
+            Some(Op::Steps { core, .. }) => Some(*core),
+            _ => None,
+        };
+        let Some(core) = steps else {
+            return self.rewind_keep(i, m.op + 1, true);
+        };
+        self.rewind_keep(i, m.op, false);
+        let (pos, now, quantum) = (
+            self.p.rewind_position(),
+            self.p.guest_ns(),
+            quanta_of(&self.p),
+        );
+        let r = self.rewind.as_mut().expect("rewind on");
+        match m.within {
+            None => r.stepped(core, pos),
+            // the steps before it, then a slice's stop in the quantum they had come to
+            Some(w) if w.quantum == quantum => {
+                r.stepped(core, w.pos);
+                r.record(Op::Slice {
+                    limit: now + 1,
+                    end_ns: now,
+                    stopped: true,
+                });
+                r.at_stop = true;
+            }
+            Some(_) => r.close(),
+        }
     }
 
     /// The guest is at segment `i` with `ops` of its log replayed: the rest of the log and the
@@ -523,6 +785,7 @@ impl<P: Platform> Engine<P> {
         s.end_pos = None;
         r.open = true;
         r.at_stop = at_stop;
+        r.sealed = false;
         // the stops after here are another history's
         let pos = self.p.rewind_position();
         self.hits.retain(|h| h.1 <= pos);
@@ -632,7 +895,7 @@ impl<P: Platform> Engine<P> {
             }) => {
                 self.rewind_arm(true);
                 self.p.rewind_landed(true);
-                self.rewind_keep(i, m.op + 1, true);
+                self.rewind_keep_stop(i, &m);
                 self.rewind_landed_status(Some(&m));
                 self.status.message = format!(
                     "goto: the stop at {:.6} s ({} ms)",
@@ -718,33 +981,24 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// GDB's `bs`: core `core` back one instruction, to where it stood before it executed the
-    /// last one (the other core where the schedule has it then, as after a step). Paused
-    /// there; the log closes (a step is not in it). Returns whether it moved: not when the
-    /// ring goes back no further or the platform counts no instructions.
+    /// GDB's `bs`: core `core` back one instruction, to where it was about to execute the last
+    /// one, as a breakpoint on it stops (the other core where the schedule has it then). Paused
+    /// there. That is found in the newest segment in which the core executed something before
+    /// now ([`Engine::replay_to_before`]). Returns whether it moved: not when the ring goes back
+    /// no further or the platform has no such core.
     pub(crate) fn reverse_step(&mut self, core: usize) -> bool {
         if let Some(why) = self.rewind_refused() {
             self.status.message = why;
             return false;
         }
         let t0 = Instant::now();
-        let Some(now_n) = insns_of(&self.p).get(core).copied().flatten() else {
-            self.status.message = format!("reverse-step: core {core} counts no instructions");
+        let Some(clock) = clock_of(&self.p, core) else {
+            self.status.message = format!("reverse-step: no core {core}");
             return false;
         };
-        let target = now_n.saturating_sub(1);
+        let now = regs_of(&self.p, core);
+        let mut until = self.p.rewind_position();
         let r = self.rewind.as_ref().expect("rewind on");
-        let Some(i) = r.segs.iter().rposition(|s| {
-            s.insns
-                .get(core)
-                .copied()
-                .flatten()
-                .is_some_and(|n| n <= target)
-                && now_n > 0
-        }) else {
-            self.status.message = "reverse-step: the oldest checkpoint is the furthest back".into();
-            return false;
-        };
         let here = match self.p.rewind_save(r.segs.back().map(|s| &s.saved)) {
             Ok(s) => s,
             Err(e) => {
@@ -752,37 +1006,61 @@ impl<P: Platform> Engine<P> {
                 return false;
             }
         };
+        let starts: Vec<(u64, bool)> = r
+            .segs
+            .iter()
+            .map(|s| (s.pos, s.clocks.get(core).is_some_and(|&c| c < clock)))
+            .collect();
         self.rewind_arm(false);
-        let res = (|| -> Result<Option<usize>, PlatformError> {
-            // the last boundary at or before the count, then the core stepped to it
-            let k = self
-                .replay(i, Goal::Before { core, n: target }, usize::MAX, usize::MAX)?
-                .ops;
-            self.replay(i, Goal::Ops(k), usize::MAX, usize::MAX)?;
-            let mut steps = 0;
-            loop {
-                let n = insns_of(&self.p)
-                    .get(core)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(u64::MAX);
-                if n == target {
-                    return Ok(Some(k));
+        let mut res = Ok(None);
+        let mut why = "the oldest checkpoint is the furthest back";
+        for (i, &(pos, before)) in starts.iter().enumerate().rev() {
+            if before {
+                match self.replay_to_before(i, core, clock, until) {
+                    Ok(Back::Nothing) => {}
+                    Ok(Back::There(k, more)) => {
+                        res = Ok(Some((i, k, more)));
+                        break;
+                    }
+                    Ok(Back::Gap) => {
+                        why = "what was done before here is not in the log";
+                        break;
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
                 }
-                if n > target || steps == REVERSE_STEPS_MAX {
-                    return Ok(None);
-                }
-                self.p.step_instruction(core)?;
-                let _ = self.p.take_watch();
-                steps += 1;
             }
-        })();
+            until = pos;
+        }
+        let last = self.rewind.as_ref().map_or(0, |r| r.segs.len() - 1);
+        if let Ok(Some((i, ..))) = res.as_ref().map(|r| r.as_ref().filter(|r| r.0 == last)) {
+            // one step from there comes back to now: the replay repeated the run (in the newest
+            // segment; GDB's writes start a new one, and going back over one does not come back)
+            match self.one_step_to(*i, core, clock, now.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    res = Ok(None);
+                    why = "the replay did not come back to where the core is (the run did not \
+                           repeat)";
+                }
+                Err(e) => res = Err(e),
+            }
+        }
         self.rewind_arm(true);
         match res {
-            Ok(Some(k)) => {
+            Ok(Some((i, k, more))) => {
                 self.p.rewind_landed(true);
                 self.rewind_keep(i, k, false);
-                self.rewind_close();
+                let window = !self.gdb_attached();
+                let r = self.rewind.as_mut().expect("on");
+                r.at_stop = matches!(more.last(), Some(Op::Slice { stopped: true, .. }));
+                for op in more {
+                    r.record(op);
+                }
+                // as after the window's step
+                r.sealed = window;
                 self.rewind_landed_status(None);
                 let pc = self
                     .p
@@ -799,8 +1077,7 @@ impl<P: Platform> Engine<P> {
                     self.rewind_failed(e);
                     return false;
                 }
-                self.status.message =
-                    format!("reverse-step: core {core} did not reach the count again");
+                self.status.message = format!("reverse-step: {why}");
                 false
             }
             Err(e) => {
@@ -810,10 +1087,258 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// The guest stands at stop `m` of segment `i`, after the watched access `w`: back to where
+    /// that core was about to make it. `None`: not met again.
+    fn replay_before_access(
+        &mut self,
+        i: usize,
+        m: &Met,
+        w: &WatchStop,
+    ) -> Result<Option<Met>, PlatformError> {
+        let core = usize::from(w.core);
+        let Some(clock) = clock_of(&self.p, core) else {
+            return Ok(None);
+        };
+        // the last time it came to that instruction before now
+        let now = regs_of(&self.p, core);
+        let mut nth = None;
+        for _ in 0..2 {
+            self.rewind_arm(false);
+            let goal = Goal::Arrive {
+                core,
+                pc: w.pc,
+                clock,
+                nth,
+            };
+            let r = self.replay(i, goal, m.op, usize::MAX);
+            // that breakpoint, whether the debugger has any or not
+            self.p.set_breakpoints(core, &[])?;
+            let r = r?;
+            if let Some(b) = r.landed {
+                // that instruction, and no later one, brought the core to where it was
+                let made = self.one_step_to(i, core, clock, now.as_ref())?;
+                return Ok(made.then_some(b));
+            }
+            nth = r.met.last().map(|b| b.nth);
+            if nth.is_none() {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether one instruction of core `core` from here brings it to `regs` (its cycle counters
+    /// aside) at its clock `clock` or before (asleep after an `IDLE` its clock runs on): the
+    /// check that a replay repeated the run, which it does not where a restore is not exact
+    /// (the timed tier, [`Engine::reverse_step`]'s message says so). Segment
+    /// `i`'s checkpoint the base of the copy it comes back from.
+    fn one_step_to(
+        &mut self,
+        i: usize,
+        core: usize,
+        clock: u64,
+        regs: Option<&cpu_api::Regs>,
+    ) -> Result<bool, PlatformError> {
+        let seg = &self.rewind.as_ref().expect("rewind on").segs[i];
+        let there = self.p.rewind_save(Some(&seg.saved))?;
+        let ran = self.p.step_instruction(core);
+        let _ = self.p.take_watch();
+        drop_output(&mut self.p);
+        // or asleep after an `IDLE`, woken since by an interrupt (the step that left the sleep
+        // went on into its handler)
+        let made = ran.is_ok()
+            && clock_of(&self.p, core).is_some_and(|c| c <= clock)
+            && (regs_of(&self.p, core).as_ref() == regs || idle(&self.p, core));
+        self.p.rewind_load(&there)?;
+        Ok(made)
+    }
+
+    /// Replay segment `i`, nothing armed, to where core `core` is about to execute the last
+    /// instruction it ended at or before its clock was `clock`. `until`: the position its whole
+    /// log leads to.
+    fn replay_to_before(
+        &mut self,
+        i: usize,
+        core: usize,
+        clock: u64,
+        until: u64,
+    ) -> Result<Back, PlatformError> {
+        let goal = Goal::Before { core, clock };
+        let r = self.replay(i, goal, usize::MAX, usize::MAX)?;
+        let all = r.ops == self.rewind.as_ref().expect("rewind on").segs[i].ops.len();
+        if r.inexact || (all && self.p.rewind_position() != until) {
+            return Ok(Back::Gap);
+        }
+        // in the op that comes to that time, or else the last before it that has any
+        for j in (!all).then_some(r.ops).into_iter().chain(r.active) {
+            if let Some(more) = self.replay_within(i, j, core, clock)? {
+                return Ok(Back::There(j, more));
+            }
+        }
+        Ok(Back::Nothing)
+    }
+
+    /// [`Engine::replay_to_before`] in op `j` of segment `i`: the ops that lead there from the
+    /// op's start, or `None` when the core executed nothing in it before that time. The op is
+    /// run as it was, quantum by quantum (or step by step), and the core stepped only inside
+    /// the last quantum it executed something in.
+    fn replay_within(
+        &mut self,
+        i: usize,
+        j: usize,
+        core: usize,
+        clock: u64,
+    ) -> Result<Option<Vec<Op>>, PlatformError> {
+        self.replay(i, Goal::Ops(j), usize::MAX, usize::MAX)?;
+        let seg = &self.rewind.as_ref().expect("rewind on").segs[i];
+        let (by, end) = match seg.ops.get(j) {
+            Some(Op::Steps { core, to_pos }) => (Some(*core), *to_pos),
+            Some(Op::Slice { limit, .. }) => (None, *limit),
+            _ => return Ok(None),
+        };
+        let mark = self.p.rewind_save(Some(&seg.saved))?;
+        // the last two quanta (or steps) the core executed something in: how many come before,
+        // where they end, the core's clock after it and how much it counted. The last of all
+        // may have begun before that time and the core only run after it.
+        let mut found: [Option<(u64, u64, u64, u64)>; 2] = [None, None];
+        let mut units = 0;
+        let mut count = count_of(&self.p, core);
+        while units < REVERSE_STEPS_MAX {
+            let start_ns = self.p.guest_ns();
+            let ran = match by {
+                Some(_) if self.p.rewind_position() >= end => break,
+                None if start_ns >= end => break,
+                Some(c) => self.p.step_instruction(c).map(|_| ()),
+                // to the end of one quantum
+                None => self.p.step(1),
+            };
+            let _ = self.p.take_watch();
+            drop_output(&mut self.p);
+            let at = clock_of(&self.p, core).unwrap_or(u64::MAX);
+            let n = count_of(&self.p, core);
+            // (a run that failed went beyond now)
+            if n != count || ran.is_err() {
+                let ran = n.wrapping_sub(count);
+                found = [Some((units, start_ns, at.min(clock), ran)), found[0]];
+            }
+            if ran.is_err() || at >= clock {
+                break;
+            }
+            count = n;
+            units += 1;
+        }
+        for (units, start_ns, bound, ran) in found.into_iter().flatten() {
+            self.p.rewind_load(&mark)?;
+            let mut more = Vec::new();
+            match by {
+                Some(c) if units > 0 => {
+                    for _ in 0..units {
+                        self.p.step_instruction(c)?;
+                        let _ = self.p.take_watch();
+                    }
+                    let to_pos = self.p.rewind_position();
+                    more.push(Op::Steps { core: c, to_pos });
+                }
+                None if units > 0 => {
+                    let now = self.p.guest_ns();
+                    if start_ns > now {
+                        self.p.step(start_ns - now)?;
+                    }
+                    more.push(Op::Slice {
+                        limit: start_ns,
+                        end_ns: start_ns,
+                        stopped: false,
+                    });
+                }
+                _ => {}
+            }
+            drop_output(&mut self.p);
+            // the instructions from here that ended at or before that time
+            let start = self.p.rewind_save(Some(&mark))?;
+            let count = count_of(&self.p, core);
+            let mut steps = 0;
+            while steps < REVERSE_STEPS_MAX {
+                let ok = self.p.step_instruction(core).is_ok();
+                let _ = self.p.take_watch();
+                let at = clock_of(&self.p, core).unwrap_or(u64::MAX);
+                if !ok || at > bound {
+                    break;
+                }
+                steps += 1;
+                // asleep it has no more of this quantum, and a step would wait for its wake
+                let done = by.is_none() || count_of(&self.p, core).wrapping_sub(count) >= ran;
+                if at == bound || (done && idle(&self.p, core)) {
+                    break;
+                }
+            }
+            if steps == 0 {
+                continue;
+            }
+            self.p.rewind_load(&start)?;
+            for _ in 1..steps {
+                self.p.step_instruction(core)?;
+                let _ = self.p.take_watch();
+            }
+            drop_output(&mut self.p);
+            if steps > 1 {
+                let to_pos = self.p.rewind_position();
+                match more.last_mut() {
+                    Some(Op::Steps { core: c, to_pos: p }) if *c == core => *p = to_pos,
+                    _ => more.push(Op::Steps { core, to_pos }),
+                }
+            }
+            self.replay_to_stop(core, &mark, &mut more)?;
+            return Ok(Some(more));
+        }
+        Ok(None)
+    }
+
+    /// On to where core `core` is about to execute the next instruction, as a breakpoint there
+    /// stops: its last one may have ended its turn, and what the other core did before its next
+    /// turn is not undone with that instruction (its breakpoints there would be missed going
+    /// back). A slice's stop, added to `more` as one.
+    fn replay_to_stop(
+        &mut self,
+        core: usize,
+        mark: &Saved,
+        more: &mut Vec<Op>,
+    ) -> Result<(), PlatformError> {
+        let count = count_of(&self.p, core);
+        let after = self.p.rewind_save(Some(mark))?;
+        let (pos, now) = (self.p.rewind_position(), self.p.guest_ns());
+        let pc = self
+            .p
+            .machine()
+            .map_or(0, |m| m.cpu(bus::CoreId(core as u8)).regs().pc);
+        self.p.set_breakpoints(core, &[pc])?;
+        self.p.rewind_landed(false);
+        let ran = self.p.step(1);
+        self.p.set_breakpoints(core, &[])?;
+        ran?;
+        drop_output(&mut self.p);
+        let hit = self.p.take_break().is_some();
+        let _ = self.p.take_watch();
+        if !hit || count_of(&self.p, core) != count {
+            // an interrupt came first: after its last instruction it is
+            self.p.rewind_load(&after)?;
+        } else if self.p.rewind_position() != pos {
+            more.push(Op::Slice {
+                limit: now + 1,
+                end_ns: self.p.guest_ns(),
+                stopped: true,
+            });
+        }
+        Ok(())
+    }
+
     /// `reverse-continue`: back to the last stop at one of the debugger's breakpoints or
     /// watchpoints before now, paused there. With none in the ring the guest stays where it
     /// is. Returns whether it moved.
-    pub(crate) fn reverse_continue(&mut self) -> bool {
+    ///
+    /// `before` (GDB's `bc`): a watched access is met going back over it, so the guest stands
+    /// before the instruction that made it, its memory as it was; the access the core has just
+    /// made counts. Otherwise (the window's `rc`) it stands where the run stopped, after it.
+    pub(crate) fn reverse_continue(&mut self, before: bool) -> bool {
         if let Some(why) = self.rewind_refused() {
             self.status.message = why;
             return false;
@@ -855,7 +1380,11 @@ impl<P: Platform> Engine<P> {
                 if k > 0 && froms[k - 1] == 0 {
                     break;
                 }
-                match self.replay(i, Goal::Search { bound }, from, usize::MAX) {
+                let goal = Goal::Search {
+                    bound,
+                    watch_at: before || i != last,
+                };
+                match self.replay(i, goal, from, usize::MAX) {
                     Ok(r) => {
                         if let Some(m) = r.met.last() {
                             found = Some((from, *m));
@@ -885,9 +1414,33 @@ impl<P: Platform> Engine<P> {
                 ));
                 return false;
             };
+            let mut at = m;
+            if let (true, Some(w)) = (before, m.watch) {
+                match self.replay_before_access(i, &m, &w) {
+                    Ok(Some(b)) => at = b,
+                    // made by something other than one instruction of the core's (the ROM
+                    // model): back over it as a reverse step goes
+                    Ok(None) => {
+                        let goal = Goal::Stop { nth: m.nth };
+                        if let Err(e) = self.replay(i, goal, from, usize::MAX) {
+                            self.rewind_failed(e);
+                            return false;
+                        }
+                        self.rewind_arm(true);
+                        self.rewind_keep_stop(i, &m);
+                        let moved = self.reverse_step(usize::from(w.core));
+                        self.status.watch_hit = m.watch.filter(|_| moved);
+                        return moved;
+                    }
+                    Err(e) => {
+                        self.rewind_failed(e);
+                        return false;
+                    }
+                }
+            }
             self.rewind_arm(true);
             self.p.rewind_landed(true);
-            self.rewind_keep(i, m.op + 1, true);
+            self.rewind_keep_stop(i, &at);
             self.rewind_landed_status(Some(&m));
             let what = match (m.hit, m.watch) {
                 (Some((c, pc)), _) => format!("breakpoint: core {c} at {pc:08x}"),
@@ -949,7 +1502,7 @@ impl<P: Platform> Engine<P> {
         let Some(r) = self.rewind.as_ref() else {
             return Err("history: needs --rewind".into());
         };
-        if !r.open || r.segs.is_empty() {
+        if !r.open || r.sealed || r.segs.is_empty() {
             return Err(
                 "history: none here (the log was cut since the last checkpoint: a step, a \
                  snapshot load or a leave that ran on; it comes back at the next stop)"

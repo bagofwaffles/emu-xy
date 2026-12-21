@@ -25,12 +25,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 
-use cpu_api::{
-    AccessKind, ExcCause, Exit, HaltReason, TrapSlot, Traps, WatchRange, Watches, Width,
-};
+use cpu_api::{AccessKind, ExcCause, Exit, HaltReason, Traps, WatchRange, Watches, Width};
 
 use crate::packet::{frame, from_hex, parse_num, to_hex, Decoder, Event, INTERRUPT};
-use crate::regs;
+use crate::regs::Layout;
 use crate::target::{Resumed, Reversed, Target};
 use crate::transport::{Transport, Waited};
 
@@ -145,6 +143,8 @@ fn parse_tid(s: &[u8]) -> Option<Tid> {
 pub struct Stub {
     dec: Decoder,
     no_ack: bool,
+    /// The client's register numbering, by its `qSupported`.
+    layout: Layout,
     last: Vec<u8>,
     g_thread: usize,
     c_thread: Option<usize>,
@@ -264,13 +264,15 @@ impl Stub {
                     .clone()
                     .unwrap_or_else(|| format!("T{SIGTRAP:02x}thread:{:x};", self.g_thread + 1)),
             ),
-            b'g' => reply(to_hex(&regs::all(t.cpu(self.g_thread).regs()))),
+            b'g' => reply(to_hex(&self.layout.all(t.cpu(self.g_thread).regs()))),
             b'G' => match from_hex(rest) {
-                Some(b) if regs::set_all(t.cpu_mut(self.g_thread).regs_mut(), &b) => reply("OK"),
+                Some(b) if self.layout.set_all(t.cpu_mut(self.g_thread).regs_mut(), &b) => {
+                    reply("OK")
+                }
                 _ => reply("E01"),
             },
             b'p' => match parse_num(rest)
-                .and_then(|r| regs::get(t.cpu(self.g_thread).regs(), r as usize))
+                .and_then(|r| self.layout.get(t.cpu(self.g_thread).regs(), r as usize))
             {
                 Some(b) => reply(to_hex(&b)),
                 None => reply("E01"),
@@ -279,7 +281,9 @@ impl Stub {
                 let ok = split2(rest, b'=').and_then(|(r, v)| {
                     let v = from_hex(v)?;
                     let r = parse_num(r)? as usize;
-                    regs::set(t.cpu_mut(self.g_thread).regs_mut(), r, &v).then_some(())
+                    self.layout
+                        .set(t.cpu_mut(self.g_thread).regs_mut(), r, &v)
+                        .then_some(())
                 });
                 reply(if ok.is_some() { "OK" } else { "E01" })
             }
@@ -374,6 +378,7 @@ impl Stub {
         let n = t.threads();
         let s = String::from_utf8_lossy(p);
         Ok(if s.starts_with("qSupported") {
+            self.layout = Layout::of_client(&s);
             let reverse = if t.reverses() {
                 ";ReverseContinue+;ReverseStep+"
             } else {
@@ -388,7 +393,9 @@ impl Stub {
         } else if let Some(args) = s.strip_prefix("qXfer:features:read:") {
             match args.split_once(':') {
                 Some(("target.xml", range)) => match xfer_range(range) {
-                    Some((off, len)) => Act::Reply(xfer(regs::target_xml().as_bytes(), off, len)),
+                    Some((off, len)) => {
+                        Act::Reply(xfer(self.layout.target_xml().as_bytes(), off, len))
+                    }
                     None => reply("E01"),
                 },
                 _ => reply("E00"),
@@ -662,12 +669,11 @@ impl Stub {
             .filter(|&(_, pc)| self.kind(pc).is_some())
             .collect();
         for &(c, pc) in &sitting {
-            t.cpu_mut(c)
-                .set_traps(TrapSlot::Debug, self.traps(Some(pc)));
+            t.lift_breakpoints(c, self.traps(Some(pc)));
         }
         let r = t.step(th);
         for &(c, _) in &sitting {
-            t.cpu_mut(c).set_traps(TrapSlot::Debug, self.traps(None));
+            t.lift_breakpoints(c, self.traps(None));
         }
         r
     }

@@ -675,3 +675,47 @@ fn reverse_packets_reach_a_target_that_runs_backward() {
     assert_eq!(c.req(&mut plain, "bc"), "");
     assert_eq!(c.req(&mut plain, "bs"), "");
 }
+
+/// GNU GDB (its own `qSupported`, as version 18.1 sends it) gets the registers its `bfin`
+/// architecture has, in its numbering: it reads no description of them and refuses a `g` of
+/// another size. A client that announces none of GDB's own features keeps the full layout.
+#[test]
+fn gnu_gdb_gets_its_own_register_layout() {
+    let mut t = bare();
+    let r = t.cpu.regs_mut();
+    (r.i[0], r.usp, r.b[1], r.l[2], r.a0) = (1, 2, 3, 4, 0xff_8000_0005);
+    let mut c = Client::new();
+    c.req(
+        &mut t,
+        "qSupported:multiprocess+;swbreak+;hwbreak+;qRelocInsn+;fork-events+;vfork-events+;\
+         exec-events+;vContSupported+;QThreadEvents+;QThreadOptions+;no-resumed+;\
+         memory-tagging+;single-inf-arg+;xmlRegisters=i386;error-message+;multi-wp-addr+",
+    );
+    let xml = c.req(&mut t, "qXfer:features:read:target.xml:0,ffb");
+    assert!(xml.contains("<architecture>bfin</architecture>") && !xml.contains("<reg "));
+    let g = c.req(&mut t, "g");
+    assert_eq!(g.len(), 2 * 216, "54 registers of 4 bytes");
+    let at = |n: usize| &g[8 * n..8 * n + 8];
+    assert_eq!(at(regs::GNU_PC), le_hex(CODE_BASE));
+    for (n, v) in [
+        (16, 1),
+        (46, 2),
+        (25, 3),
+        (30, 4),
+        (32, u32::MAX),
+        (33, 0x8000_0005),
+    ] {
+        assert_eq!(at(n), le_hex(v), "{}", regs::GNU_NAMES[n]);
+        assert_eq!(c.reg32(&mut t, n), v);
+    }
+    let to = CODE_BASE + 8;
+    assert_eq!(c.req(&mut t, &format!("P35={}", le_hex(to))), "OK");
+    assert_eq!(t.cpu.regs().pc, to);
+    assert_eq!(c.req(&mut t, &format!("G{g}")), "OK");
+    assert_eq!(t.cpu.regs().pc, CODE_BASE);
+    assert_eq!(c.req(&mut t, "p36"), "E01");
+    // another client: the full layout again
+    c.req(&mut t, "qSupported:swbreak+");
+    assert_eq!(c.req(&mut t, "g").len(), 2 * regs::all(t.cpu.regs()).len());
+    assert_eq!(c.reg32(&mut t, PC), CODE_BASE);
+}

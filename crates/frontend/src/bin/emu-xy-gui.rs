@@ -573,6 +573,13 @@ fn run(t0: Instant) -> Result<(), String> {
                 f.set_boot(b.clone());
             }
             eprintln!("emu-xy-gui: boot source: {}", f.boot().describe());
+            if args.rewind.is_some() && f.cpu.tier == Tier::Timed {
+                eprintln!(
+                    "emu-xy-gui: --rewind: the timed tier does not repeat a run exactly after a \
+                     restore, so rewinds and reverse steps land near the place, not at it; \
+                     [cpu] tier = \"translator\" replays exactly (docs/frontend.md, \"Rewind\")"
+                );
+            }
             if args.usb_midi && frontend::os::with_usb_host(&mut f) {
                 eprintln!(
                     "emu-xy-gui: --usb-midi: [usb] host = true added to {}",

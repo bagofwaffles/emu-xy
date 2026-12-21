@@ -822,18 +822,21 @@ PORT 0 takes a free port, which the log names.
 - **Fast start.** A run GDB has touched writes no fast-start file. A fast-started window begins
   at the snapshot's guest time, so breakpoints in the boot are never reached: use
   `--boot-from-reset` or `--no-fast-start` to debug a boot.
-- **A Blackfin GDB.** The stub serves its own target description ([gdb.md](gdb.md),
-  "Registers"); the Blackfin+ GNU toolchain the project uses has no `bfin-elf-gdb` (binutils
-  only), so the tests drive the stub with a scripted client.
+- **A real GDB.** GNU GDB 18.1 with its `bfin` architecture attaches, runs and reverses; what was
+  checked, the commands, and what GDB does not do well: [gdb.md](gdb.md), "Running it against a real
+  GDB". It gets the register layout it insists on; other clients the stub's full one.
 - **Reverse execution** (with `--rewind`, "Rewind" below): `qSupported` offers
   `ReverseContinue+;ReverseStep+`, and GDB's `reverse-continue` (`bc`) and `reverse-stepi`
   (`bs`) are the debugger's `rc` and `rs` on GDB's breakpoints and watchpoints and the thread
-  GDB names. A reverse step replays the log to the last slice boundary before the core had
-  executed one instruction fewer than now and steps the core from there (on the OS board about
-  0.7 s, `rewind_os.rs`); it stops as a step does (`T05thread:N;`), the other core where the
-  schedule has it then. With nothing earlier in the ring the reply is
-  `T05thread:N;replaylog:begin;` and the guest stays (GDB: "No more reverse-execution
-  history"). Without `--rewind` both packets get the empty reply.
+  GDB names, with one difference: `bc` to a watchpoint goes back over the access and stands
+  before the instruction that made it, as GDB expects ([gdb.md](gdb.md), "Reverse execution"),
+  where `rc` stands after it, as the run stopped. GDB's own steps, and its steps off a breakpoint
+  before a continue, are in the rewind log. A register or memory write is not: a checkpoint is
+  taken after it, so a reverse step that goes back to after the write keeps it, and one that goes
+  past it is in the history as it was before the write. The first step after attaching takes a
+  checkpoint if there is none. With nothing earlier in the ring the reply is
+  `T05thread:N;replaylog:begin;` and the guest stays (GDB: "Reached end of recorded history").
+  Without `--rewind` both packets get the empty reply.
 - With no `--gdb` nothing of this exists: no socket, nothing polled; the emulation thread's loop
   (`runner::Driver`) keeps the same order of commands, pacing, slices and publishes.
 
@@ -848,6 +851,10 @@ panel's breakpoint back and the guest running), `quitting_the_window_ends_a_gdb_
 the window: the machine's snapshot and scheduling counters are the plain run's at the same guest
 time), `a_gdb_client_connects_over_tcp` (`runner::spawn_with` and a `GdbListener` on port 0: a
 TCP client attaches, a breakpoint, `p`, `m`, the published status, `D`, the guest runs on).
+Backward, on a guest of two `cpu-bf` cores: `gdb_steps_back_right_after_attaching`,
+`gdb_goes_back_over_a_watched_store`, `gdb_steps_back_to_after_its_own_write`,
+`gdb_steps_back_off_a_breakpoint_and_misses_no_hit`, `gdb_meets_a_breakpoint_its_steps_passed`; and
+`tests/gdb_real.rs`, a real GDB (skipped without one).
 
 ## Reload and reboot
 
@@ -942,19 +949,41 @@ by default; without it nothing of this exists.
   (tests below compare the board's state hash). A slice ends at the first quantum end at or
   after its limit, so a slice that a stop cut short and the one that resumed it end where a
   replay of the first, run through, and the second do.
-- **What the log cannot replay** closes it, and the next slice starts a new checkpoint: a step
-  (the debugger's or GDB's), a snapshot load (Ctrl+L), a replayed recording (Ctrl+P), GDB
+- **Steps** (the debugger's and GDB's) are in the log, and replay as the same steps from the end
+  of a slice or a checkpoint. From a breakpoint's stop, inside a slice, a step that stays in the
+  stopped quantum is the slice's own instruction and needs no entry. The slice after the
+  window's own steps starts a new checkpoint.
+- **What the log cannot replay** closes it, and the next slice or step starts a new checkpoint: a
+  step from a stop that went beyond the stopped quantum, a snapshot load (Ctrl+L), a replayed recording (Ctrl+P), GDB
   writing registers or memory, an input or USB MIDI while a core stands at a stop (inside the
   quantum, where a replay running through the stop would apply it at the slice's end), and
   leaving a breakpoint that took more than the stopped quantum. A checkpoint may be taken at a
   stop: the quantum the stop suspended is part of it (`bus::Machine::suspension`). A reload
   empties the ring.
-- **`rs [CORE]`** (reverse-stepi; GDB's `bs`): the core back one instruction. Each checkpoint
-  holds the cores' instruction counts; the log is replayed (nothing armed) to the last op
-  after which the core had executed no more than one instruction fewer than now, and from there
-  the core is stepped (`Platform::step_instruction`) to that count, the other core where the
-  schedule has it then, as after a step. The log closes (a step is not in it). On the OS board
-  about 0.7 s (`rewind_os.rs`: three steps forward, three back, the same state).
+- **`rs [CORE]`** (reverse-stepi; GDB's `bs`): the core back one instruction, to where it was
+  about to execute its last one, as a breakpoint on that instruction stops; the other core where
+  the schedule has it then. Where the core is is its clock (`Machine::core_cycles`), which a
+  replay repeats; its instruction count does not do for this, as the translator's count of the
+  same run differs from replay to replay (the wait loops it skipped add to it). Each checkpoint
+  holds the cores' clocks. The log is replayed (nothing armed) to the op that brings the core's
+  clock to now, and that op goes on quantum by quantum, as it ran, to the last quantum in which
+  the core executed something before now (in an earlier op or checkpoint if it slept through
+  this one); only inside that quantum the core is stepped (`Platform::step_instruction`).
+  (Stepping over quantum ends would miss what the board does there, its resets and its quantum
+  policy, and could leave the run's path.) Before it lands after the newest checkpoint, one step of
+  the core from there must come back to where it stands now (its registers, its clock); where a replay does not repeat the
+  run the reverse step is refused with that reason rather than landing elsewhere (GDB then says
+  "Reached end of recorded history"). The log goes on from there. Back over a wake from
+  `IDLE` the core stands before the `IDLE`, its last instruction. On the OS board a reverse step
+  takes 0.7 to 4 s in a release build with checkpoints every 500 ms (longest early in the boot).
+- **Exact on the untimed tiers only.** `[cpu] tier = "timed"` does not repeat a run after a
+  restore: what its translator learns of the code is not in a checkpoint, so the blocks' prices
+  and with them the schedule differ ([timing_model.md](timing_model.md), "Known limits of the
+  exact timing"). A rewind there lands near the place, not at it, and a reverse step or `rc` can
+  miss its target; the window says so at the start. Use `tier = "translator"` (or `interp`) to
+  run backward. On the factory OS board the untimed translator does not repeat the slave's
+  start-up either (about 0.6 s into the boot, where the master and the slave first talk over the
+  bridge): a rewind to there lands a few cycles away, and reverse steps there are refused.
 - **Refused** while recording (Ctrl+R: the recording's times would run backward) and, from the
   panel, while GDB has the cores (GDB's own `bc`/`bs` are under "GDB in the window").
 - **The Timeline**: with the debugger open, a Timeline section under the Debugger one

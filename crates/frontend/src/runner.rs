@@ -876,9 +876,7 @@ impl<P: Platform> Engine<P> {
                 self.status.message = outcome("delete all watchpoints", r);
             }
             DebugCommand::Step { core, count } => {
-                // a step is not a slice: the log ends here (`crate::rewind`); a history
-                // captured here goes on through the steps
-                self.rewind_close();
+                // a history captured here goes on through the steps
                 let keep = self.demand.is_some() && self.demand == Some(self.p.rewind_position());
                 if keep {
                     self.p.history_hooks(true);
@@ -890,7 +888,7 @@ impl<P: Platform> Engine<P> {
                 let mut done = 0;
                 let mut why = None;
                 while done < n {
-                    match self.p.step_instruction(usize::from(core)) {
+                    match self.step_instruction(usize::from(core), true) {
                         Ok(None) => {
                             done += 1;
                             if let Some(w) = self.p.take_watch() {
@@ -952,7 +950,7 @@ impl<P: Platform> Engine<P> {
             }
             DebugCommand::Rewind { ms } => self.rewind_by(ms as f64 / 1e3),
             DebugCommand::ReverseContinue => {
-                self.reverse_continue();
+                self.reverse_continue(false);
             }
             DebugCommand::ReverseStep { core } => {
                 self.reverse_step(usize::from(core));

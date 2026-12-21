@@ -26,7 +26,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 
 use bus::{CoreId, CoreState, Machine};
-use cpu_api::{AccessKind, Bus, BusFault, Cpu, Exit, WatchHit, Watches, Width};
+use cpu_api::{AccessKind, Bus, BusFault, Cpu, Exit, TrapSlot, Traps, WatchHit, Watches, Width};
 use gdb::transport::TcpTransport;
 use gdb::{Resumed, Reversed, Session, Stub, Target, Transport};
 
@@ -206,6 +206,8 @@ impl<P: Platform> WindowTarget<'_, P> {
             };
         }
         if !moved {
+            // GDB says only that its history ends here
+            eprintln!("emu-xy-gui: GDB: {}", s.message);
             return Reversed::Begin;
         }
         if let Some(t) = step {
@@ -232,11 +234,10 @@ impl<P: Platform> WindowTarget<'_, P> {
     /// One instruction of core `t` (`Platform::step_instruction`) and how it ended.
     fn step_once(&mut self, t: usize) -> Resumed {
         let eng = &mut self.d.eng;
-        eng.rewind_close();
         eng.status.paused = true;
         eng.status.hit = None;
         eng.status.watch_hit = None;
-        let r = eng.platform_mut().step_instruction(t);
+        let r = eng.step_instruction(t, false);
         eng.status.guest_ns = eng.platform().guest_ns();
         match r {
             Ok(None) => match eng.platform_mut().take_watch() {
@@ -343,6 +344,14 @@ impl<P: Platform> Target for WindowTarget<'_, P> {
         r
     }
 
+    /// Not [`WindowTarget::cpu_mut`]: a breakpoint lifted for a step changes nothing the guest
+    /// does, so the rewind log goes on.
+    fn lift_breakpoints(&mut self, t: usize, traps: Traps) {
+        self.m_mut()
+            .cpu_mut(id(t))
+            .set_traps(TrapSlot::Debug, traps);
+    }
+
     fn set_breakpoints(&mut self, addrs: &[u32]) -> bool {
         self.d.eng.gdb_set_breakpoints(addrs)
     }
@@ -374,7 +383,7 @@ impl<P: Platform> Target for WindowTarget<'_, P> {
     fn reverse_continue(&mut self) -> Option<Reversed> {
         self.d.eng.rewind()?;
         self.watch = None;
-        let moved = self.d.eng.reverse_continue();
+        let moved = self.d.eng.reverse_continue(true);
         let r = self.reversed(moved, None);
         self.d.publish(None);
         Some(r)
