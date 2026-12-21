@@ -40,7 +40,8 @@ reset values and the other measured behaviour from them (`docs/devices/measured.
   `known-case-timer.tsv` and `known-slave.tsv` the same for the other passes (the case list by
   case and step); the records of 2026-12-20 have `known-case-timer2.tsv`, `known-case-timer6.tsv`
   (`-u2`, `-unarmed`), `known-case-coretimer.tsv` (`-k3`, `-unarmed`), `known-mask-bits.tsv`
-  and `known-stage-bootloader.tsv` (`-slave`).
+  and `known-stage-bootloader.tsv` (`-slave`); those of 2026-12-21 `known-case-mdma0.tsv` (`-m1`,
+  `-unarmed`) and `known-case-sec.tsv` (`-s1`, `-unarmed`, `-unarmed-after`).
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -1221,8 +1222,10 @@ and report) and the same messages as `case-timer`.
 
 ## MDMA0 memory to memory (`--pass case-mdma0`)
 
-Not yet run on a unit. A case pass of its own (`cases/mdma0.case`, `build/cases-case-mdma0.bin`,
-routine `69773c2a4586f4b1`, plan `742c7d69b2254826`, M0 alone `c6e1d570a42af6cf`) on memory DMA
+Run on a unit on 2026-12-21 (routine `69773c2a4586f4b1`; M7 and M8 refused by its guard, below:
+they wait for a second run with routine `33d5dc0a232088ca`). A case pass of its own
+(`cases/mdma0.case`, `build/cases-case-mdma0.bin`, routine `33d5dc0a232088ca`, plan
+`742c7d69b2254826`, M1 alone `cf0cae3c537516e3`, M0 alone `c6e1d570a42af6cf`) on memory DMA
 stream 0: DMA16 its source (memory read), DMA17 its destination (memory write) (HRM Table 19-5).
 The other tiers' rows, routines and plans are unchanged (their builds are byte for byte as
 before; the new code is in this tier's build only). The expectations are the ADSP-BF70x HRM's,
@@ -1234,17 +1237,17 @@ its source; where the manual leaves a choice open, the line says it is emu-xy's 
 | Case | Measures | The manual says |
 | --- | --- | --- |
 | M0 | reads only, not armed: both channels' registers, `SEC0_SCTL54`/`55`, `SSTAT54`/`55`, `SEC0_FCTL`, the timers, `WDOG0` | the read pass's fixture: `CFG` 0, `STAT` `6000` (the bus widths), the SEC rows 0, `FCTL` 0 |
-| M1 | register mode, 1-D, 32-bit, 1 KiB; `CFG` and `STAT` while running; the time to `IRQDONE`; `SSTAT55`'s pending bit with `SEN` set and `IEN` clear; the write-1-to-clears | `STAT` `6200` running, `6001` done; destination as the source, nothing past it; `PND` set and kept after `IRQDONE` is cleared, cleared by a write of 1; at least 256 SCLK0 counts (MDMA0's ceiling, p. 767); 768 within 128 is emu-xy's choice (the unit bench's 3 cycles a byte) |
+| M1 | register mode, 1-D, 32-bit, 1 KiB; `CFG` and `STAT` while running; the time to `IRQDONE`; `SSTAT55`'s pending bit with `SEN` set and `IEN` clear; the write-1-to-clears | `STAT` `6200` running (the unit: `76200`, `FIFOFILL` 7), `6001` done; destination as the source, nothing past it; `PND` set and kept after `IRQDONE` is cleared, cleared by a write of 1; at least 256 SCLK0 counts (MDMA0's ceiling, p. 767); the unit's 2724 within 128 (first 768, the unit bench's 3 cycles a byte); `SSTAT54` pending (the unit: the destination's enable, the source's data request) |
 | M2 | 2-D destination: 3 rows of 16 words, `YMOD` 68, so the rows start 128 bytes apart | the rows land with the gaps between them untouched; one `IRQDONE`, at the end (`INT` on Y) |
 | M3 | 8-bit elements, 64 bytes, to a destination one byte in | every byte one up; the byte below and the byte after stay 0 |
 | M4 | 16-bit elements to a destination two bytes in | as M3 |
-| M5 | `MSIZE` 8, 4088 bytes, timed | the bytes as they are; at least 1022 counts; 3066 within 256 is emu-xy's choice |
-| M6 | a stop: the destination's `EN` cleared about 400 cycles after the start of a 2044-byte copy | no `IRQDONE`; the copy stops short (its last word not written) |
+| M5 | `MSIZE` 8, 4088 bytes, timed | the bytes as they are; at least 1022 counts; the unit's 5141 within 256 (first 3066) |
+| M6 | a stop: the destination's `EN` cleared about 400 cycles after the start of a 2044-byte copy | no `IRQDONE`; the copy stops short (its last word not written); the unit: `STAT` `36000` |
 | M7 | descriptor list (`FLOW` 4, `NDSIZE` 4) on both channels | the descriptors' `CFG` loaded, `DSCPTR_CUR` past the set, the 256 bytes copied |
 | M8 | descriptor array (`FLOW` 5, `NDSIZE` 3) | as M7, the destination's start from its descriptor (+`400`) |
 | M9 | a 32-bit destination at `+2` | an alignment error: `STAT` `6022` (`IRQERR`, `ERRC` 2), nothing written |
 | M10 | `INT` 2 (on Y) in a 1-D transfer | a configuration error: `STAT` `6002`, nothing written |
-| M11 | the manual's own order: the source enabled first, the destination about 30000 cycles later | the source waits for its partner (`STAT` `6200`), then the copy as M1 |
+| M11 | the manual's own order: the source enabled first, the destination about 30000 cycles later | the source waits for its partner (`STAT` `6200`; the unit: `76200`), then the copy as M1 |
 
 Why this is safe on the test OS. The test OS does not use MDMA0: its display path is MDMA2
 (DMA20/21) and its CRC is on MDMA1 (DMA18); the unit's read pass has DMA16/17 idle (`CFG` 0,
@@ -1267,6 +1270,19 @@ Why this is safe on the test OS. The test OS does not use MDMA0: its display pat
 - A start (`EN` written to either `CFG`) is refused (error 7, the case aborts into its restore)
   unless the case itself wrote every guarded word: both channels' registers and every
   descriptor word, the counts nonzero. A start can never use a value left from before the case.
+  One exception since 2026-12-21 (`guard_running` in `sweep.py`, routine `33d5dc0a232088ca`):
+  the *other* channel's `DSCPTR_CUR`, while that channel's `CFG` reads `EN` set, need only point
+  inside the descriptor sets (`89ff0000`-`89ff00fc`, word aligned). On the unit the destination
+  of M7 and M8, enabled first in a descriptor flow, fetched its set at its enable and left
+  `DSCPTR_CUR` past it (`89ff0054`, `89ff00d0`), outside that word's exact bound, so the source's
+  start was refused and neither case ran. The exception is safe: the channel being started is
+  always held to the exact value; the other channel has already passed the guard at its own
+  start and has fetched its set, whose `CFG` word the masks keep at `FLOW` stop and `NDSIZE` 0,
+  so it never reads its pointer again; and the pointer still cannot leave the descriptor block.
+  Every address either channel can reach is as before: the data windows `89fe0000`-`89feffff`
+  and the descriptor words `89ff0000`-`89ff00ff`. The enable order stays as it was (the
+  destination first, as M1): the source first (M11's order) would only move the problem to the
+  destination's start, the source's own fetch advancing its `DSCPTR_CUR`.
 - MDMA0 is the one DMA that may reach system MMR space (p. 767). With the masks above no
   register or descriptor can hold an address outside the windows.
 - The restore, on every path: DMA17's `CFG` then DMA16's put back (0: stopped), then the SEC
@@ -1293,27 +1309,52 @@ refusals, the guard table, the other tiers' builds, the stand-in sessions (unarm
 every case armed and put back; a stale word refused; a busy channel or a source in use refused
 before any write) and the dry run.
 
-In emu-xy (`sweep.py emu --pass case-mdma0 --timed`, about 45 s, and with
-`--reference-compatible`; two runs of each give the same records): every case `done`, every
-register put back. Against the manual:
+On the unit (2026-12-21, waffle-boot 0.9.66, test OS `b11e9a21`; fixtures
+`unit-master-p2-case-mdma0{,-m1,-unarmed}.tsv`): M0, M2, M3 and M4 as the manual. M1: `STAT`
+`76200` while running (`FIFOFILL`, bits 18:16, is live: 7, full; M1 run alone read `36200`), done
+2724 counts after the start, and `SSTAT54` pending as well as `SSTAT55`: the destination's
+enable, its source not yet enabled, is the source's peripheral data request (HRM p. 19-36). M5:
+5141 counts. M6: the stop works: `STAT` `36000`, no `IRQDONE`, 47 of 511 words written, the
+source `76000` after its own stop, 73 words read. M9 and M10: the errors as the manual (`6022`,
+`6002`), nothing written; the alignment error's W1C clears `ERRC` with it, the configuration
+error stays while the channel is enabled. M11: the source waits with its FIFO full (`76200`),
+streams at `16200`, then the copy as M1. M7 and M8: refused at the source's start (above).
 
-- M0, M2, M3, M4: as the manual.
-- M1: as the manual but the time: `IRQDONE` 1041 counts after the start. On the board `sweep.py`
-  runs, MDMA0 completes 4000 core cycles after its start whatever its length (the paced rate
-  applies only when both cores keep exact memory time, `DmaPacing` in `crates/devices/src/dma.rs`).
-- M5: the same, 1033 counts for 4088 bytes.
-- M6: the copy is not stopped: emu-xy moves the whole stream at the destination's start, so
-  `IRQDONE` is set and the last word written.
-- M7, M8: descriptor modes are not paired as MDMA0: each channel loads nothing, `CFG` reads as
-  written, `DSCPTR_CUR` stays at the set's start, nothing is copied.
-- M9, M10: no alignment or configuration error: `STAT` `6001` and the bytes copied.
-- M11: emu-xy's source runs alone as a generic channel and completes at once (`STAT` `6000` before
-  the destination starts); the destination then waits for a source that has finished (`6200`),
-  and nothing is copied.
-- With `--reference-compatible` also: `STAT` reads without its bus-width fields (`0000` for
-  `6000`, `0001` for `6001`, `0100` for `6200`), as the reference.
+In emu-xy (`sweep.py emu --pass case-mdma0 --timed`, about 45 s; two runs give the same
+records): MDMA0 now follows the unit under `[strict] mdma0_hardware` (on by default;
+`docs/devices/dma.md`): every case `done`, every register put back, and no difference from the
+unit but M7 and M8, which the unit did not run (`known-case-mdma0.tsv`). The stream's time is
+348 core cycles plus 39.5 an element, fitted to M1 and M5 (two points; M1 2628 counts against the
+unit's 2724, M5 5161 against 5141). M7 and M8 run as the manual predicts (the descriptors' `CFG`
+loaded, `DSCPTR_CUR` past the set, the words copied): not measured. M1 run alone: `FIFOFILL` 7
+where the unit read 3 (known: the fill level from one moment to the next is not modelled).
 
-### At the unit (not yet run)
+With `--reference-compatible --dma-stat-hardware` (the reference's readings but DMA `STAT`'s, so
+that only MDMA0's own model shows) MDMA0 is as before: the time 4000 core cycles whatever the
+length (1041 and 1033 counts), the stop not stopping the copy, no errors, the source first
+completing alone and M11 copying nothing, no `SSTAT54`: 15 entries of the known list, their
+`setting` `reference-compatible`. Plain `--reference-compatible` also reads `STAT` without its
+bus-width fields (`0000` for `6000`).
+
+Counts, against `unit-master-p2-case-mdma0.tsv` (`compare`, no known list): before (tree
+`4269bed`) 44 differences (15 rows of M1, M5, M6, M9, M10, M11 and 29 of M7 and M8); after 29
+(M7 and M8 alone); the reference-compatible setting with `--dma-stat-hardware` 44, as before.
+
+### At the unit: M7 and M8 again
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3 (build `b11e9a21`), and the
+owner's go for tier `case-mdma0`. Nothing else in the plan changed (plan `742c7d69b2254826`);
+the routine is `33d5dc0a232088ca`.
+
+1. `sweep.py unit --pass case-mdma0 --dry-run --i-have-the-owners-go-for-tier case-mdma0`: check
+   the guard line names the running-channel bound on `DMA16_DSCPTR_CUR` and `DMA17_DSCPTR_CUR`.
+2. M0 unarmed as below (step 2), then `--cases M7,M8` with the go, `--session
+   build/unit-session-mdma0-m78 --out build/unit-master-p2-case-mdma0-m78.tsv`: expect
+   `M7.end done` and `M8.end done` and `held` on every restore row.
+3. `sweep.py emu --pass case-mdma0 --cases M7,M8 --timed ...`, then `compare`. emu-xy predicts
+   the manual's readings (the case file's `exact` rows); a difference is the descriptor model's.
+
+### At the unit (the first run, 2026-12-21)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3 (it must be build
 `b11e9a21`, the one the fixtures name). About five minutes with the owner at the unit.
@@ -1344,9 +1385,10 @@ idle) before `--resume`, which leaves the hung case out.
 
 ## SEC latching (`--pass case-sec`)
 
-Not yet run on a unit. What T12 above left out, as a tier of its own (`cases/sec.case`,
-`build/cases-case-sec.bin`, routine `263ce8e75aaf4e4f`, plan `743a67435cb80c31`, S0 alone
-`ff84aa127478ab37`): how SEC0 latches one source the test OS never enables. The source is 18,
+Run on a unit on 2026-12-21 (S0 to S4, then S5 alone on the same boot, joined into one record;
+S1 alone first; the unarmed S0 before and after). What T12 above left out, as a tier of its own
+(`cases/sec.case`, `build/cases-case-sec.bin`, routine `263ce8e75aaf4e4f`, plan
+`743a67435cb80c31`, S1 alone `30a73e260d97f011`, S0 alone `ff84aa127478ab37`): how SEC0 latches one source the test OS never enables. The source is 18,
 `TIMER0_TMR7` (HRM Table 8-2), driven by `SEC0_RAISE` and by timer 7's data request. The
 expectations are the HRM's chapter 8: `SCTL` Table 8-26, `SSTAT` Table 8-27, `RAISE` Table 8-25,
 `END` Table 8-12, the interrupt flow pp. 8-9 to 8-11; timer 7's request a level source (Table
@@ -1358,7 +1400,7 @@ expectations are the HRM's chapter 8: `SCTL` Table 8-26, `SSTAT` Table 8-27, `RA
 | S1 | `RAISE` of 18 with `SCTL18` 0 (`SEN` clear); `RAISE` read back | `PND` set (`SEN` gates only the source's input signal); `RAISE` reads 18 (R/W); `PND` cleared by a write of 1 |
 | S2 | `RAISE` with `SEN`, level then edge: `PND`, a write of 1 to `ACT`, to `PND`, a raise while pending | `PND` set; `ACT` write leaves it; `PND` write clears it for good; a second raise sets no `ERR` (`ERREN` clear) |
 | S3 | `SCTL18`'s `PRIO`, `GRP`, `ES`, `SEN` written and read back | as written; nothing pends |
-| S4 | timer 7's request (its latch held set) as source 18's input: level, edge, `SEN` set while the input is asserted | level: a write of 1 to `PND` is undone while the input is asserted, and sticks once the timer's latch is cleared; edge: it sticks at once; an enable with the input asserted pends a level source, not an edge one (the last two are emu-xy's reading: the manual gives the sensitivity, not the timing) |
+| S4 | timer 7's request (its latch held set) as source 18's input: level, edge, `SEN` set while the input is asserted | level: a write of 1 to `PND` is undone while the input is asserted, and sticks once the timer's latch is cleared; edge: it sticks at once; an enable with the input asserted pends a level source (and, the unit showed, an edge one: the plan had predicted not) |
 | S5 | `SEC0_END` of 18 while pending and not active | `ACT` stays 0, `PND` stays set, no end error (`ERREN` clear), `END` reads 18 |
 
 Why this is safe on the test OS. The test OS enables sources 3 (WDOG0), 48 (UART0 status) and
@@ -1388,21 +1430,30 @@ its own rows only. `selftest --pass case-sec` runs the real routine with the tim
 compiler's refusals, the pre-flight, unarmed S0 only, an armed stand-in session put back and the
 dry run.
 
-In emu-xy (`sweep.py emu --pass case-sec --timed`, about 20 s, and with `--reference-compatible`;
-two runs of each give the same records): every case `done`, every register put back. Against
-the manual:
+On the unit (2026-12-21; fixtures `unit-master-p2-case-sec{,-s1,-unarmed,-unarmed-after}.tsv`):
+S0, S2, S3 and S5 as the manual (S5: `SEC0_END` of a pending, inactive source changes nothing,
+`END` reads back `12`). S1: the raise with `SEN` clear pends (`SSTAT18` `100`) and `RAISE` reads
+back `12`, as the manual. S4: a level source re-pends at once after a write of 1 while timer 7's
+latch is set (steps 24 and 27), and setting `SEN` with the input asserted pends the source, edge
+(step 63, where the plan had 0) and level (65). The unarmed S0 after the armed cases read
+`RAISE` `12`, left by them.
 
-- S0, S2, S3, S5: as the manual. (S0's `CPND0` and `CACT0` read 0 in emu-xy, `44d` in the read
-  pass; reported rows.)
-- S1: a raise with `SEN` clear is dropped (emu-xy treats a raise as the source's input):
-  `SSTAT18` 0; `RAISE` reads 0 (a write is an action, not stored).
-- S4: no level: the write of 1 to `PND` sticks while timer 7's latch is set, and an enable with
-  the latch set pends nothing (emu-xy raises the source once per request). The edge rows are as
-  the manual.
-- With `--reference-compatible` also: timer 7's first request (IRQMODE 1) one period late,
-  about 20000 counts in place of 4000, the reference's timer (as `case-timer`'s T4).
+In emu-xy (`sweep.py emu --pass case-sec --timed`, about 20 s; two runs give the same records):
+the SEC now follows the unit under `[strict] sec_hardware` (on by default,
+`docs/devices/sec.md`): a software raise is not gated by `SEN` and `RAISE` reads back; timer 7's
+latched request is source 18's input, so the level and enable rows read as the unit's. Every case
+`done`, every register put back, no difference from the unit.
 
-### At the unit (not yet run)
+With `--reference-compatible --gp-timer-hardware` (as `case-timer2`; without the GP timers' rules
+timer 7's first request comes one period late, about 20000 counts in place of 4000) the SEC is as
+before: S1's raise dropped and `RAISE` reading 0, S4's W1C sticking and the enable pending
+nothing: 6 entries of the known list, `reference-compatible`.
+
+Counts, against `unit-master-p2-case-sec.tsv` (no known list): before (tree `4269bed`) 6
+differences (S1 steps 11 and 12, S4 steps 24, 27, 63, 65); after 0; reference-compatible with
+`--gp-timer-hardware` the same 6.
+
+### At the unit (the run of 2026-12-21)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3 (build `b11e9a21`). About
 three minutes with the owner at the unit.

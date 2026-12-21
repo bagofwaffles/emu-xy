@@ -645,7 +645,8 @@ def script(reqs, start_ns, pre=()):
 
 # `[os]` lines every emulator board gets (`--no-presets`: `reset_values = false`).
 OS_KEYS = []
-STRICT_KEYS = []                # the board's [strict] keys (--reference-compatible, --gp-timer-hardware)
+STRICT_KEYS = []                # the board's [strict] keys (--reference-compatible, --gp-timer-hardware,
+                                # --dma-stat-hardware)
 
 
 def current_setting():
@@ -1995,7 +1996,12 @@ CASE_TIERS['case-coretimer'] = dict(
 # start address plus extent leaves its window (README), and a start of either channel (a CFG
 # write with EN set) is refused by the routine itself unless every guarded word (both channels'
 # address, count and pointer registers and every descriptor word) holds a value of its masks, the
-# counts nonzero (`guard`). The fill and flush ops write and invalidate only those windows.
+# counts nonzero (`guard`). One exception (`guard_running`): the other channel's DSCPTR_CUR, while
+# that channel is enabled, need only point inside the descriptor sets (89ff0000-89ff00fc, word
+# aligned). A channel that has fetched its descriptor (the unit's M7 and M8, 2026-12-21) leaves
+# DSCPTR_CUR past the words it read, and its fetched CFG is FLOW stop with NDSIZE 0 (the
+# descriptor words' masks), so it never reads the pointer again; the channel being started is
+# always held to its exact value. The fill and flush ops write and invalidate only those windows.
 MDMA_SRC, MDMA_DST, MDMA_DESC = 0x89FE0000, 0x89FE8000, 0x89FF0000
 MDMA_WIN = 0x8000                       # each data window, bytes
 MDMA_DESC_END = MDMA_DESC + 0x100
@@ -2048,6 +2054,10 @@ CASE_TIERS['case-mdma0'] = dict(
               (0x2008D030, 0x707), (0x200049B0, 0xFFFFFFFF), (0x200049B8, 0xFFFFFFFF),
               (0x200049B4, 0x302), (0x200049BC, 0x302)],
     names=MDMA_NAMES, guard=_mdma_guard, guard_on=(0x2008C008, 0x2008D008),
+    # {guarded word: (its channel's CFG, keep clear, keep set)}: the bound while that channel is
+    # enabled and another register is being started (the comment above)
+    guard_running={'DMA16_DSCPTR_CUR': (0x2008C008, 0x7600FF03, 0x89FF0000),
+                   'DMA17_DSCPTR_CUR': (0x2008D008, 0x7600FF03, 0x89FF0000)},
     fill=(MDMA_SRC, MDMA_DESC), flush=(MDMA_SRC, MDMA_DESC_END), fill_max=0x2000,
     # DMA_CFG.FLOW values a case may write: stop, descriptor list, descriptor array (Table 19-26)
     flows={'DMA16_CFG': (0, 4, 5), 'DMA17_CFG': (0, 4, 5)},
@@ -2532,20 +2542,35 @@ def case_tables(tier, allow, pins=None, reads=None):
             'GTAB': guard_table(t, allow)}
 
 
+def guard_bounds(t, name, clear, keep, start, enabled):
+    """The masks guarded word `name` (writes.tsv's `clear`, `keep`) is held to when the
+    register `start` is being written with EN: its `guard_running` bound when its channel's CFG
+    is another register and `enabled` (a callable reading that CFG) has EN set, else its own."""
+    r = t.get('guard_running', {}).get(name)
+    if r and r[0] != start and enabled(r[0]) & 1:
+        return r[1], r[2]
+    return clear, keep
+
+
 def guard_table(t, allow):
-    """The guarded words, {address, keep clear, keep set, nonzero}: each must hold a value of
-    its writes.tsv masks (and not 0 when marked) for the routine to let a start through. The
-    allow list's own masks, so the table and the write checks cannot disagree."""
+    """The guarded words, {address, keep clear, keep set, nonzero, owner CFG, running keep
+    clear, running keep set}: each must hold a value of its writes.tsv masks (and not 0 when
+    marked) for the routine to let a start through, or of its running masks while its owner
+    CFG, another register than the one being started, has EN set (`guard_running`; owner 0 for
+    the rest). The allow list's own masks, so the table and the write checks cannot
+    disagree."""
     g = t.get('guard')
     if not g:
         return []
-    rows = [(a, clear, keep, 1 if g[name] else 0) for a, name, clear, keep, *_ in allow
-            if name in g]
+    run = t.get('guard_running', {})
+    rows = [(a, clear, keep, 1 if g[name] else 0) + (run[name] if name in run else
+                                                     (0, clear, keep))
+            for a, name, clear, keep, *_ in allow if name in g]
     if len(rows) != len(g):
         sys.exit('writes.tsv: the guarded words %s have no row of the tier'
                  % ', '.join(sorted(set(g) - {n for _, n, *_ in allow})))
     return ['\t.global _gtab', '_gtab:', '\t.long %d' % len(rows)] + [
-        '\t.long %#x, %#x, %#x, %d' % r for r in rows]
+        '\t.long %#x, %#x, %#x, %d, %#x, %#x, %#x' % r for r in rows]
 
 
 def guard_lines(t):
@@ -2596,14 +2621,19 @@ def extra_ops(t):
            '\t[P5 + V_ABORTA] = R4;', '\t[P5 + V_ABORTV] = R7;', '\tJUMP _ret_fail;', '']
     if t.get('guard'):
         ops += ['/* _guard: CC set when every word of _gtab holds a value of its masks (and not',
-                ' * 0 when marked). Uses R0-R3, P0-P2 (through _rd). */',
+                ' * 0 when marked): its running masks when its owner CFG is not R4 (the register',
+                ' * being started) and reads EN set. Uses R0-R3, P0-P2 (through _rd), R5, R6. */',
                 '_guard:', '\t[--SP] = RETS;', '\t[--SP] = (R7:4, P5:3);', '\tLDA P3, _gtab',
                 '\tR7 = [P3++];', '1:\tCC = R7 == 0;', '\tIF CC JUMP 3f;', '\tR7 += -1;',
-                '\tR0 = [P3];', '\tCALL _rd;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 4];',
-                '\tR1 = R1 & R0;', '\tCC = R1 == 0;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 8];',
+                '\tR0 = [P3];', '\tCALL _rd;', '\tIF !CC JUMP 4f;', '\tR5 = R0;',
+                '\tR6 = 0;', '\tR0 = [P3 + 16];', '\tCC = R0 == 0;', '\tIF CC JUMP 6f;',
+                '\tCC = R0 == R4;', '\tIF CC JUMP 6f;', '\tCALL _rd;', '\tIF !CC JUMP 4f;',
+                '\tCC = BITTST(R0, 0);', '\tIF !CC JUMP 6f;', '\tR6 = 16;',
+                '6:\tP0 = R6;', '\tP0 = P3 + P0;', '\tR0 = R5;', '\tR1 = [P0 + 4];',
+                '\tR1 = R1 & R0;', '\tCC = R1 == 0;', '\tIF !CC JUMP 4f;', '\tR1 = [P0 + 8];',
                 '\tR2 = R1 & R0;', '\tCC = R2 == R1;', '\tIF !CC JUMP 4f;', '\tR1 = [P3 + 12];',
                 '\tCC = R1 == 0;', '\tIF CC JUMP 2f;', '\tCC = R0 == 0;', '\tIF CC JUMP 4f;',
-                '2:\tP3 += 16;', '\tJUMP 1b;', '3:\tCC = R0 == R0;', '\tJUMP 5f;',
+                '2:\tP3 += 28;', '\tJUMP 1b;', '3:\tCC = R0 == R0;', '\tJUMP 5f;',
                 '4:\tCC = R0 < R0;', '5:\t(R7:4, P5:3) = [SP++];', '\tRETS = [SP++];', '\tRTS;',
                 '']
     return ops
@@ -4526,6 +4556,8 @@ class FakeMonitor:
                         if gname not in t['guard']:
                             continue
                         good, gv = rd(g)
+                        gclear, gset = guard_bounds(t, gname, gclear, gset, a,
+                                                    lambda c: rd(c)[1])
                         if not good or gv & gclear or gv & gset != gset or (
                                 t['guard'][gname] and not gv):
                             return fail(A_REFUSED, a, RF_GUARD)
@@ -4877,10 +4909,12 @@ class FakeMonitor:
         self.regs[a] = val
 
     def mdma_wr(self, a, val):
-        """MDMA0's stand-in: the latches write-1-to-clear; a CFG write that leaves both
-        channels enabled runs the stream at once (register mode, 1-D or 2-D, or one descriptor
-        set of the list or array), sets IRQDONE where INT asks and the SEC source's pending
-        where SEN is set. No error, no timing."""
+        """MDMA0's stand-in: the latches write-1-to-clear; a CFG write with EN in a descriptor
+        flow fetches the channel's set at once (list from DSCPTR_NXT, array from DSCPTR_CUR,
+        DSCPTR_CUR left past it, as the unit's M7 and M8 showed); a CFG write that leaves both
+        channels enabled runs the stream at once (register mode, 1-D or 2-D, or the fetched
+        set), sets IRQDONE where INT asks and the SEC source's pending where SEN is set. No
+        error, no timing."""
         self.writes.append((a, val))
         w1c = {0x2008C030: 0x7, 0x2008D030: 0x7, 0x200049B4: 0x302, 0x200049BC: 0x302}
         if a in w1c:
@@ -4889,24 +4923,22 @@ class FakeMonitor:
         self.regs[a] = val
         if a not in (0x2008C008, 0x2008D008) or not (val & 1):
             return
+        base = a - 8
+        flow, nd = (val >> 12) & 7, (val >> 16) & 7
+        if flow in (4, 5):
+            order = MDMA_LIST if flow == 4 else MDMA_ARRAY
+            cur = self.regs.get(base + (0 if flow == 4 else 0x24), 0)
+            offs = {'NXT': 0, 'ADDR': 4, 'CFG': 8, 'XCNT': 0xC, 'XMOD': 0x10,
+                    'YCNT': 0x14, 'YMOD': 0x18}
+            for k in range(min(nd + 1, len(order))):
+                self.regs[base + offs[order[k]]] = self.value(cur + 4 * k, 4)
+            self.regs[base + 0x24] = cur + 4 * min(nd + 1, len(order))
         if not (self.regs.get(0x2008C008, 0) & 1 and self.regs.get(0x2008D008, 0) & 1):
             return
         walks = []
         for base in (0x2008C000, 0x2008D000):
             g = lambda off: self.regs.get(base + off, 0)
             cfg = g(8)
-            flow, nd = (cfg >> 12) & 7, (cfg >> 16) & 7
-            if flow in (4, 5):
-                if flow == 4:
-                    self.regs[base + 0x24] = g(0)
-                order = MDMA_LIST if flow == 4 else MDMA_ARRAY
-                cur = g(0x24)
-                offs = {'NXT': 0, 'ADDR': 4, 'CFG': 8, 'XCNT': 0xC, 'XMOD': 0x10,
-                        'YCNT': 0x14, 'YMOD': 0x18}
-                for k in range(min(nd + 1, len(order))):
-                    self.regs[base + offs[order[k]]] = self.value(cur + 4 * k, 4)
-                self.regs[base + 0x24] = cur + 4 * min(nd + 1, len(order))
-                cfg = g(8)
             size = 1 << ((cfg >> 8) & 7)
             xc, xm, yc, ym = g(0xC), g(0x10), g(0x14), g(0x18)
             rows = yc if cfg & (1 << 26) else 1
@@ -6909,6 +6941,10 @@ def main():
                     help='emu, emu-session: the GP timers\' hardware-true rules (the board\'s '
                          '`[strict] gp_timer_hardware = true`, docs/board.md): the default, so '
                          'this matters only with --reference-compatible')
+    ap.add_argument('--dma-stat-hardware', action='store_true',
+                    help='emu, emu-session: DMA STAT as a unit reads it (the board\'s `[strict] '
+                         'dma_stat_hardware = true`, docs/board.md): the default, so this matters '
+                         'only with --reference-compatible')
     ap.add_argument('--hardware-true', action='store_true',
                     help='emu, emu-session: every hardware-true rule (emu-xy\'s default; '
                          'accepted, does nothing)')
@@ -6933,6 +6969,8 @@ def main():
         STRICT_KEYS.append('hardware_true = false')
     if a.gp_timer_hardware:
         STRICT_KEYS.append('gp_timer_hardware = true')
+    if a.dma_stat_hardware:
+        STRICT_KEYS.append('dma_stat_hardware = true')
     if a.cases and a.pass_ not in CASE_TIERS:
         sys.exit('--cases is for the case passes')
     only = [x for x in (a.cases or '').split(',') if x] or None

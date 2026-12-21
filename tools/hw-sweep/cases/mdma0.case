@@ -149,16 +149,21 @@ end
 case M1
   predict register mode, 1-D, 4-byte words, 1 KiB. The destination is enabled first and waits
   predict for its data; the stream runs once both are enabled (pp. 765-766; p. 792-793 enables the
-  predict source first, M11 keeps that order). The time runs from the source's start. While running the destination's CFG reads as written and STAT.RUN is 2 (data
-  predict transfer). Done: RUN 0, IRQDONE set on the destination only (INT on X count; the source
+  predict source first, M11 keeps that order). The time runs from the source's start. While
+  predict running the destination's CFG reads as written and STAT.RUN is 2 (data transfer);
+  predict FIFOFILL (bits 18:16) reads 7, full (a unit, 2026-12-21; the plan first had 0). Done: RUN 0, IRQDONE set on the destination only (INT on X count; the source
   predict has INT 0 and raises none); EN stays set (the channel idles until disabled, p. 792).
   predict The destination holds the source's 256 words and nothing past them. The done interrupt
   predict sets SEC0_SSTAT55.PND with SEN set and IEN clear (Table 8-26: IEN does not stop pending);
   predict PND stays after STAT.IRQDONE is cleared (only an acknowledge or a W1C clears it, Table
-  predict 8-27) and clears on W1C. The manual gives no duration, only MDMA0's ceiling (400 MB/s,
-  predict p. 767: 256 SCLK0 counts for 1 KiB); the time rule's 768 counts is emu-xy's choice, the
-  predict unit bench's MDMA0 rate (3 core cycles a byte), within 128 counts (README).
-  emu emu-xy's MDMA0 pairing in register mode, paced on the timed tier.
+  predict 8-27) and clears on W1C. The destination's enable, while the source is not enabled, pends
+  predict the source's SEC0_SSTAT54 too (its peripheral data request event, p. 19-36; a unit,
+  predict 2026-12-21). The manual gives no duration, only MDMA0's ceiling (400 MB/s, p. 767: 256
+  predict SCLK0 counts for 1 KiB); the time rule's 2724 counts is a unit's (2026-12-21; the plan
+  predict first had 768, the unit bench's 3 core cycles a byte), within 128 counts.
+  emu emu-xy's MDMA0 under the unit's rules (dma.rs, [strict] mdma0_hardware): the stream at
+  emu 348 core cycles plus 39.5 an element, the source's request pended by the destination's
+  emu enable.
   include setup
   wr DMA16_XCNT 256
   wr DMA17_XCNT 256
@@ -169,8 +174,8 @@ case M1
   cli 800000
   wr DMA16_CFG 0x00000221 @start      # EN | PSIZE 4 | MSIZE 4, memory read
   rd DMA17_CFG ; exact value=00100223
-  rd DMA17_STAT ; exact value=00006200
-  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=768 tol=128
+  rd DMA17_STAT ; exact value=00076200
+  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=2724 tol=128
   sti
   rd DMA17_STAT ; exact value=00006001
   rd DMA16_STAT ; exact value=00006000
@@ -181,7 +186,7 @@ case M1
   rd DMA16_ADDR_CUR ; report
   rd DMA16_XCNT_CUR ; report
   rd SEC0_SSTAT55 ; exact value=00000100
-  rd SEC0_SSTAT54 ; exact value=00000000
+  rd SEC0_SSTAT54 ; exact value=00000100
   flush MDST 1056
   rd 0x89fe8000 ; exact value=03020100
   rd 0x89fe8004 ; exact value=07060504
@@ -278,9 +283,10 @@ case M5
   predict 8-byte memory words (MSIZE 8; PSIZE 4, the bus width, Table 19-30 PBWID), 511 of them,
   predict XMOD 8: 4088 bytes copied as they are (MDMA supports the full range of MSIZE, p. 765).
   predict Long enough for the stream's rate to show past any start-up cost: at least 1022 SCLK0
-  predict counts at MDMA0's ceiling (p. 767); the time rule's 3066 counts is emu-xy's choice, the
-  predict unit bench's rate (3 core cycles a byte), within 256 counts (README).
-  emu emu-xy's MDMA0 pairing at 8-byte memory size, paced on the timed tier.
+  predict counts at MDMA0's ceiling (p. 767); the time rule's 5141 counts is a unit's
+  predict (2026-12-21; the plan first had 3066, the unit bench's 3 core cycles a byte), within
+  predict 256 counts.
+  emu emu-xy's MDMA0 under the unit's rules at 8-byte memory size (M1).
   include setup
   wr DMA16_XCNT 511
   wr DMA16_XMOD 8
@@ -289,7 +295,7 @@ case M5
   wr DMA17_CFG 0x00100323             # EN | WNR | PSIZE 4 | MSIZE 8 | INT on X count
   cli 800000
   wr DMA16_CFG 0x00000321 @start      # EN | PSIZE 4 | MSIZE 8
-  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=3066 tol=256
+  poll DMA17_STAT 0x701 0x001 200000 continue ; time from=start sclk=5141 tol=256
   sti
   rd DMA17_STAT ; exact value=00006001
   flush MDST 4128
@@ -307,7 +313,10 @@ case M6
   predict then the source's. EN 1 to 0 stops the channel; RUN may read 4 (waiting for the write ACK) before
   predict 0 (p. 773). No work unit completes: IRQDONE stays clear. The words before the stop are
   predict written and the last word is not. Where it stopped (ADDR_CUR, XCNT_CUR) is reported.
-  emu emu-xy's MDMA0 pairing stopped by a CFG write.
+  predict A unit (2026-12-21): STAT 00036000, FIFOFILL 3 (the plan first had 00006000); the
+  predict source after its own stop 00076000; 47 words written.
+  emu emu-xy's MDMA0 under the unit's rules stopped by a CFG write: the elements its rate has
+  emu moved by then are written, FIFOFILL 3 on the destination and 7 on the source.
   include setup
   wr DMA16_XCNT 511
   wr DMA17_XCNT 511
@@ -322,7 +331,7 @@ case M6
   rd DMA17_STAT ; report
   poll DMA17_STAT 0x700 0 20000 continue ; report
   sti
-  rd DMA17_STAT ; exact value=00006000
+  rd DMA17_STAT ; exact value=00036000
   rd DMA16_STAT ; report
   rd DMA17_ADDR_CUR ; report
   rd DMA17_XCNT_CUR ; report
@@ -338,9 +347,11 @@ case M7
   predict 19-15) on both channels from DSCPTR_NXT (p. 780). The fetched CFG (stop flow) takes
   predict over: CFG reads the descriptor's word; DSCPTR_NXT the fetched NXT; DSCPTR_CUR points
   predict past the set, base + 20 (p. 768). 64 words copied; IRQDONE from the destination's
-  predict descriptor CFG (INT on X count).
-  emu emu-xy's descriptor flows (dma.rs): a work unit run at once; MDMA0 pairs only register
-  emu mode, so a memory-write descriptor unit moves no data.
+  predict descriptor CFG (INT on X count). Not measured: on a unit (2026-12-21) the routine
+  predict refused the source's start, the destination having fetched its set and moved its
+  predict DSCPTR_CUR on; the guard now lets the running channel's pointer through (README).
+  emu emu-xy's MDMA0 under the unit's rules fetches each channel's set at its enable (dma.rs;
+  emu not measured).
   include setup
   wr DMA17_CFG 0x00044223             # EN | WNR | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
   wr DMA16_CFG 0x00044221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
@@ -366,7 +377,8 @@ case M8
   predict 19-14) from DSCPTR_CUR (p. 769: no copy of DSCPTR_NXT). DSCPTR_CUR ends at base + 16.
   predict The source set starts at source word 64, the destination set at 400 bytes in: the
   predict destination's 64 words from there are source words 64 to 127.
-  emu emu-xy's descriptor flows, as M7.
+  predict Not measured, as M7.
+  emu emu-xy's MDMA0 descriptor fetch, as M7.
   include setup
   wr DMA17_CFG 0x00035223
   wr DMA16_CFG 0x00035221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW array | NDSIZE 3
@@ -390,8 +402,10 @@ case M9
   predict (Table 19-10: ADDR[1:0] must be 0). The channel flags IRQERR with ERRC 2 (address
   predict alignment, Table 19-30) and stops (RUN 0): STAT 00006022; nothing is written. Whether
   predict the error sets the SEC source's pending, and what the stalled source reads, is reported.
-  predict A W1C of IRQERR clears it; ERRC is reported after.
-  emu emu-xy's DMA16/17 do not check alignment (dma.rs): no error.
+  predict A W1C of IRQERR clears it; ERRC is reported after. A unit (2026-12-21) as predicted:
+  predict SSTAT55 0, SSTAT54 pending (the destination's enable), the source 00076200; after the
+  predict W1C the destination reads 00076000.
+  emu emu-xy's MDMA0 under the unit's rules checks ADDRSTART against MSIZE at the enable.
   include setup
   include sec
   wr DMA17_ADDRSTART 0x89fe8002
@@ -412,8 +426,9 @@ end
 
 case M10
   predict a configuration error: INT on Y count in 1-D mode (Table 19-26, INT). IRQERR with ERRC
-  predict 0 (configuration), RUN 0: STAT 00006002; nothing is written.
-  emu emu-xy's DMA16/17 do not check INT against TWOD (dma.rs): the transfer runs.
+  predict 0 (configuration), RUN 0: STAT 00006002; nothing is written. A unit (2026-12-21) as
+  predict predicted; the W1C of IRQERR leaves 00006002 while the channel is enabled.
+  emu emu-xy's MDMA0 under the unit's rules checks INT against TWOD at the enable.
   include setup
   wr DMA17_CFG 0x00200223             # INT on Y count, TWOD clear
   wr DMA16_CFG 0x00000221 @start
@@ -432,16 +447,16 @@ case M11
   predict 30000 core cycles later (the routine's guard alone takes most of that). A
   predict memory-to-memory transfer needs both channels enabled (pp. 765-766): the source fills
   predict its FIFO and waits, so it has not completed when the destination starts (no
-  predict IRQDONE, RUN not 0: STAT 00006200 is the data-transfer state, Table 19-30); then the 1
-  predict KiB copies as in M1.
-  emu emu-xy's MDMA0 source runs as a generic channel and completes alone (dma.rs), so the
-  emu destination then waits for a source that has finished.
+  predict IRQDONE, RUN not 0: STAT 00076200, the data-transfer state with its FIFO full, Table
+  predict 19-30; a unit, 2026-12-21, where the plan first had 00006200); then the 1 KiB copies as
+  predict in M1.
+  emu emu-xy's MDMA0 under the unit's rules: the source fills its FIFO and waits.
   include setup
   wr DMA16_XCNT 256
   wr DMA17_XCNT 256
   wr DMA16_CFG 0x00000221 @src
   wait 4000
-  rd DMA16_STAT ; exact value=00006200
+  rd DMA16_STAT ; exact value=00076200
   wr DMA17_CFG 0x00100223 @start
   rd DMA16_STAT ; report
   poll DMA17_STAT 0x701 0x001 200000 continue ; report

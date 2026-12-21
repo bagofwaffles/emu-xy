@@ -2669,6 +2669,37 @@ class Mdma0(SessionCase):
         self.session(fake, spec, name='u').run()
         self.assertIn((0x2008C008, 0x221), fake.writes)
 
+    def test_a_running_channels_fetched_pointer_passes_the_guard(self):
+        """The unit's M7 and M8 (2026-12-21): the destination, enabled first in a descriptor
+        flow, fetched its set and left DSCPTR_CUR past it, and the source's start was refused.
+        While its channel is enabled the other channel's DSCPTR_CUR need only point inside the
+        descriptor sets; the channel being started is held to its own exact value."""
+        t = sweep.CASE_TIERS['case-mdma0']
+        exact = (0x7600FF3F, 0x89FF00C0)
+        on, off = (lambda c: 1), (lambda c: 0)
+        self.assertEqual(sweep.guard_bounds(t, 'DMA17_DSCPTR_CUR', *exact, 0x2008C008, on),
+                         (0x7600FF03, 0x89FF0000))
+        self.assertEqual(sweep.guard_bounds(t, 'DMA17_DSCPTR_CUR', *exact, 0x2008D008, on), exact)
+        self.assertEqual(sweep.guard_bounds(t, 'DMA17_DSCPTR_CUR', *exact, 0x2008C008, off), exact)
+        self.assertEqual(sweep.guard_bounds(t, 'DMA17_XCNT', 0xFFFFFE00, 0, 0x2008C008, on),
+                         (0xFFFFFE00, 0))
+        inside = lambda v: v & 0x7600FF03 == 0 and v & 0x89FF0000 == 0x89FF0000
+        for v in (0x89FF0054, 0x89FF00D0, 0x89FF0000, 0x89FF00FC):
+            self.assertTrue(inside(v), hex(v))
+        for v in (0x89FF0100, 0x89FF0052, 0x89FE00C0, 0x89FEFFFC):
+            self.assertFalse(inside(v), hex(v))
+        rows = sweep.guard_table(t, sweep.case_allow('case-mdma0'))
+        self.assertIn('\t.long 0x2008d024, 0x7600ff3f, 0x89ff00c0, 0, 0x2008d008, 0x7600ff03, '
+                      '0x89ff0000', rows)
+        for name in ('M7', 'M8'):
+            spec = self.spec(armed=True, only=[name], tier='case-mdma0')
+            fake = self.fake()
+            out = self.session(fake, spec, name=name.lower()).run()
+            _, rows = sweep.case_file_rows(out)
+            ends = {r[0]: r[4] for r in rows if r[1] == 'end'}
+            self.assertEqual(ends, {name: 'done'})
+            self.assertTrue(any(a == 0x2008C008 and v & 1 for a, v in fake.writes), name)
+
     def test_mdma0_busy_or_its_sources_in_use_refuses_before_any_write(self):
         for regs in ({0x2008C008: 1}, {0x2008D030: 0x6200}, {0x200049B8: 0x405},
                      {0x200049BC: 0x100}):

@@ -88,9 +88,10 @@ case S1
   predict a software raise of a disabled source (SCTL18 0, SEN clear). SEN gates only the source
   predict input signal (Table 8-26); RAISE sets the source to pending (Table 8-25), so PND (bit 8)
   predict sets: SSTAT18 00000100. RAISE reads back 18. IEN is clear, so nothing reaches the core
-  predict interface (reported). A write of 1 to PND clears it (Table 8-27).
-  emu emu-xy treats a raise as the source input: with SEN clear it is dropped (sec.rs), PND
-  emu stays 0; RAISE is an action, not stored, and reads 0.
+  predict interface (reported). A write of 1 to PND clears it (Table 8-27). A unit (2026-12-21) as
+  predict predicted.
+  emu emu-xy's software raise under the unit's rules (sec.rs, [strict] sec_hardware): SEN does
+  emu not gate it, and RAISE reads back. With the reference's readings it is dropped and reads 0.
   include save
   wr SEC0_SCTL18 0
   wr SEC0_RAISE 18
@@ -155,12 +156,13 @@ case S4
   predict once the timer's latch is cleared, PND stays until written 1, then reads 0. Edge (ES 1):
   predict PND sets on the request; a write of 1 clears it while the input is still asserted (no
   predict new edge). With SEN clear the asserted input sets nothing; SEN then set with the input
-  predict still asserted: level pends (the input affects the pending status, Table 8-26), edge
-  predict does not (no edge seen after the enable). That a level source re-pends within one read
-  predict of the W1C, and the edge case's enable, are emu-xy's reading (the manual gives the
-  predict sensitivity, not the timing).
-  emu emu-xy raises a source on each request (timer.rs, sec.rs): no level, so the W1C sticks
-  emu and an enable with the input asserted pends nothing.
+  predict still asserted: level pends (the input affects the pending status, Table 8-26), and edge
+  predict pends too (a unit, 2026-12-21: the enable passes the asserted input on as an edge; the
+  predict plan first had 0). A unit re-pends a level source within one read of the W1C.
+  emu emu-xy under the unit's rules (sec.rs): timer 7's latched request is source 18's input; a
+  emu W1C of a level source's PND while it is asserted leaves it pending, and setting SEN while
+  emu it is asserted pends the source. With the reference's readings the W1C sticks and the
+  emu enable pends nothing.
   include save
   wr SEC0_SCTL18 0x4                   # SEN, level
   include request
@@ -183,7 +185,7 @@ case S4
   include request
   rd SEC0_SSTAT18 ; exact value=00000000
   wr SEC0_SCTL18 0xc                   # SEN set, edge, the input still asserted
-  rd SEC0_SSTAT18 ; exact value=00000000
+  rd SEC0_SSTAT18 ; exact value=00000100
   wr SEC0_SCTL18 0x4                   # level
   rd SEC0_SSTAT18 ; exact value=00000100
   wr DATA_ILAT TBIT
