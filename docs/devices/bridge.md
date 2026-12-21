@@ -64,15 +64,35 @@ chosen by trial (`docs/timing_model.md`, item 7), not a measurement. The outcome
 in that price, so any change to the timed tier's costs is checked with a boot from reset. The
 bridge's quad I/O words take a quarter of the single-I/O clocks, as the HRM's QIOM shifts 4
 bits on each edge (`spi.md`, "Multi-I/O timing"; from the manual, not measured on a unit).
-That moves this race too, and the timed tier's factory boot from reset at the default fine
-quantum now stalls at the RELEASE exchange (open): the master's 2-word read of the reply ends
-320 ns after it starts instead of 1280 ns, before the slave's DMA-done path has disabled SPI2,
-so the slave takes `STAT.TF` for the reply, re-arms for another header and stays in its
-bootloader while the master starts its OS. Before the change the timed tier stalled the same
-way with `fine_quantum_ns = 25`; the interpreter and translator tiers boot both chains, and the
-timed tier boots waffle-boot's. The model's 8-word TX FIFO is one suspect: the slave's reply DMA
-finishes before the master clocks any of it, where the HRM's 8-byte FIFO would hold the DMA
-until the reply's words have gone.
+That moves a second race, at the RELEASE (0x07) exchange, and the timed tier's factory boot
+from reset now stalls there at every fine quantum tried (25, 50 and 100 ns; open). The slave's
+DMA9-done ISR stages the reply (8 bytes, `TWC` = 2, and an 8-byte pad), sets `released` and hands
+PA4 to SPI2; its main loop then leaves the bridge loop and its shutdown disables DMA8, DMA9 and
+SPI2 (`CTL` = 0) about 4 µs later. Two orders follow, depending on whether the master's 2-word
+read of the reply ends before that disable:
+
+- **The slave disables first** (98c46fe on the timed tier: the disable at 1104.9498 ms, the
+  master's burst at 1104.9501 ms; the translator and interpreter tiers with quad timing). The
+  master reads no reply words, takes `dma5 done`, and waits with PA6 low until the slave's OS
+  clears PA4's FER (1258.97 ms on the timed tier). The slave boots its OS first (1214 ms), the
+  master after (1262 ms), and the boot completes.
+- **The master reads first** (quad timing on the timed tier: the slave's ISRs end at 820.8607
+  ms, the master's burst ends at 820.8611 ms, 2.4 µs after PA6 fell). The slave takes `STAT.TF`
+  for the reply, raises PA4 (`FER_CLR`), re-arms for a header when CS rises and hands PA4 to SPI2
+  again, then shuts down with PA4 still handed over and SPI2 disabled. The master starts its OS
+  at 823.9 ms, 107 ms before the slave's (930.5 ms; the slave spends that loading its OS from
+  eMMC). With PA4 handed to a disabled SPI2 the mirror holds PA6 at the observed low (assumption
+  1), so the master's OS takes the slave as ready and clocks its first request (924.3 ms) into a
+  disabled SPI2; the two OSes never get in step and the screen stays at 0.61 s.
+
+Which order the hardware produces is a question of microseconds of core time on both sides,
+which the timed tier prices by trial, not by measurement; the HRM decides neither. Neither does
+it say what an `SPI_RDY` pin drives while its SPI is disabled: a diagnostic build that reads
+PA6 high (deasserted) whenever SPI2 is disabled boots the factory chain on the timed tier at 25,
+50 and 100 ns, the master's OS waiting for the slave's, but that is an assumption to check on a
+unit, not a fix. Before the change the timed tier stalled the same way at `fine_quantum_ns = 25`
+and booted at 100. The interpreter and translator tiers boot both chains, and the timed tier
+boots waffle-boot's.
 
 The OS board therefore runs a fine quantum (`[os] fine_quantum_ns`, default 50 ns) while the
 bridge may have an edge in flight, and 10 µs otherwise (`board::os::QuantumPolicy`). Two

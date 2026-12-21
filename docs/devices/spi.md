@@ -68,7 +68,9 @@ a DMA-fed burst lasts `words × clocks × (CLK + 1)` SCLK0 periods (`BAUD`, Tabl
   on (the master's `CTL |= 0x240000`, MIOM 2 and FMODE, written with EN clear; the slave's
   `0x206511`, `0x222511`, `0x206510`, `0x222510`); waffle-boot's link switches to quad I/O for
   the OS copy and back. Their DMA bursts on the link take a quarter of the time they took
-  before the mode was timed, which moves a factory boot's first OS screen about 0.28 s earlier.
+  before the mode was timed, which moves a factory boot's first OS screen about 0.28 s earlier
+  on the translator tier. On the timed tier the factory boot stalls at the RELEASE exchange
+  (open; [bridge.md](bridge.md), "The quantum near the bridge").
   The factory slave writes MIOM with EN set (`0x6511` to `0x206511`), which Table 29-17 says is
   not allowed; the model stores it, and the slave's mode times nothing.
 - **Tests:** `spi::tests::clocks_per_word_follows_size_and_miom`; `tests/bridge_link.rs`
