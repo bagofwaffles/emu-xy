@@ -60,7 +60,7 @@
 //!   `crate::link::LinkLog` with the guest time (`link.log`, an output, `crate::link`).
 //!
 //! Not modelled (as in the reference): 2-D transfers (`YCNT`/`YMOD`), `MSIZE` alignment faults, the
-//! `IRQERR`/`PIRQ` conditions, bandwidth. The SPORT and SPI models drive their channels from real
+//! `IRQERR`/`PIRQ` conditions, bandwidth (but MDMA0 under the unit's rules, below). The SPORT and SPI models drive their channels from real
 //! peripheral FIFOs through paced channels.
 //!
 //! **Paced channels.** A channel registered with [`Dma::set_paced`] is driven by its peripheral at
@@ -81,6 +81,38 @@
 //! streams the bytes (notified with `mdma::mdma0_token`) and the destination completes
 //! `done_cycles` later as above. The source runs as every other channel. Without `set_mdma0`, and
 //! in every other mode, 16/17 are generic channels as before.
+//!
+//! **MDMA0 under the unit's rules.** With [`Dma::set_mdma0_hardware`] as well (the board's
+//! `[strict] mdma0_hardware`, on by default), DMA16/17 follow a unit's case-mdma0
+//! (2026-12-21, `docs/devices/measured.md`) instead:
+//!
+//! - Either channel may be enabled first. A destination waits (`STAT` 6200, FIFO empty); a source
+//!   fills its FIFO and waits (`STAT` 76200, FIFOFILL 7, bits 18:16) and never completes alone.
+//!   A destination enabled while its source's `CFG.EN` is clear pends the source's SEC source
+//!   (the source's peripheral data request event, HRM p. 19-36; measured in M1 and M9).
+//! - The enable checks the work unit (HRM Table 19-30 ERRC): INT on Y count without TWOD is a
+//!   configuration error (ERRC 0, `STAT` 6002), a start address not aligned to MSIZE an
+//!   alignment error (ERRC 2, 6022); IRQERR is set, nothing moves, no SEC source is raised. A
+//!   write of 1 to IRQERR clears an alignment error with its ERRC; a configuration error stays
+//!   while the channel is enabled (M10).
+//! - With both enabled the stream runs (destination FIFOFILL 7, source 1) and completes
+//!   [`MDMA0_START_CYCLES`] plus 39.5 core cycles a destination element later (never sooner
+//!   than its bytes at [`DmaPacing`]'s MDMA0 rate): two timed points, M1 and M5, the model's
+//!   only footing. Then both channels idle (`STAT` 6000), each whose `CFG.INT` asks gains IRQDONE
+//!   and raises its source, the bytes move (`crate::mdma`), and `ADDR_CUR`/`XCNT_CUR`/`YCNT_CUR`
+//!   read the end (one element past the last in 1-D, the last plus `YMOD` in 2-D, counts 0).
+//! - `CFG` without EN stops a running stream where its rate has it: the elements before are
+//!   written, the rest not, no IRQDONE; the stopped destination reads FIFOFILL 3, the source 7
+//!   (also after its own stop); `ADDR_CUR`/`XCNT_CUR` give the next element (M6). The source's
+//!   own run ahead into its FIFO (the unit's was 26 words further) is not modelled.
+//! - Descriptor list (FLOW 4) and array (FLOW 5) fetch their `NDSIZE + 1` words at the enable
+//!   (HRM Tables 19-14/19-15: `NXT` first in a list, then `ADDRSTART`, `CFG`, `XCNT`, `XMOD`,
+//!   `YCNT`, `YMOD`), load the registers and leave `DSCPTR_CUR` past the words read; the fetched
+//!   `CFG` runs the unit, and a fetched descriptor flow fetches again at completion. Not
+//!   measured: a unit's M7/M8 showed only the destination's fetch at its enable.
+//! - Autobuffer and on-demand flows run as generic channels, as before.
+//! - Not modelled: FIFOFILL's level from one moment to the next (M1 alone read 3 where the whole
+//!   pass read 7), `XCNT_CUR` while the stream runs, other error conditions.
 
 use crate::link::Dir;
 use crate::sec::Request;
@@ -200,12 +232,32 @@ pub const STAT_RUN_DATA: u32 = 0x200;
 /// [`Dma::set_stat_hardware`].
 pub const STAT_BUSWIDTH: u32 = 0x6000;
 
+/// `STAT.IRQERR`.
+pub const STAT_IRQERR: u32 = 0x2;
+/// `STAT.ERRC` (bits 6:4, HRM Table 19-30): 0 configuration, 2 address alignment.
+pub const STAT_ERRC: u32 = 0x70;
+/// `STAT.FIFOFILL` (bits 18:16, HRM Table 19-30): 0 empty, 1 a quarter or less, 3 three
+/// quarters or less, 7 full. Only MDMA0 under the unit's rules sets it.
+pub const STAT_FIFOFILL: u32 = 0x7_0000;
+
 /// `STAT` as the hardware reads it from the model's `stat`: the bus widths, RUN 2 for any
-/// running state, the W1C bits as they are.
+/// running state, the W1C bits, `ERRC` and `FIFOFILL` as they are.
 pub const fn hardware_stat(stat: u32) -> u32 {
     let run = if stat & 0x700 != 0 { STAT_RUN_DATA } else { 0 };
-    (stat & 7) | run | STAT_BUSWIDTH
+    (stat & (7 | STAT_ERRC | STAT_FIFOFILL)) | run | STAT_BUSWIDTH
 }
+
+/// MDMA0's rate under the unit's rules ([`Dma::set_mdma0_hardware`]): a stream completes
+/// [`MDMA0_START_CYCLES`] plus [`MDMA0_ELEMENT_SIXTEENTHS`] sixteenths of a core cycle for each
+/// destination element after both channels run, and never sooner than its bytes at
+/// [`DmaPacing`]'s MDMA0 rate. Fitted to two timed points of a unit's case-mdma0 (M1, 256
+/// four-byte words, `IRQDONE` 2724 SCLK0 counts after the source's start; M5, 511 eight-byte
+/// words, 5141), less the case routine's poll (41 counts, what the emulator's own run of the
+/// case adds); the untimed M2 to M4 (48, 64 and 32 elements of 4, 1 and 2 bytes) and the stop
+/// in M6 land within 6 % of it.
+pub const MDMA0_START_CYCLES: u64 = 348;
+/// See [`MDMA0_START_CYCLES`]: 39.5 core cycles an element.
+pub const MDMA0_ELEMENT_SIXTEENTHS: u64 = 632;
 
 /// The register `reg` of channel `ch` (0–17; channels 18–21 are `crate::mdma::reg`).
 pub const fn reg(ch: u8, reg: u32) -> u32 {
@@ -322,6 +374,9 @@ pub enum Token {
     Rx(u64),
     /// Injection `index` fires.
     Inject(u32),
+    /// MDMA0's stream number `gen` completes (under the unit's rules, [`Dma::set_mdma0_hardware`]);
+    /// a stream stopped before then has a later number, so a stale completion is ignored.
+    Mdma0Done(u32),
 }
 
 impl Token {
@@ -336,6 +391,7 @@ impl Token {
             }
             Token::Rx(seq) => (2 << 60) | (seq & 0x0fff_ffff_ffff_ffff),
             Token::Inject(i) => (3 << 60) | u64::from(i),
+            Token::Mdma0Done(g) => (4 << 60) | u64::from(g),
         }
     }
 
@@ -352,6 +408,7 @@ impl Token {
             }),
             2 => Some(Token::Rx(token & 0x0fff_ffff_ffff_ffff)),
             3 => Some(Token::Inject(token as u32)),
+            4 => Some(Token::Mdma0Done(token as u32)),
             _ => None,
         }
     }
@@ -499,6 +556,22 @@ pub struct Dma {
     sclk0_hz: u64,
     /// MDMA0's rate, when paced ([`DmaPacing`]).
     pacing: Option<DmaPacing>,
+    /// MDMA0 under the unit's rules ([`Dma::set_mdma0_hardware`]): configuration.
+    mdma0_hw: bool,
+    /// MDMA0's running stream, under the unit's rules.
+    stream0: Option<Stream0>,
+    /// The number of MDMA0's latest stream ([`Token::Mdma0Done`]).
+    gen0: u32,
+}
+
+/// MDMA0's stream under the unit's rules: `src` into `dst` from `start_ns`, `elems`
+/// destination elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stream0 {
+    src: u8,
+    dst: u8,
+    start_ns: u64,
+    elems: u64,
 }
 
 /// The UART whose TX channel `ch` is (Table 19-3, p. 753: DMA10 UART0, DMA12 UART1).
@@ -531,7 +604,18 @@ impl Dma {
             stat_hardware: true,
             pacing: None,
             sclk0_hz: DEFAULT_SCLK0_HZ,
+            mdma0_hw: false,
+            stream0: None,
+            gen0: 0,
         }
+    }
+
+    /// MDMA0 (with [`Dma::set_mdma0`]) as a unit's case-mdma0 showed it (the module doc,
+    /// "MDMA0 under the unit's rules"; the board's `[strict] mdma0_hardware`, on by default in
+    /// the boards and the bootloader subset). Off (`Dma::new`'s default): as before, the
+    /// reference boot emulator's readings. Configuration, not state.
+    pub fn set_mdma0_hardware(&mut self, on: bool) {
+        self.mdma0_hw = on;
     }
 
     /// The UARTs' strict behaviours ([`UartStrict`]).
@@ -884,6 +968,278 @@ impl Dma {
         );
     }
 
+    /// MDMA0's channel `ch` (16 or 17) is enabled with `cfg` (in the backing store), under the
+    /// unit's rules (module doc).
+    fn mdma0_enable(&mut self, ctx: &mut DeviceCtx<'_>, mdma: DeviceId, ch: usize, cfg: u32) {
+        let flow = (cfg >> 12) & 7;
+        if !matches!(flow, 0 | 4 | 5) {
+            // autobuffer and on-demand: not measured; the generic channel as before
+            self.start(ctx, ch, cfg);
+            return;
+        }
+        if self
+            .stream0
+            .is_some_and(|s| usize::from(s.src) == ch || usize::from(s.dst) == ch)
+        {
+            // already streaming: a second EN write changes nothing
+            return;
+        }
+        ctx.set_dma_channel(ch as u32);
+        let cfg = if flow >= 4 {
+            self.mdma0_fetch(ctx, ch, cfg)
+        } else {
+            cfg
+        };
+        let base = reg(ch as u8, 0);
+        let peer = ch ^ 1;
+        let peer_cfg = ctx.backing_u32(reg(peer as u8, CFG));
+        // the destination enabled while its source is not: the source's peripheral data request
+        // event (HRM p. 19-36) pends the source's SEC source (a unit's M1 and M9)
+        if cfg & 2 != 0 && peer_cfg & 1 == 0 {
+            if let Some(&sid) = self.sid.get(&(peer as u8)) {
+                ctx.notify(self.sec, Request::Raise(sid).encode());
+            }
+        }
+        // the work unit's checks (HRM Table 19-30 ERRC): INT on Y count in 1-D mode, a start
+        // address not aligned to MSIZE (a unit's M10 and M9); nothing moves
+        let msize = 1u32 << ((cfg >> 8) & 7);
+        let errc = if (cfg >> 20) & 3 == 2 && cfg & (1 << 26) == 0 {
+            Some(0)
+        } else if ctx.backing_u32(base + ADDRSTART) & (msize - 1) != 0 {
+            Some(2)
+        } else {
+            None
+        };
+        let keep = self.stat[ch] & 7;
+        if let Some(e) = errc {
+            self.stat[ch] = keep | STAT_IRQERR | (e << 4);
+            ctx.log_fmt(format_args!("dma{ch} error {e}"));
+            return;
+        }
+        let bytes = self.mdma0_elements(ctx, ch, cfg) << ((cfg >> 8) & 7);
+        let addr = ctx.backing_u32(base + ADDRSTART);
+        if cfg & 2 != 0 {
+            // a destination waits for its data, FIFO empty
+            self.stat[ch] = keep | STAT_RUN;
+            ctx.log_fmt(format_args!("dma{ch} w{addr:08x}+{bytes:x}"));
+        } else {
+            // a source fills its FIFO and waits for its destination (a unit's M11)
+            self.stat[ch] = keep | STAT_RUN | STAT_FIFOFILL;
+            ctx.log_fmt(format_args!("dma{ch} r{addr:08x}+{bytes:x}"));
+        }
+        let waiting = |d: &Dma, c: usize| {
+            d.stat[c] & 0x700 != 0 && d.stat[c] & STAT_IRQERR == 0 && d.stream0.is_none()
+        };
+        if peer_cfg & 1 != 0 && waiting(self, peer) && (peer_cfg ^ cfg) & 2 != 0 {
+            let (src, dst) = if cfg & 2 != 0 { (peer, ch) } else { (ch, peer) };
+            self.mdma0_pair(ctx, mdma, src, dst);
+        }
+    }
+
+    /// A descriptor fetch on MDMA0's channel `ch` (FLOW 4 from `DSCPTR_NXT`, FLOW 5 from
+    /// `DSCPTR_CUR`): `NDSIZE + 1` words in the order of HRM Tables 19-14/19-15 (`NXT` first in
+    /// a list) load their registers, `DSCPTR_CUR` is left past them; returns the `CFG` the work
+    /// unit runs with (the fetched one, if the set holds it). Not measured on a unit.
+    fn mdma0_fetch(&mut self, ctx: &mut DeviceCtx<'_>, ch: usize, cfg: u32) -> u32 {
+        let base = reg(ch as u8, 0);
+        let list = (cfg >> 12) & 7 == 4;
+        let mut at = ctx.backing_u32(base + if list { DSCPTR_NXT } else { DSCPTR_CUR });
+        let n = ((cfg >> 16) & 7) + 1;
+        let regs: &[u32] = if list {
+            &[DSCPTR_NXT, ADDRSTART, CFG, XCNT, XMOD, 0x14, YMOD]
+        } else {
+            &[ADDRSTART, CFG, XCNT, XMOD, 0x14, YMOD]
+        };
+        let mut out = cfg;
+        for &r in regs.iter().take(n as usize) {
+            let w = Dma::word(ctx, at);
+            at = at.wrapping_add(4);
+            if r == CFG {
+                out = w & CFG_BITS;
+            }
+            ctx.set_backing_u32(base + r, if r == CFG { w & CFG_BITS } else { w });
+        }
+        ctx.set_backing_u32(base + DSCPTR_CUR, at);
+        ctx.log_fmt(format_args!("dma{ch} descriptor -> {at:08x} cfg {out:x}"));
+        out
+    }
+
+    /// The elements of channel `ch`'s work unit (`XCNT`, times `YCNT` in 2-D; 0 counts as 1).
+    fn mdma0_elements(&self, ctx: &DeviceCtx<'_>, ch: usize, cfg: u32) -> u64 {
+        let base = reg(ch as u8, 0);
+        let x = u64::from(ctx.backing_u32(base + XCNT).max(1));
+        let y = if cfg & (1 << 26) != 0 {
+            u64::from(ctx.backing_u32(base + 0x14).max(1))
+        } else {
+            1
+        };
+        x * y
+    }
+
+    /// The core cycles MDMA0's stream of `elems` destination elements of `elem` bytes takes
+    /// under the unit's rules ([`MDMA0_START_CYCLES`]).
+    fn mdma0_cycles(&self, elems: u64, elem: u64) -> u64 {
+        let rate = self.pacing.unwrap_or(DmaPacing::MEASURED).mdma0;
+        let by_elements = MDMA0_START_CYCLES + (elems * MDMA0_ELEMENT_SIXTEENTHS).div_ceil(16);
+        by_elements.max(DmaPacing::cycles(elems * elem, rate))
+    }
+
+    /// MDMA0's source `src` streams into the waiting destination `dst` (unit's rules).
+    fn mdma0_pair(&mut self, ctx: &mut DeviceCtx<'_>, _mdma: DeviceId, src: usize, dst: usize) {
+        let dcfg = ctx.backing_u32(reg(dst as u8, CFG));
+        let elems = self.mdma0_elements(ctx, dst, dcfg);
+        let elem = 1u64 << ((dcfg >> 8) & 7);
+        let cycles = self.mdma0_cycles(elems, elem);
+        if self.pacing.is_some() {
+            // both sides' DDR traffic at the stream's rate, as `Dma::pair`
+            let in_ddr = |c: usize| is_ddr(ctx.backing_u32(reg(c as u8, 0) + ADDRSTART));
+            let (s, d) = (u64::from(in_ddr(src)), u64::from(in_ddr(dst)));
+            let end = ctx.now_ns() + cycles_ns(cycles, self.cclk_hz);
+            ctx.ddr_stream(elems * elem * (s + d), end);
+        }
+        self.stat[dst] = (self.stat[dst] & 7) | STAT_RUN | STAT_FIFOFILL;
+        self.stat[src] = (self.stat[src] & 7) | STAT_RUN | (1 << 16);
+        self.gen0 = self.gen0.wrapping_add(1);
+        self.stream0 = Some(Stream0 {
+            src: src as u8,
+            dst: dst as u8,
+            start_ns: ctx.now_ns(),
+            elems,
+        });
+        ctx.log_fmt(format_args!(
+            "mdma0 dma{src} dma{dst} {elems} elements, {cycles} cycles"
+        ));
+        ctx.schedule(
+            cycles_ns(cycles, self.cclk_hz),
+            Token::Mdma0Done(self.gen0).encode(),
+        );
+    }
+
+    /// `ADDR_CUR`, `XCNT_CUR` and `YCNT_CUR` of MDMA0's channel `ch` once `done` of its work
+    /// unit's elements have moved (all of them: one element past the last in 1-D, the last plus
+    /// `YMOD` in 2-D, the counts 0, as a unit's M1 and M2 read; part: the next element, as a
+    /// unit's M6 read the stopped destination's).
+    fn mdma0_position(ctx: &mut DeviceCtx<'_>, ch: usize, done: u64) {
+        let base = reg(ch as u8, 0);
+        let cfg = ctx.backing_u32(base + CFG);
+        let two_d = cfg & (1 << 26) != 0;
+        let start = ctx.backing_u32(base + ADDRSTART);
+        let xcnt = ctx.backing_u32(base + XCNT).max(1);
+        let xmod = ctx.backing_u32(base + XMOD);
+        let ycnt = if two_d {
+            ctx.backing_u32(base + 0x14).max(1)
+        } else {
+            1
+        };
+        let ymod = ctx.backing_u32(base + YMOD);
+        let total = u64::from(xcnt) * u64::from(ycnt);
+        let (addr, xc, yc) = if done >= total {
+            let end = if two_d {
+                let row = (xcnt - 1).wrapping_mul(xmod).wrapping_add(ymod);
+                start.wrapping_add(ycnt.wrapping_mul(row))
+            } else {
+                start.wrapping_add(xcnt.wrapping_mul(xmod))
+            };
+            (end, 0, 0)
+        } else {
+            let (y, x) = (
+                (done / u64::from(xcnt)) as u32,
+                (done % u64::from(xcnt)) as u32,
+            );
+            let row = (xcnt - 1).wrapping_mul(xmod).wrapping_add(ymod);
+            let a = start
+                .wrapping_add(y.wrapping_mul(row))
+                .wrapping_add(x.wrapping_mul(xmod));
+            (a, xcnt - x, ycnt - y)
+        };
+        ctx.set_backing_u32(base + ADDR_CUR, addr);
+        ctx.set_backing_u32(base + XCNT_CUR, xc);
+        ctx.set_backing_u32(base + YCNT_CUR, yc);
+    }
+
+    /// MDMA0's stream `gen` completes (unit's rules): the bytes move, both channels idle, each
+    /// that asked for an interrupt gains `IRQDONE` and raises its source; a channel in a
+    /// descriptor flow fetches its next work unit.
+    fn mdma0_done(&mut self, ctx: &mut DeviceCtx<'_>, gen: u32) {
+        let Some(st) = self.stream0.filter(|_| gen == self.gen0) else {
+            return;
+        };
+        let Some(mdma) = self.mdma0 else {
+            return;
+        };
+        self.stream0 = None;
+        let paced = if self.pacing.is_some() {
+            crate::mdma::MDMA0_PACED
+        } else {
+            0
+        };
+        ctx.notify(mdma, crate::mdma::mdma0_token(st.src, st.dst) | paced);
+        let mut next = Vec::new();
+        for ch in [st.dst as usize, st.src as usize] {
+            let cfg = ctx.backing_u32(reg(ch as u8, CFG));
+            Dma::mdma0_position(ctx, ch, u64::MAX);
+            self.stat[ch] &= !(0x700 | STAT_FIFOFILL);
+            ctx.log_fmt(format_args!("dma{ch} done"));
+            if (cfg >> 20) & 3 != 0 {
+                self.stat[ch] |= STAT_IRQDONE;
+                if let Some(&sid) = self.sid.get(&(ch as u8)) {
+                    ctx.notify(self.sec, Request::Raise(sid).encode());
+                }
+            }
+            if let Some(ls) = self.on_done.get(&(ch as u8)) {
+                for &(d, t) in ls {
+                    ctx.notify(d, t);
+                }
+            }
+            if cfg & 1 != 0 && (cfg >> 12) & 7 >= 4 {
+                next.push((ch, cfg));
+            }
+        }
+        // a descriptor flow goes on: the destination first, so it waits for its source
+        for (ch, cfg) in next {
+            self.mdma0_enable(ctx, mdma, ch, cfg);
+        }
+    }
+
+    /// `CFG` without EN on MDMA0's channel `ch` (unit's rules): a stream it is part of stops
+    /// where it is (a unit's M6: the destination's elements before the stop are written, no
+    /// `IRQDONE`; its `FIFOFILL` reads 3, the source's 7).
+    fn mdma0_stop(&mut self, ctx: &mut DeviceCtx<'_>, ch: usize) {
+        self.stat[ch] &= !0x700;
+        let Some(st) = self
+            .stream0
+            .filter(|s| usize::from(s.src) == ch || usize::from(s.dst) == ch)
+        else {
+            return;
+        };
+        self.stream0 = None;
+        let dst = st.dst as usize;
+        let dcfg = ctx.backing_u32(reg(st.dst, CFG));
+        let elem = 1u64 << ((dcfg >> 8) & 7);
+        let ns = ctx.now_ns() - st.start_ns;
+        let cycles = u128::from(ns) * u128::from(self.cclk_hz) / 1_000_000_000;
+        let cycles = u64::try_from(cycles).unwrap_or(u64::MAX);
+        let done = (cycles.saturating_sub(MDMA0_START_CYCLES) * 16 / MDMA0_ELEMENT_SIXTEENTHS)
+            .min(st.elems.saturating_sub(1));
+        if let Some(mdma) = self.mdma0 {
+            let bytes = u32::try_from(done * elem).unwrap_or(u32::MAX);
+            let scfg = ctx.backing_u32(reg(st.src, CFG));
+            let token = crate::mdma::mdma0_token_limited(st.src, st.dst, bytes, scfg, dcfg);
+            ctx.notify(mdma, token);
+        }
+        for c in [st.src as usize, dst] {
+            Dma::mdma0_position(ctx, c, done);
+        }
+        let fifo = if ch == dst { 3 << 16 } else { STAT_FIFOFILL };
+        self.stat[ch] = (self.stat[ch] & !STAT_FIFOFILL) | fifo;
+        let peer = ch ^ 1;
+        if peer == st.src as usize {
+            // the source, still enabled, holds a full FIFO
+            self.stat[peer] |= STAT_FIFOFILL;
+        }
+        ctx.log_fmt(format_args!("dma{ch} stopped after {done} elements"));
+    }
+
     fn done(&mut self, ctx: &mut DeviceCtx<'_>, ch: usize, sid: Option<u32>, irq: bool) {
         // HRM Table 19-30: RUN returns to idle; IRQDONE only when an interrupt was issued
         // (CFG.INT, Table 19-26)
@@ -970,7 +1326,7 @@ impl Device for Dma {
             let s = if self.stat_hardware {
                 hardware_stat(s)
             } else {
-                s
+                s & !STAT_FIFOFILL
             };
             MmrRead::Value(u64::from(s))
         } else {
@@ -986,12 +1342,29 @@ impl Device for Dma {
             Some(k) => value & (u64::from(k) >> (8 * (addr & 3))),
             None => value,
         };
+        // the configuration a stopped MDMA0 stream ran with
+        let old_cfg = ctx.backing_u32(reg(ch as u8, CFG));
         if keeps.is_some() {
             crate::util::store_backing(ctx, addr, width, value);
         }
         let v = value as u32;
         match addr & (CH_STRIDE - 1) {
-            STAT => self.stat[ch] &= !(v & 7),
+            STAT => {
+                let err = self.stat[ch] & STAT_IRQERR != 0 && v & STAT_IRQERR != 0;
+                // a configuration error stays while the channel is enabled (a unit's M10);
+                // clearing IRQERR clears ERRC (M9)
+                let sticky = err
+                    && self.stat[ch] & STAT_ERRC == 0
+                    && ctx.backing_u32(reg(ch as u8, CFG)) & 1 != 0;
+                if sticky {
+                    self.stat[ch] &= !(v & 5);
+                } else {
+                    self.stat[ch] &= !(v & 7);
+                    if err {
+                        self.stat[ch] &= !STAT_ERRC;
+                    }
+                }
+            }
             CFG => {
                 if let Some(&listener) = self.paced.get(&(ch as u8)) {
                     if v & 1 != 0 {
@@ -1014,10 +1387,19 @@ impl Device for Dma {
                         Some(mdma) if MDMA0.contains(&ch) => {
                             // the partner reads both channels' registers from the backing store
                             crate::util::store_backing(ctx, addr, width, value);
-                            self.start_mdma0(ctx, mdma, ch, v);
+                            if self.mdma0_hw {
+                                self.mdma0_enable(ctx, mdma, ch, v);
+                            } else {
+                                self.start_mdma0(ctx, mdma, ch, v);
+                            }
                         }
                         _ => self.start(ctx, ch, v),
                     }
+                } else if self.mdma0_hw && self.mdma0.is_some() && MDMA0.contains(&ch) {
+                    // the stream's bytes and addresses by the configuration it ran with
+                    ctx.set_backing_u32(reg(ch as u8, CFG), old_cfg);
+                    self.mdma0_stop(ctx, ch);
+                    crate::util::store_backing(ctx, addr, width, value);
                 } else {
                     self.stat[ch] &= !(0x700 | STAT_HELD);
                 }
@@ -1035,6 +1417,7 @@ impl Device for Dma {
         match Token::decode(token) {
             Some(Token::Done { ch, sid, irq }) => self.done(ctx, ch as usize, sid, irq),
             Some(Token::Rx(seq)) => self.deliver_rx(ctx, seq),
+            Some(Token::Mdma0Done(gen)) => self.mdma0_done(ctx, gen),
             Some(Token::Inject(i)) => {
                 let Some(inj) = self.injects.get(i as usize).cloned() else {
                     return;
@@ -1083,7 +1466,8 @@ impl Device for Dma {
     }
 
     fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
-        w.write_all(b"DMA1")?;
+        // `DMA2` adds MDMA0's stream under the unit's rules, written once there has been one
+        w.write_all(if self.gen0 != 0 { b"DMA2" } else { b"DMA1" })?;
         for &s in &self.stat {
             w.put_u32(s)?;
         }
@@ -1102,11 +1486,28 @@ impl Device for Dma {
             ep.snapshot(&mut buf)?;
             w.put_bytes(&buf)?;
         }
+        if self.gen0 != 0 {
+            w.put_u32(self.gen0)?;
+            match self.stream0 {
+                None => w.put_u8(0)?,
+                Some(st) => {
+                    w.put_u8(1)?;
+                    w.put_u8(st.src)?;
+                    w.put_u8(st.dst)?;
+                    w.put_u64(st.start_ns)?;
+                    w.put_u64(st.elems)?;
+                }
+            }
+        }
         Ok(())
     }
 
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
-        r.expect_tag(b"DMA1", "dma")?;
+        let mut tag = [0u8; 4];
+        r.read_exact(&mut tag)?;
+        if &tag != b"DMA1" && &tag != b"DMA2" {
+            return Err(cpu_api::snap::invalid("snapshot: bad dma tag".to_string()));
+        }
         for s in self.stat.iter_mut() {
             *s = r.get_u32()?;
         }
@@ -1131,6 +1532,19 @@ impl Device for Dma {
                 )));
             };
             ep.restore(&mut buf.as_slice())?;
+        }
+        self.gen0 = 0;
+        self.stream0 = None;
+        if &tag == b"DMA2" {
+            self.gen0 = r.get_u32()?;
+            if r.get_u8()? != 0 {
+                self.stream0 = Some(Stream0 {
+                    src: r.get_u8()?,
+                    dst: r.get_u8()?,
+                    start_ns: r.get_u64()?,
+                    elems: r.get_u64()?,
+                });
+            }
         }
         Ok(())
     }

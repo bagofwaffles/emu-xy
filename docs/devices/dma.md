@@ -54,6 +54,37 @@ bytes at its measured rate, 3.0 core cycles a byte (`DmaPacing::MEASURED`), or `
 if that is longer; its DDR bytes reach the cores' timing models at that rate while it runs
 (`DeviceCtx::ddr_stream`) rather than at once. MDMA1/2 likewise (`mdma.md`).
 
+**MDMA0 under the unit's rules** (the board's `[strict] mdma0_hardware`, on by default,
+`Dma::set_mdma0_hardware`; the module doc of `devices::dma` has the detail). A unit's case-mdma0
+(2026-12-21, [measured.md](measured.md)) set it:
+- either channel may be enabled first: a destination waits (`STAT` `0x6200`), a source fills its
+  FIFO and waits (`0x76200`, `FIFOFILL` 7) instead of completing alone; a destination enabled
+  while its source is not pends the source's SEC source (54), its peripheral data request (HRM
+  p. 19-36);
+- the stream completes 348 core cycles plus 39.5 a destination element after both run, never
+  sooner than its bytes at `DmaPacing`'s MDMA0 rate (3.0 a byte, the 256 KB 16-byte bench): this
+  rests on **two timed points**, M1 (256 four-byte words, `IRQDONE` 2724 SCLK0 counts after the
+  source's start) and M5 (511 eight-byte words, 5141), less the routine's 41-count poll; the
+  untimed M2 to M4 and the stop in M6 land within 6 % of it. It applies on every tier, not only
+  with exact memory time (where `DmaPacing` still sets the bytes' floor and the DDR stream);
+  while running the destination reads `FIFOFILL` 7, the source 1;
+- done: `STAT` `0x6000`, `IRQDONE` (and the SEC source) on each channel whose `CFG.INT` asks,
+  `ADDR_CUR` one element past the last (1-D) or the last plus `YMOD` (2-D), counts 0;
+- `CFG` without EN stops the stream: the elements its rate has moved are written, the rest not,
+  no `IRQDONE`; the destination reads `0x36000` (`FIFOFILL` 3), the source `0x76000`;
+  `ADDR_CUR`/`XCNT_CUR` give the next element (the unit's M6 wrote 47 of 511 words);
+- INT on Y count in 1-D mode is a configuration error (`ERRC` 0, `0x6002`, kept while the channel
+  is enabled), a start address not aligned to `MSIZE` an alignment error (`ERRC` 2, `0x6022`,
+  cleared with `IRQERR`); nothing moves and no SEC source is raised;
+- descriptor list and array: the channel fetches its `NDSIZE + 1` words at its enable and
+  `DSCPTR_CUR` is left past them, the fetched `CFG` running the unit (not measured: the unit's
+  M7 and M8 were refused by the routine's guard because of that fetch, README).
+Not modelled: `FIFOFILL` from one moment to the next (M1 run alone read 3 mid-stream where the
+whole pass read 7), the source's run ahead into its FIFO, `XCNT_CUR` while running, other error
+conditions. The snapshot is `DMA2` (MDMA0's stream added) once such a stream has run. Off
+(reference-compatible) MDMA0 is as before: the destination waits for its source, which runs
+alone, and the pair completes `done_cycles` after pairing (paced on the exact-timing tier).
+
 Peer frames (`Reply`) returned by an endpoint are written into the UART's RX ring (channels
 11/13) a delay later: `ADDR_CUR` advances, `XCNT_CUR` counts down and wraps to `XCNT`/`ADDRSTART`;
 line `uart<n> rx <k> bytes`, or `uart<n> rx dropped (dma off)` when the ring is not running

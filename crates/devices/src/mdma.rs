@@ -144,6 +144,31 @@ pub const fn mdma0_token(src: u8, dst: u8) -> u64 {
 /// counted as a burst.
 pub const MDMA0_PACED: u64 = 1 << 16;
 
+/// [`mdma0_token`] for a stream stopped after its first `bytes` destination bytes (MDMA0 under
+/// the unit's rules, `crate::dma`): only those move, each side walked with the `MSIZE` and
+/// `TWOD` of its `CFG` as the stream ran (`src_cfg`, `dst_cfg`; the stopping write has
+/// replaced one of them by the time the notification arrives).
+pub const fn mdma0_token_limited(src: u8, dst: u8, bytes: u32, src_cfg: u32, dst_cfg: u32) -> u64 {
+    mdma0_token(src, dst)
+        | MDMA0_LIMITED
+        | ((shape(dst_cfg) as u64) << 18)
+        | ((bytes as u64) << 24)
+        | ((shape(src_cfg) as u64) << 56)
+}
+
+/// `CFG`'s `MSIZE` (bits 2:0) and `TWOD` (bit 3), as [`mdma0_token_limited`] carries them.
+const fn shape(cfg: u32) -> u32 {
+    ((cfg >> 8) & 7) | if cfg & CFG_TWOD != 0 { 8 } else { 0 }
+}
+
+/// A `CFG` with [`shape`]'s fields.
+const fn unshape(s: u32) -> u32 {
+    ((s & 7) << 8) | if s & 8 != 0 { CFG_TWOD } else { 0 }
+}
+
+/// With [`mdma0_token_limited`]: bits 24 to 55 hold the destination bytes that move.
+const MDMA0_LIMITED: u64 = 1 << 17;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Walk {
     addr: u32,
@@ -490,19 +515,36 @@ impl Mdma {
         (n, smc_side)
     }
 
-    /// MDMA0: `src`'s bytes into `dst` (see the module doc).
-    fn stream0(&mut self, ctx: &mut DeviceCtx<'_>, src: u8, dst: u8) {
+    /// MDMA0: `src`'s bytes into `dst` (see the module doc); with `limit` (bytes, the source's
+    /// and the destination's `CFG` shapes, [`mdma0_token_limited`]) at most that many.
+    fn stream0(
+        &mut self,
+        ctx: &mut DeviceCtx<'_>,
+        src: u8,
+        dst: u8,
+        limit: Option<(u32, u32, u32)>,
+    ) {
         ctx.set_dma_channel(u32::from(dst));
         let base = |ch| crate::dma::reg(ch, 0);
-        let mut sw = Mdma::walk_of(ctx, base(src), ctx.backing_u32(base(src) + CFG));
-        let mut dw = Mdma::walk_of(ctx, base(dst), ctx.backing_u32(base(dst) + CFG));
+        let (scfg, dcfg) = match limit {
+            Some((_, s, d)) => (s, d),
+            None => (
+                ctx.backing_u32(base(src) + CFG),
+                ctx.backing_u32(base(dst) + CFG),
+            ),
+        };
+        let mut sw = Mdma::walk_of(ctx, base(src), scfg);
+        let mut dw = Mdma::walk_of(ctx, base(dst), dcfg);
         ctx.log_fmt(format_args!(
             "mdma0 dma{src} r{:08x} dma{dst} w{:08x}+{:x}",
             sw.addr,
             dw.addr,
             sw.total().min(dw.total())
         ));
-        let data = Mdma::read_walk(ctx, &mut sw);
+        let mut data = Mdma::read_walk(ctx, &mut sw);
+        if let Some((n, _, _)) = limit {
+            data.truncate(n as usize);
+        }
         let mut at = 0usize;
         while !dw.done() && at < data.len() {
             let (n, smc_side) = Mdma::dest_chunk(&dw);
@@ -782,7 +824,12 @@ impl Device for Mdma {
     fn notify(&mut self, ctx: &mut DeviceCtx<'_>, _from: DeviceId, token: u64) {
         if token >> 60 == 6 {
             let mark = ctx.ddr_mark();
-            self.stream0(ctx, (token >> 8) as u8, token as u8);
+            let limit = (token & MDMA0_LIMITED != 0).then_some((
+                (token >> 24) as u32,
+                unshape(((token >> 56) & 0xf) as u32),
+                unshape(((token >> 18) & 0xf) as u32),
+            ));
+            self.stream0(ctx, (token >> 8) as u8, token as u8, limit);
             if token & MDMA0_PACED != 0 {
                 ctx.ddr_uncount(mark);
             }
@@ -1632,5 +1679,238 @@ mod tests {
         w32(&mut rig.b, reg(21, CFG), 0);
         assert_eq!(r32(&mut rig.b, reg(21, STAT)) & 0x700, 0);
         assert!(rig.b.read(BANK0, Width::B1).is_ok());
+    }
+
+    /// [`mdma0_rig`] under the unit's rules (`Dma::set_mdma0_hardware`, the hardware `STAT`),
+    /// sources 54 and 55 with `SEN` set (as case-mdma0's `sec` block), 1 KiB of a pattern at
+    /// `FB`; returns the rig and the DMA's id.
+    fn mdma0_hw_rig() -> (DisplayRig, DeviceId) {
+        let mut rig = display_rig();
+        let mut d = crate::dma::Dma::with_default_clock(DeviceId(0));
+        d.set_mdma0(rig.ids.mdma);
+        d.set_mdma0_hardware(true);
+        d.set_sid(16, DMA16_SID);
+        d.set_sid(17, DMA17_SID);
+        let id = add(&mut rig.b, d);
+        let b = &mut rig.b;
+        for sid in [DMA16_SID, DMA17_SID] {
+            w32(b, sec::SCTL0 + 8 * sid, sec::SCTL_SEN);
+        }
+        let data: Vec<u8> = (0..0x2000u32).map(|i| (i % 253) as u8).collect();
+        b.load(FB, &data).unwrap();
+        rig.log.borrow_mut().clear();
+        (rig, id)
+    }
+
+    /// One side of MDMA0, register mode 1-D: `n` elements of `size` (log2) from `addr`.
+    fn mdma0_side(b: &mut bus::SystemBus, ch: u8, addr: u32, n: u32, size: u32) {
+        let r = |o| crate::dma::reg(ch, o);
+        w32(b, r(ADDRSTART), addr);
+        w32(b, r(XCNT), n);
+        w32(b, r(XMOD), 1 << size);
+        w32(b, r(YCNT), 1);
+        w32(b, r(YMOD), 0);
+    }
+
+    const SSTAT54: u32 = sec::SCTL0 + 8 * DMA16_SID + 4;
+    const SSTAT55: u32 = sec::SCTL0 + 8 * DMA17_SID + 4;
+
+    /// A unit's case-mdma0 M1 and M5: the destination enabled first waits (`STAT` 6200) and its
+    /// enable pends the source's SEC source; with the source the stream runs (destination
+    /// FIFOFILL 7, source 1) and completes after the unit's time (348 cycles and 39.5 an
+    /// element: 10,460 for 256 four-byte words); then both idle, the destination with IRQDONE
+    /// and its source pending, the addresses one past the last element.
+    #[test]
+    fn mdma0_under_the_units_rules_takes_its_elements_time() {
+        for (n, size, cycles) in [(256u32, 2u32, 10_460u64), (511, 3, 20_533)] {
+            let (mut rig, _) = mdma0_hw_rig();
+            let b = &mut rig.b;
+            let dst = FB + 0x1_0000;
+            mdma0_side(b, 16, FB, n, size);
+            mdma0_side(b, 17, dst, n, size);
+            w32(b, crate::dma::reg(17, CFG), 0x0010_0003 | (size << 8));
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x6200);
+            assert_eq!(r32(b, SSTAT54), sec::SSTAT_PND, "the source's data request");
+            w32(b, crate::dma::reg(16, CFG), 1 | (size << 8));
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x7_6200);
+            assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x1_6200);
+            let t0 = b.timeline().now();
+            let ns = crate::util::cycles_ns(cycles, DEFAULT_CCLK_HZ);
+            run_events(b, t0 + ns - 10);
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x7_6200, "{n}: running");
+            assert_eq!(r32(b, dst), 0, "{n}: nothing written yet");
+            run_events(b, t0 + ns + 10);
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x6001, "{n}: done");
+            assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x6000);
+            assert_eq!(r32(b, SSTAT55), sec::SSTAT_PND);
+            let bytes = n << size;
+            for k in (0..bytes).step_by(4) {
+                assert_eq!(r32(b, dst + k), r32(b, FB + k), "{n}: word {k:x}");
+            }
+            assert_eq!(r32(b, dst + bytes), 0, "{n}: nothing past the copy");
+            assert_eq!(r32(b, crate::dma::reg(17, ADDR_CUR)), dst + bytes);
+            assert_eq!(r32(b, crate::dma::reg(16, ADDR_CUR)), FB + bytes);
+            assert_eq!(r32(b, crate::dma::reg(17, crate::dma::XCNT_CUR)), 0);
+        }
+    }
+
+    /// A unit's M11: the source enabled first fills its FIFO and waits (`STAT` 76200, no
+    /// completion alone); the destination's start runs the stream.
+    #[test]
+    fn mdma0_source_first_waits_for_its_destination() {
+        let (mut rig, _) = mdma0_hw_rig();
+        let b = &mut rig.b;
+        let dst = FB + 0x1_0000;
+        mdma0_side(b, 16, FB, 256, 2);
+        mdma0_side(b, 17, dst, 256, 2);
+        w32(b, crate::dma::reg(16, CFG), 0x221);
+        let t0 = b.timeline().now();
+        run_events(b, t0 + 1_000_000);
+        assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x7_6200);
+        assert_eq!(
+            r32(b, SSTAT54),
+            0,
+            "no request: the destination is not enabled"
+        );
+        w32(b, crate::dma::reg(17, CFG), 0x0010_0223);
+        assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x1_6200);
+        run_events(b, t0 + 2_000_000);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x6001);
+        assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x6000);
+        assert_eq!(r32(b, dst + 0x3fc), r32(b, FB + 0x3fc));
+    }
+
+    /// A unit's M6: the destination stopped mid-stream stops the copy where it is (`STAT`
+    /// 36000, no IRQDONE, the last word unwritten; `ADDR_CUR`/`XCNT_CUR` at the next element);
+    /// the source, still enabled, holds a full FIFO and keeps it after its own stop (76000).
+    /// A snapshot taken mid-stream restores a board that completes the same.
+    #[test]
+    fn mdma0_stopped_mid_stream_keeps_what_moved() {
+        let (mut rig, _) = mdma0_hw_rig();
+        let b = &mut rig.b;
+        let dst = FB + 0x1_0000;
+        mdma0_side(b, 16, FB, 511, 2);
+        mdma0_side(b, 17, dst, 511, 2);
+        w32(b, crate::dma::reg(17, CFG), 0x0010_0223);
+        w32(b, crate::dma::reg(16, CFG), 0x221);
+        let t0 = b.timeline().now();
+        // 2,000 cycles in: (2000 - 348) / 39.5 = 41 whole elements
+        run_events(b, t0 + crate::util::cycles_ns(2000, DEFAULT_CCLK_HZ));
+        w32(b, crate::dma::reg(17, CFG), 2);
+        w32(b, crate::dma::reg(16, CFG), 0);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x3_6000);
+        assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x7_6000);
+        assert_eq!(r32(b, crate::dma::reg(17, ADDR_CUR)), dst + 41 * 4);
+        assert_eq!(r32(b, crate::dma::reg(17, crate::dma::XCNT_CUR)), 511 - 41);
+        assert_eq!(r32(b, dst + 40 * 4), r32(b, FB + 40 * 4));
+        assert_eq!(r32(b, dst + 41 * 4), 0);
+        run_events(b, t0 + 1_000_000);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x3_6000, "no completion");
+        assert_eq!(r32(b, dst + 510 * 4), 0);
+        assert_eq!(r32(b, SSTAT55), 0);
+    }
+
+    /// A unit's M9 and M10: a destination start address not aligned to its 4-byte elements
+    /// (ERRC 2) and INT on Y count in 1-D mode (ERRC 0) flag IRQERR, nothing moves, the source
+    /// waits with a full FIFO; a write of 1 to IRQERR clears an alignment error, ERRC with it,
+    /// and leaves a configuration error while the channel is enabled.
+    #[test]
+    fn mdma0_errors_stop_the_destination() {
+        for (addr, cfg, stat, after) in [
+            (FB + 0x1_0002, 0x0010_0223u32, 0x6022u32, 0x6000u32),
+            (FB + 0x1_0000, 0x0020_0223, 0x6002, 0x6002),
+        ] {
+            let (mut rig, _) = mdma0_hw_rig();
+            let b = &mut rig.b;
+            mdma0_side(b, 16, FB, 64, 2);
+            mdma0_side(b, 17, addr, 64, 2);
+            w32(b, crate::dma::reg(17, CFG), cfg);
+            w32(b, crate::dma::reg(16, CFG), 0x221);
+            let t0 = b.timeline().now();
+            run_events(b, t0 + 1_000_000);
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), stat);
+            assert_eq!(r32(b, crate::dma::reg(16, STAT)), 0x7_6200);
+            assert_eq!(r32(b, SSTAT55), 0, "an error raises no done source");
+            assert_eq!(r32(b, FB + 0x1_0000), 0, "nothing moved");
+            assert_eq!(r32(b, FB + 0x1_0004), 0);
+            w32(b, crate::dma::reg(17, STAT), 2);
+            assert_eq!(r32(b, crate::dma::reg(17, STAT)), after);
+        }
+    }
+
+    /// The descriptor modes (HRM Tables 19-14/19-15; not measured on a unit): a list from
+    /// `DSCPTR_NXT` (NDSIZE 4: NXT, ADDR, CFG, XCNT, XMOD) and an array from `DSCPTR_CUR` (NDSIZE
+    /// 3) load their registers, leave `DSCPTR_CUR` past the words read, and run the fetched
+    /// unit as register mode would.
+    #[test]
+    fn mdma0_descriptor_list_and_array_load_their_registers() {
+        let (mut rig, _) = mdma0_hw_rig();
+        let b = &mut rig.b;
+        let desc = FB + 0x2_0000;
+        let dst = FB + 0x1_0000;
+        // the source's list at desc, the destination's array at desc + 0x40
+        for (k, w) in [desc, FB + 0x100, 0x221, 64, 4].iter().enumerate() {
+            w32(b, desc + 4 * k as u32, *w);
+        }
+        for (k, w) in [dst + 0x400, 0x0010_0223, 64, 4].iter().enumerate() {
+            w32(b, desc + 0x40 + 4 * k as u32, *w);
+        }
+        w32(b, crate::dma::reg(16, crate::dma::DSCPTR_NXT), desc);
+        w32(b, crate::dma::reg(17, crate::dma::DSCPTR_CUR), desc + 0x40);
+        w32(b, crate::dma::reg(17, CFG), 0x0003_5223);
+        assert_eq!(
+            r32(b, crate::dma::reg(17, crate::dma::DSCPTR_CUR)),
+            desc + 0x50
+        );
+        assert_eq!(r32(b, crate::dma::reg(17, ADDRSTART)), dst + 0x400);
+        assert_eq!(r32(b, crate::dma::reg(17, CFG)), 0x0010_0223);
+        w32(b, crate::dma::reg(16, CFG), 0x0004_4221);
+        assert_eq!(
+            r32(b, crate::dma::reg(16, crate::dma::DSCPTR_CUR)),
+            desc + 0x14
+        );
+        assert_eq!(r32(b, crate::dma::reg(16, crate::dma::DSCPTR_NXT)), desc);
+        assert_eq!(r32(b, crate::dma::reg(16, CFG)), 0x221);
+        let t0 = b.timeline().now();
+        run_events(b, t0 + 1_000_000);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x6001);
+        assert_eq!(r32(b, dst + 0x400), r32(b, FB + 0x100));
+        assert_eq!(r32(b, dst + 0x4fc), r32(b, FB + 0x1fc));
+        assert_eq!(r32(b, dst + 0x500), 0);
+    }
+
+    /// A board snapshot taken mid-stream (`DMA2`) restores one whose stream completes at the
+    /// same time with the same bytes; a board that never streamed under the unit's rules keeps
+    /// `DMA1`.
+    #[test]
+    fn mdma0_stream_survives_a_snapshot() {
+        let (mut rig, id) = mdma0_hw_rig();
+        let mut v = Vec::new();
+        rig.b.device(id).snapshot(&mut v).unwrap();
+        assert_eq!(&v[..4], b"DMA1");
+        let b = &mut rig.b;
+        let dst = FB + 0x1_0000;
+        mdma0_side(b, 16, FB, 256, 2);
+        mdma0_side(b, 17, dst, 256, 2);
+        w32(b, crate::dma::reg(17, CFG), 0x0010_0223);
+        w32(b, crate::dma::reg(16, CFG), 0x221);
+        let t0 = b.timeline().now();
+        run_events(b, t0 + 5_000);
+        let mut v = Vec::new();
+        b.device(id).snapshot(&mut v).unwrap();
+        assert_eq!(&v[..4], b"DMA2");
+        let mut d = crate::dma::Dma::with_default_clock(DeviceId(0));
+        d.set_mdma0_hardware(true);
+        d.restore(&mut v.as_slice()).unwrap();
+        let mut again = Vec::new();
+        d.snapshot(&mut again).unwrap();
+        assert_eq!(v, again);
+        // the restored model in place of the running one: the same completion
+        b.device_mut(id).restore(&mut v.as_slice()).unwrap();
+        run_events(b, t0 + crate::util::cycles_ns(10_460, DEFAULT_CCLK_HZ) - 10);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x7_6200);
+        run_events(b, t0 + crate::util::cycles_ns(10_460, DEFAULT_CCLK_HZ) + 10);
+        assert_eq!(r32(b, crate::dma::reg(17, STAT)), 0x6001);
+        assert_eq!(r32(b, dst + 0x3fc), r32(b, FB + 0x3fc));
     }
 }
