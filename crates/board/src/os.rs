@@ -1320,10 +1320,16 @@ pub(crate) fn apply_preboot(b: &mut SystemBus, bcode: u32) {
     }
 }
 
-fn chip_config(bmode: u32, display: bool, pacing: Option<DmaPacing>) -> ChipConfig {
+fn chip_config(
+    bmode: u32,
+    display: bool,
+    pacing: Option<DmaPacing>,
+    strict: &crate::strict::StrictSection,
+) -> ChipConfig {
     ChipConfig {
         bmode,
         dma_pacing: pacing,
+        rcu_echo: strict.rcu_hardware,
         power_on_cause: devices::rcu::POWER_ON_CAUSE,
         cgu_state: Some((devices::cgu::POWER_ON_CTL, devices::cgu::POWER_ON_DIV)),
         display,
@@ -1553,7 +1559,7 @@ impl OsBoard {
             &mut mb,
             d(ids::SEC),
             Some(d(ids::GPIO)),
-            &chip_config(devices::rcu::BMODE_SPI_MASTER, true, pacing),
+            &chip_config(devices::rcu::BMODE_SPI_MASTER, true, pacing, &file.strict),
         )
         .map_err(|e| e.to_string())?;
         check(ch.cgu, ids::CHIP, "master cgu")?;
@@ -1671,7 +1677,7 @@ impl OsBoard {
             &mut sb,
             d(ids::SEC),
             Some(d(ids::GPIO)),
-            &chip_config(2, false, pacing),
+            &chip_config(2, false, pacing, &file.strict),
         )
         .map_err(|e| e.to_string())?;
         check(ch.cgu, ids::CHIP, "slave cgu")?;

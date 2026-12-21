@@ -31,6 +31,9 @@ pub const STRICT_KEYS: &[&str] = &[
     "port_inen_hardware",
     "port_data_set_clr_hardware",
     "imask_hardware",
+    "sec_hardware",
+    "mdma0_hardware",
+    "rcu_hardware",
     "hardware_true",
 ];
 
@@ -42,6 +45,9 @@ pub const HARDWARE_TRUE_KEYS: &[&str] = &[
     "port_inen_hardware",
     "port_data_set_clr_hardware",
     "imask_hardware",
+    "sec_hardware",
+    "mdma0_hardware",
+    "rcu_hardware",
 ];
 
 /// The `[strict]` table as read. `hardware_true` is not a field: it is the default of each of
@@ -134,6 +140,19 @@ pub struct StrictSection {
     /// `imask_hardware` (on by default): both cores' `IMASK` read through its MMR has bits 4:0 set
     /// (`cpu_api::Strict::imask_unmaskable`). Off: the MMR reads the register as stored.
     pub imask_hardware: bool,
+    /// `sec_hardware` (on by default): a write to `SEC0_RAISE` pends its source whatever
+    /// `SCTL.SEN` holds and reads back, and a level source stays pending while its input is
+    /// asserted (`devices::sec::Sec::set_hardware`, a unit's case-sec). Off: as the reference
+    /// boot emulator's, a raise with `SEN` clear dropped and `RAISE` reading 0.
+    pub sec_hardware: bool,
+    /// `mdma0_hardware` (on by default): MDMA0 (DMA16/17) as a unit's case-mdma0 showed it,
+    /// whichever channel starts first, at the unit's rate, stoppable, with its errors, its
+    /// `STAT` FIFO field, the source's request interrupt and the descriptor modes
+    /// (`devices::dma::Dma::set_mdma0_hardware`). Off: as before, the reference's readings.
+    pub mdma0_hardware: bool,
+    /// `rcu_hardware` (on by default): RCU0's word at `+0x24` reads the value of the RCU's
+    /// previous read, as a unit's slave did (`devices::rcu::Rcu::set_echo`). Off: `SVECT0`.
+    pub rcu_hardware: bool,
 }
 
 impl Default for StrictSection {
@@ -163,6 +182,9 @@ impl Default for StrictSection {
             port_inen_hardware: true,
             port_data_set_clr_hardware: true,
             imask_hardware: true,
+            sec_hardware: true,
+            mdma0_hardware: true,
+            rcu_hardware: true,
         }
     }
 }
@@ -237,6 +259,9 @@ impl StrictSection {
             port_inen_hardware: hw("port_inen_hardware")?,
             port_data_set_clr_hardware: hw("port_data_set_clr_hardware")?,
             imask_hardware: hw("imask_hardware")?,
+            sec_hardware: hw("sec_hardware")?,
+            mdma0_hardware: hw("mdma0_hardware")?,
+            rcu_hardware: hw("rcu_hardware")?,
         })
     }
 
@@ -274,6 +299,9 @@ impl StrictSection {
                 b"strict port_data_set_clr_hardware",
             ),
             (self.imask_hardware, b"strict imask_hardware"),
+            (self.sec_hardware, b"strict sec_hardware"),
+            (self.mdma0_hardware, b"strict mdma0_hardware"),
+            (self.rcu_hardware, b"strict rcu_hardware"),
         ]
         .into_iter()
         .filter(|&(on, _)| on)
@@ -360,6 +388,8 @@ impl StrictSection {
         c.uart_strict = self.uart();
         c.dma_stat_hardware = self.dma_stat_hardware;
         c.port_rules = self.port_rules();
+        c.sec_hardware = self.sec_hardware;
+        c.mdma0_hardware = self.mdma0_hardware;
     }
 
     /// The ports' rule set, for both chips' device subsets.
@@ -418,6 +448,9 @@ impl StrictSection {
             port_inen_hardware: false,
             port_data_set_clr_hardware: false,
             imask_hardware: false,
+            sec_hardware: false,
+            mdma0_hardware: false,
+            rcu_hardware: false,
             ..*self
         }
     }

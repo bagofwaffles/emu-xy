@@ -65,6 +65,11 @@ pub struct Config {
     pub dma_stat_hardware: bool,
     /// The ports' rule set ([`crate::gpio::PortRules`]; hardware-true by default).
     pub port_rules: crate::gpio::PortRules,
+    /// The SEC's `SEC0_RAISE` and source-input rules as a unit's ([`Sec::set_hardware`]; on by
+    /// default).
+    pub sec_hardware: bool,
+    /// MDMA0 as a unit's ([`crate::dma::Dma::set_mdma0_hardware`]; on by default).
+    pub mdma0_hardware: bool,
     /// Where the guest keeps the teserial CRC-8 table.
     pub crc_table_addr: u32,
     /// DMA completion delay in core cycles.
@@ -116,6 +121,8 @@ impl Config {
             timer_rules: crate::timer::TimerRules::HardwareTrue,
             dma_stat_hardware: true,
             port_rules: crate::gpio::PortRules::HARDWARE_TRUE,
+            sec_hardware: true,
+            mdma0_hardware: true,
             crc_table_addr: crate::uart::DEFAULT_CRC_TABLE_ADDR,
             dma_done_cycles: crate::dma::DEFAULT_DONE_CYCLES,
             dma_pacing: None,
@@ -127,12 +134,15 @@ impl Config {
 
     /// The reference boot emulator's readings where a unit and it differ: the GP timers'
     /// reference-compatible rules, DMA `STAT` without the bus widths and with RUN 1, the ports'
-    /// three `INEN` registers and `DATA_SET`/`DATA_CLR` as `DATA` (the board's `[strict]
-    /// hardware_true = false`; the replay test's setting).
+    /// three `INEN` registers and `DATA_SET`/`DATA_CLR` as `DATA`, the SEC's raise without its
+    /// source inputs and MDMA0 as before (the board's `[strict] hardware_true = false`; the
+    /// replay test's setting).
     pub fn reference_compatible(&mut self) {
         self.timer_rules = crate::timer::TimerRules::ReferenceCompatible;
         self.dma_stat_hardware = false;
         self.port_rules = crate::gpio::PortRules::REFERENCE_COMPATIBLE;
+        self.sec_hardware = false;
+        self.mdma0_hardware = false;
     }
 }
 
@@ -239,6 +249,7 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     let mut sec = Sec::new();
     sec.set_redeliver(cfg.sec_redeliver);
     sec.set_nest(cfg.sec_nest);
+    sec.set_hardware(cfg.sec_hardware);
     sec.add_retire_listener(TX_SID, ids.spi2);
     sec.add_retire_listener(RX_SID, ids.spi2);
     sec.add_retire_listener(STATUS_SID, ids.spi0);
@@ -286,6 +297,7 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     dma.set_pacing(cfg.dma_pacing);
     dma.set_uart_strict(cfg.uart_strict);
     dma.set_stat_hardware(cfg.dma_stat_hardware);
+    dma.set_mdma0_hardware(cfg.mdma0_hardware);
     for (&ch, &sid) in &cfg.dma_sid {
         dma.set_sid(ch, sid);
     }
