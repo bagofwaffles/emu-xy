@@ -1966,3 +1966,221 @@ fn a_rise_survives_a_snapshot_and_older_snapshots_restore() {
         assert_eq!(v, quiet);
     });
 }
+
+type Pair = (Machine, Log, SpiLinkHandle);
+type Step = Box<dyn Fn(&mut Machine, &Log)>;
+
+/// The machine as snapshot bytes.
+fn machine_bytes(m: &Machine) -> Vec<u8> {
+    let mut v = Vec::new();
+    m.snapshot(&mut v).unwrap();
+    v
+}
+
+/// What a master obeying ready reads from the link: the cap on its next burst. (At rest the
+/// snapshot leaves out the slave's output and whether the wire carries it, so a restored link
+/// holds neither; the cap is `None` either way, and the slave's first publish after the restore
+/// has the mirror derive the wire again.)
+fn link_view(l: &SpiLinkHandle) -> Option<u32> {
+    l.borrow().fc_cap()
+}
+
+/// Run `steps` on a pair from `build`, and at every boundary between them save the machine,
+/// restore it into a fresh pair from `build`, and run the remaining steps on both: after each,
+/// the two must hold the same bytes, the same link view and the same new log lines.
+fn restores_continue_identically(what: &str, build: fn() -> Pair, steps: &[Step]) {
+    for k in 0..=steps.len() {
+        let (mut a, la, link_a) = build();
+        for s in &steps[..k] {
+            s(&mut a, &la);
+        }
+        let saved = machine_bytes(&a);
+        let (mut b, lb, link_b) = build();
+        b.restore(&mut saved.as_slice()).unwrap();
+        assert_eq!(machine_bytes(&b), saved, "{what}: restored at {k}");
+        assert_eq!(
+            link_view(&link_a),
+            link_view(&link_b),
+            "{what}: link at the restore at {k}"
+        );
+        la.borrow_mut().clear();
+        lb.borrow_mut().clear();
+        for (j, s) in steps.iter().enumerate().skip(k) {
+            s(&mut a, &la);
+            s(&mut b, &lb);
+            assert_eq!(
+                *la.borrow(),
+                *lb.borrow(),
+                "{what}: restored at {k}, step {j}"
+            );
+            assert_eq!(
+                link_view(&link_a),
+                link_view(&link_b),
+                "{what}: restored at {k}, step {j}"
+            );
+            assert_eq!(
+                machine_bytes(&a),
+                machine_bytes(&b),
+                "{what}: restored at {k}, step {j}"
+            );
+        }
+    }
+}
+
+fn run_ns(m: &mut Machine, ns: u64) {
+    let t = m.now_ns() + ns;
+    m.run_until(t);
+}
+
+/// A restore at any point of a quad I/O DMA burst (both ends MIOM 2, 32-bit words, so 2-word
+/// FIFOs), before it, mid-burst, after the slave drops ready with a word in flight, during the
+/// stall and after the resume, continues as the saver does.
+#[test]
+fn a_quad_burst_restored_mid_flight_continues_identically() {
+    let sent: Vec<u32> = (0..8).map(|k| 0xe000 + k).collect();
+    let steps: Vec<Step> = vec![
+        Box::new(|m, log| {
+            words(m, S, DESC, &[HDR_RX, 0x0013_0223, 8, 4]);
+            w(m, S, dma::reg(9, dma::CFG), 0);
+            w(m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+            w(m, S, dma::reg(9, dma::CFG), 0x3_5023);
+            w(m, S, SPI2 + spi::RXCTL, 0x10015);
+            w(m, S, SPI2 + spi::CTL, 0x22_2510);
+            w(m, S, SPI2 + spi::CTL, 0x22_2511);
+            slave_ready(m, true);
+            step(m, log, "slave armed");
+        }),
+        Box::new(move |m, _| {
+            words(m, M, REQ, &sent);
+            words(m, M, DESC, &[REQ, 0x0013_0221, 8, 4]);
+            w(m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+            w(m, M, dma::reg(4, dma::CFG), 0x3_5021);
+            w(m, M, SPI0 + spi::CLK, 1);
+            w(m, M, SPI0 + spi::TWC, 8);
+            w(m, M, SPI0 + spi::TXCTL, 0x1001d);
+            w(m, M, SPI0 + spi::CTL, 0x20_2592);
+            w(m, M, SPI0 + spi::CTL, 0x20_2593);
+        }),
+        Box::new(|m, _| run_ns(m, 500)),
+        Box::new(|m, _| run_ns(m, 500)),
+        Box::new(|m, _| slave_ready(m, false)),
+        Box::new(|m, _| run_ns(m, 300)),
+        Box::new(|m, _| run_ns(m, 19_000)),
+        Box::new(|m, _| slave_ready(m, true)),
+        Box::new(|m, _| run_ns(m, 600)),
+        Box::new(|m, log| step(m, log, "ready again")),
+    ];
+    restores_continue_identically("quad burst", flow_controlled_pair, &steps);
+}
+
+/// A restore at any point of a slave sending in quad I/O by registers with transmit flow
+/// control (`CTL` `0x00206510`: a 2-word TX FIFO and the shift register), the master
+/// receive-initiated and obeying ready, continues as the saver does.
+#[test]
+fn a_quad_slave_send_restored_mid_exchange_continues_identically() {
+    let reply = [0xe000_0001u32, 0xe000_0002, 0xe000_0003, 0xe000_0004];
+    let mut steps: Vec<Step> = vec![
+        Box::new(move |m, log| {
+            w(m, S, SPI2 + spi::CTL, 0x20_6510);
+            w(m, S, SPI2 + spi::CTL, 0x20_6511);
+            w(m, S, SPI2 + spi::TWC, 4);
+            w(m, S, SPI2 + spi::TXCTL, 9);
+            for &x in &reply[..2] {
+                w(m, S, SPI2 + spi::TFIFO, x);
+            }
+            slave_ready(m, true);
+            step(m, log, "slave reply set up");
+        }),
+        Box::new(|m, _| {
+            w(m, M, SPI0 + spi::CLK, 1);
+            w(m, M, SPI0 + spi::CTL, 0x20_2402);
+            w(m, M, SPI0 + spi::CTL, 0x20_2403);
+            w(m, M, SPI0 + spi::RWC, 4);
+            w(m, M, SPI0 + spi::RXCTL, 0xd);
+        }),
+        Box::new(|m, _| run_ns(m, 300)),
+        Box::new(|m, log| step(m, log, "master receiving")),
+        Box::new(|m, _| {
+            for _ in 0..2 {
+                r(m, M, SPI0 + spi::RFIFO);
+            }
+        }),
+    ];
+    for x in reply[2..].iter().copied() {
+        steps.push(Box::new(move |m, _| {
+            while r(m, S, SPI2 + spi::STAT) & spi::STAT_RFE == 0 {
+                r(m, S, SPI2 + spi::RFIFO);
+            }
+            w(m, S, SPI2 + spi::TFIFO, x);
+        }));
+        steps.push(Box::new(|m, _| run_ns(m, 300)));
+        steps.push(Box::new(|m, log| step(m, log, "a word written")));
+        steps.push(Box::new(|m, _| {
+            r(m, M, SPI0 + spi::RFIFO);
+        }));
+    }
+    restores_continue_identically("quad slave send", slave_rdy_pair, &steps);
+}
+
+/// A restore at any point of a slave receiving with RX flow control in quad I/O: first a
+/// 2-word header into a running RX DMA program (the output asserted with no budget, a state the
+/// snapshot leaves out as at rest), then, once the program has ended and the slave reads by
+/// registers, a 5-word payload the master sends by DMA, obeying ready, through the slave's 2-word
+/// RX FIFO at the half-full watermark. The budget appears with the level unchanged, so the
+/// master's cap rests on what the wire was last derived to carry. Continues as the saver does.
+#[test]
+fn a_flow_controlled_receive_restored_mid_exchange_continues_identically() {
+    let req: Vec<u32> = (0..7).map(|k| 0x1000_0000 + k).collect();
+    let mut steps: Vec<Step> = vec![
+        Box::new(|m, log| {
+            words(m, S, DESC, &[HDR_RX, 0x0013_0223, 2, 4]);
+            w(m, S, dma::reg(9, dma::DSCPTR_CUR), DESC);
+            w(m, S, dma::reg(9, dma::CFG), 0x3_5023);
+            w(m, S, SPI2 + spi::RXCTL, 0x10015);
+            w(m, S, SPI2 + spi::CTL, 0x22_2510);
+            w(m, S, SPI2 + spi::CTL, 0x22_2511);
+            slave_ready(m, true);
+            step(m, log, "slave armed");
+        }),
+        Box::new(move |m, _| {
+            words(m, M, REQ, &req);
+            words(m, M, DESC, &[REQ, 0x0013_0221, 2, 4]);
+            w(m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+            w(m, M, dma::reg(4, dma::CFG), 0x3_5021);
+            w(m, M, SPI0 + spi::CLK, 1);
+            w(m, M, SPI0 + spi::TWC, 2);
+            w(m, M, SPI0 + spi::TXCTL, 0x1001d);
+            w(m, M, SPI0 + spi::CTL, 0x20_2592);
+            w(m, M, SPI0 + spi::CTL, 0x20_2593);
+        }),
+        Box::new(|m, log| step(m, log, "header sent")),
+        Box::new(|m, _| {
+            // the program is done: the slave reads by registers from here
+            w(m, S, dma::reg(9, dma::STAT), 1);
+            w(m, S, dma::reg(9, dma::CFG), 0);
+            w(m, S, SPI2 + spi::RXCTL, 1);
+        }),
+        Box::new(|m, log| step(m, log, "slave reads by registers")),
+        Box::new(|m, _| {
+            w(m, M, SPI0 + spi::CTL, 0x20_2592);
+            w(m, M, dma::reg(4, dma::STAT), 1);
+            w(m, M, dma::reg(4, dma::CFG), 0);
+            words(m, M, DESC, &[REQ + 8, 0x0013_0221, 5, 4]);
+            w(m, M, dma::reg(4, dma::DSCPTR_CUR), DESC);
+            w(m, M, dma::reg(4, dma::CFG), 0x3_5021);
+            w(m, M, SPI0 + spi::TWC, 5);
+            w(m, M, SPI0 + spi::TXCTL, 0x1001d);
+            w(m, M, SPI0 + spi::CTL, 0x20_2593);
+        }),
+        Box::new(|m, _| run_ns(m, 300)),
+    ];
+    for _ in 0..6 {
+        steps.push(Box::new(|m, log| step(m, log, "payload")));
+        steps.push(Box::new(|m, _| {
+            while r(m, S, SPI2 + spi::STAT) & spi::STAT_RFE == 0 {
+                r(m, S, SPI2 + spi::RFIFO);
+            }
+        }));
+    }
+    restores_continue_identically("flow-controlled receive", slave_rdy_pair, &steps);
+}

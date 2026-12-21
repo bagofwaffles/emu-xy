@@ -377,5 +377,10 @@ across runs; a header and payload in one burst drained by a re-armed DMA, and a 
 mid-word; `pa6_follows_pa4_in_each_state`, `release_read_first_then_the_master_waits_for_the_slave`,
 `an_undriven_ready_line_rises_after_the_settle_time`,
 `a_pending_rise_is_cancelled_when_the_pin_is_driven_or_changes_owner` and
-`a_rise_survives_a_snapshot_and_older_snapshots_restore` for assumption 1);
+`a_rise_survives_a_snapshot_and_older_snapshots_restore` for assumption 1; a machine saved at
+every step of a quad I/O burst cut by ready, of a quad slave send with the small TX FIFO, and of
+a flow-controlled receive, restored and run on beside the saver, holds the same bytes:
+`a_quad_burst_restored_mid_flight_continues_identically`,
+`a_quad_slave_send_restored_mid_exchange_continues_identically`,
+`a_flow_controlled_receive_restored_mid_exchange_continues_identically`);
 `cli/tests/timed_factory_boot.rs` (the factory chain on the timed tier, ignored).
