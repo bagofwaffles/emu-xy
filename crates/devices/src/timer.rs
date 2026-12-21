@@ -51,13 +51,18 @@
 //!   A stopped timer holds the count it stopped at (p. 21-46; cases T1, T2), 1 after reset (the
 //!   read pass); a start counts from the start again (case T2).
 //! - Programming errors ("Timer Illegal States", p. 21-20/21-21, Tables 21-9, 21-10, 21-12):
-//!   continuous PWMOUT started with `PER` <= 1 is a `PER` error (`ERR_TYPE` code 2); at each
-//!   period's end, `WID + DLY` > `PER` a `WID`/`DLY` error (code 3); a single pulse started with
+//!   continuous PWMOUT started with `PER` <= 1 is a `PER` error (`ERR_TYPE` code 2), and
+//!   (hardware-true) again at each rollover while it runs; at each period's end, otherwise,
+//!   `WID + DLY` > `PER` a `WID`/`DLY` error (code 3); a single pulse started with
 //!   `WID` 0 a `WID`/`DLY` error (code 3); and `WID + DLY` past 32 bits code 3 at the start of
 //!   either. `// observed:` case T8: `0xc000` and `STAT_ILAT` bit 7 for the pulse with `WID` 0,
 //!   `0x8000` for `PER` 1, `0xc000` for `WID + DLY` > `PER`, and the timer ran on. An error loads
 //!   the timer's two bits of `ERR_TYPE` (Table 21-27, p. 21-31: read-only, cleared when the timer
-//!   starts) and, when `STAT_IMSK` unmasks it, latches `STAT_ILAT` and raises `TIMER0_STAT`.
+//!   starts) and, when `STAT_IMSK` unmasks it, latches `STAT_ILAT` and raises `TIMER0_STAT`. A
+//!   masked error leaves no latch behind (`// observed:` case T8m: an error at the start, the
+//!   timer then stopped or between rollovers, read 0 in `STAT_ILAT` once unmasked, as a masked
+//!   data request in `DATA_ILAT`, case T5); with `PER` 1 the rollover's error, every count, set
+//!   it as soon as the mask was off.
 //!   Counter overflow (code 1) and the errors of the other modes are not modelled.
 //!
 //! Where the rule sets differ:
@@ -602,7 +607,12 @@ impl Timer {
         self.take_buffers(ctx, t);
         if continuous {
             let (w, d) = Timer::wid_dly(ctx, t);
-            if w + d > u64::from(ctx.backing_u32(per(t))) {
+            let p = ctx.backing_u32(per(t));
+            if self.hw() && p <= 1 {
+                // Table 21-10: the PER error comes again at each rollover (`// observed:` case
+                // T8m, `STAT_ILAT` 0x80 once `STAT_IMSK` unmasked the running timer)
+                self.error(ctx, t, ERR_PER);
+            } else if w + d > u64::from(p) {
                 // Table 21-10: found at the rollover
                 self.error(ctx, t, ERR_WID_DLY);
             }
@@ -1638,6 +1648,63 @@ mod tests {
             assert_eq!(r32(&mut b, ERR_TYPE), 0x8000);
             assert_eq!(r32(&mut b, STAT_ILAT), 0);
             assert_eq!(model_lines(&log), ["timer7 error 2"]);
+        }
+    }
+
+    /// Case timer6 U2 then U0 (p. 21-46): timer 6 runs a period of 4000 with 8000 written in it,
+    /// which takes effect at the period's end; stopped abruptly 4534 counts after the start, it
+    /// holds 535 (counting from 1 in the second period) through the save and restore of its
+    /// other registers. `// observed:` a unit's U0 read `0x216` (534) in `TMR6_CNT` after a U2
+    /// run in the same session, whose stop came about 4534 counts after its start; U0 after a
+    /// power-on read 1.
+    #[test]
+    fn timer6_holds_the_count_of_an_abrupt_stop() {
+        let (mut b, _log) = bus();
+        let sec = add(&mut b, Sec::new());
+        add(&mut b, Timer::with_default_clock(sec));
+        assert_eq!(r32(&mut b, cnt(6)), 1, "after reset");
+        w32(&mut b, cfg(6), 0x83c);
+        w32(&mut b, per(6), 0xfa0);
+        w32(&mut b, wid(6), 1);
+        w32(&mut b, dly(6), 0);
+        w32(&mut b, RUN_SET, 0x40);
+        run_events(&mut b, 10 * 742);
+        w32(&mut b, per(6), 0x1f40);
+        run_events(&mut b, 10 * 4534);
+        w32(&mut b, STOP_CFG_SET, 0x40);
+        w32(&mut b, RUN_CLR, 0x40);
+        assert_eq!(r32(&mut b, RUN), 0);
+        for (r, v) in [(cfg(6), 0), (per(6), 0), (wid(6), 0), (dly(6), 0)] {
+            w32(&mut b, r, v);
+        }
+        run_events(&mut b, 10 * 100_000);
+        assert_eq!(r32(&mut b, cnt(6)), 535);
+    }
+
+    /// Case T8m (Table 21-10): a masked error leaves no `STAT_ILAT` latch behind; continuous
+    /// with `PER` 1, hardware-true, the `PER` error comes again at each rollover, so unmasking
+    /// the running timer latches it within a count. Reference-compatible, the error is the
+    /// start's only, as before.
+    #[test]
+    fn a_per_error_comes_again_at_each_rollover() {
+        for rules in [HW, REF] {
+            let (mut b, log, _) = hw7(rules, 3, 1, 1, 0);
+            w32(&mut b, STAT_IMSK, 0xff);
+            w32(&mut b, RUN_SET, 0x80);
+            run_events(&mut b, 10 * 100);
+            assert_eq!(r32(&mut b, ERR_TYPE), 0x8000, "{rules:?}");
+            assert_eq!(r32(&mut b, STAT_ILAT), 0, "masked: no latch");
+            assert_eq!(r32(&mut b, RUN), 0x80);
+            let _ = model_lines(&log);
+            w32(&mut b, STAT_IMSK, 0x7f);
+            assert_eq!(r32(&mut b, STAT_ILAT), 0, "a masked error is not kept");
+            run_events(&mut b, 10 * 100 + 10 * 4);
+            let want = if rules == HW { 0x80 } else { 0 };
+            assert_eq!(r32(&mut b, STAT_ILAT), want, "{rules:?}");
+            let raised = model_lines(&log).iter().any(|l| l == "sec raise 13");
+            assert_eq!(raised, rules == HW, "{rules:?}");
+            w32(&mut b, STOP_CFG_SET, 0x80);
+            w32(&mut b, RUN_CLR, 0x80);
         }
     }
 

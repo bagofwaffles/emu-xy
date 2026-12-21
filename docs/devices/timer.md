@@ -58,8 +58,9 @@ and the replay sets the reference-compatible ones itself:
   mode run as the periodic train, from 1 to the period and again from 1 (Fig. 21-1; case T2 read
   4 to 1997 for a period of 2000); in single pulse from 0 to `DLY + WID`, which it holds at the
   pulse's end (case T7 read `0x2711` after a pulse of 10000 + 1). A stopped timer holds the
-  count it stopped at (case T1: the same value 4000 cycles later); after reset it reads 1 (the
-  read pass, every timer). A graceful stop (hardware-true) holds the period. The reference rule
+  count it stopped at (case T1: the same value 4000 cycles later; case timer6 U0 read 534 on a
+  unit, the count of timer 6's abrupt stop in the U2 run before it on the same boot); after reset
+  it reads 1 (the read pass, every timer; U0 after a power-on). A graceful stop (hardware-true) holds the period. The reference rule
   set's period floor shapes its count as it shapes its train.
 - **`PER`, `WID`, `DLY`** (p. 21-5, Table 21-6): a read returns the active value. A write in a
   mode where the register is not used or is read-only is lost: all three in IDLE (case T3a, and
@@ -77,14 +78,18 @@ and the replay sets the reference-compatible ones itself:
   write to the register of every timer whose `CFG` enables it, buffer included; they read 0 (case
   T10: `PER` took the broadcast at the period's end, 10000 counts after the start).
 - **Errors** ("Timer Illegal States", p. 21-20/21-21, Tables 21-9, 21-10, 21-12): continuous
-  PWMOUT started with `PER` <= 1 is a `PER` error (code 2); `WID + DLY` > `PER` found at the end
-  of a period, a `WID`/`DLY` error (code 3); a single pulse started with `WID` 0, code 3; `WID +
+  PWMOUT started with `PER` <= 1 is a `PER` error (code 2), and (hardware-true) again at each
+  rollover while it runs (Table 21-10); otherwise `WID + DLY` > `PER` found at the end of a
+  period, a `WID`/`DLY` error (code 3); a single pulse started with `WID` 0, code 3; `WID +
   DLY` past 32 bits at either start, code 3. An error loads the timer's `ERR_TYPE` bits (cleared
   when the timer starts), logs `timer<n> error <code>`, and with `STAT_IMSK` unmasking the timer
   latches `STAT_ILAT` and raises `TIMER0_STAT`; the timer runs on (case T8: `0xc000`, `0x8000`,
-  `0xc000` and `STAT_ILAT` bit 7). `ERR_TYPE` ignores writes. Whether `ERR_TYPE` loads while
-  `STAT_IMSK` masks the timer was not measured: the tables give it unconditionally, the register
-  description only with the latch; the model follows the tables.
+  `0xc000` and `STAT_ILAT` bit 7). `ERR_TYPE` ignores writes, and loads whatever `STAT_IMSK`
+  says (case T8m on a unit, 2026-12-20: `0xc000`, `0x8000`, `0xc000` with timer 7 masked, as the
+  tables give it). A masked error leaves no latch behind: unmasked after the error, `STAT_ILAT`
+  read 0 for the error at a pulse's start and for one at a 1000-count rollover, as a masked data
+  request leaves `DATA_ILAT` clear (case T5); with `PER` 1 it read `0x80`, the error coming again
+  at the next rollover one count later.
 
 **Single pulse** (`TMODE` 13; "Single-Pulse PWMOUT Mode", p. 21-6/21-7): a start reads `CFG`,
 `DLY` and `WID` (`PER` is unused). The pulse ends `DLY + WID` SCLK0 cycles after the start; there
