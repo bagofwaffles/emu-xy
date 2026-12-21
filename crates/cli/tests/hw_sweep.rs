@@ -1068,8 +1068,10 @@ fn the_emulator_stage_passes_match_the_unit_reference_compatible() {
 /// The case passes written for the next unit session and not yet run on a unit: (pass, the
 /// routine's SHA-256 prefix, the plan's), as the README's session commands name them. A change
 /// to either is a change to what the owner is asked to run.
-const NOT_YET_RUN: [(&str, &str, &str); 1] =
-    [("case-mdma0", "69773c2a4586f4b1", "742c7d69b2254826")];
+const NOT_YET_RUN: [(&str, &str, &str); 2] = [
+    ("case-mdma0", "69773c2a4586f4b1", "742c7d69b2254826"),
+    ("case-sec", "263ce8e75aaf4e4f", "743a67435cb80c31"),
+];
 
 /// `sweep.py emu --pass PASS --timed` (and `--reference-compatible`) into `dir`: the record
 /// file, or None (SKIPPED) without the images, the toolchain or python3, or with images other

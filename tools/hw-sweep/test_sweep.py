@@ -2441,6 +2441,7 @@ class CoreTimer(SessionCase):
         self.assertEqual(len(sweep.case_allow('case-timer')), 16)
 
 
+SEC_PLAN = '743a67435cb80c31'
 MDMA_SAVES = ''.join('  save %s\n' % r for r in (
     ['DMA%d_%s' % (c, x) for c in (16, 17) for x in sweep.DMA_REGS + ('CFG',)] +
     ['SEC0_SCTL54', 'SEC0_SCTL55']))
@@ -2711,6 +2712,144 @@ class Mdma0(SessionCase):
     def test_the_case_routine_in_emu_xy(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertTrue(sweep.selftest_cases('case-mdma0'), out.getvalue())
+
+
+SEC_SAVES = ''.join('  save %s\n' % r for r in (
+    'TMR_CFG', 'TMR_PER', 'TMR_WID', 'TMR_DLY', 'DATA_IMSK', 'STAT_IMSK', 'STOP_CFG',
+    'SEC0_SCTL18'))
+
+
+class Sec(SessionCase):
+    """SEC0's tier, case-sec: source 18 only, never to the core, the fault interface or the
+    error path; RAISE and END with 18 only; the other tiers unchanged."""
+
+    spec = CaseSecondSet.spec
+    session = CaseSecondSet.session
+    rows = CasePass.rows
+    unit_args = CasePass.unit_args
+    run_unit = CasePass.run_unit
+
+    def fake(self, **kw):
+        return CaseSecondSet.fake(self, tier='case-sec', **kw)
+
+    def refusedS(self, body, text):
+        p = write(self.d, 't.case', 'tier case-sec\ntimer 7\ncase X\n' + SEC_SAVES + body +
+                  'end\n')
+        with self.assertRaises(sweep.CaseError) as cm:
+            sweep.compile_cases('case-sec', path=p)
+        self.assertIn(text, str(cm.exception))
+
+    def test_the_cases_compile(self):
+        cases, data = sweep.compile_cases('case-sec')
+        self.assertEqual([c['name'] for c in cases], ['S0', 'S1', 'S2', 'S3', 'S4', 'S5'])
+        self.assertFalse(cases[0]['writes'])
+        self.assertTrue(all(c['writes'] for c in cases[1:]))
+        self.assertIn('case-sec', sweep.PASSES)
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:16], SEC_PLAN)
+
+    def test_the_list(self):
+        allow = {name: (a, clear, keep, kind) for a, name, clear, keep, kind, *_ in
+                 sweep.case_allow('case-sec')}
+        sec = {n: v for n, v in allow.items() if 0x20004000 <= v[0] < 0x20005000}
+        self.assertEqual(sorted(sec), ['SEC0_END', 'SEC0_RAISE', 'SEC0_SCTL18',
+                                       'SEC0_SSTAT18'])
+        # IEN, FEN, ERREN, CTG, LOCK and the reserved bits always clear
+        self.assertEqual(sec['SEC0_SCTL18'][1], 0xFFF000F3)
+        self.assertEqual(sec['SEC0_SCTL18'][3], sweep.KIND_STATE)
+        self.assertEqual(sec['SEC0_SSTAT18'][1], 0xFFFFFCFD)
+        self.assertEqual(sec['SEC0_SSTAT18'][3], sweep.KIND_W1C)
+        for n in ('SEC0_RAISE', 'SEC0_END'):
+            self.assertEqual((sec[n][1] | sec[n][2], sec[n][2]), (0xFFFFFFFF, 18), n)
+            self.assertEqual(sec[n][3], sweep.KIND_ACTION, n)
+        # the timer's rows are case-timer2's
+        t2 = {n: v[1:] for n, v in
+              ((name, (a, clear, keep)) for a, name, clear, keep, *_ in
+               sweep.case_allow('case-timer2'))}
+        for n, v in t2.items():
+            self.assertEqual(allow[n][1:3], v, n)
+        # restore order: SCTL18 put back (the source off) before its status is acknowledged
+        order = [name for _, name, *_ in sweep.case_allow('case-sec')]
+        self.assertLess(order.index('SEC0_SSTAT18'), order.index('SEC0_SCTL18'))
+        for t in ('case-timer', 'case-timer2', 'case-timer6', 'case-coretimer'):
+            w = os.path.join(self.d, 'w.tsv')
+            with open(os.path.join(sweep.HERE, 'writes.tsv')) as f:
+                text = f.read()
+            with open(w, 'w') as f:
+                f.write(text + '20004890\t20004893\tmaster\tcase\t%s\tfffffff3\tx\t-\n' % t)
+            with self.assertRaises(SystemExit) as cm:
+                sweep.case_allow(t, writes_path=w)
+            self.assertIn('touches a deny row', str(cm.exception))
+
+    def test_the_compiler_refusals(self):
+        r = self.refusedS
+        r('  wr SEC0_RAISE 77\n', 'sets kept-clear bits')
+        r('  wr SEC0_RAISE 3\n', 'sets kept-clear bits')
+        r('  wr SEC0_END 0x4d\n', 'sets kept-clear bits')
+        r('  wr SEC0_SCTL18 0x5\n', 'sets kept-clear bits 00000001')       # IEN
+        r('  wr SEC0_SCTL18 0x6\n', 'sets kept-clear bits 00000002')       # FEN
+        r('  wr SEC0_SCTL18 0x14\n', 'sets kept-clear bits 00000010')      # ERREN
+        r('  wr SEC0_SCTL18 0x01000004\n', 'sets kept-clear bits 01000000')  # CTG
+        r('  wr SEC0_SCTL18 0x80000004\n', 'sets kept-clear bits 80000000')  # LOCK
+        r('  wr SEC0_SSTAT18 0x10000\n', 'sets kept-clear bits')
+        for reg in ('SEC0_GCTL', 'SEC0_FCTL', 'SEC0_SCTL3', 'SEC0_SCTL48', 'SEC0_SCTL77',
+                    'SEC0_SCTL17', 'SEC0_SSTAT77'):
+            r('  wr %s 0\n' % reg, "not in writes.tsv's case-sec rows")
+        r('  wr 0x20004400 1\n', "not in writes.tsv's case-sec rows")     # CCTL0
+        r('  wr 0x2000441c 18\n', "not in writes.tsv's case-sec rows")    # CSID0: no ack
+        r('  fill 0x89fe0000 1 0 0\n', 'no scratch window')
+
+    def test_armed_every_case_runs_and_is_put_back(self):
+        spec = self.spec(armed=True, tier='case-sec')
+        fake = self.fake()
+        before = dict(fake.regs)
+        out = self.session(fake, spec, name='s').run()
+        allow = {a for a, *_ in spec['allow']}
+        self.assertTrue(fake.writes)
+        self.assertTrue(all(a in allow for a, _ in fake.writes))
+        self.assertEqual({v for a, v in fake.writes if a in (0x20004008, 0x2000400C)}, {18})
+        for a, name, clear, keep, kind, *_ in spec['allow']:
+            if kind == sweep.KIND_STATE:
+                self.assertEqual(fake.regs.get(a, 0), before.get(a, 0), name)
+        self.assertEqual(fake.regs.get(0x20004894, 0) & 0x302, 0)
+        for a in (0x20004818, 0x20004980, 0x20004A68, 0x20004A70, 0x20004000, 0x20004400,
+                  0x20004010):
+            self.assertEqual(fake.regs.get(a, 0), before.get(a, 0), hex(a))
+        _, rows = sweep.case_file_rows(out)
+        ends = {r[0]: r[4] for r in rows if r[1] == 'end'}
+        self.assertEqual(set(ends.values()), {'done'}, ends)
+
+    def test_source_18_in_use_or_the_fault_path_on_refuses_before_any_write(self):
+        for k, regs in enumerate(({0x20004890: 0x4}, {0x20004894: 0x100},
+                                  {0x20004894: 0x200}, {0x20004010: 0x1})):
+            spec = self.spec(armed=True, only=['S1'], tier='case-sec')
+            fake = self.fake(regs=regs)
+            e = self.stop(self.session(fake, spec, name='b%d' % k))
+            self.assertIn('refused, nothing written', str(e))
+            self.assertEqual(fake.writes, [], regs)
+
+    def test_unarmed_only_s0(self):
+        spec = self.spec(armed=False, tier='case-sec')
+        self.assertEqual([c['name'] for c in spec['cases']], ['S0'])
+        fake = self.fake()
+        self.session(fake, spec).run()
+        self.assertEqual(fake.writes, [])
+
+    def test_the_dry_run_prints_and_opens_nothing(self):
+        code, out, err = self.run_unit(pass_='case-sec', dry_run=True, owners_go='case-sec')
+        self.assertEqual(code, 0, err)
+        self.assertIn('no device was opened', out)
+        self.assertIn('%-22s keep clear fff000f3 keep set 00000000' % 'SEC0_SCTL18', out)
+        self.assertIn('SEC0_FCTL & ffffffff reads 0', out)
+        runs = [x for x in out.splitlines() if x[:5].strip().isdigit() and ' run ' in x]
+        self.assertEqual(len(runs), 6)
+        code, out, err = self.run_unit(pass_='case-sec', owners_go='case-mdma0')
+        self.assertEqual(code, 2)
+
+    @unittest.skipUnless(os.environ.get('BFIN_GNU_BIN') and os.environ.get('EMU_XY'),
+                         'needs BFIN_GNU_BIN and EMU_XY')
+    def test_the_case_routine_in_emu_xy(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(sweep.selftest_cases('case-sec'), out.getvalue())
 
 
 class StagePass(SessionCase):

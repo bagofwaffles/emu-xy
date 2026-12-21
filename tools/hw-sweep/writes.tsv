@@ -257,3 +257,30 @@ start	end	core	rule	tier	clear	reason	set
 20043010	20043013	master	case	case-mdma0	ffffffff	TIMER0_STOP_CFG: put back only; the routine's stop at the end of every case sets timer 6's bit through STOP_CFG_SET	ffffffff
 20043014	20043017	master	case	case-mdma0	ffffffbf	TIMER0_STOP_CFG_SET: timer 6's bit only, the routine's own stop (GP timer 6 is not started by this tier)	-
 2004300c	2004300f	master	case	case-mdma0	ffffffbf	TIMER0_RUN_CLR: timer 6's bit only, the routine's own stop	-
+
+# Case tier case-sec (master): SEC0 source 18 (TIMER0_TMR7, HRM Table 8-2), which the test OS
+# never enables (it enables WDOG0 3, UART0 48 and USB 77 and 78 only), and timer 7 to drive it
+# (cases/sec.case). SEC0's deny row above holds for every other pass and tier; this tier lifts it
+# for these rows only (CASE_TIERS deny_lifted), with the owner's go for its own tier. Source 18
+# may pend (SEN, ES, PRIO and GRP may be set) but is never enabled to the core (IEN), the fault
+# interface (FEN) or the error path (ERREN), never locked and never mapped to another SCI (CTG).
+# SEC0_RAISE and SEC0_END take the value 18 only. No SEC0_GCTL, CCTL, FCTL or other source row.
+# Rows in restore order, last first: SCTL18 (the source off), the timer's rows (as
+# case-timer2's), then source 18's status acknowledged.
+20004894	20004897	master	case	case-sec	fffffcfd	SEC0_SSTAT18: write 1 to clear PND, ACT and ERR of source 18 only (HRM Table 8-27), acknowledged after every armed case	-
+2004302c	2004302f	master	case	case-sec	ffffff7f	TIMER0_DATA_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-31), acknowledged after every armed case	-
+20043030	20043033	master	case	case-sec	ffffff7f	TIMER0_STAT_ILAT: write 1 to clear; timer 7's bit only (HRM Table 21-32), acknowledged after every armed case	-
+20043010	20043013	master	case	case-sec	ffffffff	TIMER0_STOP_CFG: put back only (a write sets every timer's stop mode); cases use STOP_CFG_SET and STOP_CFG_CLR	ffffffff
+2004301c	2004301f	master	case	case-sec	ffffff00	TIMER0_DATA_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043020	20043023	master	case	case-sec	ffffff00	TIMER0_STAT_IMSK: only timer 7's mask bit may clear; the others stay masked (unit read 000000ff)	0000007f
+20043140	20043143	master	case	case-sec	fffff740	TMR7_CFG: OUTDIS always set (the pin is never driven); TGLTRIG, EMURUN, BPEREN, BWIDEN, BDLYEN (no broadcast register is on this list), TINSEL, CLKSEL (SCLK0 only), SLAVETRIG and the reserved bits always clear (HRM Table 21-36)	00000800
+20043148	2004314b	master	case	case-sec	-	TMR7_PER: any period	-
+2004314c	2004314f	master	case	case-sec	-	TMR7_WID: any width	-
+20043150	20043153	master	case	case-sec	-	TMR7_DLY: any delay	-
+20043008	2004300b	master	case	case-sec	ffffff7f	TIMER0_RUN_SET: timer 7's bit only (no other timer is started); TIMER0_RUN itself is not on the list, as a write to it reaches every timer	-
+2004300c	2004300f	master	case	case-sec	ffffff7f	TIMER0_RUN_CLR: timer 7's bit only	-
+20043014	20043017	master	case	case-sec	ffffff7f	TIMER0_STOP_CFG_SET: timer 7's bit only (abrupt stop, HRM p. 935)	-
+20043018	2004301b	master	case	case-sec	ffffff7f	TIMER0_STOP_CFG_CLR: timer 7's bit only (graceful stop)	-
+20004890	20004893	master	case	case-sec	fff000f3	SEC0_SCTL18: SEN, ES, PRIO and GRP only; IEN, FEN, ERREN, CTG, LOCK and the reserved bits always clear (HRM Table 8-26), put back first	-
+20004008	2000400b	master	case	case-sec	ffffffed	SEC0_RAISE: source 18 only (HRM Table 8-25); not put back (a write raises), reads what was written	00000012
+2000400c	2000400f	master	case	case-sec	ffffffed	SEC0_END: source 18 only (HRM Table 8-12); not put back (a write ends a source), reads what was written	00000012

@@ -1189,7 +1189,7 @@ back. K1 counts 80460 in 80460 cycles, K2 a quarter; K3's `INT` within its 1000 
 reads `8800` in emu-xy against the unit's `881f` (bits 0 to 4 read as set on the unit): an
 emulator difference this pass shows.
 
-### The SEC latch case (T12): left out
+### The SEC latch case (T12): left out (now `case-sec`)
 
 T12 would measure how a timer request reaches the SEC (`SEC0_SSTAT` of the timer's source, its
 pending and active bits). It needs `SEC0_SCTL` written to enable the source, and `SEC0_SSTAT`
@@ -1341,3 +1341,91 @@ restore; report it, it is a plan fault), and the same messages as `case-timer`. 
 not answer (`BLOCK N DID NOT ANSWER`): switch the unit off with the power switch and on again
 (the DMA stops with the chip), "On a unit" steps 1 to 3, then step 2 above again (M0 must read
 idle) before `--resume`, which leaves the hung case out.
+
+## SEC latching (`--pass case-sec`)
+
+Not yet run on a unit. What T12 above left out, as a tier of its own (`cases/sec.case`,
+`build/cases-case-sec.bin`, routine `263ce8e75aaf4e4f`, plan `743a67435cb80c31`, S0 alone
+`ff84aa127478ab37`): how SEC0 latches one source the test OS never enables. The source is 18,
+`TIMER0_TMR7` (HRM Table 8-2), driven by `SEC0_RAISE` and by timer 7's data request. The
+expectations are the HRM's chapter 8: `SCTL` Table 8-26, `SSTAT` Table 8-27, `RAISE` Table 8-25,
+`END` Table 8-12, the interrupt flow pp. 8-9 to 8-11; timer 7's request a level source (Table
+21-2). The other tiers' rows, routines and plans are unchanged.
+
+| Case | Measures | The manual says |
+| --- | --- | --- |
+| S0 | reads only, not armed: `GCTL`, `GSTAT`, `RAISE`, `END`, `FCTL`, `FSTAT`, SCI 0's registers, the test OS's sources' `SCTL`, source 18's `SCTL` and `SSTAT`, `WDOG0` | `GCTL` 1, `CCTL0` 1, `FCTL` 0, source 18 0; the rest reported |
+| S1 | `RAISE` of 18 with `SCTL18` 0 (`SEN` clear); `RAISE` read back | `PND` set (`SEN` gates only the source's input signal); `RAISE` reads 18 (R/W); `PND` cleared by a write of 1 |
+| S2 | `RAISE` with `SEN`, level then edge: `PND`, a write of 1 to `ACT`, to `PND`, a raise while pending | `PND` set; `ACT` write leaves it; `PND` write clears it for good; a second raise sets no `ERR` (`ERREN` clear) |
+| S3 | `SCTL18`'s `PRIO`, `GRP`, `ES`, `SEN` written and read back | as written; nothing pends |
+| S4 | timer 7's request (its latch held set) as source 18's input: level, edge, `SEN` set while the input is asserted | level: a write of 1 to `PND` is undone while the input is asserted, and sticks once the timer's latch is cleared; edge: it sticks at once; an enable with the input asserted pends a level source, not an edge one (the last two are emu-xy's reading: the manual gives the sensitivity, not the timing) |
+| S5 | `SEC0_END` of 18 while pending and not active | `ACT` stays 0, `PND` stays set, no end error (`ERREN` clear), `END` reads 18 |
+
+Why this is safe on the test OS. The test OS enables sources 3 (WDOG0), 48 (UART0 status) and
+77 and 78 (USB) only; source 18 reads `SCTL` 0 in the read pass. The guards:
+
+- `writes.tsv`'s `case-sec` rows (17): `SCTL18` with `IEN` (to the core), `FEN` (to the fault
+  interface), `ERREN`, `CTG`, `LOCK` and the reserved bits kept clear, so source 18 can pend and
+  nothing more; `SSTAT18` through its write-1-to-clear bits only; `SEC0_RAISE` and `SEC0_END`
+  with the value 18 only; timer 7's rows as `case-timer2` (`OUTDIS` forced, its pin PA_04
+  checked). No `GCTL`, `CCTL`, `FCTL`, `CSID` (no acknowledge) or other source's row: the
+  compiler and the routine refuse them.
+- The armed pre-flight (`PRECHECK`) refuses with error 11, nothing written, unless `SCTL18`
+  reads 0, `SSTAT18` shows nothing pending or active, and `SEC0_FCTL` reads 0 (the fault
+  interface off, so nothing can reset the chip); the routine's own pre-flight needs every timer
+  stopped.
+- The restore, on every path: timer 7 stopped, `SCTL18` put back to 0 (the source off), the
+  timer's registers, then timer 7's latches and `SSTAT18` acknowledged. `RAISE` and `END` are
+  not put back (a write raises or ends a source): `RAISE` keeps 18, which nothing reads; `END`
+  keeps 18 until the test OS's next interrupt writes its own.
+- Interrupts stay on through every case: the test OS's USB and UART go on, which is why SCI 0's
+  `CPND`, `CACT` and `CSID` are reported, never ruled.
+
+`writes.tsv` denies SEC0 (`20004000`-`20004fff`) to every pass; this tier lifts that row for
+its own rows only. `selftest --pass case-sec` runs the real routine with the timer refusals of
+`case-timer` and the SEC's (`RAISE` or `END` of 77, `SCTL18` with `IEN`, `FEN`, `ERREN` or
+`LOCK`, `SCTL77`, `FCTL`, `GCTL`, `CCTL0`). `test_sweep.py`'s `Sec` covers the rows, the
+compiler's refusals, the pre-flight, unarmed S0 only, an armed stand-in session put back and the
+dry run.
+
+In emu-xy (`sweep.py emu --pass case-sec --timed`, about 20 s, and with `--reference-compatible`;
+two runs of each give the same records): every case `done`, every register put back. Against
+the manual:
+
+- S0, S2, S3, S5: as the manual. (S0's `CPND0` and `CACT0` read 0 in emu-xy, `44d` in the read
+  pass; reported rows.)
+- S1: a raise with `SEN` clear is dropped (emu-xy treats a raise as the source's input):
+  `SSTAT18` 0; `RAISE` reads 0 (a write is an action, not stored).
+- S4: no level: the write of 1 to `PND` sticks while timer 7's latch is set, and an enable with
+  the latch set pends nothing (emu-xy raises the source once per request). The edge rows are as
+  the manual.
+- With `--reference-compatible` also: timer 7's first request (IRQMODE 1) one period late,
+  about 20000 counts in place of 4000, the reference's timer (as `case-timer`'s T4).
+
+### At the unit (not yet run)
+
+With the test OS started from RAM as under "On a unit", steps 1 to 3 (build `b11e9a21`). About
+three minutes with the owner at the unit.
+
+1. `sweep.py unit --pass case-sec --dry-run --i-have-the-owners-go-for-tier case-sec`: the 17
+   rows and their kept bits, the pin check, the pre-flight, the 6 cases, the frames. Nothing is
+   opened.
+2. `sweep.py unit --pass case-sec --session build/unit-session-sec-s0 --out
+   build/unit-master-p2-case-sec-unarmed.tsv --bootloader waffle-boot.ldr --testos
+   waffle-test-mon.ldr`: S0 unarmed, writes nothing. Check `SEC0_FCTL` 0, `SEC0_SCTL18` and
+   `SSTAT18` 0, `GCTL` and `CCTL0` 1, and that `SCTL3`, `SCTL48`, `SCTL77` and `SCTL78` are the
+   test OS's (`5`, `305`, `405`, `405` in the read pass). If `FCTL` is not 0 or source 18 is not
+   0, stop.
+3. Only with the owner's go for tier `case-sec`: S1 alone, `--i-have-the-owners-go-for-tier
+   case-sec --cases S1 --session build/unit-session-sec-s1 --out
+   build/unit-master-p2-case-sec-s1.tsv ...` (one raise of a disabled source). Expect `S1.end
+   done` and `held` restore rows.
+4. The whole pass with the go, `--first-case-only`, then `--resume`: 6 RUNs, writes
+   `build/unit-master-p2-case-sec.tsv`. S5 (the one `SEC0_END` write) runs last; to hold it
+   back, give `--cases S0,S1,S2,S3,S4` and run S5 alone after looking at the rest.
+5. `sweep.py emu --pass case-sec --timed ...`, then `compare` the two files.
+
+Watch for error 11 before any write (source 18 in use or the fault interface on: nothing
+written, stop and report) and the same messages as `case-timer`. If a case does not answer:
+power switch off and on (the SEC resets with the chip), "On a unit" steps 1 to 3, step 2 again
+(S0 must read as before), then `--resume`.

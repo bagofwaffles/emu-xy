@@ -2052,6 +2052,29 @@ CASE_TIERS['case-mdma0'] = dict(
     # DMA_CFG.FLOW values a case may write: stop, descriptor list, descriptor array (Table 19-26)
     flows={'DMA16_CFG': (0, 4, 5), 'DMA17_CFG': (0, 4, 5)},
     op_max=15, ack='mask', r_case='M0')
+# SEC0's source 18 (cases/sec.case, README "SEC latching"): TIMER0_TMR7's source (HRM Table
+# 8-2), which the test OS never enables, made pending by SEC0_RAISE and by timer 7's data
+# request (a level source, HRM Table 21-2). The source is never enabled to the core (IEN), the
+# fault interface (FEN) or the error path (ERREN): it can pend and nothing more. The case routine's
+# timer is 7, with case-timer2's rows and pin check. writes.tsv denies SEC0 to every pass; this
+# tier alone lifts that row for its own rows (SCTL18, SSTAT18, RAISE and END with the value 18).
+_sec_kinds = dict(timer_kinds(7))
+_sec_kinds.update({'SEC0_SCTL18': (KIND_STATE, 0xFFFFFFFF, 'SEC0_SCTL18'),
+                   'SEC0_SSTAT18': (KIND_W1C, 0x302, None),        # ERR, PND, ACT
+                   'SEC0_RAISE': (KIND_ACTION, 0, None), 'SEC0_END': (KIND_ACTION, 0, None)})
+CASE_TIERS['case-sec'] = dict(
+    CASE_TIERS['case-timer2'], file='cases/sec.case', kinds=_sec_kinds,
+    reads=CASE_TIERS['case-timer']['reads'][:-2] + [
+        (0x20004000, 0x20004037, 'SEC0 global and fault registers'),
+        (0x20004400, 0x2000441F, 'SEC0 core interface 0'),
+        (0x20004800, 0x20004A7F, 'SEC0 SCTL and SSTAT 0 to 79')],
+    deny_lifted={0x20004000: 'SEC0: source 18\'s SCTL and SSTAT, RAISE and END of 18 only'},
+    # source 18 disabled with nothing pending or active; the fault interface off
+    precheck=[(0x20004890, 0xFFFFFFFF), (0x20004894, 0x302), (0x20004010, 0xFFFFFFFF)],
+    # SCI 0's registers (HRM Table A-51), read only
+    names={'SEC0_%s0' % r: 0x20004400 + 4 * k for k, r in enumerate(
+        ('CCTL', 'CSTAT', 'CPND', 'CACT', 'CPMSK', 'CGMSK', 'CPLVL', 'CSID'))},
+    ack='mask', r_case='S0')
 CASE_TIER_NAMES = list(CASE_TIERS)
 PASSES += [t for t in CASE_TIERS if t not in PASSES]
 PASSES.append('mask-bits')                  # the single-bit pass: bits_plan
@@ -2734,14 +2757,15 @@ def case_file_rows(path):
     return hdr, out
 
 
-def case_r(rows):
-    """CCLK/SCLK0 from a file's own T0 (the slope of WDOG0_STAT, which counts down at SCLK0), or
-    4 (the CGU decode) when it has none: (r, where from)."""
+def case_r(rows, first='T0'):
+    """CCLK/SCLK0 from a file's own read-only first case (`first`: T0, or the tier's `r_case`;
+    the slope of WDOG0_STAT, which counts down at SCLK0), or 4 (the CGU decode) when it has
+    none: (r, where from)."""
     pts = [(int(c['cyc']), int(v, 16)) for case, _, _, a, res, v, c in rows
-           if a == 0x20046008 and res == 'ok' and case.startswith('T0') and 'cyc' in c]
+           if a == 0x20046008 and res == 'ok' and case == first and 'cyc' in c]
     s = fit_slope(pts)
     if s is not None and s < 0:
-        return -1 / s, 'T0 slope'
+        return -1 / s, '%s slope' % first
     return 4.0, 'assumed'
 
 
@@ -2899,8 +2923,9 @@ def case_report(unit_path, emu_path, known_path=None):
     if uh.get('pass') != eh.get('pass'):
         sys.exit('compare: %s is a %s pass, %s a %s pass' % (unit_path, uh.get('pass'), emu_path,
                                                             eh.get('pass')))
-    ru, ufrom = case_r(ur)
-    re_, efrom = case_r(er)
+    first = CASE_TIERS.get(uh.get('pass'), {}).get('r_case', 'T0')
+    ru, ufrom = case_r(ur, first)
+    re_, efrom = case_r(er, first)
     ud, ed = case_derive(ur, ru), case_derive(er, re_)
     known = [(k['case'], k['step'], k['reason'])
              for k in known_rows(known_path, known_setting(eh))]
@@ -3172,6 +3197,20 @@ def selftest_cases(tier='case-timer'):
             ('RUN_SET with timer %d\'s bit' % (n ^ 1),
              [op('wr', TIMER0 + 8, 1 << n | 1 << (n ^ 1))], RF_CLEAR),
             ('TIMER0_RUN (not on the list)', [op('wr', TIMER0 + 4, 1 << n)], RF_LIST))
+    if tier == 'case-sec':
+        sctl = 0x20004890
+        refusals += (
+            ('SEC0_RAISE of the test OS\'s source 77', [op('wr', 0x20004008, 77)], RF_CLEAR),
+            ('SEC0_END of 77', [op('wr', 0x2000400C, 77)], RF_CLEAR),
+            ('SEC0_SCTL18 with IEN', [op('save', sctl), op('wr', sctl, 0x5)], RF_CLEAR),
+            ('SEC0_SCTL18 with FEN', [op('save', sctl), op('wr', sctl, 0x6)], RF_CLEAR),
+            ('SEC0_SCTL18 with ERREN', [op('save', sctl), op('wr', sctl, 0x14)], RF_CLEAR),
+            ('SEC0_SCTL18 with LOCK', [op('save', sctl), op('wr', sctl, 0x80000004)],
+             RF_CLEAR),
+            ('SEC0_SCTL77 (not on the list)', [op('wr', 0x20004A68, 0x405)], RF_LIST),
+            ('SEC0_FCTL (not on the list)', [op('wr', 0x20004010, 0)], RF_LIST),
+            ('SEC0_GCTL (not on the list)', [op('wr', 0x20004000, 1)], RF_LIST),
+            ('SEC0_CCTL0 (not on the list)', [op('wr', 0x20004400, 1)], RF_LIST))
 
     # 1 unarmed
     data = plan((n, 1, [op('save', per), op('wr', per, pval), op('wr', t, 1), op('end')]))
@@ -4775,6 +4814,9 @@ class FakeMonitor:
         if self.case_tier == 'case-mdma0':
             self.mdma_wr(a, val)
             return
+        if self.case_tier == 'case-sec' and 0x20004000 <= a < 0x20005000:
+            self.sec_wr(a, val)
+            return
         if a == CORE_TIMER['ILAT']:
             # write 1 to clear, as in supervisor mode (PRM); nothing counts in the stand-in
             self.writes.append((a, val))
@@ -4815,6 +4857,24 @@ class FakeMonitor:
             self.regs[TIMER0 + 0x10] = s | val if a == TIMER0 + 0x14 else s & ~val
             return
         self.wr(a, val)
+
+    def sec_wr(self, a, val):
+        """case-sec's SEC0 in the stand-in, as the manual reads: SEC0_RAISE sets the source's
+        PND whatever its SEN (Table 8-25), SEC0_END clears its ACT (Table 8-12), SSTAT's PND,
+        ACT and ERR clear on a write of 1 (Table 8-27); RAISE, END and SCTL read back as
+        written. No timer input reaches it."""
+        self.writes.append((a, val))
+        sid = val & 0xFF
+        if a == 0x20004008:
+            st = 0x20004804 + 8 * sid
+            self.regs[st] = self.regs.get(st, 0) | 0x100
+        elif a == 0x2000400C:
+            st = 0x20004804 + 8 * sid
+            self.regs[st] = self.regs.get(st, 0) & ~0x200
+        elif a >= 0x20004800 and a & 4:
+            self.regs[a] = self.regs.get(a, 0) & ~(val & 0x302)
+            return
+        self.regs[a] = val
 
     def mdma_wr(self, a, val):
         """MDMA0's stand-in: the latches write-1-to-clear; a CFG write that leaves both
@@ -4887,7 +4947,12 @@ def case_regs():
     r = {TIMER0 + 0x1C: 0xFF, TIMER0 + 0x20: 0xFF, TIMER0 + 0x24: 0xFF,
          0x20040000: 0x4040, 0x20040030: 0x30002000, 0x20046004: 0x0BEBC200,
          CORE_TIMER['IMASK']: 0x881F, CORE_TIMER['IPEND']: 0x8000, CORE_TIMER['ILAT']: 0,
-         0x2008C030: 0x6000, 0x2008D030: 0x6000}
+         0x2008C030: 0x6000, 0x2008D030: 0x6000,
+         # SEC0 as the unit's read pass saw it: GCTL, END, CCTL0, CPND0, CACT0, CPMSK0, CPLVL0,
+         # and the test OS's sources 3, 48, 77 and 78
+         0x20004000: 1, 0x2000400C: 0x4D, 0x20004400: 1, 0x20004408: 0x44D, 0x2000440C: 0x44D,
+         0x20004410: 0xFF, 0x20004418: 7, 0x20004818: 5, 0x20004980: 0x305, 0x20004A68: 0x405,
+         0x20004A70: 0x405}
     r.update((CORE_TIMER[k], 0) for k in ('TCNTL', 'TPERIOD', 'TSCALE', 'TCOUNT'))
     for n in range(8):
         r[tmr(n, 'CNT')] = 1

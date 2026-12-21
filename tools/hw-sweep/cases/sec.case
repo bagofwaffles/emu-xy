@@ -1,0 +1,215 @@
+# hw-sweep behaviour cases: SEC0's latching for one source the test OS never enables (tier
+# case-sec). Format: README.md, "Behaviour cases"; this tier: "SEC latching (source 18)". The
+# source is 18, TIMER0_TMR7 (HRM Table 8-2), a level source (Table 21-2). HRM references are to
+# the ADSP-BF70x HRM, chapter 8 (SEC) unless named: SCTL Table 8-26, SSTAT Table 8-27, RAISE
+# Table 8-25, END Table 8-12, the interrupt flow pp. 8-9 to 8-11; timer 7 chapter 21.
+# Source 18 is never enabled to the core (IEN), the fault interface (FEN) or the error path
+# (ERREN): it can pend and nothing more, so no case reaches the core. The test OS's own
+# interrupts go on through every case (interrupts are never masked here), so the core
+# interface's registers (CPND, CACT, CSID) are reported, never ruled.
+# Counts: P, W, D in SCLK0 counts (100 MHz); cycles are core cycles (400 MHz), r = 4.
+tier case-sec
+timer 7
+
+block save
+  save TMR_CFG
+  save TMR_PER
+  save TMR_WID
+  save TMR_DLY
+  save DATA_IMSK
+  save STAT_IMSK
+  save STOP_CFG
+  save SEC0_SCTL18
+endblock
+
+# An abrupt stop (HRM p. 935), then RUN read until timer 7's bit is 0. Timer 7's latch is left
+# as it is: the cases acknowledge it themselves.
+block halt
+  wr STOP_CFG_SET TBIT
+  wr RUN_CLR TBIT
+  poll RUN TBIT 0 20000
+endblock
+
+# Timer 7 in continuous PWM, P 20000, W 6000, D 4000, IRQMODE 1 (a request at D, Table
+# 21-36), its data request unmasked (DATA_IMSK bit 7 clear) so that its latch drives source
+# 18; started, its first request awaited, stopped with the latch still set.
+block request
+  wr TMR_CFG 0x081c
+  wr TMR_PER 20000
+  wr TMR_WID 6000
+  wr TMR_DLY 4000
+  wr DATA_IMSK 0x7f
+  wr DATA_ILAT TBIT
+  wr RUN_SET TBIT @start
+  poll DATA_ILAT TBIT TBIT 200000 ; time from=start sclk=4000 tol=50
+  include halt
+  rd DATA_ILAT ; exact value=00000080
+endblock
+
+block core
+  rd SEC0_CPND0 ; report
+  rd SEC0_CACT0 ; report
+  rd SEC0_CSID0 ; report
+endblock
+
+case S0
+  predict reads only. WDOG0_STAT counts down at SCLK0: slope -0.25 per core cycle (CGU:
+  predict CCLK/SCLK0 = 4).
+  predict The SEC as the unit's read pass saw it: GCTL 1 (enabled), CCTL0 1, FCTL 0 (the fault
+  predict interface off: no source can reset the chip), source 18 disabled with nothing pending
+  predict or active; the test OS's sources 3, 48, 77 and 78 as it set them. RAISE and END read
+  predict back the last value written (Tables 8-25 and 8-12, R/W); END the test OS's last ended
+  predict source.
+  emu emu-xy's SEC0 as the read pass's fixture.
+  rd TIMER0_RUN ; exact value=00000000
+  sample WDOG0_STAT 8 20000
+  rd SEC0_GCTL ; exact value=00000001
+  rd SEC0_GSTAT ; report
+  rd SEC0_RAISE ; report
+  rd SEC0_END ; report
+  rd SEC0_FCTL ; exact value=00000000
+  rd SEC0_FSTAT ; report
+  rd SEC0_CCTL0 ; exact value=00000001
+  rd SEC0_CSTAT0 ; report
+  rd SEC0_CPMSK0 ; report
+  rd SEC0_CGMSK0 ; report
+  rd SEC0_CPLVL0 ; report
+  include core
+  rd SEC0_SCTL1 ; report
+  rd SEC0_SCTL3 ; report
+  rd SEC0_SCTL48 ; report
+  rd SEC0_SCTL77 ; report
+  rd SEC0_SCTL78 ; report
+  rd SEC0_SCTL18 ; exact value=00000000
+  rd SEC0_SSTAT18 ; exact value=00000000
+end
+
+case S1
+  predict a software raise of a disabled source (SCTL18 0, SEN clear). SEN gates only the source
+  predict input signal (Table 8-26); RAISE sets the source to pending (Table 8-25), so PND (bit 8)
+  predict sets: SSTAT18 00000100. RAISE reads back 18. IEN is clear, so nothing reaches the core
+  predict interface (reported). A write of 1 to PND clears it (Table 8-27).
+  emu emu-xy treats a raise as the source input: with SEN clear it is dropped (sec.rs), PND
+  emu stays 0; RAISE is an action, not stored, and reads 0.
+  include save
+  wr SEC0_SCTL18 0
+  wr SEC0_RAISE 18
+  rd SEC0_RAISE ; exact value=00000012
+  rd SEC0_SSTAT18 ; exact value=00000100
+  include core
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+end
+
+case S2
+  predict a software raise with SEN set, level then edge (ES 0, 1). Each raise sets PND; a write
+  predict of 1 to ACT (not set) leaves PND; a write of 1 to PND clears it and it stays clear (no
+  predict input is asserted). A second raise while pending leaves PND set and sets no ERR
+  predict (ERREN clear: no error is detected, Table 8-26). SCTL reads back as written.
+  emu emu-xy's software raise and W1C (sec.rs).
+  include save
+  wr SEC0_SCTL18 0x4                   # SEN, level
+  rd SEC0_SCTL18 ; exact value=00000004
+  wr SEC0_RAISE 18
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x200
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_RAISE 18
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wait 4000
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0xc                   # SEN, edge
+  rd SEC0_SCTL18 ; exact value=0000000c
+  wr SEC0_RAISE 18
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_RAISE 18
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+  include core
+end
+
+case S3
+  predict SCTL18's fields read back as written (Table 8-26, R/W): PRIO 15:8, GRP 19:16, ES, SEN;
+  predict IEN, FEN, ERREN, CTG and LOCK are never written. Writing it raises nothing: SSTAT18 0.
+  emu emu-xy stores SCTL as written.
+  include save
+  wr SEC0_SCTL18 0x000fff0c
+  rd SEC0_SCTL18 ; exact value=000fff0c
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0x00058004
+  rd SEC0_SCTL18 ; exact value=00058004
+  wr SEC0_SCTL18 0x0000aa08
+  rd SEC0_SCTL18 ; exact value=0000aa08
+  wr SEC0_SCTL18 0
+  rd SEC0_SCTL18 ; exact value=00000000
+  rd SEC0_SSTAT18 ; exact value=00000000
+end
+
+case S4
+  predict level against edge, with timer 7's data request as source 18's input. While timer 7's
+  predict latch is set its request stays asserted (a level source, Table 21-2). Level (ES 0): PND
+  predict sets; a write of 1 to PND is undone at once while the input is asserted (PND reads 1);
+  predict once the timer's latch is cleared, PND stays until written 1, then reads 0. Edge (ES 1):
+  predict PND sets on the request; a write of 1 clears it while the input is still asserted (no
+  predict new edge). With SEN clear the asserted input sets nothing; SEN then set with the input
+  predict still asserted: level pends (the input affects the pending status, Table 8-26), edge
+  predict does not (no edge seen after the enable). That a level source re-pends within one read
+  predict of the W1C, and the edge case's enable, are emu-xy's reading (the manual gives the
+  predict sensitivity, not the timing).
+  emu emu-xy raises a source on each request (timer.rs, sec.rs): no level, so the W1C sticks
+  emu and an enable with the input asserted pends nothing.
+  include save
+  wr SEC0_SCTL18 0x4                   # SEN, level
+  include request
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr DATA_ILAT TBIT
+  rd DATA_ILAT ; exact value=00000000
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0xc                   # SEN, edge
+  include request
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr DATA_ILAT TBIT
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0                     # SEN clear
+  include request
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0xc                   # SEN set, edge, the input still asserted
+  rd SEC0_SSTAT18 ; exact value=00000000
+  wr SEC0_SCTL18 0x4                   # level
+  rd SEC0_SSTAT18 ; exact value=00000100
+  wr DATA_ILAT TBIT
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+  include core
+end
+
+case S5
+  predict SEC0_END of source 18 while it is pending and not active (it was never acknowledged).
+  predict END clears the ended source's ACT (Table 8-12; the flow, p. 8-10, step 7), so ACT
+  predict stays 0 and PND stays 1. ERREN is clear, so no end error is recorded (Table 8-26):
+  predict SSTAT18 00000100 and GSTAT as before (reported). END reads back 18.
+  predict Run last, alone first: END is the register the test OS writes after each of its
+  predict interrupts; the case writes it once, with 18.
+  emu emu-xy ends the id (sec.rs): ACT stays 0, PND stays set; END reads back as written.
+  include save
+  wr SEC0_SCTL18 0x4
+  wr SEC0_RAISE 18
+  rd SEC0_SSTAT18 ; exact value=00000100
+  rd SEC0_GSTAT ; report
+  wr SEC0_END 18
+  rd SEC0_END ; exact value=00000012
+  rd SEC0_SSTAT18 ; exact value=00000100
+  rd SEC0_GSTAT ; report
+  include core
+  wr SEC0_SSTAT18 0x100
+  rd SEC0_SSTAT18 ; exact value=00000000
+end
