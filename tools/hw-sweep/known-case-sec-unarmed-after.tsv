@@ -1,0 +1,6 @@
+# hw-sweep known differences, case pass case-sec, S0 alone (unarmed) after the armed cases on
+# the same boot: crates/cli/tests/hw_sweep/unit-master-p2-case-sec-unarmed-after.tsv against
+# emu-xy's (sweep.py emu --pass case-sec --cases S0 --timed; then compare --known). None: the
+# unit's SEC0_RAISE reads 00000012, left by S5, where emu-xy's fresh boot reads 0, a report row.
+# Format as known-case-timer.tsv.
+case	step	reason	removes	setting

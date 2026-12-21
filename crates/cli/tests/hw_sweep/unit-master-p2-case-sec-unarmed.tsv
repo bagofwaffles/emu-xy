@@ -1,0 +1,42 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-sec
+# probe 263ce8e75aaf4e4f v1
+# plan case-sec ff84aa127478ab37
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	S0.pin	ok	00004040	mux=30002000
+20043004	32	S0.1.0	ok	00000000	op=rd,cyc=1038,rule=exact:value=00000000
+20046008	32	S0.2.0	ok	0bebbd9f	op=sample,cyc=1614,rule=report
+20046008	32	S0.2.1	ok	0beba997	op=sample,cyc=22122,rule=report
+20046008	32	S0.2.2	ok	0beb959a	op=sample,cyc=42588,rule=report
+20046008	32	S0.2.3	ok	0beb819e	op=sample,cyc=63052,rule=report
+20046008	32	S0.2.4	ok	0beb6da2	op=sample,cyc=83516,rule=report
+20046008	32	S0.2.5	ok	0beb59a6	op=sample,cyc=103982,rule=report
+20046008	32	S0.2.6	ok	0beb45a9	op=sample,cyc=124448,rule=report
+20046008	32	S0.2.7	ok	0beb31ad	op=sample,cyc=144914,rule=report
+20004000	32	S0.3.0	ok	00000001	op=rd,cyc=145494,rule=exact:value=00000001
+20004004	32	S0.4.0	ok	00000000	op=rd,cyc=146174,rule=report
+20004008	32	S0.5.0	ok	00000000	op=rd,cyc=146746,rule=report
+2000400c	32	S0.6.0	ok	0000004d	op=rd,cyc=147318,rule=report
+20004010	32	S0.7.0	ok	00000000	op=rd,cyc=147890,rule=exact:value=00000000
+20004014	32	S0.8.0	ok	00000000	op=rd,cyc=148576,rule=report
+20004400	32	S0.9.0	ok	00000001	op=rd,cyc=149158,rule=exact:value=00000001
+20004404	32	S0.10.0	ok	00000000	op=rd,cyc=149740,rule=report
+20004410	32	S0.11.0	ok	000000ff	op=rd,cyc=150322,rule=report
+20004414	32	S0.12.0	ok	00000000	op=rd,cyc=150904,rule=report
+20004418	32	S0.13.0	ok	00000007	op=rd,cyc=151486,rule=report
+20004408	32	S0.14.0	ok	0000044d	op=rd,cyc=152068,rule=report
+2000440c	32	S0.15.0	ok	0000044d	op=rd,cyc=152650,rule=report
+2000441c	32	S0.16.0	skipped	-	reason=labelled
+20004808	32	S0.17.0	ok	00000000	op=rd,cyc=153936,rule=report
+20004818	32	S0.18.0	ok	00000005	op=rd,cyc=154526,rule=report
+20004980	32	S0.19.0	ok	00000305	op=rd,cyc=155116,rule=report
+20004a68	32	S0.20.0	ok	00000405	op=rd,cyc=155820,rule=report
+20004a70	32	S0.21.0	ok	00000405	op=rd,cyc=156410,rule=report
+20004890	32	S0.22.0	ok	00000000	op=rd,cyc=157008,rule=exact:value=00000000
+20004894	32	S0.23.0	ok	00000000	op=rd,cyc=157598,rule=exact:value=00000000
+00000000	32	S0.end	done	00000000	cyc=158185

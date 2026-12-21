@@ -1065,13 +1065,132 @@ fn the_emulator_stage_passes_match_the_unit_reference_compatible() {
     emulator_matches_2026_12_20("slave-stage-bootloader", &a, true);
 }
 
-/// The case passes written for the next unit session and not yet run on a unit: (pass, the
-/// routine's SHA-256 prefix, the plan's), as the README's session commands name them. A change
-/// to either is a change to what the owner is asked to run.
-const NOT_YET_RUN: [(&str, &str, &str); 2] = [
-    ("case-mdma0", "69773c2a4586f4b1", "742c7d69b2254826"),
-    ("case-sec", "263ce8e75aaf4e4f", "743a67435cb80c31"),
+/// The records of 2026-12-21 (waffle-boot 0.9.66): MDMA0's cases (M7 and M8 refused by the
+/// routine's guard, `-m1` M1 alone, `-unarmed` the read-only M0) and the SEC's (`-s1` S1 alone,
+/// the read-only S0 before and after the armed cases); `case-sec` holds S0 to S4 and S5, two runs
+/// on one boot joined.
+const FIXTURES_2026_12_21: [(&str, &str); 7] = [
+    ("master-p2-case-mdma0", "case-mdma0"),
+    ("master-p2-case-mdma0-m1", "case-mdma0"),
+    ("master-p2-case-mdma0-unarmed", "case-mdma0"),
+    ("master-p2-case-sec", "case-sec"),
+    ("master-p2-case-sec-s1", "case-sec"),
+    ("master-p2-case-sec-unarmed", "case-sec"),
+    ("master-p2-case-sec-unarmed-after", "case-sec"),
 ];
+
+/// Each of them is a unit's whole record, as the 2026-12-20 ones: every case ran to its end and
+/// put back what it kept, but MDMA0's M7 and M8, which the routine's guard refused at their
+/// source's start (README, "MDMA0 memory to memory") and which still put everything back.
+#[test]
+fn the_2026_12_21_fixtures_are_whole() {
+    for (name, pass) in FIXTURES_2026_12_21 {
+        let f = records(&fixture_named(name));
+        assert_eq!(
+            f.head.get("side").map(String::as_str),
+            Some("unit"),
+            "{name}"
+        );
+        assert_eq!(f.head.get("pass").map(String::as_str), Some(pass), "{name}");
+        assert!(!f.head.contains_key("unit"), "{name}: no unit label");
+        let chain = f.head.get("chain").expect("a chain header");
+        assert!(chain_sha(chain, "waffle-boot").is_some(), "{name}");
+        let mut refused = Vec::new();
+        for ((a, w, step), (res, _, class)) in &f.rows {
+            assert_eq!(*w, 32, "{name} {step}");
+            let (case, kind) = step.split_once('.').unwrap_or((step, ""));
+            let ok = match kind {
+                "end" if res == "aborted" => {
+                    refused.push(case.to_string());
+                    class.contains("reason=write-refused")
+                }
+                "end" => res == "done",
+                "abort" => class.contains("refusal=a-start-with-a-guarded-word-out-of-its-bounds"),
+                "restore" => res == "held",
+                "stop" => res == "stopped",
+                _ => matches!(res.as_str(), "ok" | "wrote" | "saved" | "skipped"),
+            };
+            assert!(ok, "{name} {a:08x} {step}: {res}");
+        }
+        let want: &[&str] = if name == "master-p2-case-mdma0" {
+            &["M7", "M8"]
+        } else {
+            &[]
+        };
+        assert_eq!(refused, want, "{name}");
+    }
+}
+
+/// MDMA0's cases under emu-xy's default; M7 and M8 are known (not measured).
+#[test]
+fn the_emulator_case_mdma0_passes_match_the_unit() {
+    for (name, cases) in [("", None), ("-m1", Some("M1")), ("-unarmed", Some("M0"))] {
+        let mut a = vec!["emu", "--pass", "case-mdma0", "--timed"];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-mdma0{name}"), &a, false);
+    }
+}
+
+/// MDMA0's cases with the reference's readings but DMA `STAT` as a unit's (without it every
+/// `STAT` row differs by its bus widths): what differs is MDMA0's own model, listed.
+#[test]
+fn the_emulator_case_mdma0_passes_match_the_unit_reference_compatible() {
+    for (name, cases) in [("", None), ("-m1", Some("M1")), ("-unarmed", Some("M0"))] {
+        let mut a = vec![
+            "emu",
+            "--pass",
+            "case-mdma0",
+            "--dma-stat-hardware",
+            "--timed",
+        ];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-mdma0{name}"), &a, true);
+    }
+}
+
+/// The SEC's cases under emu-xy's default.
+#[test]
+fn the_emulator_case_sec_passes_match_the_unit() {
+    for (name, cases) in [
+        ("", None),
+        ("-s1", Some("S1")),
+        ("-unarmed", Some("S0")),
+        ("-unarmed-after", Some("S0")),
+    ] {
+        let mut a = vec!["emu", "--pass", "case-sec", "--timed"];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-sec{name}"), &a, false);
+    }
+}
+
+/// The SEC's cases with the reference's readings but the GP timers' hardware-true rules (timer
+/// 7 is the level source's input), as `case-timer2`.
+#[test]
+fn the_emulator_case_sec_passes_match_the_unit_reference_compatible() {
+    for (name, cases) in [
+        ("", None),
+        ("-s1", Some("S1")),
+        ("-unarmed", Some("S0")),
+        ("-unarmed-after", Some("S0")),
+    ] {
+        let mut a = vec![
+            "emu",
+            "--pass",
+            "case-sec",
+            "--gp-timer-hardware",
+            "--timed",
+        ];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-sec{name}"), &a, true);
+    }
+}
+
+/// The case passes written for the next unit session and not yet run on a unit as they stand:
+/// (pass, the routine's SHA-256 prefix, the plan's), as the README's session commands name
+/// them. A change to either is a change to what the owner is asked to run. case-mdma0's M7 and
+/// M8 wait for the routine whose guard lets the running channel's fetched pointer through.
+const NOT_YET_RUN: [(&str, &str, &str); 1] =
+    [("case-mdma0", "33d5dc0a232088ca", "742c7d69b2254826")];
 
 /// `sweep.py emu --pass PASS --timed` (and `--reference-compatible`) into `dir`: the record
 /// file, or None (SKIPPED) without the images, the toolchain or python3, or with images other

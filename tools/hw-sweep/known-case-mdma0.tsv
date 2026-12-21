@@ -1,0 +1,22 @@
+# hw-sweep known differences, case pass case-mdma0: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-mdma0.tsv against emu-xy's pass on the timed tier (sweep.py emu --pass
+# case-mdma0 --timed, the default; or --reference-compatible --dma-stat-hardware --timed; then
+# compare --known). Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+M7	*	not measured: on the unit (2026-12-21) the routine then in use (69773c2a4586f4b1) refused the source's start, the destination, enabled first in its descriptor list, having fetched its set and left DMA17_DSCPTR_CUR at 89ff0054, outside that word's exact bound; emu-xy, running the routine whose guard lets a running channel's pointer through (README, "MDMA0 memory to memory"), runs the case	a unit run of M7 and M8 with the routine 33d5dc0a232088ca	
+M8	*	not measured, as M7: the destination's array fetch left DMA17_DSCPTR_CUR at 89ff00d0	a unit run of M7 and M8 with the routine 33d5dc0a232088ca	
+M1	74	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the running destination reads FIFOFILL 0 (00006200) where the unit reads 7	none: the reference's reading	reference-compatible
+M1	75	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the destination completes 4000 core cycles after the pairing (1041 counts), the unit after 2724	none: the reference's reading	reference-compatible
+M1	86	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the destination's enable pends nothing on the source's SEC source; the unit pends SSTAT54	none: the reference's reading	reference-compatible
+M5	71	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): 4000 core cycles (1033 counts) where the unit takes 5141	none: the reference's reading	reference-compatible
+M6	77	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the stop does not stop the copy: the destination completes (00006001), the unit reads 00036000	none: the reference's reading	reference-compatible
+M6	84	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): every word is copied at the pairing, the last one too	none: the reference's reading	reference-compatible
+M9	70	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no alignment check: the copy runs (00006001), the unit flags ERRC 2 (00006022)	none: the reference's reading	reference-compatible
+M9	75	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the misaligned copy writes the destination	none: the reference's reading	reference-compatible
+M9	76	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the misaligned copy writes the destination	none: the reference's reading	reference-compatible
+M10	67	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no configuration check: the copy runs (00006001), the unit flags ERRC 0 (00006002)	none: the reference's reading	reference-compatible
+M10	70	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the copy writes the destination	none: the reference's reading	reference-compatible
+M11	68	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the source enabled first runs alone and completes (00006000); the unit's waits with its FIFO full (00076200)	none: the reference's reading	reference-compatible
+M11	72	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): the destination then waits for a source that has finished (00006200)	none: the reference's reading	reference-compatible
+M11	75	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied	none: the reference's reading	reference-compatible
+M11	76	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied	none: the reference's reading	reference-compatible

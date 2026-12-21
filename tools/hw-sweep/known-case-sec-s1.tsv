@@ -1,0 +1,6 @@
+# hw-sweep known differences, case pass case-sec, S1 alone: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-sec-s1.tsv against emu-xy's (sweep.py emu --pass case-sec --cases S1 --timed;
+# or with --reference-compatible --gp-timer-hardware). Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+S1	11	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): SEC0_RAISE is an action and reads 0; the unit reads back 00000012	none: the reference's reading	reference-compatible
+S1	12	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): a raise with SEN clear is dropped; the unit pends the source	none: the reference's reading	reference-compatible

@@ -1,0 +1,49 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-mdma0
+# probe 69773c2a4586f4b1 v1
+# plan case-mdma0 c6e1d570a42af6cf
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	M0.pin	ok	00004040	mux=30002000
+2008c008	32	M0.1.0	ok	00000000	op=rd,cyc=1219,rule=exact:value=00000000
+2008c030	32	M0.2.0	ok	00006000	op=rd,cyc=2157,rule=exact:value=00006000
+2008c000	32	M0.3.0	ok	00000000	op=rd,cyc=2825,rule=report
+2008c004	32	M0.4.0	ok	00000000	op=rd,cyc=3493,rule=report
+2008c00c	32	M0.5.0	ok	00000000	op=rd,cyc=4277,rule=report
+2008c024	32	M0.6.0	ok	00000000	op=rd,cyc=4947,rule=report
+2008c02c	32	M0.7.0	ok	40079a38	op=rd,cyc=5615,rule=report
+2008c034	32	M0.8.0	ok	00000000	op=rd,cyc=6283,rule=report
+2008d008	32	M0.9.0	ok	00000000	op=rd,cyc=7157,rule=exact:value=00000000
+2008d030	32	M0.10.0	ok	00006000	op=rd,cyc=7833,rule=exact:value=00006000
+2008d000	32	M0.11.0	ok	00000000	op=rd,cyc=8509,rule=report
+2008d004	32	M0.12.0	ok	00000000	op=rd,cyc=9185,rule=report
+2008d00c	32	M0.13.0	ok	00000000	op=rd,cyc=9979,rule=report
+2008d024	32	M0.14.0	ok	00000000	op=rd,cyc=10655,rule=report
+2008d02c	32	M0.15.0	ok	08001820	op=rd,cyc=11339,rule=report
+2008d034	32	M0.16.0	ok	00000000	op=rd,cyc=12015,rule=report
+200049b0	32	M0.17.0	ok	00000000	op=rd,cyc=12845,rule=exact:value=00000000
+200049b4	32	M0.18.0	ok	00000000	op=rd,cyc=13411,rule=exact:value=00000000
+200049b8	32	M0.19.0	ok	00000000	op=rd,cyc=14003,rule=exact:value=00000000
+200049bc	32	M0.20.0	ok	00000000	op=rd,cyc=14595,rule=exact:value=00000000
+20004010	32	M0.21.0	ok	00000000	op=rd,cyc=15303,rule=exact:value=00000000
+20046008	32	M0.22.0	ok	0bebaf4c	op=sample,cyc=15987,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.1	ok	0bebaae4	op=sample,cyc=20495,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.2	ok	0beba67e	op=sample,cyc=24999,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.3	ok	0beba21e	op=sample,cyc=29479,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.4	ok	0beb9dbe	op=sample,cyc=33959,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.5	ok	0beb995e	op=sample,cyc=38439,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.6	ok	0beb94fe	op=sample,cyc=42919,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.7	ok	0beb909e	op=sample,cyc=47399,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.8	ok	0beb8c3e	op=sample,cyc=51879,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.9	ok	0beb87de	op=sample,cyc=56359,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.10	ok	0beb837e	op=sample,cyc=60839,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.11	ok	0beb7f1e	op=sample,cyc=65319,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.12	ok	0beb7abe	op=sample,cyc=69799,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.13	ok	0beb765e	op=sample,cyc=74279,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.14	ok	0beb71fe	op=sample,cyc=78759,rule=slope:per=-0.25:tol=0.001
+20046008	32	M0.22.15	ok	0beb6d9e	op=sample,cyc=83239,rule=slope:per=-0.25:tol=0.001
+00000000	32	M0.end	done	00000000	cyc=83781

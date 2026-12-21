@@ -1,0 +1,5 @@
+# hw-sweep known differences, case pass case-sec, S0 alone (unarmed), the first run of the
+# session: crates/cli/tests/hw_sweep/unit-master-p2-case-sec-unarmed.tsv against emu-xy's
+# (sweep.py emu --pass case-sec --cases S0 --timed; then compare --known). None: every row agrees
+# under both settings. Format as known-case-timer.tsv.
+case	step	reason	removes	setting

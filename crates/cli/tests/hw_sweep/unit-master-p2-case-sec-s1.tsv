@@ -1,0 +1,41 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-sec
+# probe 263ce8e75aaf4e4f v1
+# plan case-sec 30a73e260d97f011
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	S1.pin	ok	00004040	mux=30002000
+20043140	32	S1.1.0	saved	00000000	op=save,cyc=982,rule=exact
+20043148	32	S1.2.0	saved	00000000	op=save,cyc=1592,rule=exact
+2004314c	32	S1.3.0	saved	00000000	op=save,cyc=2246,rule=exact
+20043150	32	S1.4.0	saved	00000000	op=save,cyc=2950,rule=exact
+2004301c	32	S1.5.0	saved	000000ff	op=save,cyc=3532,rule=exact
+20043020	32	S1.6.0	saved	000000ff	op=save,cyc=4122,rule=exact
+20043010	32	S1.7.0	saved	00000000	op=save,cyc=4696,rule=exact
+20004890	32	S1.8.0	saved	00000000	op=save,cyc=5486,rule=exact
+20004890	32	S1.9.0	wrote	00000000	op=wr,cyc=6388,rule=exact
+20004008	32	S1.10.0	wrote	00000012	op=wr,cyc=7046,rule=exact
+20004008	32	S1.11.0	ok	00000012	op=rd,cyc=7752,rule=exact:value=00000012
+20004894	32	S1.12.0	ok	00000100	op=rd,cyc=8346,rule=exact:value=00000100
+20004408	32	S1.13.0	ok	0000044d	op=rd,cyc=8930,rule=report
+2000440c	32	S1.14.0	ok	0000044d	op=rd,cyc=9512,rule=report
+2000441c	32	S1.15.0	skipped	-	reason=labelled
+20004894	32	S1.16.0	wrote	00000100	op=wr,cyc=10754,rule=exact
+20004894	32	S1.17.0	ok	00000000	op=rd,cyc=11344,rule=exact:value=00000000
+20043004	32	S1.stop	stopped	00000000	-
+20004890	32	S1.restore	held	00000000	saved=00000000
+20043150	32	S1.restore	held	00000000	saved=00000000
+2004314c	32	S1.restore	held	00000000	saved=00000000
+20043148	32	S1.restore	held	00000000	saved=00000000
+20043140	32	S1.restore	held	00000000	saved=00000000
+20043020	32	S1.restore	held	000000ff	saved=000000ff
+2004301c	32	S1.restore	held	000000ff	saved=000000ff
+20043010	32	S1.restore	held	00000000	saved=00000000
+20043030	32	S1.restore	held	00000000	saved=00000000
+2004302c	32	S1.restore	held	00000000	saved=00000000
+20004894	32	S1.restore	held	00000000	saved=00000000
+00000000	32	S1.end	done	00000000	cyc=22816

@@ -1,0 +1,5 @@
+# hw-sweep known differences, case pass case-mdma0, M0 alone (unarmed):
+# crates/cli/tests/hw_sweep/unit-master-p2-case-mdma0-unarmed.tsv against emu-xy's (sweep.py emu
+# --pass case-mdma0 --cases M0 --timed; then compare --known). None: every row agrees under both
+# settings. Format as known-case-timer.tsv.
+case	step	reason	removes	setting

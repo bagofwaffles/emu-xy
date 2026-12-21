@@ -676,7 +676,7 @@ Five more passes ran on a unit on 2026-12-20 with waffle-boot 0.9.66 (fixtures i
   the held mode; the port and PINT words the boards' pins. None is modelled from this alone: a
   reset value cannot be told from the first stage's write without a read before any stage. The
   slave's `RCU0` +`0x24` read `0x2201` (its `RCU0_STAT`, read just before) where the master read
-  `SVECT0`: listed to be read again; `SVECT1`'s aliasing stays.
+  `SVECT0`: read again on 2026-12-21 (below), it reads the RCU's previous read.
 
 The counts, each pass under both settings (the timer cases reference-compatible with
 `gp_timer_hardware`, as `case-timer`):
@@ -692,6 +692,45 @@ The counts, each pass under both settings (the timer cases reference-compatible 
 | case-coretimer K3, K0 unarmed | 1 case each | 1 known each (`IMASK`) | 0 |
 | stage-bootloader, master | 173 | 27 | 12 |
 | stage-bootloader, slave | 106 | 10 | 8 |
+
+## The unit records of 2026-12-21
+
+Two case passes ran on a unit on 2026-12-21 with waffle-boot 0.9.66 and test OS `b11e9a21`
+(fixtures `unit-master-p2-case-mdma0*.tsv` and `unit-master-p2-case-sec*.tsv` in
+`crates/cli/tests/hw_sweep/`; the README's "MDMA0 memory to memory" and "SEC latching"), and the
+slave's `RCU0` words were read one at a time. Three hardware-true keys came of them, on by
+default, each off under `hardware_true = false` ([board.md](../board.md), "Strict behaviours"):
+
+| Behaviour | The unit | The manual | The reference boot emulator | Key | Default |
+| --- | --- | --- | --- | --- | --- |
+| `SEC0_RAISE` with `SCTL.SEN` clear; a level source's input | S1: pends, `RAISE` reads back `0x12`; S4: a level source re-pends while timer 7's latch is set, `SEN` set with the input asserted pends it (edge too) | `SEN` gates the input signal only (Table 8-26); `RAISE` R/W (Table 8-25); level and edge (Table 21-2) | dropped; `RAISE` reads 0; no inputs | `sec_hardware` | `true` |
+| MDMA0 (DMA16/17): order, rate, stop, errors, `FIFOFILL`, the source's data request | either enabled first; 2724 SCLK0 for 256 words (M1), 5141 for 511 (M5); a stop keeps what moved (M6); `ERRC` 0 and 2 (M9, M10); `SSTAT54` pending at the destination's enable | the errors (Table 19-30, p. 775); the start-up and stop rules (pp. 768-769, 773-774); the rate not given | the source completes alone, 4000 core cycles a stream, no errors | `mdma0_hardware` | `true` |
+| `RCU0` +`0x24` on the slave | the previous 32-bit read of the RCU (`+0x20`, `+0x00`, `+0x04`, `+0x08`, each read just before) | `SVECT1` (Table 35-16): the BF70x has one core | `SVECT0` | `rcu_hardware` | `true` |
+
+The MDMA0 rate rests on two timed points (M1 and M5) and is a straight line through them, less
+the routine's poll: 348 core cycles plus 39.5 a destination element. The untimed cases (M2 to M4,
+the stop in M6) land within 6 % of it; nothing measured says how it scales with the element size
+beyond those two (4-byte and 8-byte words). Not measured: M7 and M8 (descriptor list and array),
+refused on the unit by the routine's guard (the destination's own fetch advanced its
+`DSCPTR_CUR`); the guard now bounds a running channel's pointer to the descriptor block and they
+wait for a second run. The `RCU0` echo was seen on the slave only, in one order of reads; the
+master's passes read `+0x20` just before `+0x24`, where both readings agree.
+
+What the keys change elsewhere (2026-12-21): the reference replay (`hold_ui3/orig`,
+`boot_real5/spliced`, `boot_real5/init_orig`) runs reference-compatible and reports 0 model
+bugs, its output as before; the factory chain on the timed tier (`timed_factory_boot`) reaches
+the same OS starts and screens as before at all three quanta. The counts, each pass under both
+settings (`--dma-stat-hardware` and `--gp-timer-hardware` with the reference-compatible ones, so
+that only the new keys show):
+
+| Pass | Differences before (tree `4269bed`) | Hardware-true | Reference-compatible |
+| --- | --- | --- | --- |
+| case-mdma0 | 44 | 29 known (M7, M8: not run on the unit) | 44 known |
+| case-mdma0 M1 alone | 3 | 1 known (`FIFOFILL` 3 against 7) | 3 known |
+| case-sec | 6 | 0 | 6 known |
+| case-sec S1 alone | 2 | 0 | 2 known |
+| unarmed M0, S0 before and after | 0 | 0 | 0 |
+| stage-bootloader, slave | 8 | 8 known (`+0x24` now `RCU0_STAT`'s bit 13 only) | 10 known |
 
 ## The check
 

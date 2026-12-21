@@ -1,0 +1,11 @@
+# hw-sweep known differences, case pass case-sec: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-sec.tsv against emu-xy's pass on the timed tier (sweep.py emu --pass case-sec
+# --timed, the default; or --reference-compatible --gp-timer-hardware --timed; then compare
+# --known). Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+S1	11	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): SEC0_RAISE is an action and reads 0; the unit reads back 00000012	none: the reference's reading	reference-compatible
+S1	12	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): a raise with SEN clear is dropped; the unit pends the source	none: the reference's reading	reference-compatible
+S4	24	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): no source inputs: the W1C of the level source sticks while timer 7's request is asserted; the unit re-pends it	none: the reference's reading	reference-compatible
+S4	27	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): as step 24	none: the reference's reading	reference-compatible
+S4	63	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): setting SEN with the input asserted pends nothing; the unit pends the (edge) source	none: the reference's reading	reference-compatible
+S4	65	the SEC as before ([strict] sec_hardware = false, the reference-compatible setting): as step 63, the level source	none: the reference's reading	reference-compatible
