@@ -28,12 +28,14 @@
 //!   unit ran) and `HW_SWEEP_TESTOS` (the test OS with its monitor), both with the SHA-256
 //!   prefixes in the fixtures' headers, and runs `EMU_XY` (a release build; else this build's
 //!   `emu-xy`, which is slow in a debug build). Reports itself SKIPPED otherwise. The passes run
-//!   one at a time: they share `sweep.py`'s build directory. The timer cases run with the GP
-//!   timers' hardware-true rules (`[strict] gp_timer_hardware`, `docs/board.md`) on the timed
-//!   tier, so their `time` rules are compared between the two sides too. Every pass runs a
-//!   second time with every hardware-true rule (`sweep.py --hardware-true`, the board's
-//!   `[strict] hardware_true`), against the known list's entries for that setting (its
-//!   `setting` column: `default`, `hardware-true`, or empty for both).
+//!   one at a time: they share `sweep.py`'s build directory. The timer cases run on the timed
+//!   tier, so their `time` rules are compared between the two sides too. Every pass runs under
+//!   emu-xy's default, every hardware-true rule (`docs/board.md`, "Strict behaviours"), and a
+//!   second time with the reference boot emulator's readings (`sweep.py --reference-compatible`,
+//!   the board's `[strict] hardware_true = false`; the timer cases keep the GP timers'
+//!   hardware-true rules there, `--gp-timer-hardware`), each against the known list's entries
+//!   for its setting (its `setting` column: `hardware-true`, `reference-compatible`, or empty
+//!   for both).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -644,8 +646,8 @@ fn emulator_matches(name: &str, known: &str, sweep_args: &[&str]) {
     }
     let _one = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let exe = env("EMU_XY").unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_emu-xy")));
-    let setting = if sweep_args.contains(&"--hardware-true") {
-        "-hardware-true"
+    let setting = if sweep_args.contains(&"--reference-compatible") {
+        "-reference-compatible"
     } else {
         ""
     };
@@ -781,34 +783,34 @@ fn the_emulator_slave_read_pass_matches_the_unit() {
     );
 }
 
-/// The timer cases with the hardware-true timer rules, on the timed tier.
+/// The timer cases (the default: the hardware-true timer rules), on the timed tier.
 #[test]
 fn the_emulator_case_timer_pass_matches_the_unit() {
-    emulator_pass_matches_the_unit_with("case-timer", &["--gp-timer-hardware", "--timed"]);
+    emulator_pass_matches_the_unit_with("case-timer", &["--timed"]);
 }
 
-/// `sweep.py ARGS --hardware-true` (every hardware-true rule, the board's `[strict]
-/// hardware_true`) against the fixture `unit-NAME.tsv`, apart from the entries of the known list
-/// `known-KNOWN.tsv` that hold under that setting (its `setting` column).
-fn emulator_matches_hardware_true(name: &str, known: &str, sweep_args: &[&str]) {
+/// `sweep.py ARGS --reference-compatible` (the reference boot emulator's readings, the board's
+/// `[strict] hardware_true = false`) against the fixture `unit-NAME.tsv`, apart from the entries
+/// of the known list `known-KNOWN.tsv` that hold under that setting (its `setting` column).
+fn emulator_matches_reference_compatible(name: &str, known: &str, sweep_args: &[&str]) {
     let mut all = sweep_args.to_vec();
-    all.push("--hardware-true");
+    all.push("--reference-compatible");
     emulator_matches(name, known, &all);
 }
 
 #[test]
-fn the_emulator_read_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true("master-p2-read", "read", &["emu", "--pass", "read"]);
+fn the_emulator_read_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible("master-p2-read", "read", &["emu", "--pass", "read"]);
 }
 
 #[test]
-fn the_emulator_dense_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true("master-p2-dense", "dense", &["emu", "--pass", "dense"]);
+fn the_emulator_dense_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible("master-p2-dense", "dense", &["emu", "--pass", "dense"]);
 }
 
 #[test]
-fn the_emulator_fault_status_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_fault_status_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "master-p2-fault-status",
         "fault-status",
         &["emu", "--pass", "fault-status"],
@@ -816,13 +818,13 @@ fn the_emulator_fault_status_pass_matches_the_unit_hardware_true() {
 }
 
 #[test]
-fn the_emulator_mask_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true("master-p2-mask", "mask", &["emu", "--pass", "mask"]);
+fn the_emulator_mask_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible("master-p2-mask", "mask", &["emu", "--pass", "mask"]);
 }
 
 #[test]
-fn the_emulator_mask_2_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_mask_2_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "master-p2-mask-2",
         "mask-2",
         &["emu", "--pass", "mask", "--tier", "2"],
@@ -830,8 +832,8 @@ fn the_emulator_mask_2_pass_matches_the_unit_hardware_true() {
 }
 
 #[test]
-fn the_emulator_fault_status_clear_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_fault_status_clear_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "master-p2-fault-status-clear",
         "fault-status-clear",
         &["emu", "--pass", "fault-status", "--clear-status"],
@@ -839,8 +841,8 @@ fn the_emulator_fault_status_clear_pass_matches_the_unit_hardware_true() {
 }
 
 #[test]
-fn the_emulator_fault_status_clear_second_run_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_fault_status_clear_second_run_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "master-p2-fault-status-clear2",
         "fault-status-clear2",
         &[
@@ -855,20 +857,27 @@ fn the_emulator_fault_status_clear_second_run_matches_the_unit_hardware_true() {
 }
 
 #[test]
-fn the_emulator_slave_read_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_slave_read_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "slave-p2-read",
         "slave",
         &["emu-session", "--core", "slave"],
     );
 }
 
-/// The timer cases with every hardware-true rule (the timer rules among them), timed.
+/// The timer cases with the reference's readings but the GP timers' hardware-true rules, timed
+/// (without them the reference's timer rules fail the cases from T4 on).
 #[test]
-fn the_emulator_case_timer_pass_matches_the_unit_hardware_true() {
-    emulator_matches_hardware_true(
+fn the_emulator_case_timer_pass_matches_the_unit_reference_compatible() {
+    emulator_matches_reference_compatible(
         "master-p2-case-timer",
         "case-timer",
-        &["emu", "--pass", "case-timer", "--timed"],
+        &[
+            "emu",
+            "--pass",
+            "case-timer",
+            "--gp-timer-hardware",
+            "--timed",
+        ],
     );
 }

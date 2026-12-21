@@ -224,12 +224,38 @@ fn syntax_options() {
     assert_eq!(r.r[4] & 0xffff, 4, "expadj (v)");
 }
 
-/// CLI clears IMASK to zero (PRM p. 8-142; found by the corpus, `res/critical_enter`).
+/// CLI clears IMASK to zero (PRM p. 8-142; found by the corpus, `res/critical_enter`). Read
+/// through its MMR, `IMASK` has bits 4:0 set by default, as a unit reads it (PRM Table 4-30,
+/// `Strict::imask_unmaskable`): the register itself, which `CLI` saves, is as stored.
 #[test]
 fn cli_clears_imask() {
     let Some((mut cpu, mut bus, _)) = load("cli") else {
         return;
     };
+    run_to_end(&mut cpu, &mut bus, 100);
+    let r = cpu.regs();
+    assert_eq!((r.r[1], r.r[2], r.r[3]), (0x881f, 0x1f, 0x881f));
+    assert_eq!(
+        r.r[4], 0x5b26_fa3f,
+        "STI stores all 32 bits, the MMR reads 4:0 set"
+    );
+    assert_eq!(
+        r.r[5], 0x5b26_fa27,
+        "CLI saves all 32 bits: the register as stored"
+    );
+}
+
+/// [`cli_clears_imask`] with the MMR reading the register as stored (the reference-compatible
+/// reading, the board's `[strict] imask_hardware = false`).
+#[test]
+fn cli_clears_imask_reference_compatible() {
+    let Some((mut cpu, mut bus, _)) = load("cli") else {
+        return;
+    };
+    cpu.set_strict(cpu_api::Strict {
+        imask_unmaskable: false,
+        ..cpu_api::Strict::default()
+    });
     run_to_end(&mut cpu, &mut bus, 100);
     let r = cpu.regs();
     assert_eq!((r.r[1], r.r[2], r.r[3]), (0x881f, 0, 0x881f));

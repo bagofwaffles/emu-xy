@@ -1216,6 +1216,10 @@ pub struct OsBoard {
     /// What the snapshot header checks: the configuration's and the images' hashes
     /// (`os_snap::config_hash`, `os_snap::image_hash`).
     pub(crate) ident: (u64, u64),
+    /// The configuration hash the same board file has with every hardware-true key off
+    /// (`os_snap::reference_config_hash`): a snapshot with it was taken under the reference
+    /// boot emulator's readings, the default before 2026-12-20, and the restore says so.
+    pub(crate) ident_reference: u64,
     /// Inputs sent through [`OsBoard::send`] so far (a replay from a snapshot skips them).
     pub(crate) sent: u64,
     /// The guest time of the machine snapshot the board was restored from, if it was
@@ -1363,6 +1367,10 @@ impl OsBoard {
                 crate::os_snap::image_hash(&flash, &card),
             ),
             Some(_) => (0, 0),
+        };
+        let ident_reference = match origin {
+            None => crate::os_snap::reference_config_hash(file),
+            Some(_) => 0,
         };
         let flash_file = flash.clone();
         let os = file.os.clone().unwrap_or_default();
@@ -1918,6 +1926,7 @@ impl OsBoard {
             window_log: None,
             audit_on: [false; 2],
             ident,
+            ident_reference,
             sent: 0,
             from_machine: None,
             card,

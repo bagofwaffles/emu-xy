@@ -125,10 +125,10 @@ pub enum HaltReason {
     Emulation,
 }
 
-/// Behaviours of the silicon a run turns on ([`Cpu::set_strict`]), each off by default so that
-/// a run without them is what it was before they existed. Configuration, not state: kept
-/// across `reset`, in no snapshot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Behaviours of the silicon a run turns on or off ([`Cpu::set_strict`]): `self_nest` off by
+/// default so that a run without it is what it was before it existed, `imask_unmaskable` on, a
+/// unit's reading. Configuration, not state: kept across `reset`, in no snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strict {
     /// SYSCFG.SNEN is obeyed: an interrupt at the level being serviced is taken once RETI is
     /// saved (PRM "Self-Nesting of Core Interrupts", p. 4-43). Off: SNEN is stored and ignored.
@@ -136,8 +136,18 @@ pub struct Strict {
     /// `IMASK` read through its MMR (`0x1FC02104`) has bits 4:0 set: they are read-only and always
     /// set (PRM Table 4-30, p. 4-77, `UNMASKABLE`), as a unit reads them. The register itself,
     /// what `CLI` saves and what `STI` and an MMR write store, is unchanged. Off: the MMR reads the
-    /// register as stored.
+    /// register as stored (the reference-compatible reading).
     pub imask_unmaskable: bool,
+}
+
+impl Default for Strict {
+    /// `self_nest` off, `imask_unmaskable` on.
+    fn default() -> Self {
+        Strict {
+            self_nest: false,
+            imask_unmaskable: true,
+        }
+    }
 }
 
 /// A Blackfin+ core as the board sees it. Implemented by `cpu-bf` (both tiers) and the scripted
@@ -320,7 +330,7 @@ pub trait Cpu {
     }
 
     /// Turn the [`Strict`] behaviours on or off. Returns whether the core models them; the
-    /// default does not (and runs as with them all off).
+    /// default does not (and runs as its own, whatever is asked).
     fn set_strict(&mut self, strict: Strict) -> bool {
         let _ = strict;
         false

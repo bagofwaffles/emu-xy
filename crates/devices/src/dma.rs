@@ -528,7 +528,7 @@ impl Dma {
             pio: None,
             link: None,
             uart_strict: UartStrict::default(),
-            stat_hardware: false,
+            stat_hardware: true,
             pacing: None,
             sclk0_hz: DEFAULT_SCLK0_HZ,
         }
@@ -540,8 +540,8 @@ impl Dma {
     }
 
     /// `STAT` reads as a unit's did ([`hardware_stat`]: the bus-width fields, RUN 2 while
-    /// running); off, as the reference boot emulator's (no bus widths, RUN 1). Configuration,
-    /// not state: the model's `STAT` words are the same either way.
+    /// running; the default); off, as the reference boot emulator's (no bus widths, RUN 1).
+    /// Configuration, not state: the model's `STAT` words are the same either way.
     pub fn set_stat_hardware(&mut self, on: bool) {
         self.stat_hardware = on;
     }
@@ -1158,6 +1158,8 @@ mod tests {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
         let mut d = Dma::with_default_clock(sec);
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         f(&mut d);
         d.set_sid(10, 0x31);
         d.set_sid(4, 0x26);
@@ -1242,6 +1244,8 @@ mod tests {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
         let mut d = Dma::with_default_clock(sec);
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         d.set_uart_strict(UartStrict {
             baud: false,
             gate: true,
@@ -1471,6 +1475,8 @@ mod tests {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
         let mut d = Dma::with_default_clock(sec);
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         d.set_endpoint(10, Box::new(Echo));
         add(&mut b, d);
         // the ring: 8 bytes at 0x11800200

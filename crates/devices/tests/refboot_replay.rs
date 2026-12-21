@@ -935,6 +935,8 @@ fn build(
         }
     }
     let mut c = Config::new();
+    // the reference's readings where it and a unit differ: the replay compares the reference
+    c.reference_compatible();
     let mut policy = TimePolicy::new();
     let mut captures = Vec::new();
     for (name, ch) in [

@@ -14,8 +14,9 @@
 //! measured (`docs/devices/measured.md`, the hardware sweep's timer cases).
 //!
 //! Two rule sets, [`TimerRules`]: where the reference boot emulator, whose logs the replay test
-//! compares, and the hardware differ, `ReferenceCompatible` (the default) keeps the reference's
-//! behaviour and `HardwareTrue` the unit's. What each covers is in `docs/devices/timer.md`.
+//! compares, and the hardware differ, `HardwareTrue` (the default) follows the unit and
+//! `ReferenceCompatible` keeps the reference's behaviour (the replay sets it). What each covers
+//! is in `docs/devices/timer.md`.
 //!
 //! Behaviour under both rule sets:
 //!
@@ -218,10 +219,10 @@ pub const fn cnt(n: u32) -> u32 {
 pub enum TimerRules {
     /// The reference boot emulator's: one request a period whatever `IRQMODE` says, the
     /// 1000-cycle floor, immediate stops, `STAT_ILAT` stored.
-    #[default]
     ReferenceCompatible,
     /// The unit's and the manual's: requests per `IRQMODE`, no floor, graceful stops, an idle
-    /// timer idle, `STAT_ILAT` a W1C latch.
+    /// timer idle, `STAT_ILAT` a W1C latch. The default.
+    #[default]
     HardwareTrue,
 }
 
@@ -278,7 +279,7 @@ impl Timer {
             due: [ANY_DUE; TIMERS as usize],
             single: 0,
             irqmode: [0; TIMERS as usize],
-            rules: TimerRules::ReferenceCompatible,
+            rules: TimerRules::HardwareTrue,
             held: [CNT_VALUE; TIMERS as usize],
             buf: [[0; 3]; TIMERS as usize],
             pend: 0,
@@ -871,13 +872,29 @@ mod tests {
     use crate::testutil::*;
     use cpu_api::Bus;
 
+    /// A timer under the reference-compatible rules, which the tests from before the rule sets
+    /// (the reference's one request a period, the floor, immediate stops) were written for.
+    fn reference_timer(sec: DeviceId) -> Timer {
+        let mut t = Timer::with_default_clock(sec);
+        t.set_rules(REF);
+        t
+    }
+
+    /// The rule set is the hardware-true one unless chosen (the board's `[strict]
+    /// gp_timer_hardware`, on by default).
+    #[test]
+    fn the_rules_are_hardware_true_by_default() {
+        assert_eq!(Timer::with_default_clock(DeviceId(0)).rules, HW);
+        assert_eq!(TimerRules::default(), HW);
+    }
+
     /// The bootloader's timer 7 setup as the notes describe it (a 1 ms tick: PER = SCLK0/1000
-    /// = 100,000 at 100 MHz): mask the data interrupt, write CFG and PER, run.
+    /// = 100,000 at 100 MHz): mask the data interrupt, write CFG and PER, run. Reference-compatible.
     #[test]
     fn periodic_tick_latches_and_raises() {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
-        let tmr = add(&mut b, Timer::with_default_clock(sec));
+        let tmr = add(&mut b, reference_timer(sec));
         w32(&mut b, sec::CCTL0, 1);
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 7), SCTL_SEN_IEN);
@@ -982,10 +999,11 @@ mod tests {
         assert_eq!(t2.due[7], 2_400_000);
     }
 
+    /// Timer 7 as the bootloader sets it up, under the reference-compatible rules.
     fn timer7_bus() -> (bus::SystemBus, Log) {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
-        add(&mut b, Timer::with_default_clock(sec));
+        add(&mut b, reference_timer(sec));
         w32(&mut b, sec::CCTL0, 1);
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 7), SCTL_SEN_IEN);
@@ -1050,11 +1068,12 @@ mod tests {
     }
 
     /// Timer 6 as the OS's one-shots set it up: single-pulse PWMOUT, IRQMODE width-plus-delay,
-    /// `WID` 1, `DLY` = `us · 100` (SCLK0 100 MHz, so 10 ns a cycle at the default clock).
+    /// `WID` 1, `DLY` = `us · 100` (SCLK0 100 MHz, so 10 ns a cycle at the default clock); under
+    /// the reference-compatible rules.
     fn timer6_single_pulse(irqmode: u32, dly_cycles: u32) -> (bus::SystemBus, Log, DeviceId) {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
-        let tmr = add(&mut b, Timer::with_default_clock(sec));
+        let tmr = add(&mut b, reference_timer(sec));
         w32(&mut b, sec::CCTL0, 1);
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * (TIMER0_SID + 6), SCTL_SEN_IEN);

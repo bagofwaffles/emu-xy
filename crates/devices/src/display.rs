@@ -1369,6 +1369,9 @@ pub(crate) mod tests {
     fn te_line_pulses_at_the_frame_rate() {
         let mut rig = display_rig();
         bitbang::pins_init(&mut rig.b);
+        // PA7's input enabled, as on the unit (port A's `INEN` 0xc0): `DATA` reads the pin only
+        // where `INEN` is set
+        w32(&mut rig.b, reg(PORT_A, 0x28), 0x80); // INEN_SET
         bitbang::cs(&mut rig.b, true);
         bitbang::cmd(&mut rig.b, 0x35);
         bitbang::param(&mut rig.b, 0x00);

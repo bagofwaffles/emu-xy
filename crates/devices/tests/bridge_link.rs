@@ -62,6 +62,9 @@ fn build_bus_with(core: CoreId, link: &SpiLinkHandle, log: &Log, slave_rdy: bool
     s.add_retire_listener(status_sid, SPI);
     assert_eq!(b.add_device(Box::new(s)).unwrap(), SEC);
     let mut d = Dma::with_default_clock(SEC);
+    // the reference's readings, which this test's values are: `STAT` without the bus widths
+    // (and below, the ports' pins read whatever `INEN` holds)
+    d.set_stat_hardware(false);
     d.set_sid(tx, tx_sid);
     d.set_sid(rx, rx_sid);
     d.set_paced(tx, SPI);
@@ -74,6 +77,7 @@ fn build_bus_with(core: CoreId, link: &SpiLinkHandle, log: &Log, slave_rdy: bool
     } else {
         Gpio::new([0, 0x8000, 0])
     };
+    g.set_rules(gpio::PortRules::REFERENCE_COMPATIBLE);
     let pa6 = g.add_label("bridge pa6");
     let attn = g.add_label("bridge attention");
     let pb15 = g.add_label("bridge pb15");

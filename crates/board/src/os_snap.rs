@@ -52,6 +52,16 @@ pub enum Restored {
 /// keeps its frame-sync pin's state).
 pub const VERSION: u32 = 3;
 
+/// [`config_hash`] of `file` with every hardware-true key off (`[strict] hardware_true =
+/// false`, `StrictSection::reference_compatible`): what a file of the same keys hashed as before
+/// those keys became the default (2026-12-20), when a file without the `[strict]` table had
+/// them all off.
+pub fn reference_config_hash(file: &BoardFile) -> u64 {
+    let mut f = file.clone();
+    f.strict = f.strict.reference_compatible();
+    config_hash(&f)
+}
+
 /// FNV-1a, 64-bit.
 pub fn fnv64(h: u64, bytes: &[u8]) -> u64 {
     bus::fnv::fnv64(h, bytes)
@@ -407,6 +417,15 @@ impl OsBoard {
     /// images (the header's hashes must match). Returns the header.
     pub fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<Header> {
         let h = read_header(r)?;
+        if h.config != self.ident.0 && h.config == self.ident_reference {
+            return Err(bad(format!(
+                "snapshot taken with another board configuration ({:016x}, this board {:016x}): \
+                 it was taken under the reference boot emulator's readings, the default before \
+                 the hardware-true behaviours became it; restore it with `[strict] \
+                 hardware_true = false` in the board file",
+                h.config, self.ident.0
+            )));
+        }
         if h.config != self.ident.0 {
             return Err(bad(format!(
                 "snapshot taken with another board configuration ({:016x}, this board {:016x})",
@@ -1675,9 +1694,16 @@ mod tests {
         assert_ne!(config_hash(&base), config_hash(&on));
         // a file without the key hashes as before the key existed: this is the config hash in
         // the header of a snapshot written before then for a board with this `fine_quantum_ns` and no other
-        // hashed key, so such a snapshot still restores
+        // hashed key, so such a snapshot still restores, with the hardware-true keys off as they
+        // were by default then (`[strict] hardware_true = false`, `reference_config_hash`)
         let before = parse(&format!("{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")).unwrap();
-        assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
+        assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
+        let opt_out = parse(&format!(
+            "{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n[strict]\nhardware_true = false\n"
+        ))
+        .unwrap();
+        assert_eq!(config_hash(&opt_out), 0xbd7a_6f99_76f3_59e1);
+        assert_ne!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         // the built flash's default is the computed byte, hashed as the key is
         let built = parse("[os]\nos = \"a.ldr\"\n").unwrap();
         assert_eq!(config_hash(&built), config_hash(&on));
@@ -1710,7 +1736,7 @@ mod tests {
         let before =
             parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")
                 .unwrap();
-        assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
+        assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let one = parse("[os]\nos = \"a.ldr\"\nemmc_flush_fail = 2\n").unwrap();
         assert_eq!(one.os.as_ref().unwrap().emmc_flush_fail, [2]);
         let list = parse("[os]\nos = \"a.ldr\"\nemmc_flush_fail = \"5 2, 2\"\n").unwrap();
@@ -1753,7 +1779,7 @@ mod tests {
         let before =
             parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")
                 .unwrap();
-        assert_eq!(config_hash(&before), 0xbd7a_6f99_76f3_59e1);
+        assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let base = parse("[os]\nos = \"a.ldr\"\n").unwrap();
         let os = base.os.as_ref().unwrap();
         assert!(
@@ -1798,6 +1824,55 @@ mod tests {
 
     /// `[nordic]`: the keys, their defaults and errors, the hash rule and the restore
     /// rule. The peer's behaviour itself is `devices::nordic`'s tests.
+    /// The hardware-true keys' default (2026-12-20): a snapshot taken with every one off, as a
+    /// file without the table had them before, is refused by a board with the new default, the
+    /// message naming the opt-out, and restores into a board with `hardware_true = false`, where
+    /// it continues as the board it was taken on; one taken with the new default restores into
+    /// a board that writes the keys out.
+    #[test]
+    fn a_snapshot_from_the_reference_compatible_default_names_the_opt_out() {
+        use crate::os::Observers;
+        use images::emmc::{EmmcImage, Geometry};
+        let board = |text: &str| {
+            let f = BoardFile::parse(text, Path::new("/")).unwrap();
+            OsBoard::new(
+                &f,
+                Box::new(cpu_bf::interp::Interp::new()),
+                Box::new(cpu_bf::interp::Interp::new()),
+                crate::os_reset::tests::flash(&[0x00, 0x20]),
+                EmmcImage::new(Geometry::opxy(1)),
+                Observers::NONE,
+            )
+            .unwrap()
+        };
+        const BASE: &str = "[os]\nstall_ms = 100000\n";
+        let reference = format!("{BASE}[strict]\nhardware_true = false\n");
+        let mut old = board(&reference);
+        old.run(200_000, u64::MAX, |_| false);
+        let snap = old.snapshot_bytes();
+        let e = board(BASE).restore(&mut snap.as_slice()).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("another board configuration"), "{e}");
+        assert!(e.contains("hardware_true = false"), "{e}");
+        let mut again = board(&reference);
+        again.restore(&mut snap.as_slice()).unwrap();
+        assert_eq!(again.state_bytes(), old.state_bytes());
+        old.run(400_000, u64::MAX, |_| false);
+        again.run(400_000, u64::MAX, |_| false);
+        assert_eq!(again.state_bytes(), old.state_bytes());
+        // the new default, written out or not
+        let mut new = board(BASE);
+        new.run(200_000, u64::MAX, |_| false);
+        let snap = new.snapshot_bytes();
+        board(&format!("{BASE}[strict]\nhardware_true = true\n"))
+            .restore(&mut snap.as_slice())
+            .unwrap();
+        let e = board(&reference).restore(&mut snap.as_slice()).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("another board configuration"), "{e}");
+        assert!(!e.contains("hardware_true = false"), "{e}");
+    }
+
     mod nordic {
         use super::*;
         use crate::os::Observers;

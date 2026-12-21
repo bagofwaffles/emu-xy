@@ -1,6 +1,8 @@
 //! `[strict]`: behaviours of the silicon the emulator otherwise forgives, each behind its own key
 //! and off by default, so that a board file without the table runs, hashes and snapshots as it
-//! did before the table existed (`docs/board.md`, "Strict behaviours").
+//! did before the table existed (`docs/board.md`, "Strict behaviours"). The hardware-true keys
+//! ([`HARDWARE_TRUE_KEYS`]) are the exception: on by default since 2026-12-20, each `= false`
+//! (or `hardware_true = false` for all) giving the reference boot emulator's reading.
 
 use cpu_api::Cpu;
 
@@ -32,8 +34,8 @@ pub const STRICT_KEYS: &[&str] = &[
     "hardware_true",
 ];
 
-/// The keys `hardware_true` turns on: where a unit (and mostly the manual) and the reference boot
-/// emulator differ, each reference-compatible by default.
+/// The keys `hardware_true` sets: where a unit (and mostly the manual) and the reference boot
+/// emulator differ, each hardware-true (the unit's reading) by default.
 pub const HARDWARE_TRUE_KEYS: &[&str] = &[
     "gp_timer_hardware",
     "dma_stat_hardware",
@@ -43,9 +45,9 @@ pub const HARDWARE_TRUE_KEYS: &[&str] = &[
 ];
 
 /// The `[strict]` table as read. `hardware_true` is not a field: it is the default of each of
-/// [`HARDWARE_TRUE_KEYS`], which a key given overrides, so the config hash sees the keys it
-/// set and a file with it hashes as one with those keys on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// [`HARDWARE_TRUE_KEYS`] (`true` when absent), which a key given overrides, so the config hash
+/// sees the keys' values and a file with it hashes as one with those keys written out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrictSection {
     /// `self_nest`: SYSCFG.SNEN is obeyed (PRM "Self-Nesting of Core Interrupts", p. 4-43;
     /// `cpu_bf::interp::cec`).
@@ -112,26 +114,57 @@ pub struct StrictSection {
     /// `emmc_idmac_lag_ns` (implies `emmc_stream`): a read's last block lands this long after `DTO`
     /// (`RsiConfig::idmac_lag_ns`). `None`: 0.
     pub emmc_idmac_lag_ns: Option<u64>,
-    /// `gp_timer_hardware`: the GP timers follow the hardware-true rules where the unit and
-    /// the reference boot emulator differ (`devices::timer::TimerRules::HardwareTrue`). Off:
-    /// reference-compatible.
+    /// `gp_timer_hardware` (on by default): the GP timers follow the hardware-true rules where
+    /// the unit and the reference boot emulator differ (`devices::timer::TimerRules::HardwareTrue`).
+    /// Off: reference-compatible.
     pub gp_timer_hardware: bool,
-    /// `dma_stat_hardware`: DMA `STAT` of channels 0-17 reads as a unit's: the bus-width fields
+    /// `dma_stat_hardware` (on by default): DMA `STAT` of channels 0-17 reads as a unit's: the bus-width fields
     /// always, RUN 2 while running (`devices::dma::Dma::set_stat_hardware`). Off: as the reference
     /// boot emulator's, no bus widths and RUN 1.
     pub dma_stat_hardware: bool,
-    /// `port_inen_hardware`: each port's `INEN`, `INEN_SET` and `INEN_CLR` are one register, and
+    /// `port_inen_hardware` (on by default): each port's `INEN`, `INEN_SET` and `INEN_CLR` are one register, and
     /// `INEN` gates the input: `DATA` reads the pin only where it is set, the PINT sees the pin
     /// only there (`devices::gpio::PortRules::inen_hardware`). Off: three stored registers and
     /// every pin's level in `DATA` and the PINT, as the reference boot emulator's.
     pub port_inen_hardware: bool,
-    /// `port_data_set_clr_hardware`: each port's `DATA_SET` and `DATA_CLR` read the output
+    /// `port_data_set_clr_hardware` (on by default): each port's `DATA_SET` and `DATA_CLR` read the output
     /// latch, as `DATA_TGL` (`devices::gpio::PortRules::data_set_clr_latch`). Off: as `DATA`, the
     /// HRM's and the reference boot emulator's.
     pub port_data_set_clr_hardware: bool,
-    /// `imask_hardware`: both cores' `IMASK` read through its MMR has bits 4:0 set
+    /// `imask_hardware` (on by default): both cores' `IMASK` read through its MMR has bits 4:0 set
     /// (`cpu_api::Strict::imask_unmaskable`). Off: the MMR reads the register as stored.
     pub imask_hardware: bool,
+}
+
+impl Default for StrictSection {
+    /// No table: every key off or absent but the hardware-true ones, which are on.
+    fn default() -> Self {
+        StrictSection {
+            self_nest: false,
+            ram_fill: None,
+            unclaimed_mmr: false,
+            emmc_cmd_ns: None,
+            emmc_data_ns: None,
+            emmc_busy_ns: None,
+            emmc_switch_ns: None,
+            emmc_erase_ns: None,
+            cycles_offset: None,
+            uart_baud: false,
+            uart_gate: false,
+            peer_crc: false,
+            codec_boot_ns: None,
+            codec_clocks: false,
+            irq_idle_high: false,
+            emmc_ri_enabled: false,
+            emmc_stream: false,
+            emmc_idmac_lag_ns: None,
+            gp_timer_hardware: true,
+            dma_stat_hardware: true,
+            port_inen_hardware: true,
+            port_data_set_clr_hardware: true,
+            imask_hardware: true,
+        }
+    }
 }
 
 impl StrictSection {
@@ -162,8 +195,12 @@ impl StrictSection {
                 (None, true) => Err(format!("[strict] {key} is a time in ns, 0 or more")),
             }
         };
-        // `hardware_true` is the default of each hardware-true key; a key given wins
-        let hardware = flag("hardware_true")?;
+        // `hardware_true` (true when absent) is the default of each hardware-true key; a key
+        // given wins
+        let hardware = match t.keys("strict").contains(&"hardware_true") {
+            true => flag("hardware_true")?,
+            false => true,
+        };
         let hw = |key: &str| -> Result<bool, String> {
             match t.keys("strict").contains(&key) {
                 true => flag(key),
@@ -212,7 +249,12 @@ impl StrictSection {
     }
 
     /// Fold the keys that are on into the board's config hash (`os_snap::config_hash`): a file
-    /// with none on hashes as one from before the table existed.
+    /// with none on hashes as one from before the table existed. The hardware-true keys are
+    /// hashed by their value as the others are (a tag when on), not as a difference from their
+    /// default: the default turned them on on 2026-12-20, so a file without the table now hashes
+    /// as one with `hardware_true = true` did before, and a snapshot taken under the old default
+    /// (every one off) is refused, restoring with `hardware_true = false`
+    /// ([`StrictSection::reference_compatible`], `os_snap`'s restore names it).
     pub fn hash(&self, h: u64) -> u64 {
         let h = [
             (self.self_nest, &b"strict self_nest"[..]),
@@ -367,10 +409,29 @@ impl StrictSection {
         }
     }
 
-    /// Give `cpu` the core's share; a core that does not model them is refused when one is on.
+    /// This table with every hardware-true key off: the reference boot emulator's readings,
+    /// the default before 2026-12-20.
+    pub fn reference_compatible(&self) -> StrictSection {
+        StrictSection {
+            gp_timer_hardware: false,
+            dma_stat_hardware: false,
+            port_inen_hardware: false,
+            port_data_set_clr_hardware: false,
+            imask_hardware: false,
+            ..*self
+        }
+    }
+
+    /// Whether every hardware-true key is off (`hardware_true = false`).
+    pub fn is_reference_compatible(&self) -> bool {
+        *self == self.reference_compatible()
+    }
+
+    /// Give `cpu` the core's share; a core that does not model them is refused when one other
+    /// than its own default is asked for.
     pub fn apply(&self, cpu: &mut dyn Cpu) -> Result<(), String> {
         let s = self.core();
-        if s != cpu_api::Strict::default() && !cpu.set_strict(s) {
+        if !cpu.set_strict(s) && s != cpu_api::Strict::default() {
             return Err("[strict]: the core does not model these behaviours".to_string());
         }
         Ok(())
@@ -508,75 +569,115 @@ mod tests {
             "emmc_ri_enabled = true",
             "emmc_stream = true",
             "emmc_idmac_lag_ns = 500",
-            "gp_timer_hardware = true",
-            "dma_stat_hardware = true",
-            "port_inen_hardware = true",
-            "port_data_set_clr_hardware = true",
-            "imask_hardware = true",
         ] {
             let f = BoardFile::parse(&format!("[os]\n[strict]\n{k}\n"), Path::new("/")).unwrap();
             assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
         }
-        let g = BoardFile::parse("[os]\n[strict]\ngp_timer_hardware = true\n", Path::new("/"));
-        assert_eq!(
-            g.unwrap().strict.timer_rules(),
-            devices::timer::TimerRules::HardwareTrue
-        );
+        // the hardware-true keys: on by default, each `= true` as no key, each `= false` its own
+        for k in HARDWARE_TRUE_KEYS {
+            let on = BoardFile::parse(&format!("[os]\n[strict]\n{k} = true\n"), Path::new("/"));
+            let on = on.unwrap();
+            assert_eq!(on.strict, off.strict, "{k}");
+            assert_eq!(
+                crate::os_snap::config_hash(&on),
+                crate::os_snap::config_hash(&off),
+                "{k} = true hashes as no table"
+            );
+            let f = BoardFile::parse(&format!("[os]\n[strict]\n{k} = false\n"), Path::new("/"));
+            let f = f.unwrap();
+            assert_ne!(f.strict.hash(7), none.strict.hash(7), "{k}");
+            assert!(!f.strict.is_reference_compatible(), "{k}: only one off");
+        }
         assert_eq!(
             off.strict.timer_rules(),
+            devices::timer::TimerRules::HardwareTrue
+        );
+        let g = BoardFile::parse(
+            "[os]\n[strict]\ngp_timer_hardware = false\n",
+            Path::new("/"),
+        );
+        assert_eq!(
+            g.unwrap().strict.timer_rules(),
             devices::timer::TimerRules::ReferenceCompatible
         );
-        let ds = BoardFile::parse("[os]\n[strict]\ndma_stat_hardware = true\n", Path::new("/"));
-        let mut c = devices::bootloader::Config::new();
-        ds.unwrap().strict.devices(&mut c);
-        assert!(c.dma_stat_hardware);
         let mut c = devices::bootloader::Config::new();
         off.strict.devices(&mut c);
-        assert!(!c.dma_stat_hardware);
+        assert!(c.dma_stat_hardware);
+        assert_eq!(c.port_rules, devices::gpio::PortRules::HARDWARE_TRUE);
         assert_eq!(c.port_rules, devices::gpio::PortRules::default());
+        assert_eq!(c.timer_rules, devices::timer::TimerRules::HardwareTrue);
+        let ds = BoardFile::parse(
+            "[os]\n[strict]\ndma_stat_hardware = false\n",
+            Path::new("/"),
+        );
+        let mut c = devices::bootloader::Config::new();
+        ds.unwrap().strict.devices(&mut c);
+        assert!(!c.dma_stat_hardware);
         let pi = BoardFile::parse(
-            "[os]\n[strict]\nport_inen_hardware = true\n",
+            "[os]\n[strict]\nport_inen_hardware = false\n",
             Path::new("/"),
         );
         let pi = pi.unwrap().strict.port_rules();
-        assert!(pi.inen_hardware && !pi.data_set_clr_latch);
+        assert!(!pi.inen_hardware && pi.data_set_clr_latch);
         let pd = BoardFile::parse(
-            "[os]\n[strict]\nport_data_set_clr_hardware = true\n",
+            "[os]\n[strict]\nport_data_set_clr_hardware = false\n",
             Path::new("/"),
         );
         let pd = pd.unwrap().strict.port_rules();
-        assert!(pd.data_set_clr_latch && !pd.inen_hardware);
-        let im = BoardFile::parse("[os]\n[strict]\nimask_hardware = true\n", Path::new("/"));
+        assert!(!pd.data_set_clr_latch && pd.inen_hardware);
+        let im = BoardFile::parse("[os]\n[strict]\nimask_hardware = false\n", Path::new("/"));
         let im = im.unwrap().strict.core();
-        assert!(im.imask_unmaskable && !im.self_nest);
-        assert!(!off.strict.core().imask_unmaskable);
+        assert!(!im.imask_unmaskable && !im.self_nest);
+        assert!(off.strict.core().imask_unmaskable);
+        assert_eq!(off.strict.core(), cpu_api::Strict::default());
         // the umbrella: every hardware-true key, each overridable, hashed as the keys it sets
         let all = BoardFile::parse("[os]\n[strict]\nhardware_true = true\n", Path::new("/"));
         let all = all.unwrap();
-        let each = HARDWARE_TRUE_KEYS
-            .iter()
-            .map(|k| format!("{k} = true\n"))
-            .collect::<String>();
-        let each = BoardFile::parse(&format!("[os]\n[strict]\n{each}"), Path::new("/")).unwrap();
-        assert_eq!(all.strict, each.strict);
+        assert_eq!(
+            all.strict, off.strict,
+            "hardware_true = true is the default"
+        );
         assert_eq!(
             crate::os_snap::config_hash(&all),
+            crate::os_snap::config_hash(&off)
+        );
+        let each = HARDWARE_TRUE_KEYS
+            .iter()
+            .map(|k| format!("{k} = false\n"))
+            .collect::<String>();
+        let each = BoardFile::parse(&format!("[os]\n[strict]\n{each}"), Path::new("/")).unwrap();
+        let ref_ = BoardFile::parse("[os]\n[strict]\nhardware_true = false\n", Path::new("/"));
+        let ref_ = ref_.unwrap();
+        assert_eq!(ref_.strict, each.strict);
+        assert_eq!(ref_.strict, off.strict.reference_compatible());
+        assert!(ref_.strict.is_reference_compatible() && !off.strict.is_reference_compatible());
+        assert_eq!(
+            crate::os_snap::config_hash(&ref_),
             crate::os_snap::config_hash(&each)
         );
-        assert!(all.strict.gp_timer_hardware && all.strict.dma_stat_hardware);
-        assert!(all.strict.port_inen_hardware && all.strict.port_data_set_clr_hardware);
-        assert!(all.strict.imask_hardware && !all.strict.self_nest && !all.strict.unclaimed_mmr);
+        assert!(!ref_.strict.gp_timer_hardware && !ref_.strict.dma_stat_hardware);
+        assert!(!ref_.strict.port_inen_hardware && !ref_.strict.port_data_set_clr_hardware);
+        assert!(!ref_.strict.imask_hardware && !ref_.strict.self_nest);
+        let mut c = devices::bootloader::Config::new();
+        ref_.strict.devices(&mut c);
+        let mut r = devices::bootloader::Config::new();
+        r.reference_compatible();
+        assert_eq!(
+            (c.timer_rules, c.dma_stat_hardware, c.port_rules),
+            (r.timer_rules, r.dma_stat_hardware, r.port_rules)
+        );
+        assert_eq!(r.port_rules, devices::gpio::PortRules::REFERENCE_COMPATIBLE);
         let but = BoardFile::parse(
-            "[os]\n[strict]\nhardware_true = true\ndma_stat_hardware = false\n",
+            "[os]\n[strict]\nhardware_true = false\ndma_stat_hardware = true\n",
             Path::new("/"),
         );
         let but = but.unwrap();
-        assert!(!but.strict.dma_stat_hardware && but.strict.imask_hardware);
-        let none = BoardFile::parse("[os]\n[strict]\nhardware_true = false\n", Path::new("/"));
-        assert_eq!(
-            crate::os_snap::config_hash(&none.unwrap()),
+        assert!(but.strict.dma_stat_hardware && !but.strict.imask_hardware);
+        // the reference-compatible file hashes as a file without the table did before the
+        // default changed: the five keys' tags are what tell the two apart
+        assert_ne!(
+            crate::os_snap::config_hash(&ref_),
             crate::os_snap::config_hash(&off),
-            "the umbrella off hashes as no table"
         );
         let e = BoardFile::parse("[strict]\nhardware_true = 1\n", Path::new("/")).unwrap_err();
         assert!(

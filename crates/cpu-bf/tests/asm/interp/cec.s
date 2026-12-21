@@ -17,7 +17,7 @@ _start:
 	[P0 + 44] = P1;				# EVT11
 	R0 = 0x8a00 (Z);			# IMASK: IVG9, IVG11, IVG15
 	STI R0;
-	R1 = [P0 + 0x104];			# IMASK read back through the MMR: 0x8a00
+	R1 = [P0 + 0x104];			# IMASK read back through the MMR: 0x8a1f (4:0 read set)
 	R2 = [P0 + 0x108];			# IPEND while in the reset event: 0x0002
 	RAISE 15;
 	R3 = [P0 + 0x10c];			# ILAT: 0x8000 (not taken below the reset level)

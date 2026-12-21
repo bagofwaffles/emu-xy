@@ -309,6 +309,11 @@ mod tests {
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * PINT0_SID, SCTL_SEN_IEN);
         w32(&mut b, gpio::reg(PORT_A, gpio::DIR_CLR), 0x40);
+        // the inputs these tests drive, enabled as the firmware enables them (the PINT sees a
+        // pin only where its `INEN` is set): PA6, PB15, PC5
+        w32(&mut b, gpio::reg(PORT_A, gpio::INEN_SET), 0x40);
+        w32(&mut b, gpio::reg(gpio::PORT_B, gpio::INEN_SET), 0x8000);
+        w32(&mut b, gpio::reg(gpio::PORT_C, gpio::INEN_SET), 0x20);
         (b, log, gpio, l)
     }
 
@@ -393,8 +398,8 @@ mod tests {
         assert_eq!(model_lines(&log), ["sec raise 14"]);
     }
 
-    /// The PINT sees every pin's level by default (the reference's: PA2, the master strap, an
-    /// input with `INEN` clear, latches PINT0 bit 18); with `PortRules::inen_hardware` only where
+    /// The PINT sees every pin's level without `PortRules::inen_hardware` (the reference's: PA2,
+    /// the master strap, an input with `INEN` clear, latches PINT0 bit 18); with it, the default, only where
     /// the port's `INEN` enables the input, as a unit's read passes show (master port A: PA6 high
     /// with `INEN` set in `PINSTATE`, the driven outputs and PA2 not). Enabling a high pin's
     /// input latches it as a level.
@@ -407,7 +412,7 @@ mod tests {
             g.set_pint(DeviceId(2));
             g.set_rules(gpio::PortRules {
                 inen_hardware: hw,
-                ..gpio::PortRules::default()
+                ..gpio::PortRules::REFERENCE_COMPATIBLE
             });
             add(&mut b, g);
             assert_eq!(add(&mut b, Pint::new(sec)), DeviceId(2));
@@ -453,6 +458,9 @@ mod tests {
         w32(&mut b, reg(2, EDGE_SET), 0x80);
         w32(&mut b, reg(2, LATCH), 0xffff_ffff);
         w32(&mut b, reg(2, MSK_SET), 0x80);
+        // PA7's input enabled, as on the unit (its master reads port A's `INEN` as 0xc0, PA6 and
+        // PA7): the PINT sees only enabled inputs
+        w32(&mut b, gpio::reg(PORT_A, gpio::INEN_SET), 0x80);
         assert_eq!(r32(&mut b, reg(2, LATCH)), 0);
         assert_eq!(model_lines(&log), Vec::<String>::new());
         let te = |high| Gpio::quiet_input_token(PORT_A, 0x80, high);

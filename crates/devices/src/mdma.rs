@@ -1264,6 +1264,8 @@ mod tests {
         let mut rig = display_rig();
         // the SEC is the rig's first device
         let mut d = crate::dma::Dma::with_default_clock(DeviceId(0));
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         d.set_mdma0(rig.ids.mdma);
         d.set_sid(16, DMA16_SID);
         d.set_sid(17, DMA17_SID);
@@ -1407,6 +1409,8 @@ mod tests {
     fn paced_mdma0_takes_its_bytes_time() {
         let mut rig = display_rig();
         let mut d = crate::dma::Dma::with_default_clock(DeviceId(0));
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         d.set_mdma0(rig.ids.mdma);
         d.set_pacing(Some(crate::dma::DmaPacing::MEASURED));
         add(&mut rig.b, d);
@@ -1454,6 +1458,8 @@ mod tests {
         ] {
             let mut rig = display_rig();
             let mut d = crate::dma::Dma::with_default_clock(DeviceId(0));
+            // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+            d.set_stat_hardware(false);
             d.set_mdma0(rig.ids.mdma);
             d.set_pacing(Some(crate::dma::DmaPacing::MEASURED));
             add(&mut rig.b, d);

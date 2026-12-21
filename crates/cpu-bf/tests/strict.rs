@@ -82,16 +82,22 @@ fn self_nesting_takes_the_same_level_inside_its_handler() {
     }
 }
 
-/// `imask_unmaskable`: the `IMASK` MMR reads bits 4:0 set (PRM Table 4-30, a unit's 0x881f); the
-/// register, `CLI`'s saved value and `STI` are as without it (the oracle corpus's `CLI` cases: the
-/// saved value is the register as set, `IMASK` 0 after). Off: the MMR reads the register.
+/// `imask_unmaskable` (on by default): the `IMASK` MMR reads bits 4:0 set (PRM Table 4-30, a
+/// unit's 0x881f); the register, `CLI`'s saved value and `STI` are as without it (the oracle
+/// corpus's `CLI` cases: the saved value is the register as set, `IMASK` 0 after). Off (the
+/// reference-compatible reading): the MMR reads the register.
 #[test]
 fn imask_reads_its_unmaskable_bits_set() {
     let on = Strict {
         imask_unmaskable: true,
         ..Strict::default()
     };
-    for (strict, low) in [(Strict::default(), 0), (on, 0x1f)] {
+    let off = Strict {
+        imask_unmaskable: false,
+        ..Strict::default()
+    };
+    assert_eq!(on, Strict::default(), "on by default");
+    for (strict, low) in [(off, 0), (on, 0x1f)] {
         let Some(regs) = both("imask_mmr", strict) else {
             return;
         };

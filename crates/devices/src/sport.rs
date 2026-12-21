@@ -747,6 +747,8 @@ mod tests {
         let (mut b, log) = bus();
         let sec = add(&mut b, Sec::new());
         let mut d = Dma::with_default_clock(sec);
+        // the reference's `STAT` readings (no bus widths, RUN 1), which these tests' values are
+        d.set_stat_hardware(false);
         d.set_sid(0, DMA0_SID);
         d.set_sid(1, DMA1_SID);
         d.set_paced(0, DeviceId(2));

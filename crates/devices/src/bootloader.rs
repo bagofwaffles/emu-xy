@@ -59,12 +59,11 @@ pub struct Config {
     pub sec_redeliver: bool,
     /// SEC nesting by priority (`Sec::set_nest`), for a core that obeys SYSCFG.SNEN.
     pub sec_nest: bool,
-    /// The GP timers' rule set ([`crate::timer::TimerRules`]; reference-compatible by default).
+    /// The GP timers' rule set ([`crate::timer::TimerRules`]; hardware-true by default).
     pub timer_rules: crate::timer::TimerRules,
-    /// DMA `STAT` reads as a unit's ([`crate::dma::Dma::set_stat_hardware`]; the reference's by
-    /// default).
+    /// DMA `STAT` reads as a unit's ([`crate::dma::Dma::set_stat_hardware`]; on by default).
     pub dma_stat_hardware: bool,
-    /// The ports' rule set ([`crate::gpio::PortRules`]; reference-compatible by default).
+    /// The ports' rule set ([`crate::gpio::PortRules`]; hardware-true by default).
     pub port_rules: crate::gpio::PortRules,
     /// Where the guest keeps the teserial CRC-8 table.
     pub crc_table_addr: u32,
@@ -90,7 +89,8 @@ impl Config {
     /// The reference's defaults with an empty flash: the DMA sources the bootloader's drivers
     /// enable (SPI0 TX/RX `0x26`/`0x27`, UART0 TX/RX `0x31`/`0x32`, UART1 TX/RX
     /// `0x34`/`0x35`; the reference's `dma_sid`, HRM Table 8-2 sources 38, 39, 49, 50, 52,
-    /// 53), no peers, no injections.
+    /// 53), no peers, no injections. The devices follow the unit where it and the reference
+    /// differ (the timer, DMA `STAT` and port rules; [`Config::reference_compatible`] undoes it).
     pub fn new() -> Config {
         Config {
             cclk_hz: DEFAULT_CCLK_HZ,
@@ -113,9 +113,9 @@ impl Config {
             input_labels: Vec::new(),
             sec_redeliver: true,
             sec_nest: false,
-            timer_rules: crate::timer::TimerRules::ReferenceCompatible,
-            dma_stat_hardware: false,
-            port_rules: crate::gpio::PortRules::default(),
+            timer_rules: crate::timer::TimerRules::HardwareTrue,
+            dma_stat_hardware: true,
+            port_rules: crate::gpio::PortRules::HARDWARE_TRUE,
             crc_table_addr: crate::uart::DEFAULT_CRC_TABLE_ADDR,
             dma_done_cycles: crate::dma::DEFAULT_DONE_CYCLES,
             dma_pacing: None,
@@ -123,6 +123,16 @@ impl Config {
             status_defaults: true,
             captures: Captures::default(),
         }
+    }
+
+    /// The reference boot emulator's readings where a unit and it differ: the GP timers'
+    /// reference-compatible rules, DMA `STAT` without the bus widths and with RUN 1, the ports'
+    /// three `INEN` registers and `DATA_SET`/`DATA_CLR` as `DATA` (the board's `[strict]
+    /// hardware_true = false`; the replay test's setting).
+    pub fn reference_compatible(&mut self) {
+        self.timer_rules = crate::timer::TimerRules::ReferenceCompatible;
+        self.dma_stat_hardware = false;
+        self.port_rules = crate::gpio::PortRules::REFERENCE_COMPATIBLE;
     }
 }
 
@@ -373,6 +383,9 @@ mod tests {
     fn installed_subset_runs_the_init_shapes_together() {
         let (mut b, log) = bus();
         let mut cfg = Config::new();
+        // the reference's run, which this subset reproduces: its readings (the PA2 strap in
+        // `DATA` with its `INEN` clear, the timer's tick a period after the start)
+        cfg.reference_compatible();
         cfg.flash = (0..0x1_0000u32).map(|i| (i & 0xff) as u8).collect();
         cfg.inputs = [0x4, 0, 0x20];
         cfg.input_labels = vec!["bridge pa6".into(), "bridge attention".into()];

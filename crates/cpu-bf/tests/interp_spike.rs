@@ -147,7 +147,10 @@ fn interrupts_exceptions_and_idle() {
     let r = cpu.regs();
     assert_eq!(r.r[1], 0x8008, "IPEND inside the exception handler");
     assert_eq!(r.r[2], 0x8210, "IPEND inside the nested IVG9 handler");
-    assert_eq!(r.r[3], 0x8a05, "EXCAUSE 5 | IMASK");
+    assert_eq!(
+        r.r[3], 0x8a1f,
+        "EXCAUSE 5 | IMASK as its MMR reads it, bits 4:0 set"
+    );
     assert_eq!(r.r[4], 0x8002, "IPEND in IVG15 | IPEND at reset level");
     assert_eq!(r.r[5], 0x61, "handler order");
     assert_eq!(r.r[6], 0x8000, "IPEND after IVG11 returned");

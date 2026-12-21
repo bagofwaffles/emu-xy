@@ -183,10 +183,10 @@ pub fn retell_token(port: u8) -> u64 {
     RETELL_TOKEN | u64::from(port & 3)
 }
 
-/// Where the ports follow a unit and the HRM rather than the reference boot emulator, each off by
-/// default (reference-compatible; the board's `[strict]` keys, `docs/board.md`). Configuration,
-/// not state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where the ports follow a unit rather than the reference boot emulator, each on by default
+/// ([`PortRules::HARDWARE_TRUE`]; [`PortRules::REFERENCE_COMPATIBLE`] is the reference's; the
+/// board's `[strict]` keys, `docs/board.md`). Configuration, not state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRules {
     /// `INEN`, `INEN_SET` and `INEN_CLR` are one register: `INEN_SET` sets bits of `INEN`,
     /// `INEN_CLR` clears them, and all three read `INEN` (HRM Tables 20-18 to 20-20; a unit's
@@ -201,6 +201,26 @@ pub struct PortRules {
     /// the PORT_DATA, PORT_DATA_SET, and PORT_DATA_CLR registers return the state of the
     /// respective GPIO pins"), as the reference boot emulator has them.
     pub data_set_clr_latch: bool,
+}
+
+impl PortRules {
+    /// Both rules on: the unit's reading.
+    pub const HARDWARE_TRUE: PortRules = PortRules {
+        inen_hardware: true,
+        data_set_clr_latch: true,
+    };
+    /// Both rules off: the reference boot emulator's reading.
+    pub const REFERENCE_COMPATIBLE: PortRules = PortRules {
+        inen_hardware: false,
+        data_set_clr_latch: false,
+    };
+}
+
+impl Default for PortRules {
+    /// [`PortRules::HARDWARE_TRUE`].
+    fn default() -> Self {
+        PortRules::HARDWARE_TRUE
+    }
 }
 
 /// The ports.
@@ -563,10 +583,20 @@ mod tests {
     use super::*;
     use crate::testutil::*;
 
+    /// Both rules are on unless chosen (the board's `[strict]` port keys, on by default).
+    #[test]
+    fn the_rules_are_hardware_true_by_default() {
+        assert_eq!(PortRules::default(), PortRules::HARDWARE_TRUE);
+        assert_eq!(Gpio::new([0; 3]).rules, PortRules::HARDWARE_TRUE);
+    }
+
+    /// The reference's `DATA`: outputs and inputs mixed by `DIR` alone, `INEN` not consulted
+    /// (`PortRules::REFERENCE_COMPATIBLE`, the replay's).
     #[test]
     fn data_mixes_outputs_and_inputs() {
         let (mut b, log) = bus();
         let mut g = Gpio::new([0x4, 0, 0x20]);
+        g.set_rules(PortRules::REFERENCE_COMPATIBLE);
         let l = g.add_label("bridge pa6");
         let gpio = add(&mut b, g);
         // the straps: PA2 reads 1 as an input
@@ -602,9 +632,9 @@ mod tests {
         assert_eq!(g2.value(2), 0x820);
     }
 
-    /// `INEN`, `INEN_SET`, `INEN_CLR`: three stored registers by default (the reference's: the
-    /// hold run reads `INEN` 0 after an `INEN_SET` of 0x80); one register with
-    /// `PortRules::inen_hardware` (HRM Tables 20-18 to 20-20, a unit's read passes).
+    /// `INEN`, `INEN_SET`, `INEN_CLR`: three stored registers without `PortRules::inen_hardware`
+    /// (the reference's: the hold run reads `INEN` 0 after an `INEN_SET` of 0x80); one register
+    /// with it, the default (HRM Tables 20-18 to 20-20, a unit's read passes).
     #[test]
     fn inen_is_three_registers_or_one() {
         for one in [false, true] {
@@ -612,7 +642,7 @@ mod tests {
             let mut g = Gpio::new([0; 3]);
             g.set_rules(PortRules {
                 inen_hardware: one,
-                ..PortRules::default()
+                ..PortRules::REFERENCE_COMPATIBLE
             });
             add(&mut b, g);
             w32(&mut b, reg(PORT_A, INEN), 0x40);
@@ -633,8 +663,8 @@ mod tests {
         }
     }
 
-    /// `DATA_SET` and `DATA_CLR` read as `DATA` by default (HRM Tables 20-9, 20-10), the output
-    /// latch with `PortRules::data_set_clr_latch`: the shape of a unit's master port A in the read
+    /// `DATA_SET` and `DATA_CLR` read as `DATA` without `PortRules::data_set_clr_latch` (HRM
+    /// Tables 20-9, 20-10), the output latch with it, the default: the shape of a unit's master port A in the read
     /// pass (`DATA` 0x2160, `DATA_SET`/`CLR`/`TGL` 0x2120, PA6 an input held high).
     #[test]
     fn data_set_and_clr_read_data_or_the_latch() {
@@ -643,7 +673,7 @@ mod tests {
             let mut g = Gpio::new([0x40, 0, 0]);
             g.set_rules(PortRules {
                 data_set_clr_latch: latch,
-                ..PortRules::default()
+                ..PortRules::REFERENCE_COMPATIBLE
             });
             add(&mut b, g);
             w32(&mut b, reg(PORT_A, DIR), 0xa128);
@@ -656,9 +686,9 @@ mod tests {
         }
     }
 
-    /// `PORT_DATA` reads every pin's level by default (the reference's: its hold run reads the
-    /// PA2 strap with PA2's `INEN` clear); with `PortRules::inen_hardware` the pin where `INEN` is
-    /// set and the output flip-flop elsewhere (HRM "Input Mode", Table 20-8): the shape of a
+    /// `PORT_DATA` reads every pin's level without `PortRules::inen_hardware` (the reference's: its
+    /// hold run reads the PA2 strap with PA2's `INEN` clear); with it, the default, the pin where
+    /// `INEN` is set and the output flip-flop elsewhere (HRM "Input Mode", Table 20-8): the shape of a
     /// unit's master ports A and C in the read pass (A: `DATA` 0x2160 with the latch 0x2120,
     /// `DIR` 0xa128, `INEN` 0xc0, PA2 and PA6 high; C: `DATA` 0x820, PC5 high with `INEN` 0x34).
     #[test]
@@ -668,7 +698,7 @@ mod tests {
             let mut g = Gpio::new([0x44, 0, 0x20]);
             g.set_rules(PortRules {
                 inen_hardware: hw,
-                ..PortRules::default()
+                ..PortRules::REFERENCE_COMPATIBLE
             });
             add(&mut b, g);
             w32(&mut b, reg(PORT_A, DIR), 0xa128);
@@ -747,11 +777,14 @@ mod tests {
     /// HRM Tables 20-9/20-10 (`PORT_DATA_CLR`/`SET`, p. 841ff): each reads as `PORT_DATA`
     /// does; Table 20-11 (`PORT_DATA_TGL`, p. 847): reads the output flip-flop, not the
     /// input; Tables 20-13/20-14 and 20-16/20-17: the `DIR` and `FER` set/clear aliases read
-    /// the register they modify.
+    /// the register they modify. Under the reference's rules (`DATA` mixed by `DIR` alone), which
+    /// these values are.
     #[test]
     fn set_clear_toggle_aliases_read_their_register() {
         let (mut b, _log) = bus();
-        add(&mut b, Gpio::new([0x4, 0, 0]));
+        let mut g = Gpio::new([0x4, 0, 0]);
+        g.set_rules(PortRules::REFERENCE_COMPATIBLE);
+        add(&mut b, g);
         w32(&mut b, reg(PORT_A, DATA), 0x30);
         w32(&mut b, reg(PORT_A, DIR_SET), 0x10);
         // PA4 an output driving 1, PA5 an input (its flip-flop 1 does not show), PA2 strapped
