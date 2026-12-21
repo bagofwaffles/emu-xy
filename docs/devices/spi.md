@@ -12,12 +12,13 @@ assumptions are in [bridge.md](bridge.md).
 **Modelled:** `CTL` EN/MSTR/SIZE, and FCEN/FCCH/FCWM/FCPL (below); `TXCTL` TEN/TTI;
 `RXCTL` REN/RTI; `TWC`/`RWC`, with `TWC` reading the words left and `TWCR`/`RWCR` the words
 clocked; `STAT` (`ILAT` | RFS | TFS | RFE | TFF, write-one-to-clear; RFE while the RX
-FIFO is empty, TFF while the TX FIFO holds 8 words, which on the slave counts the words queued
-on the link that the master has not clocked yet; HRM Table 29-31, p. 29-11; SPIF, bit 0, below), `ILAT`, `ILAT_CLR`, `IMSK`,
+FIFO is empty, TFF while the TX FIFO is full, which on the slave counts the words queued
+on the link that the master has not clocked yet and its shift register; RFS and TFS in quarters
+of the FIFO; HRM Table 29-31, p. 29-11; "FIFO depth" below; SPIF, bit 0, below), `ILAT`, `ILAT_CLR`, `IMSK`,
 `IMSK_SET`/`CLR` (the set and clear ports read `IMSK` and `ILAT_CLR` reads `ILAT`: their
 fields are R/W1S and R/W1C bits of those registers, Tables 29-20, 29-22, 29-23, pp. 29-46 to
 29-56; a unit reads them as `IMSK` and `ILAT` read, [measured.md](measured.md); a write is still
-stored, never read); `TFIFO`/`RFIFO` (8 words); `SLVSEL` select/deselect logging as `spi0`
+stored, never read); `TFIFO`/`RFIFO` (8 bytes: 8, 4 or 2 words by word size); `SLVSEL` select/deselect logging as `spi0`
 (`spi0 select`, `spi0 deselect <n>`); master bursts at the `CLK` rate (polled words at once; a receive-initiated master with no RX DMA
 clocks only what its RX FIFO has room for, HRM p. 29-12);
 slave word supply ahead of the master's clocks, TF after `TWC` words; the paced TX and RX
@@ -85,6 +86,40 @@ master's own; on the slave, the master's burst on the link). Writing it does not
 its words and ends on TFS empty and SPIF set. The bit does not change the factory OS's path; the
 bootloader replay does not use this model.
 
+**FIFO depth.** The RX and TX FIFOs hold 8 bytes: 8 words of 8 bits, 4 of 16, 2 of 32
+(Table 29-26, p. 29-61; Table 29-32, p. 29-75; `spi::fifo_words`). Before this the model kept 8
+words at every size.
+
+- **Transmit pipe.** A slave loads its transmit shift register from the TX FIFO ahead of the
+  next transfer (slave DMA mode, p. 29-34 step 4c), so a slave's pipe is the FIFO and one word:
+  `TFIFO` writes stop (TFF) at 3 words at 32 bits. A master loads its shift register at the
+  start of a transfer (p. 29-31 step 5); its pipe is the FIFO.
+- **`STAT`** (Table 29-31, pp. 29-70 to 29-71). RFS is the RX FIFO's occupancy in quarters,
+  rounded up (0 empty, 4 full); TFS the TX FIFO's free room in quarters, rounded down (0 full,
+  4 empty); on a slave the word in the shift register does not count toward TFS. TFF sets when
+  the pipe is full. Before, RFS counted halves of 8 words and TFS read only 0 or 4.
+- **The TX DMA reads ahead.** The SPI DMA channels have a 64-byte FIFO of their own (Table
+  19-2, p. 19-3). Without `DMA_CFG.SYNC` (the bridge drivers' `0x3_5021`), a transmit work unit
+  completes, and raises its interrupt, once the channel has read the last data from memory,
+  with data still in its FIFO and not at the peripheral (p. 19-21). So the controller stages
+  from its TX DMA up to the pipe plus 64 bytes past the words it may send: the slave's reply
+  programs (8 bytes and an 8-byte pad past `TWC`) complete when they are armed, as before; a
+  program longer than that completes once the master has clocked enough of it. A staging read
+  takes whole DMA elements (MSIZE) only, unless nothing waits to go out or it completes a
+  part-word. `SYNC` is not modelled.
+- **Overrun and receive-initiated limits** use the depth: past it a word is lost (`rx overrun`)
+  unless a slave holds the master with RX flow control; a receive-initiated master with no RX
+  DMA clocks only what its RX FIFO has room for.
+- **Tests:** `spi::tests::fifo_depth_follows_word_size` (TFF and TFS at 8, 16 and 32 bits);
+  `tests/bridge_link.rs` `register_driven_ends_poll_rfe_and_tff` (TFF at 3 on the slave, the
+  master stopping at a full 2-word RX FIFO), `quad_io_slave_send_ends_on_spif`,
+  `master_stalls_on_an_empty_slave_tx_fifo` and `slave_rx_half_full_holds_the_master` (the
+  master and slave read and write as the 2-word FIFOs allow), and
+  `master_stalls_while_the_slave_drops_ready_mid_send` (8-bit words, so the 6-word payload
+  waits in the master's 8-word TX FIFO; TFS reads 1, 25 % empty).
+- **Not modelled:** the TX DMA's own data-request watermarks (TDR, TRWM, TUWM); the DMA FIFO
+  is a count of words read ahead, not a timed fill.
+
 **Flow control at the master.** HRM p. 29-9 ("Flow Control"): in master mode `SPI_RDY` is
 an input. While the slave deasserts it the master starts no new transfer; a transfer in flight
 continues; the controller waits with `STAT.FCS` set (bit 20, R/NW, Table 29-31: "1 Stall (RDY
@@ -133,7 +168,7 @@ slave with DMA (the pin deasserts as the pipe breaches the level and the DMA can
   `SPI_TFIFO`; p. 29-61 for the RX FIFO), and the watermark is a fraction of that. With 32-bit
   words the half-full RX watermark is one word waiting. The TX FIFO is what TFS/TFF count (the
   words written and those queued on the link that the master has not clocked); the RX FIFO is
-  what RFE/RFS count. (The model's queues still hold 8 words for TFF and overrun.)
+  what RFE/RFS count ("FIFO depth" below).
 - **To the pin.** The slave publishes its output on the link after every change of its FIFOs
   or control (`SpiLink::slave_fc`). While PA4 is handed to SPI2 (FER set) and `PORTA_MUX`
   selects function 2 (`SPI2_RDY`, data sheet Table 8), the slave mirror carries that level to

@@ -274,13 +274,15 @@ firmware's ISRs drive it (the acceptance test `tests/bridge_link.rs` performs ea
    (`// observed:` payloads are padded to whole words; the slave counts the unpadded bytes).
    The HRM's RX FIFO holds 2 words at 32-bit (p. 29-61); a slave with RX flow control on
    (`CTL.FCEN`, `FCCH` = 0, as the bridge's `0x2_2511`) stalls the master instead of
-   overrunning, so the model keeps every word such a slave receives, logged `rx held` past 8.
+   overrunning, so the model keeps every word such a slave receives, logged `rx held` past the
+   FIFO's depth.
    A master that obeys the slave's `SPI_RDY` stops at the watermark instead; the held
    words, which only a master that does not obey (the factory OS's) can leave, do not count
    toward the watermark ([spi.md](spi.md), "Flow control at the slave").
    Side effects of standing in for the stall: the master's TX DMA, `TWCR` and TF finish when the
    words are clocked rather than when the slave drains them, and the slave's `RWCR` counts them
-   then. Without flow control the FIFO keeps 8 words and drops the rest (`rx overrun`).
+   then. Without flow control the FIFO keeps its depth (8 bytes: 2 words at 32 bits) and drops
+   the rest (`rx overrun`).
    Disabling the controller clears the RX FIFO (p. 29-61).
 8. **The TX DMA packs across descriptors.** The controller stages whole words from its TX DMA:
    the elements of consecutive descriptors in one chain fill a word together (a chain does not

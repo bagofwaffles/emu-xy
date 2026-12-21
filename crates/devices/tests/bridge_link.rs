@@ -684,7 +684,8 @@ fn register_driven_ends_poll_rfe_and_tff() {
         got.push(r(&mut m, S, SPI2 + spi::RFIFO));
     }
     assert_eq!(got, [0x01, 0x0a, 0xa5a5_5a5a]);
-    // the slave's reply, twelve words: the TX FIFO takes eight, then TFF
+    // the slave's reply, twelve words: at 32 bits the TX FIFO takes two and the shift register
+    // one, then TFF (HRM p. 29-75; p. 29-34 step 4c)
     w(&mut m, S, SPI2 + spi::TXCTL, 1);
     let reply: Vec<u32> = (0..12).map(|k| 0x100 + k).collect();
     let mut out = 0;
@@ -692,25 +693,26 @@ fn register_driven_ends_poll_rfe_and_tff() {
         w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
         out += 1;
     }
-    assert_eq!(out, spi::FIFO_DEPTH, "TFF at the FIFO's depth");
-    // the master receives with RTI and RWC = 12; it clocks eight, as many as fit
+    assert_eq!(out, 3, "TFF at the FIFO's depth and the shift register");
+    // the master receives with RTI and RWC = 12; it clocks two, as many as its RX FIFO holds
     w(&mut m, M, SPI0 + spi::RWC, 12);
     w(&mut m, M, SPI0 + spi::RXCTL, 0xd);
-    assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 8, "stops at a full RX FIFO");
-    step(&mut m, &log, "eight clocked");
-    // the slave drains what came in (the master's idle words) and tops up its TX FIFO
-    while stat(&mut m, S) & spi::STAT_RFE == 0 {
-        r(&mut m, S, SPI2 + spi::RFIFO);
-    }
-    while out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
-        w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
-        out += 1;
-    }
-    assert_eq!(out, reply.len());
+    assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 2, "stops at a full RX FIFO");
+    step(&mut m, &log, "two clocked");
+    // the slave drains what came in (the master's idle words) and tops up its TX FIFO; the
+    // master reads a word while RFE is clear, which frees room for the next
     let mut got = Vec::new();
-    for _ in 0..reply.len() {
+    while got.len() < reply.len() {
+        while stat(&mut m, S) & spi::STAT_RFE == 0 {
+            r(&mut m, S, SPI2 + spi::RFIFO);
+        }
+        while out < reply.len() && stat(&mut m, S) & spi::STAT_TFF == 0 {
+            w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
+            out += 1;
+        }
         assert_eq!(stat(&mut m, M) & spi::STAT_RFE, 0, "a word waits");
         got.push(r(&mut m, M, SPI0 + spi::RFIFO));
+        step(&mut m, &log, "a word read");
     }
     assert_eq!(got, reply);
     assert_eq!(stat(&mut m, M) & spi::STAT_RFE, spi::STAT_RFE);
@@ -760,12 +762,13 @@ fn quad_io_slave_send_ends_on_spif() {
         w(&mut m, S, SPI2 + spi::TFIFO, reply[out]);
         out += 1;
     }
-    assert_eq!(out, spi::FIFO_DEPTH);
+    // 32-bit words: the 2-word TX FIFO and the shift register (HRM p. 29-75, p. 29-34)
+    assert_eq!(out, 3);
     assert_eq!(stat(&mut m, S) & spi::STAT_SPIF, 0, "words wait to go out");
     // the master's receive: RTI and RWC = 12; it clocks what its RX FIFO has room for
     w(&mut m, M, SPI0 + spi::RWC, 12);
     w(&mut m, M, SPI0 + spi::RXCTL, 5);
-    step(&mut m, &log, "eight clocked");
+    step(&mut m, &log, "two clocked");
     // the slave's poll loop, one pass per step of the machine
     let mut got = Vec::new();
     let mut ended_at = None;
@@ -860,18 +863,20 @@ fn master_stalls_while_the_slave_drops_ready_mid_send() {
         let base = if core == M { SPI0 } else { SPI2 };
         r(m, core, base + spi::STAT)
     };
-    let req: Vec<u32> = [0x0017_0122, 0, 0]
+    // 8-bit words, so the FIFOs hold eight (HRM p. 29-61, p. 29-75) and the payload fits the
+    // master's TX FIFO while it waits
+    let req: Vec<u32> = [0x22, 0x01, 0x17]
         .into_iter()
-        .chain((0..6).map(|k| 0x6661_7900 + k))
+        .chain((0..6).map(|k| 0x60 + k))
         .collect();
-    // the slave: 32-bit words, RX flow control (FCWM 50%), enabled, a receive armed, the
+    // the slave: 8-bit words, RX flow control (FCWM 50%), enabled, a receive armed, the
     // ready line handed over
-    w(&mut m, S, SPI2 + spi::CTL, 0x2_2400);
-    w(&mut m, S, SPI2 + spi::CTL, 0x2_2401);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2000);
+    w(&mut m, S, SPI2 + spi::CTL, 0x2_2001);
     w(&mut m, S, SPI2 + spi::RXCTL, 1);
     slave_ready(&mut m, true);
-    // the master: 32-bit words, FCEN, master, enabled
-    w(&mut m, M, SPI0 + spi::CTL, 0x2403);
+    // the master: 8-bit words, FCEN, master, enabled
+    w(&mut m, M, SPI0 + spi::CTL, 0x2003);
     step(&mut m, &log, "slave armed");
     assert_eq!(stat(&mut m, M) & spi::STAT_FCS, 0, "PA6 low: ready");
     // the master's send: TWC = 9, the header first
@@ -902,7 +907,11 @@ fn master_stalls_while_the_slave_drops_ready_mid_send() {
     assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 3, "no word started");
     let s = stat(&mut m, M);
     assert_eq!(s & (spi::STAT_TF | spi::STAT_SPIF), 0, "words wait");
-    assert_eq!((s >> 16) & 7, 0, "TFS: not empty");
+    assert_eq!(
+        (s >> 16) & 7,
+        1,
+        "TFS: 25% empty, six of eight (Table 29-31)"
+    );
     // the slave re-arms for the payload and hands the line over again: the master resumes
     w(&mut m, S, SPI2 + spi::RXCTL, 1);
     slave_ready(&mut m, true);
@@ -1086,10 +1095,17 @@ fn master_stalls_on_an_empty_slave_tx_fifo() {
         );
         assert_eq!(r(&mut m, S, SPI2 + spi::TWC), 2, "two to go");
         assert_eq!(r(&mut m, S, SPI2 + spi::STAT) & spi::STAT_TF, 0);
+        // the master's RX FIFO holds two 32-bit words (HRM p. 29-61): it reads them as they come
+        let mut got: Vec<u32> = (0..2).map(|_| r(&mut m, M, SPI0 + spi::RFIFO)).collect();
         for (k, &x) in reply[2..].iter().enumerate() {
+            // the slave's RX FIFO (two words) takes the master's idle words: it drains them
+            while r(&mut m, S, SPI2 + spi::STAT) & spi::STAT_RFE == 0 {
+                r(&mut m, S, SPI2 + spi::RFIFO);
+            }
             w(&mut m, S, SPI2 + spi::TFIFO, x);
             step(&mut m, &log, "a word written");
             assert_eq!(r(&mut m, M, SPI0 + spi::RWCR), 3 + k as u32);
+            got.push(r(&mut m, M, SPI0 + spi::RFIFO));
         }
         let s = r(&mut m, S, SPI2 + spi::STAT);
         assert_eq!(
@@ -1098,7 +1114,6 @@ fn master_stalls_on_an_empty_slave_tx_fifo() {
         );
         assert_eq!(r(&mut m, S, SPI2 + spi::TWC), 0);
         assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_RF, spi::STAT_RF);
-        let got: Vec<u32> = (0..4).map(|_| r(&mut m, M, SPI0 + spi::RFIFO)).collect();
         assert_eq!(got, reply, "{slave_ctl:#x}");
         assert_eq!(link.borrow().words_s2m, 4);
         assert_eq!(
@@ -1210,10 +1225,14 @@ fn slave_rx_half_full_holds_the_master() {
         assert!(!pa6_high(&mut m));
         w(&mut m, M, SPI0 + spi::TWC, 5);
         w(&mut m, M, SPI0 + spi::TXCTL, 0xd);
-        for &x in &req {
-            assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TFF, 0);
-            w(&mut m, M, SPI0 + spi::TFIFO, x);
+        // the master writes while TFF is clear: one word goes, two wait in its TX FIFO (two
+        // 32-bit words, HRM p. 29-75)
+        let mut sent = 0;
+        while sent < req.len() && r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TFF == 0 {
+            w(&mut m, M, SPI0 + spi::TFIFO, req[sent]);
+            sent += 1;
         }
+        assert_eq!(sent, 3);
         step(&mut m, &log, "request written");
         assert_eq!(
             r(&mut m, M, SPI0 + spi::TWCR),
@@ -1233,6 +1252,10 @@ fn slave_rx_half_full_holds_the_master() {
             );
             got.push(r(&mut m, S, SPI2 + spi::RFIFO));
             step(&mut m, &log, "slave read a word");
+            while sent < req.len() && r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TFF == 0 {
+                w(&mut m, M, SPI0 + spi::TFIFO, req[sent]);
+                sent += 1;
+            }
         }
         assert_eq!(got, req, "{slave_ctl:#x}");
         assert_eq!(r(&mut m, M, SPI0 + spi::STAT) & spi::STAT_TF, spi::STAT_TF);
@@ -1349,12 +1372,15 @@ fn mio_burst(master_miom: u32, slave_miom: u32, master_sends: bool) -> (u64, Vec
         w(&mut m, M, SPI0 + spi::TWC, 8);
         w(&mut m, M, SPI0 + spi::TXCTL, 0x1001d);
     } else {
-        // the slave's words wait in its TX FIFO; the master receives into DMA5
+        // the slave's words come from DMA8, read ahead of the clocks; the master receives
+        // into DMA5
+        words(&mut m, S, HDR_TX, &data);
+        words(&mut m, S, DESC, &[HDR_TX, 0x0013_0221, 8, 4]);
+        w(&mut m, S, dma::reg(8, dma::DSCPTR_CUR), DESC);
+        w(&mut m, S, dma::reg(8, dma::CFG), 0x3_5021);
+        w(&mut m, S, SPI2 + spi::TWC, 8);
+        w(&mut m, S, SPI2 + spi::TXCTL, 0x1001d);
         w(&mut m, S, SPI2 + spi::CTL, s_ctl | 1);
-        w(&mut m, S, SPI2 + spi::TXCTL, 1);
-        for &x in &data {
-            w(&mut m, S, SPI2 + spi::TFIFO, x);
-        }
         words(&mut m, M, DESC + 0x10, &[REPLY, 0x0013_0223, 8, 4]);
         w(&mut m, M, dma::reg(5, dma::DSCPTR_CUR), DESC + 0x10);
         w(&mut m, M, dma::reg(5, dma::CFG), 0x3_5023);

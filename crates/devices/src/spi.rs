@@ -29,8 +29,8 @@
 //! Behaviour:
 //! - **Master.** A transfer ("burst") starts when EN and MSTR are set and either the transmit
 //!   side has words (TEN and TTI, words from `TFIFO` writes or the paced TX DMA channel, up to
-//!   what is left of `TWC`; with a non-zero `TWC` the DMA fills the TX FIFO up to its depth
-//!   past the count, so a DMA longer than `TWC` by less than that completes) or the receive side initiates (REN and RTI, what is left of `RWC`).
+//!   what is left of `TWC`; with a non-zero `TWC` the DMA reads past the count into the TX FIFO
+//!   and its own FIFO, so a DMA longer than `TWC` by less than those hold completes) or the receive side initiates (REN and RTI, what is left of `RWC`).
 //!   Words written to `TFIFO` with no DMA running are clocked at once (the polled boot stream:
 //!   `// observed:` `bfs_spi_send` writes `TFIFO`, polls `STAT.TF`, clears it and reads
 //!   `RFIFO`); a DMA-fed burst completes after `words × clocks × (CLK + 1) / SCLK0`, where a
@@ -42,7 +42,7 @@
 //!   (`DeviceCtx::schedule_for`, `bridge.md`).
 //! - **Slave.** With EN and TEN the controller queues its words on the link ahead of the master's
 //!   clocks (what the hardware shifts out of its TX FIFO), `TWC` words at most (the FIFO's depth
-//!   with `TWC` zero); TF latches once the master has clocked `TWC` of them. Clearing TEN withdraws
+//!   and the shift register with `TWC` zero); TF latches once the master has clocked `TWC` of them. Clearing TEN withdraws
 //!   the unclocked words and empties the TX FIFO (`// observed:` the slave's reply descriptor lists
 //!   end in an 8-byte pad past `TWC` that must not leak into the next reply, and the firmware never
 //!   flushes a FIFO). Words clocked in with REN pass through the RX FIFO: the running RX DMA
@@ -54,11 +54,18 @@
 //!   Disabling the controller clears the RX and TX FIFOs (HRM p. 29-61, 29-75). Enabling the slave
 //!   controller ends the boot ROM's turn on the link (`SpiLink::set_boot_sink`).
 //! - **`STAT`'s FIFO fields** (HRM Table 29-31, pp. 29-70–29-71; p. 29-11: RFE says when
-//!   `RFIFO` can be read, TFF when `TFIFO` can be written). RFS (bits 14:12) is the RX FIFO's
-//!   occupancy in halves, and RFE (bit 22) is 1 exactly while it holds no word. TFS (bits 18:16)
-//!   reads 4 ("empty") while nothing waits to go out, and 0 otherwise. TFF (bit 23) is 1 while the
-//!   TX FIFO holds `FIFO_DEPTH` words. On the master, the TX FIFO is `txq`. On the slave, it is
-//!   `txq` plus the words queued on the link that the master has not clocked yet. A master
+//!   `RFIFO` can be read, TFF when `TFIFO` can be written). The FIFOs hold 8 bytes: 8 words of 8
+//!   bits, 4 of 16, 2 of 32 ([`fifo_words`]; p. 29-61, p. 29-75). RFS (bits 14:12) is the RX
+//!   FIFO's occupancy in quarters, rounded up (0 empty to 4 full), and RFE (bit 22) is 1 exactly
+//!   while it holds no word. TFS (bits 18:16) is the TX FIFO's free room in quarters, rounded
+//!   down (0 full to 4 empty). TFF (bit 23) is 1 while no word can be written. On the master,
+//!   the TX FIFO is `txq`. On the slave, the words that wait are `txq` plus the words queued on
+//!   the link that the master has not clocked yet; the first of them is in the shift register,
+//!   which the slave loads from the FIFO ahead of the next transfer (p. 29-34, step 4c), so TFF
+//!   sets one word past the FIFO's depth and TFS counts the rest. A TX DMA reads memory ahead
+//!   of the FIFO into its own 64-byte FIFO (Table 19-2, p. 19-3), and without SYNC its work unit
+//!   completes once it has read the last data (p. 19-21), so `txq` can hold more than the TX
+//!   FIFO; those words read as a full TX FIFO. A master
 //!   with no DMA running drains `TFIFO` writes at once, so its TFF never sets on the register
 //!   path. A receive-initiated master (REN and RTI) with no RX DMA clocks only as many words as
 //!   its RX FIFO has room for, and clocks more as `RFIFO` reads free it. The HRM says, for
@@ -189,9 +196,6 @@ pub const STAT_SPIF: u32 = 1;
 pub const STAT_RFE: u32 = 1 << 22;
 /// `STAT.TFF`: the TX FIFO is full (HRM Table 29-31).
 pub const STAT_TFF: u32 = 1 << 23;
-/// FIFO depth, words. (HRM p. 29-61 gives the RX FIFO 8 bytes: 2 words at 32-bit; the
-/// model keeps 8 words on both sides.)
-pub const FIFO_DEPTH: usize = 8;
 /// `CTL.FCEN`, flow control enable (HRM p. 29-9).
 pub const CTL_FCEN: u32 = 1 << 13;
 /// `CTL.FCPL`, flow control polarity: 0 active-low, 1 active-high `SPI_RDY` (Table 29-17).
@@ -216,8 +220,21 @@ pub const STAT_TC: u32 = 1 << 6;
 const ERR_BITS: u32 = STAT_TUR | STAT_TC;
 /// The hardware FIFOs' size in bytes: 8 words of 8 bits, 4 of 16, 2 of 32 (HRM p. 29-75,
 /// `SPI_TFIFO`; p. 29-61 for the RX FIFO). The slave's flow-control watermarks (FCWM) are
-/// fractions of it; the model's own queues keep `FIFO_DEPTH` words.
+/// fractions of it, and the model's queues hold what it holds ([`fifo_words`]).
 pub const FIFO_BYTES: usize = 8;
+
+/// The RX and TX FIFOs' depth in words at this `CTL`'s word size: 8, 4 or 2 (HRM p. 29-61,
+/// `SPI_RFIFO`, and p. 29-75, `SPI_TFIFO`: "the size of the ... FIFO is 8 if the word size is
+/// 8-bit, or ... 4 if ... 16-bit, or ... 2 if ... 32-bit").
+pub fn fifo_words(ctl: u32) -> usize {
+    FIFO_BYTES / usize::from(ctl_word_bytes(ctl))
+}
+
+/// The SPI DMA channels' own FIFO, bytes (HRM Table 19-2, p. 19-3: 64 for DMA4 to DMA9). A
+/// transmit channel reads memory into it ahead of the peripheral, and without SYNC its work unit
+/// completes when it has read the last data from memory, with data still in its FIFO and not yet
+/// at the peripheral (p. 19-21).
+pub const DMA_FIFO_BYTES: usize = 64;
 /// The `PORT_MUX` function that routes the slave's ready pin (PA4) to `SPI2_RDY` (data sheet
 /// Table 8, "Signal Multiplexing for Port A": `PA_04`'s function 2).
 pub const SLAVE_RDY_PIN_MUX: u32 = 2;
@@ -453,15 +470,60 @@ impl Spi {
         ctl_word_bytes(ctx.backing_u32(self.reg(CTL)))
     }
 
-    fn stat(&self, ctx: &DeviceCtx<'_>) -> u32 {
-        let rfs = ((self.rfifo.len() as u32).div_ceil(2)).min(4);
-        let tfs = if self.txq.is_empty() { 4 } else { 0 };
-        let rfe = if self.rfifo.is_empty() { STAT_RFE } else { 0 };
-        let tx_words = match self.role {
+    /// The FIFOs' depth in words at the current word size ([`fifo_words`]).
+    fn depth(&self, ctx: &DeviceCtx<'_>) -> usize {
+        fifo_words(ctx.backing_u32(self.reg(CTL)))
+    }
+
+    /// The words that wait to be clocked out: on the master `txq` (the TX FIFO; the shift
+    /// register is loaded at the start of a transfer, HRM p. 29-31 step 5); on the slave `txq`
+    /// and the words queued on the link that the master has not clocked yet.
+    fn tx_words(&self) -> usize {
+        match self.role {
             Role::Master { .. } => self.txq.len(),
             Role::Slave => self.txq.len() + self.link.borrow().s2m_len(),
+        }
+    }
+
+    /// How many words can wait to go out: the TX FIFO's depth, and on a slave one more in the
+    /// transmit shift register, which the slave loads from the FIFO ahead of the next transfer
+    /// (HRM p. 29-34, slave DMA mode, step 4c).
+    fn tx_pipe(&self, ctx: &DeviceCtx<'_>) -> usize {
+        match self.role {
+            Role::Master { .. } => self.depth(ctx),
+            Role::Slave => self.depth(ctx) + 1,
+        }
+    }
+
+    /// How many words a TX DMA reads ahead of the clocks: the transmit pipe and the DMA
+    /// channel's own FIFO ([`DMA_FIFO_BYTES`]).
+    fn tx_read_ahead(&self, ctx: &DeviceCtx<'_>) -> usize {
+        self.tx_pipe(ctx) + DMA_FIFO_BYTES / usize::from(self.word_bytes(ctx))
+    }
+
+    /// The words in the TX FIFO itself: on a slave the first waiting word is in the shift
+    /// register.
+    fn tx_fifo_level(&self) -> usize {
+        match self.role {
+            Role::Master { .. } => self.txq.len(),
+            Role::Slave => self.tx_words().saturating_sub(1),
+        }
+    }
+
+    fn stat(&self, ctx: &DeviceCtx<'_>) -> u32 {
+        // RFS and TFS in quarters of the FIFO (Table 29-31: RFS 0 empty to 4 full, TFS 0 full
+        // to 4 empty)
+        let d = self.depth(ctx);
+        let rfs = ((4 * self.rfifo.len()).div_ceil(d)).min(4) as u32;
+        let tx_fifo = self.tx_fifo_level().min(d);
+        let tfs = (4 * (d - tx_fifo) / d) as u32;
+        let rfe = if self.rfifo.is_empty() { STAT_RFE } else { 0 };
+        let tx_words = self.tx_words();
+        let tff = if tx_words >= self.tx_pipe(ctx) {
+            STAT_TFF
+        } else {
+            0
         };
-        let tff = if tx_words >= FIFO_DEPTH { STAT_TFF } else { 0 };
         let shifting = match self.role {
             Role::Master { .. } => self.burst.is_some(),
             Role::Slave => self.link.borrow().burst_pending(),
@@ -495,7 +557,7 @@ impl Spi {
         if ctl & (1 | 2 | CTL_FCEN) != 1 | CTL_FCEN {
             return None;
         }
-        let depth = FIFO_BYTES / usize::from(self.word_bytes(ctx));
+        let depth = self.depth(ctx);
         let wm = match (ctl >> CTL_FCWM_SHIFT) & 3 {
             3 => 0,
             w => w as usize,
@@ -651,8 +713,11 @@ impl Spi {
         }
     }
 
-    /// Pull staged words from the TX DMA into `txq` (up to `max` words, or the element that
-    /// completes the last of them).
+    /// Pull staged words from the TX DMA into `txq`, up to `max` words in whole DMA elements: an
+    /// element (MSIZE) wider than the room left is not taken, since the DMA finishes it only once
+    /// its last peripheral word is in the FIFO (HRM p. 19-14, MSIZE / PSIZE peripheral transfers
+    /// per memory transfer), unless nothing at all waits to go out (an element wider than the
+    /// whole pipe) or it completes a part-word.
     ///
     /// The DMA packs its elements into peripheral words across descriptor boundaries (a
     /// descriptor chain does not pause the channel, and PSIZE is the same across this one: HRM
@@ -675,8 +740,17 @@ impl Spi {
             } else {
                 bytes - buf.len() % bytes
             };
+            let mut n = short / elem;
+            if n == 0 {
+                let part_word = buf.len() % bytes != 0;
+                let nothing_waits = buf.is_empty() && self.tx_words() == 0;
+                if !(part_word || nothing_waits) {
+                    break;
+                }
+                n = 1;
+            }
             let before = buf.len();
-            let moved = self.tx.read(ctx, short.div_ceil(elem).max(1), &mut buf);
+            let moved = self.tx.read(ctx, n, &mut buf);
             if moved.finished || buf.len() == before {
                 break;
             }
@@ -691,7 +765,7 @@ impl Spi {
     }
 
     /// Deliver received words through the RX FIFO: the running RX DMA drains it, oldest first,
-    /// and what it leaves stays for the next program or `RFIFO` reads. Past `FIFO_DEPTH` the
+    /// and what it leaves stays for the next program or `RFIFO` reads. Past the FIFO's depth the
     /// newest word is dropped (overrun, HRM p. 29-61) unless a slave holds the master with RX
     /// flow control (`holds_rx`).
     fn receive(&mut self, ctx: &mut DeviceCtx<'_>, words: &[u32]) {
@@ -700,12 +774,13 @@ impl Spi {
             return;
         }
         let hold = self.holds_rx(ctx);
+        let depth = self.depth(ctx);
         let dma_at_start = self.rx.running() && self.rx.wnr() == Some(true);
         let mut dropped = 0usize;
         for &w in words {
             self.rfifo.push_back(w);
             self.drain_rx(ctx);
-            if !hold && self.rfifo.len() > FIFO_DEPTH {
+            if !hold && self.rfifo.len() > depth {
                 self.rfifo.pop_back();
                 dropped += 1;
             }
@@ -716,7 +791,7 @@ impl Spi {
         if dma_at_start || self.dma_held > 0 {
             self.dma_held = self.rfifo.len();
         }
-        if hold && self.rfifo.len() > FIFO_DEPTH {
+        if hold && self.rfifo.len() > depth {
             ctx.log_fmt(format_args!(
                 "{} rx held {}",
                 self.cfg.name,
@@ -795,11 +870,11 @@ impl Spi {
             } else {
                 BURST_WORDS
             };
-            // with a word count the TX DMA keeps filling the FIFO past it, as on the slave
-            // (`// observed:` ClockSync's second phase gives DMA4 a 12-byte header with
-            // TWC = 2 and waits for the DMA-done ISR, which unmasks TF)
+            // with a word count the TX DMA keeps reading past it into the FIFOs (`// observed:`
+            // ClockSync's second phase gives DMA4 a 12-byte header with TWC = 2 and waits for
+            // the DMA-done ISR, which unmasks TF)
             let stage = if self.twc != 0 {
-                limit.min(BURST_WORDS) + FIFO_DEPTH
+                limit.min(BURST_WORDS) + self.tx_read_ahead(ctx)
             } else {
                 limit.min(BURST_WORDS)
             };
@@ -812,13 +887,13 @@ impl Spi {
             } else if self.rx.running() {
                 BURST_WORDS
             } else {
-                FIFO_DEPTH - self.rfifo.len()
+                self.depth(ctx).saturating_sub(self.rfifo.len())
             };
             if self.rx.running() {
                 n = n.min(BURST_WORDS);
             } else {
                 // RTI: no new transfer initiates while the RX FIFO is full (HRM p. 29-12)
-                n = n.min(FIFO_DEPTH.saturating_sub(self.rfifo.len()));
+                n = n.min(self.depth(ctx).saturating_sub(self.rfifo.len()));
             }
         }
         if n == 0 {
@@ -922,15 +997,22 @@ impl Spi {
             return;
         }
         let queued = self.link.borrow().s2m_len();
-        let limit = if self.twc != 0 {
-            (self.twc.saturating_sub(self.twcr) as usize).saturating_sub(queued)
+        let pipe = self.tx_pipe(ctx);
+        // the words the master may clock: what is left of `TWC`, or what the transmit pipe holds
+        let want = if self.twc != 0 {
+            self.twc.saturating_sub(self.twcr) as usize
         } else {
-            FIFO_DEPTH.saturating_sub(queued)
+            pipe
         };
-        // the hardware's TX FIFO takes FIFO_DEPTH words past TWC (the DMA runs to its end
-        // once they fit; the firmware's TX-DMA-done handler then unmasks TF), so stage that
-        // much, and queue only what the master may clock
-        self.stage_tx(ctx, (limit + FIFO_DEPTH).min(BURST_WORDS + FIFO_DEPTH));
+        let limit = want.saturating_sub(queued);
+        // The DMA fills the transmit pipe (shift register and FIFO, HRM p. 29-34 step 4) as long
+        // as there is room, and reads memory ahead into its own FIFO (`tx_read_ahead`). The
+        // master's burst arrives here whole at its end, so the counted words are staged ahead
+        // (the DMA keeps up with the clocks); past them the DMA reads only what the FIFOs hold,
+        // so a program longer than that finishes once the master has clocked enough of it
+        let ahead = self.tx_read_ahead(ctx);
+        let cap = want.max(ahead).min(BURST_WORDS + ahead);
+        self.stage_tx(ctx, cap.saturating_sub(queued));
         if limit == 0 {
             return;
         }
@@ -1075,7 +1157,7 @@ impl Device for Spi {
             }
             TFIFO => {
                 self.check_collision(ctx);
-                if self.txq.len() < FIFO_DEPTH {
+                if self.tx_words() < self.tx_pipe(ctx) {
                     self.txq.push_back(v);
                     if self.selected {
                         self.n_sel += 1;
@@ -1268,6 +1350,36 @@ mod tests {
     /// I/O, half in dual I/O (MIOM 1), a quarter in quad I/O (MIOM 2); MIOM 3 (reserved) as
     /// single (assumed). The firmware's values: the factory master's `0x00242592`, the slaves'
     /// `0x00222510` and `0x00206510`, all quad with 32-bit words.
+    /// The FIFOs hold 8 bytes: 8 words of 8 bits, 4 of 16, 2 of 32 (HRM p. 29-61, p. 29-75). A
+    /// slave also loads its shift register ahead of the next transfer (p. 29-34 step 4c), so its
+    /// `TFIFO` writes stop (TFF) one word past the FIFO. TFS reads the FIFO in quarters (Table
+    /// 29-31: 0 full to 4 empty).
+    #[test]
+    fn fifo_depth_follows_word_size() {
+        for (ctl, depth) in [(0x0001u32, 8usize), (0x0201, 4), (0x0401, 2)] {
+            assert_eq!(fifo_words(ctl), depth);
+            let (mut b, link, id) = slave();
+            w32(&mut b, SPI2_BASE + CTL, ctl & !1);
+            w32(&mut b, SPI2_BASE + CTL, ctl);
+            w32(&mut b, SPI2_BASE + TXCTL, 1);
+            let tfs = |b: &mut bus::SystemBus| (r32(b, SPI2_BASE + STAT) >> 16) & 7;
+            assert_eq!(tfs(&mut b), 4, "empty");
+            let mut out = 0;
+            while r32(&mut b, SPI2_BASE + STAT) & STAT_TFF == 0 {
+                w32(&mut b, SPI2_BASE + TFIFO, out as u32);
+                out += 1;
+                assert!(out <= 9);
+            }
+            assert_eq!(out, depth + 1, "CTL {ctl:#x}");
+            assert_eq!(tfs(&mut b), 0, "full");
+            // the master clocks half as many: the shift register reloads, half the FIFO waits
+            let got = clock(&mut b, &link, id, depth / 2);
+            assert_eq!(got.len(), depth / 2);
+            assert_eq!(tfs(&mut b), 2, "50 % empty, CTL {ctl:#x}");
+            assert_eq!(r32(&mut b, SPI2_BASE + STAT) & STAT_TFF, 0);
+        }
+    }
+
     #[test]
     fn clocks_per_word_follows_size_and_miom() {
         for (size, bits) in [(0u32, 8u64), (1, 16), (2, 32)] {
@@ -1318,21 +1430,33 @@ mod tests {
             w32(&mut b, SPI2_BASE + TFIFO, reply[out]);
             out += 1;
         }
-        assert_eq!(out, FIFO_DEPTH);
+        // 32-bit words: a 2-word TX FIFO and the shift register the slave loads ahead (HRM
+        // p. 29-75, p. 29-34 step 4c)
+        assert_eq!(out, 3);
+        assert_eq!(fifo_words(0x20_0401), 2);
         let s = stat(&mut b);
         assert_eq!(s & STAT_SPIF, 0, "words wait to go out");
+        assert_eq!((s >> 16) & 7, 0, "TFS: TFIFO full");
         assert!(!done(s, out, reply.len()));
-        // the master clocks five: three still wait, SPIF stays clear
-        let mut got = clock(&mut b, &link, id, 5);
-        assert_eq!(stat(&mut b) & (STAT_SPIF | STAT_TFF), 0);
-        while out < reply.len() && stat(&mut b) & STAT_TFF == 0 {
-            w32(&mut b, SPI2_BASE + TFIFO, reply[out]);
-            out += 1;
-        }
-        assert_eq!(out, reply.len(), "the rest fits");
+        // the master clocks two: one still waits, in the shift register; TFS reads empty
+        let mut got = clock(&mut b, &link, id, 2);
         let s = stat(&mut b);
-        assert!(!done(s, out, reply.len()), "all written, not all gone");
-        got.extend(clock(&mut b, &link, id, 6));
+        assert_eq!(s & (STAT_SPIF | STAT_TFF), 0);
+        assert_eq!((s >> 16) & 7, 4, "TFS: TFIFO empty");
+        // the slave writes while TFF is clear, the master clocks, until every word is written
+        while out < reply.len() {
+            while out < reply.len() && stat(&mut b) & STAT_TFF == 0 {
+                w32(&mut b, SPI2_BASE + TFIFO, reply[out]);
+                out += 1;
+            }
+            let s = stat(&mut b);
+            assert!(!done(s, out, reply.len()), "all written, not all gone");
+            if out < reply.len() {
+                got.extend(clock(&mut b, &link, id, 2));
+            }
+        }
+        got.extend(clock(&mut b, &link, id, 1));
+        assert_eq!(got.len(), reply.len() - 1);
         assert_eq!(stat(&mut b) & STAT_SPIF, 0, "one word left");
         // the master's last burst in flight: the shifter is busy
         link.borrow_mut().set_burst_pending(true);
