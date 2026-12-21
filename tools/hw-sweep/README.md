@@ -152,19 +152,24 @@ covers understood differences: the address is one word (`20000000`), every word 
 when a difference is on no row, or a row covers no difference (a fix that has landed: take the
 row out).
 
-**Two settings.** `sweep.py emu` and `emu-session` take `--hardware-true`: the emulator's board
-gets `[strict] hardware_true = true`, every rule where a unit and the reference boot emulator
-differ that emu-xy keeps reference-compatible by default (DMA `STAT`, the ports' `INEN` and
+**Two settings.** emu-xy's default is hardware-true (since 2026-12-20): every rule where a unit
+and the reference boot emulator differ follows the unit (DMA `STAT`, the ports' `INEN` and
 `DATA_SET`/`DATA_CLR`, `IMASK`'s unmaskable bits, the GP timers; `docs/board.md`, "Strict
-behaviours", and `docs/devices/measured.md`, "Hardware-true keys"). The record's header names it
-(`# strict hardware_true=true`), and `compare` then uses the entries of the known list that hold
-under that setting. A known list may have a seventh column, `setting`: `default` for an entry
-that exists only because the default is the reference's reading (it is checked, and must still
-differ, on a default run), `hardware-true` for one that exists only with those rules, empty for
-both. A list without the column holds under both. The report's `emu` line names the setting. Both
-settings of every pass are checked against the fixtures (`crates/cli/tests/hw_sweep.rs`), so
-each list is exact under each. `--gp-timer-hardware` still gives the timers' rules alone, and
-counts as the default setting for the known lists.
+behaviours", and `docs/devices/measured.md`, "Hardware-true keys"). `sweep.py emu` and
+`emu-session` run it as it is; with `--reference-compatible` the emulator's board gets `[strict]
+hardware_true = false`, the reference's readings. `--hardware-true` is still taken and does
+nothing. An emulator record's header names its setting (`# setting hardware-true` or `# setting
+reference-compatible`, with `# strict hardware_true=false` for the second), and `compare` uses
+the entries of the known list that hold under that setting; a record from before the header
+counts as `reference-compatible` unless its `strict` line has `hardware_true=true`. A known list
+may have a seventh column, `setting`: `reference-compatible` for an entry that exists only
+because of the reference's reading (it is checked, and must still differ, on a
+`--reference-compatible` run), `hardware-true` for one that exists only with the unit's rules,
+empty for both. A list without the column holds under both. The report's `emu` line names the
+setting. Both settings of every pass are checked against the fixtures
+(`crates/cli/tests/hw_sweep.rs`), so each list is exact under each. With `--reference-compatible`,
+`--gp-timer-hardware` gives the timers their hardware-true rules back (`[strict]
+gp_timer_hardware = true`); it still counts as the reference-compatible setting.
 
 ```bash
 python3 -I tools/hw-sweep/sweep.py mask UNIT.tsv --out FIXTURE.tsv
@@ -598,14 +603,14 @@ latches). P, W, D are in SCLK0 counts (100 MHz; 4 core cycles each).
 
 In emu-xy (`sweep.py emu --pass case-timer`, translator tier, `[run] quantum_ns = 250` set by the
 tool; `--timed` for the timed tier): every case runs to its end. The timer model follows the
-unit's column ([docs/devices/timer.md](../../docs/devices/timer.md)); the request timing, the
-graceful stop and `STAT_ILAT`'s write-one-to-clear only with `--gp-timer-hardware` (the board's
-`[strict] gp_timer_hardware = true`, which the record header names as `strict`). Without it the
-T4 and T6 request times are a period after the start and T6's graceful stop is immediate, and
-from T8 on each case fails to put `STAT_ILAT` back. `time` rules are compared between the sides
-only on the timed tier; on the others each side is still checked against the manual. The test
-(`crates/cli/tests/hw_sweep.rs`) runs the pass with `--gp-timer-hardware --timed`, and again
-with `--hardware-true --timed`.
+unit's column ([docs/devices/timer.md](../../docs/devices/timer.md)), the request timing, the
+graceful stop and `STAT_ILAT`'s write-one-to-clear included (the board's `[strict]
+gp_timer_hardware`, on by default). With `--reference-compatible` alone the T4 and T6 request
+times are a period after the start and T6's graceful stop is immediate, and from T8 on each case
+fails to put `STAT_ILAT` back. `time` rules are compared between the sides only on the timed
+tier; on the others each side is still checked against the manual. The test
+(`crates/cli/tests/hw_sweep.rs`) runs the pass with `--timed`, and again with
+`--reference-compatible --gp-timer-hardware --timed`.
 
 T6's abrupt stop misses its tolerance of 150 counts on both sides (unit 162): the poll's first
 read saw the timer stopped, and the 162 counts are the cost of the op that wrote `RUN_CLR`
@@ -642,8 +647,8 @@ With the test OS started from RAM as under "On a unit", steps 1 to 3:
 6. `sweep.py emu --pass case-timer ...` and `compare build/unit-master-p2-case-timer.tsv
    build/emu-master-p2-case-timer.tsv`: per case, the manual's prediction, the unit's result and
    emu-xy's, with whether each side matches the manual. A second emulator file with `--timed`
-   compares the `time` rules between the sides too, and `--gp-timer-hardware` gives the timers
-   the hardware-true rules. Give `--known known-case-timer.tsv` to `compare` to leave out the
+   compares the `time` rules between the sides too (the timers have their hardware-true rules by
+   default). Give `--known known-case-timer.tsv` to `compare` to leave out the
    differences it explains.
 
 Watch for:
@@ -895,7 +900,7 @@ U0 unarmed and nothing written; every case armed and put back; the pin check; a 
 poll timeout and an exception put back; a failed restore; an unarmed run of a writing case), the
 go named for each tier, and the dry runs.
 
-In emu-xy (`sweep.py emu --pass case-timer2 --gp-timer-hardware --timed`, about 40 s, and the same
+In emu-xy (`sweep.py emu --pass case-timer2 --timed`, about 40 s, and the same
 for `case-timer6`): every case `done`, every register put back.
 
 - T6: (a) and (c) 20000 counts, (b) `RUN` 0 on the poll's first read.
@@ -935,7 +940,7 @@ timer 6, then the rest.
 6. The whole pass: `sweep.py unit --pass case-timer6 --i-have-the-owners-go-for-tier case-timer6
    --first-case-only ...`, then the same with `--resume`: 5 RUNs. Writes
    `build/unit-master-p2-case-timer6.tsv`.
-7. `sweep.py emu --pass case-timer2 --gp-timer-hardware --timed ...` and the same for
+7. `sweep.py emu --pass case-timer2 --timed ...` and the same for
    `case-timer6`, then `compare` each unit file with its emulator file.
 
 Watch for the same messages as `case-timer`: `BLOCK N DID NOT ANSWER` (power switch off and on,

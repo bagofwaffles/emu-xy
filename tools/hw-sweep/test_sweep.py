@@ -177,13 +177,33 @@ class BoardFile(unittest.TestCase):
 
 
 class KnownSettings(unittest.TestCase):
-    """A known list's `setting` column: an entry for `default` or `hardware-true` holds only for
-    an emulator record of that setting, an empty one for both."""
+    """A known list's `setting` column: an entry for `reference-compatible` or `hardware-true`
+    holds only for an emulator record of that setting, an empty one for both."""
 
-    def test_the_setting_comes_from_the_records_strict_header(self):
-        self.assertEqual(sweep.known_setting({}), 'default')
-        self.assertEqual(sweep.known_setting({'strict': 'gp_timer_hardware=true'}), 'default')
+    def test_the_setting_comes_from_the_records_header(self):
+        self.assertEqual(sweep.known_setting({'setting': 'hardware-true'}), 'hardware-true')
+        self.assertEqual(sweep.known_setting({'setting': 'reference-compatible',
+                                              'strict': 'hardware_true=false'}),
+                         'reference-compatible')
+        # a record from before the header: the old default was the reference's readings
+        self.assertEqual(sweep.known_setting({}), 'reference-compatible')
+        self.assertEqual(sweep.known_setting({'strict': 'gp_timer_hardware=true'}),
+                         'reference-compatible')
         self.assertEqual(sweep.known_setting({'strict': 'hardware_true=true'}), 'hardware-true')
+
+    def test_the_current_setting_follows_the_strict_keys(self):
+        self.assertEqual(sweep.current_setting(), 'hardware-true')
+        sweep.STRICT_KEYS.append('hardware_true = false')
+        try:
+            self.assertEqual(sweep.current_setting(), 'reference-compatible')
+            meta = sweep.emu_meta({'sha': 'x'}, os.devnull, os.devnull, 'ram-boot')
+        finally:
+            sweep.STRICT_KEYS.clear()
+        self.assertEqual((meta['setting'], meta['strict']),
+                         ('reference-compatible', 'hardware_true=false'))
+        meta = sweep.emu_meta({'sha': 'x'}, os.devnull, os.devnull, 'ram-boot')
+        self.assertEqual(meta['setting'], 'hardware-true')
+        self.assertNotIn('strict', meta)
 
     def test_entries_hold_under_their_setting(self):
         with tempfile.TemporaryDirectory() as d:
@@ -191,25 +211,29 @@ class KnownSettings(unittest.TestCase):
             with open(p, 'w') as f:
                 f.write('addr\twidth\tkind\tmask\treason\tremoves\tsetting\n'
                         '100\t32\tvalue\t1\tboth\t-\t\n'
-                        '104\t32\tvalue\t1\treference\t-\tdefault\n'
+                        '104\t32\tvalue\t1\treference\t-\treference-compatible\n'
                         '108\t32\tvalue\t1\tunit\t-\thardware-true\n')
             name = lambda rows: [r[4] for r in rows]
             self.assertEqual(name(sweep.read_known(p)), ['both', 'reference', 'unit'])
-            self.assertEqual(name(sweep.read_known(p, 'default')), ['both', 'reference'])
+            self.assertEqual(name(sweep.read_known(p, 'reference-compatible')),
+                             ['both', 'reference'])
             self.assertEqual(name(sweep.read_known(p, 'hardware-true')), ['both', 'unit'])
-            with open(p, 'a') as f:
-                f.write('10c\t32\tvalue\t1\tbad\t-\thardware\n')
-            with self.assertRaises(ValueError):
-                sweep.read_known(p)
+            for bad in ('hardware', 'default'):
+                with open(p, 'w') as f:
+                    f.write('addr\twidth\tkind\tmask\treason\tremoves\tsetting\n'
+                            '10c\t32\tvalue\t1\tbad\t-\t%s\n' % bad)
+                with self.assertRaises(ValueError):
+                    sweep.read_known(p)
 
-    def test_hardware_true_reaches_the_board(self):
-        sweep.STRICT_KEYS.append('hardware_true = true')
+    def test_reference_compatible_reaches_the_board(self):
+        self.assertNotIn('[strict]', sweep.board_file('b.ldr', 't.ldr', 1_000_000_000))
+        sweep.STRICT_KEYS.append('hardware_true = false')
         try:
             text = sweep.board_file('b.ldr', 't.ldr', 1_000_000_000)
         finally:
             sweep.STRICT_KEYS.clear()
         lines = text.splitlines()
-        self.assertEqual(lines[lines.index('[strict]') + 1], 'hardware_true = true')
+        self.assertEqual(lines[lines.index('[strict]') + 1], 'hardware_true = false')
 
 
 class Records(unittest.TestCase):

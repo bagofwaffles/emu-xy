@@ -645,7 +645,13 @@ def script(reqs, start_ns, pre=()):
 
 # `[os]` lines every emulator board gets (`--no-presets`: `reset_values = false`).
 OS_KEYS = []
-STRICT_KEYS = []                # the board's [strict] keys (--hardware-true, --gp-timer-hardware)
+STRICT_KEYS = []                # the board's [strict] keys (--reference-compatible, --gp-timer-hardware)
+
+
+def current_setting():
+    """The setting the emulator runs under: `reference-compatible` with the board's `[strict]
+    hardware_true = false` (--reference-compatible), else `hardware-true`, emu-xy's default."""
+    return 'reference-compatible' if 'hardware_true = false' in STRICT_KEYS else 'hardware-true'
 
 
 def board_file(bootloader, testos, limit_ns, interp=False, run_keys=(), cpu=None):
@@ -735,6 +741,7 @@ def emu_meta(info, bootloader, testos, path, spec=None):
                 emu_xy=git_commit())
     if STRICT_KEYS:
         meta['strict'] = ' '.join(k.replace(' ', '') for k in STRICT_KEYS)
+    meta['setting'] = current_setting()
     return with_pass(meta, spec)
 
 
@@ -953,7 +960,8 @@ def rows_from(blocks, recs):
 
 HEADER_KEYS = [('side', 'side'), ('core', 'core'), ('point', 'point'), ('pass', 'pass_'),
                ('probe', 'probe'), ('plan', 'plan'), ('chain', 'chain'), ('unit', 'unit'),
-               ('emu-xy', 'emu_xy'), ('cpu', 'cpu'), ('run', 'run'), ('strict', 'strict')]
+               ('emu-xy', 'emu_xy'), ('cpu', 'cpu'), ('run', 'run'), ('strict', 'strict'),
+               ('setting', 'setting')]
 
 
 def write_records(path, meta, rows):
@@ -3157,21 +3165,25 @@ def known_name(addrs):
     return '%08x-%08x' % (lo, hi) + ('' if step == 4 else '/%x' % step)
 
 
-KNOWN_SETTINGS = ('default', 'hardware-true')
+KNOWN_SETTINGS = ('reference-compatible', 'hardware-true')
 
 
 def known_setting(head):
-    """The setting an emulator record ran under, for its known list: `hardware-true` with the
-    board's `[strict] hardware_true` (--hardware-true), else `default`."""
+    """The setting an emulator record ran under, for its known list: its `setting` header
+    (`hardware-true`, emu-xy's default since 2026-12-20, or `reference-compatible` with the
+    board's `[strict] hardware_true = false`). A record from before the header existed ran under
+    the old default, reference-compatible, unless its `strict` header names `hardware_true=true`."""
+    if head.get('setting'):
+        return head['setting']
     return 'hardware-true' if 'hardware_true=true' in head.get('strict', '').split() \
-        else 'default'
+        else 'reference-compatible'
 
 
 def known_rows(path, setting=None):
     """The rows of a known list that hold under `setting` (None: all). A list may have a
-    `setting` column: `default` (an entry that exists only because the default is the reference
-    boot emulator's reading), `hardware-true` (one that exists only with the hardware-true rules),
-    or empty for both."""
+    `setting` column: `reference-compatible` (an entry that exists only because of the reference
+    boot emulator's readings, `--reference-compatible`), `hardware-true` (one that exists only
+    with the hardware-true rules, the default), or empty for both."""
     rows = read_tsv(path) if path and os.path.exists(path) else []
     for r in rows:
         if r.get('setting', '') not in ('',) + KNOWN_SETTINGS:
@@ -5865,6 +5877,7 @@ def slave_meta(spec, bootloader=None, testos=None, label=None, side='unit', path
         meta['emu_xy'] = git_commit()
         if STRICT_KEYS:
             meta['strict'] = ' '.join(k.replace(' ', '') for k in STRICT_KEYS)
+        meta['setting'] = current_setting()
     return meta
 
 
@@ -6451,11 +6464,16 @@ def main():
                     help='emu, emu-session --pass case-*: the timed tier (for `time` rules)')
     ap.add_argument('--gp-timer-hardware', action='store_true',
                     help='emu, emu-session: the GP timers\' hardware-true rules (the board\'s '
-                         '`[strict] gp_timer_hardware = true`, docs/board.md)')
+                         '`[strict] gp_timer_hardware = true`, docs/board.md): the default, so '
+                         'this matters only with --reference-compatible')
     ap.add_argument('--hardware-true', action='store_true',
-                    help='emu, emu-session: every hardware-true rule, the GP timers\' included '
-                         '(the board\'s `[strict] hardware_true = true`, docs/board.md); compare '
-                         'then checks the known list\'s entries for that setting')
+                    help='emu, emu-session: every hardware-true rule (emu-xy\'s default; '
+                         'accepted, does nothing)')
+    ap.add_argument('--reference-compatible', action='store_true',
+                    help='emu, emu-session: the reference boot emulator\'s readings where it and '
+                         'a unit differ (the board\'s `[strict] hardware_true = false`, '
+                         'docs/board.md); compare then checks the known list\'s entries for that '
+                         'setting')
     a = ap.parse_args()
     a.pass_ = mask_pass_of(a.pass_, a.tier, a.owners_go)
     if a.repeat < 1 or (a.repeat > 1 and a.cmd != 'emu'):
@@ -6466,10 +6484,12 @@ def main():
         sys.exit('--watch-hwerr is for the read routine (--pass read or dense)')
     if a.no_presets:
         OS_KEYS.append('reset_values = false')
+    if a.hardware_true and a.reference_compatible:
+        sys.exit('--hardware-true (the default) and --reference-compatible are two settings')
+    if a.reference_compatible:
+        STRICT_KEYS.append('hardware_true = false')
     if a.gp_timer_hardware:
         STRICT_KEYS.append('gp_timer_hardware = true')
-    if a.hardware_true:
-        STRICT_KEYS.append('hardware_true = true')
     if a.cases and a.pass_ not in CASE_TIERS:
         sys.exit('--cases is for the case passes')
     only = [x for x in (a.cases or '').split(',') if x] or None
