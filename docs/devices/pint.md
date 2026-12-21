@@ -6,9 +6,9 @@
 `LATCH` `0x24`. Sources `0x14`, `0x15`, `0x16` (Tables 20-2/20-3). `_SET` R/W1S; `_CLR`, `LATCH`
 and `REQ` R/W1C (a `REQ` write clears the latch); `PINSTATE` is the pin state after `INV`;
 `ASSIGN` resets to `0x101` (Figure 20-24), whose byte lanes give the fixed routing used here
-(PINT0 upper = PA, PINT1 lower = PC, PINT2 lower = PA, upper = PC). Kept as observed: PA2
-latches PINT0 bit 18 with its `INEN` clear (the bootloader reads `LATCH` = `0x440000`). With
-`[strict] port_inen_hardware` the PINT sees a pin only where its port's `INEN` is set, 0
+(PINT0 upper = PA, PINT1 lower = PC, PINT2 lower = PA, upper = PC). With `[strict]
+port_inen_hardware = false` (the replay's setting) PA2 latches PINT0 bit 18 with its `INEN`
+clear, as the reference has it (the bootloader reads `LATCH` = `0x440000`). By default the PINT sees a pin only where its port's `INEN` is set, 0
 elsewhere, driven outputs included, as a unit's read passes show ([gpio.md](gpio.md),
 "Hardware-true rules").
 

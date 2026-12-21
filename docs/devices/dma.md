@@ -12,7 +12,7 @@ only when the completion issues an interrupt (`CFG.INT`). SIDs as Table 8-2.
 **`STAT`, two rule sets** (`Dma::set_stat_hardware`, the board's `[strict] dma_stat_hardware`,
 [board.md](../board.md)):
 
-| | Reference-compatible (default) | Hardware-true (`dma_stat_hardware = true`) |
+| | Reference-compatible (`dma_stat_hardware = false`, the replay's) | Hardware-true (default) |
 | --- | --- | --- |
 | at rest | 0 | `0x6000`: MBWID 1, PBWID 2 (four bytes each side), read-only |
 | running (any flow, a held UART transmit too) | RUN 1, `0x100` | RUN 2, data transfer, `0x200` |

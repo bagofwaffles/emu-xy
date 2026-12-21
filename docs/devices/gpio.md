@@ -8,13 +8,15 @@
 `_SET`/`_CLR` forms are R/W1S and R/W1C aliases of the register they name and read it
 (`DATA_SET`/`DATA_CLR` read as `DATA`); `DATA_TGL` reads the output flip-flop (Table 20-11).
 
-**Kept as observed, against the HRM** (the bootloader's hold run): `DATA` mixes by `DIR` and
+**The reference's readings, against the HRM** (`port_inen_hardware = false`, the replay's
+setting; the bootloader's hold run): `DATA` mixes by `DIR` and
 ignores `INEN` (the bootloader reads PA2 = 1 with its `INEN` clear; HRM, "Input Mode" p. 829f:
 the flip-flop, 0); `INEN`/`INEN_SET`/`INEN_CLR` are three stored registers (it reads `INEN` = 0
 after an `INEN_SET` of 0x80; HRM: one register, 0x80).
 
 **Hardware-true rules** (`gpio::PortRules`, each behind a board key under `[strict]`,
-[board.md](../board.md); off by default):
+[board.md](../board.md); on by default since 2026-12-20, `PortRules::REFERENCE_COMPATIBLE` and
+`hardware_true = false` give the reference's readings above, which the replay sets):
 
 - `inen_hardware` (`port_inen_hardware`): `INEN`, `INEN_SET` and `INEN_CLR` are one register,
   and `INEN` enables the input.
@@ -38,7 +40,8 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
     it): [measured.md](measured.md), "Hardware-true keys", has the counts.
 - `data_set_clr_latch` (`port_data_set_clr_hardware`): `DATA_SET` and `DATA_CLR` read the
   output latch, as `DATA_TGL` does. The HRM says they read as `DATA`, the pins' state where the
-  input driver is enabled (p. 20-45, Tables 20-9 and 20-10), which is the model's default. A unit
+  input driver is enabled (p. 20-45, Tables 20-9 and 20-10), which is the model's reading with
+  the key off. A unit
   reads the latch: in every port the read passes covered, `DATA_SET` and `DATA_CLR` read what
   `DATA_TGL` reads, and differ from `DATA` exactly in the input pins that read high:
 

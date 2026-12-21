@@ -24,7 +24,7 @@ Where the unit and the reference boot emulator differ, the model has two rule se
 `devices::timer::TimerRules`, chosen by the board's `[strict] gp_timer_hardware`
 ([board.md](../board.md), "Strict behaviours"):
 
-| | Reference-compatible (default) | Hardware-true (`gp_timer_hardware = true`) |
+| | Reference-compatible (`gp_timer_hardware = false`, the replay's) | Hardware-true (default since 2026-12-20) |
 | --- | --- | --- |
 | Continuous PWMOUT requests | one a period, at its end, whatever `IRQMODE` says | per `IRQMODE` (Table 21-36): 1 at `DLY` counts into each period, 2 at `DLY + WID`, 3 at the period's end, 0 never; a count past the period, none. Case T4: 4000, 10000 and 20000 counts for `DLY` 4000, `WID` 6000, `PER` 20000, then every period |
 | The period | at least 1000 counts (the reference's guard against a zero period) | `PER` counts, 0 taken as 2^32 |
@@ -33,7 +33,8 @@ Where the unit and the reference boot emulator differ, the model has two rule se
 | `STAT_ILAT` | stored as written; an error sets its bit | the R/W1C latch of Table 21-31 |
 
 Each row changes what the reference replay (`crates/devices/tests/refboot_replay.rs`) sees, or
-what the real firmware does, so it waits behind the key until the owner chooses the default:
+what the real firmware does; the owner made the hardware-true rules the default on 2026-12-20,
+and the replay sets the reference-compatible ones itself:
 
 - the bootloader starts timer 7 with `IRQMODE` 2, `WID` 1, `DLY` 0, so the hardware's first tick
   comes one count after the start, where the reference's comes a period (1 ms) later;

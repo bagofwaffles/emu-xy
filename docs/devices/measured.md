@@ -248,7 +248,7 @@ emu-xy does now (in the device models, not in a table: [timer.md](timer.md), [dm
 | `TMRn_PER`, `WID`, `DLY` | read 0 after ones while stopped and idle | the same (the write is lost in IDLE mode) | p. 21-5, Table 21-6 |
 | DMA `CFG` | `0xD7F7F77E` (EN not written) | `0xD7F7F77F` | Table 19-26 |
 | DMA `DSCPTR_PRV`, `XCNT_CUR`, `YCNT_CUR` | ignore writes | the same | Tables 19-29, 19-32, 19-35 (R/NW) |
-| DMA `STAT` | reads `0x6000`, ignores writes but the W1C bits | reads 0 when idle by default; `0x6000` with `[strict] dma_stat_hardware` ("Hardware-true keys" below) | Table 19-30 |
+| DMA `STAT` | reads `0x6000`, ignores writes but the W1C bits | `0x6000` by default; 0 when idle with `[strict] dma_stat_hardware = false` ("Hardware-true keys" below) | Table 19-30 |
 | the other DMA registers | every bit | the same | |
 
 Only TIMER0 (the BF703 has one timer block) and those six channels were measured. The other
@@ -505,7 +505,7 @@ instructions, frames and audio).
 | RCU0 `MSG_SET`, `MSG_CLR` | 0 | `MSG` | 0 ([rcu.md](rcu.md)) | HRM Tables 35-11, 35-12 (R0/W1C, R0/W1S: reading returns 0) |
 | core `BP_CFG` (`0x1FC0A000`) | `0x02778000` | `0x02778001`, as the OS wrote it | `CLRBP` (bit 0) not kept ([os_stubs.md](os_stubs.md)) | PRM Table 4-33, p. 4-82 (R0/W) |
 
-Behind a key, off by default ("Hardware-true keys" below): PORTA-C `INEN`, `INEN_SET` and
+Behind a key, on by default since 2026-12-20 ("Hardware-true keys" below): PORTA-C `INEN`, `INEN_SET` and
 `INEN_CLR` as one register, PORTA-C `DATA_SET` and `DATA_CLR` reading the output latch, core
 `IMASK` bits 4:0 read set, and DMA `STAT`'s bus-width and run fields. Left as it is, with its
 known-list entries:
@@ -523,7 +523,8 @@ the `IRQMODE` request timing, graceful and abrupt stops, `ERR_TYPE` and `STAT_IL
 while running, the broadcast registers, and `PER`/`WID`/`DLY` buffered and lost while idle. The
 request timing, the graceful stop, the missing period floor and `STAT_ILAT`'s write-one-to-clear
 change the reference replay or the firmware's timing, so they are behind the board's `[strict]
-gp_timer_hardware` ([board.md](../board.md)), off by default; the rest is on for every run.
+gp_timer_hardware` ([board.md](../board.md)), on by default since 2026-12-20 (off before); the
+rest is on for every run.
 
 With the key on, on the timed tier, emu-xy's pass differs from the unit's in one place
 (`tools/hw-sweep/known-case-timer.tsv`): the counts the T2 samples happen to read, inside the
@@ -543,19 +544,28 @@ cases should widen it.
 
 Where a unit (and mostly the manual) and the reference boot emulator disagree, and the
 reference's reading is one its replay (`crates/devices/tests/refboot_replay.rs`) compares or an
-existing test expects, emu-xy keeps the reference's reading by default and models the unit's
-behind a board key under `[strict]` ([board.md](../board.md), "Strict behaviours").
-`[strict] hardware_true = true` turns all of them on; each key given still wins.
+existing test expects, each behaviour has a board key under `[strict]` ([board.md](../board.md),
+"Strict behaviours"). Since 2026-12-20 every one is on by default: emu-xy reads as the unit.
+`[strict] hardware_true = false` turns all of them off, the reference's readings (the default
+before); each key given still wins.
+
+**Why hardware-true is the default.** The unit is the reference: what emu-xy models is the
+OP-XY, and where the reference boot emulator and the unit disagree the reference is the one
+that is wrong. The reference's readings were kept as the default only because its replay
+compares them; the replay now runs with the reference-compatible setting, set by the test's own
+setup (`Config::reference_compatible`), and compares exactly what it compared before, so nothing
+it checks is lost. Both real firmware chains run normally under every key (below), and four of
+the five readings are the manual's as well as the unit's.
 
 | Behaviour | The unit | The manual | The reference boot emulator | Key | Default |
 | --- | --- | --- | --- | --- | --- |
-| GP timers: `IRQMODE` request timing, graceful stop, no period floor, `STAT_ILAT` W1C, an idle timer idle | timer 7 in the case pass ([timer.md](timer.md)) | the same where it says (Tables 21-5, 21-31) | one request a period, the first a period after the start, every stop at once, a 1000-count floor, `STAT_ILAT` stored | `gp_timer_hardware` | reference |
-| DMA0-17 `STAT`: bus widths and RUN | `0x6000` at rest on every channel, `0x6200` (RUN 2) on the running UART receive ring | MBWID 1 and PBWID 2 read-only, RUN 2 data transfer (Table 19-30, Figure 19-15) | 0 at rest, RUN 1 (`0x100`) | `dma_stat_hardware` | reference |
-| PORTA-C `INEN`, `INEN_SET`, `INEN_CLR`, and what `INEN` gates | one register: all three read the same word on every port of both chips; `DATA` reads the output latch where `INEN` is clear, and the PINTs see only the pins whose `INEN` is set, driven outputs not (master ports A to C, slave port C, both chips' PINTs) | one register (Tables 20-18 to 20-20); `DATA` the pin where `INEN` is set, the flip-flop elsewhere (p. 20-5, Table 20-8); `PINSTATE` a pin's level whether an input or an output (p. 20-7) | three stored registers; `DATA` and the PINTs every pin's level | `port_inen_hardware` | reference |
-| PORTA-C `DATA_SET`, `DATA_CLR` read | the output latch, as `DATA_TGL`, on all four ports read (master A, B, C, slave C) | as `DATA`: the pins' state where the input is enabled (p. 20-45, Tables 20-9, 20-10) | as `DATA` | `port_data_set_clr_hardware` | the manual's (and the reference's) |
-| core `IMASK` read through its MMR, bits 4:0 | set (`0x881F` at the monitor, both cores) | read-only, always set (PRM Table 4-30, p. 4-77) | no core in the replay; the oracle corpus (a reference emulator's function runs) constrains `CLI`'s saved value and the register, never the MMR | `imask_hardware` | stored, as `cpu-bf`'s `cli_clears_imask` expects |
+| GP timers: `IRQMODE` request timing, graceful stop, no period floor, `STAT_ILAT` W1C, an idle timer idle | timer 7 in the case pass ([timer.md](timer.md)) | the same where it says (Tables 21-5, 21-31) | one request a period, the first a period after the start, every stop at once, a 1000-count floor, `STAT_ILAT` stored | `gp_timer_hardware` | the unit's |
+| DMA0-17 `STAT`: bus widths and RUN | `0x6000` at rest on every channel, `0x6200` (RUN 2) on the running UART receive ring | MBWID 1 and PBWID 2 read-only, RUN 2 data transfer (Table 19-30, Figure 19-15) | 0 at rest, RUN 1 (`0x100`) | `dma_stat_hardware` | the unit's |
+| PORTA-C `INEN`, `INEN_SET`, `INEN_CLR`, and what `INEN` gates | one register: all three read the same word on every port of both chips; `DATA` reads the output latch where `INEN` is clear, and the PINTs see only the pins whose `INEN` is set, driven outputs not (master ports A to C, slave port C, both chips' PINTs) | one register (Tables 20-18 to 20-20); `DATA` the pin where `INEN` is set, the flip-flop elsewhere (p. 20-5, Table 20-8); `PINSTATE` a pin's level whether an input or an output (p. 20-7) | three stored registers; `DATA` and the PINTs every pin's level | `port_inen_hardware` | the unit's |
+| PORTA-C `DATA_SET`, `DATA_CLR` read | the output latch, as `DATA_TGL`, on all four ports read (master A, B, C, slave C) | as `DATA`: the pins' state where the input is enabled (p. 20-45, Tables 20-9, 20-10) | as `DATA` | `port_data_set_clr_hardware` | the unit's (off: the manual's and the reference's) |
+| core `IMASK` read through its MMR, bits 4:0 | set (`0x881F` at the monitor, both cores) | read-only, always set (PRM Table 4-30, p. 4-77) | no core in the replay; the oracle corpus (a reference emulator's function runs) constrains `CLI`'s saved value and the register, never the MMR | `imask_hardware` | the unit's (off: stored, as `cpu-bf`'s `cli_clears_imask_reference_compatible` expects) |
 
-What each key changes, measured on 2026-12-20 (the replay with the key set in its
+What each key changes, measured on 2026-12-20 before the default changed (the replay with the key set in its
 configuration, the test itself unchanged; 30 s of both real firmware chains on the translator,
 the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the same):
 
@@ -599,21 +609,22 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   byte-identical on both chains; `port_data_set_clr_hardware` and
   `imask_hardware` nothing at all, not even the hashes: neither chain reads those registers.
 - **The hardware sweep's passes** (`crates/cli/tests/hw_sweep.rs` runs each both ways, emu-xy's
-  pass against the unit's fixture; `sweep.py emu --hardware-true`): with every key on, no pass
-  differs from the unit anywhere it did not before, and 54 known-list entries hold only for the
-  default (their `setting` is `default`: the read pass's 30, the mask pass's 6, mask tier 2's
-  `STAT_ILAT`, the slave's 17). Among them the read pass's PORTA-C `INEN`, `INEN_SET`,
+  pass against the unit's fixture; `sweep.py emu`, and `--reference-compatible` for the other
+  setting): with every key on, no pass differs from the unit anywhere it did not before, and 54
+  known-list entries hold only for the reference-compatible setting (their `setting` is
+  `reference-compatible`, `default` before the change: the read pass's 30, the mask pass's 6,
+  mask tier 2's `STAT_ILAT`, the slave's 17). Among them the read pass's PORTA-C `INEN`, `INEN_SET`,
   `INEN_CLR`, `DATA_SET` and `DATA_CLR` words, which the list had put down to the chains' pin
   settings: with the two port keys on they read what the unit read. With the input gating port
   A's `DATA` and PINT2's `PINSTATE` on the master match too, and the other PINT words and port
   B's `DATA` differ only in the pins the boards drive (the master's PB10 high, edges on PB4, PC2
   and PC4; the slave's PA1, PB4, PB15 and PC14 high, edges on PA8, PA15 and PB10), which emu-xy's
   boards do not: 12 entries with the narrower bits hold for that run alone (`hardware-true`, six
-  in each list), each beside its `default` entry.
+  in each list), each beside its `reference-compatible` entry.
 
   The counts after the chain values above and `L1DM_SRAM_BASE_ADDR` (2026-12-20):
 
-  | Pass | Rows | Differences, default | Differences, hardware-true |
+  | Pass | Rows | Differences, reference-compatible | Differences, hardware-true |
   | --- | --- | --- | --- |
   | read | 113,958 | 1,013 | 985 |
   | dense | 256,000 | 66 | 66 |
@@ -628,18 +639,18 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   After the words a manual or a public source explains (above, same day), the passes that
   changed:
 
-  | Pass | Rows | Differences, default | Differences, hardware-true |
+  | Pass | Rows | Differences, reference-compatible | Differences, hardware-true |
   | --- | --- | --- | --- |
   | read | 113,958 | 840 | 812 |
   | dense | 256,000 | 56 | 56 |
   | slave read | 1,530 | 27 | 16 |
 
-Nothing measured argues against the keys: the unit's reading is the manual's in four of the five
+Nothing measured argued against the keys: the unit's reading is the manual's in four of the five
 (the port `DATA_SET`/`DATA_CLR` readback is the unit's against the manual), both firmware chains
 run normally with all of them on, and what moves is the factory chain's timing through the GP
-timers' first request, which is the unit's behaviour. What argues for keeping the default is
-only the reference replay, whose `STAT`, `INEN` and `STAT_ILAT` reads were recorded from the
-reference emulator, not from a unit.
+timers' first request, which is the unit's behaviour. What argued for the old default was only
+the reference replay, whose `STAT`, `INEN` and `STAT_ILAT` reads were recorded from the
+reference emulator, not from a unit; it now sets the reference-compatible setting itself.
 
 ## The check
 
@@ -651,8 +662,9 @@ reference emulator, not from a unit.
   fixture and each reset value with the read fixture;
 - with the images the unit ran and the Blackfin toolchain, emu-xy's own pass of each kind
   differs from that pass's fixture only where its known list says why (`known.tsv` for the
-  read pass, `known-PASS.tsv` for the others), with the default rules and again with every
-  hardware-true rule (`--hardware-true`), each against the list's entries for its setting.
+  read pass, `known-PASS.tsv` for the others), with the default (every hardware-true rule) and
+  again with the reference's readings (`--reference-compatible`), each against the list's
+  entries for its setting.
 
 A new unit pass is applied as follows:
 
