@@ -68,9 +68,11 @@ a DMA-fed burst lasts `words × clocks × (CLK + 1)` SCLK0 periods (`BAUD`, Tabl
   on (the master's `CTL |= 0x240000`, MIOM 2 and FMODE, written with EN clear; the slave's
   `0x206511`, `0x222511`, `0x206510`, `0x222510`); waffle-boot's link switches to quad I/O for
   the OS copy and back. Their DMA bursts on the link take a quarter of the time they took
-  before the mode was timed, which moves a factory boot's first OS screen about 0.28 s earlier
-  on the translator tier. On the timed tier the factory boot stalls at the RELEASE exchange
-  (open; [bridge.md](bridge.md), "The quantum near the bridge").
+  before the mode was timed, which moved a factory boot's first OS screen about 0.28 s earlier
+  on the translator tier (0.32 s with a disabled SPI2's PA6 high, which lets the master's OS
+  start first). On the timed tier the RELEASE exchange then goes the master's way
+  first, and the factory boot needs a disabled SPI2 to leave PA6 high, as a unit shows
+  ([bridge.md](bridge.md), "The quantum near the bridge" and assumption 1).
   The factory slave writes MIOM with EN set (`0x6511` to `0x206511`), which Table 29-17 says is
   not allowed; the model stores it, and the slave's mode times nothing.
 - **Tests:** `spi::tests::clocks_per_word_follows_size_and_miom`; `tests/bridge_link.rs`
@@ -175,8 +177,10 @@ slave with DMA (the pin deasserts as the pipe breaches the level and the DMA can
   or control (`SpiLink::slave_fc`). While PA4 is handed to SPI2 (FER set) and `PORTA_MUX`
   selects function 2 (`SPI2_RDY`, data sheet Table 8), the slave mirror carries that level to
   the master's PA6 (`PinMirror::with_spi_rdy`); SPI2 has its GPIO re-tell port A when the level
-  changes (`gpio::retell_token`). With FER set and no output (FCEN clear, or SPI2 disabled) the
-  wire stays at the observed low ([bridge.md](bridge.md) assumption 1). The OS board wires this
+  or its enable changes (`gpio::retell_token`). With FER set and SPI2 disabled the pin is
+  undriven and reads high after a settle time (measured on a unit; the settle time assumed);
+  with SPI2 enabled but driving no output (FCEN clear, or a master) the wire stays at the
+  observed low ([bridge.md](bridge.md) assumption 1). The OS board wires this
   (`board::os`, and the bootloader board's slave).
 - **At the master.** The master's stall acts on PA6. Since the model delivers a master burst's words
   at the burst's end, the slave also publishes how many words the master may clock before the

@@ -33,7 +33,8 @@ slave's PB2 attention line) must appear on the other core's GPIO inputs.
 3. **The pins:** `gpio::Gpio` has listeners (`add_listener`, shared with the
    display; told of every value or FER change with a `pin_token`, a `gpio::Pins`) and the FER registers; `bridge::PinMirror` is that listener. For each wire it
    derives the far end's level (`Level`: the `PORT_DATA` bit; `LowWhenFer`: the bit while the
-   pin is a GPIO, low while its FER bit hands it to a peripheral) and, when it changes,
+   pin is a GPIO; while its FER bit hands it to SPI2, SPI2's ready output, high once SPI2 is
+   disabled, else low, assumption 1) and, when it changes,
    schedules `Gpio::input_token` on the other core's GPIO with the wire's delay. The target
    GPIO logs the change under the label the board registered (`bridge pa6 low`, the reference
    emulator's wording), so the logs compare.
@@ -64,35 +65,61 @@ chosen by trial (`docs/timing_model.md`, item 7), not a measurement. The outcome
 in that price, so any change to the timed tier's costs is checked with a boot from reset. The
 bridge's quad I/O words take a quarter of the single-I/O clocks, as the HRM's QIOM shifts 4
 bits on each edge (`spi.md`, "Multi-I/O timing"; from the manual, not measured on a unit).
-That moves a second race, at the RELEASE (0x07) exchange, and the timed tier's factory boot
-from reset now stalls there at every fine quantum tried (25, 50 and 100 ns; open). The slave's
-DMA9-done ISR stages the reply (8 bytes, `TWC` = 2, and an 8-byte pad), sets `released` and hands
-PA4 to SPI2; its main loop then leaves the bridge loop and its shutdown disables DMA8, DMA9 and
-SPI2 (`CTL` = 0) about 4 µs later. Two orders follow, depending on whether the master's 2-word
-read of the reply ends before that disable:
+That moves a second race, at the RELEASE (0x07) exchange. The slave's DMA9-done ISR stages the
+reply (8 bytes, `TWC` = 2, and an 8-byte pad), sets `released` and hands PA4 to SPI2; its main
+loop then leaves the bridge loop and its shutdown disables DMA8, DMA9 and SPI2 (`CTL` = 0). Two
+orders follow, depending on whether the master's 2-word read of the reply ends before that
+disable:
 
-- **The slave disables first** (98c46fe on the timed tier: the disable at 1104.9498 ms, the
-  master's burst at 1104.9501 ms; the translator and interpreter tiers with quad timing). The
-  master reads no reply words, takes `dma5 done`, and waits with PA6 low until the slave's OS
-  clears PA4's FER (1258.97 ms on the timed tier). The slave boots its OS first (1214 ms), the
-  master after (1262 ms), and the boot completes.
 - **The master reads first** (quad timing on the timed tier: the slave's ISRs end at 820.8607
   ms, the master's burst ends at 820.8611 ms, 2.4 µs after PA6 fell). The slave takes `STAT.TF`
   for the reply, raises PA4 (`FER_CLR`), re-arms for a header when CS rises and hands PA4 to SPI2
   again, then shuts down with PA4 still handed over and SPI2 disabled. The master starts its OS
-  at 823.9 ms, 107 ms before the slave's (930.5 ms; the slave spends that loading its OS from
-  eMMC). With PA4 handed to a disabled SPI2 the mirror holds PA6 at the observed low (assumption
-  1), so the master's OS takes the slave as ready and clocks its first request (924.3 ms) into a
-  disabled SPI2; the two OSes never get in step and the screen stays at 0.61 s.
+  at 823.9 ms, the slave at 930.4 ms (it spends the time loading its OS from eMMC). PA4 is then
+  handed to a disabled SPI2, which drives nothing: PA6 reads high ([assumption
+  1](#assumptions), measured on a unit), so the master's OS waits for the slave until the
+  slave's OS arms its bridge, and the boot completes.
+- **The slave disables first** (the translator and interpreter tiers with quad timing: the
+  disable at 327.7665 ms, while the master's burst is in flight until 327.7668 ms). The master
+  reads no reply words and takes `dma5 done`; the line rises after the settle time and the
+  master takes that as the slave done, raises CS and starts its OS (329.4 ms), before the
+  slave's (416.6 ms); its OS then waits for the slave's as above. The factory bootloader's
+  master still has PA6 routed to `SPI0_RDY` with FCEN here, so a rise inside the burst stops it
+  after the word in flight and the master waits for a `SPI_RDY` that never returns: with an
+  instant rise (a settle time of 0) both tiers stall there.
+
+The settle time (`bridge::UNDRIVEN_RISE_NS`, 1 µs) is the model's choice, not a measurement:
+the unit's trace resolves 1 ms, so it bounds the rise at under that. The boot does not depend on
+it inside that range. The factory chain from reset, with the settle time changed in a test build
+(OS start times master / slave; the final screen):
+
+| Settle time | Interpreter, 0.8 s | Translator, 3 s | Timed, 3 s, fine quantum 25 / 50 / 100 ns |
+| --- | --- | --- | --- |
+| 0 | master's OS does not start | master's OS does not start | boots at all three |
+| 0.25 µs | 329.45 / 416.65 ms | 329.45 / 416.65 ms, final screen at 2.65 s | 824.1 / 930.4, 823.9 / 930.2, 823.1 / 929.5 ms, final screen at 2.33 s |
+| 1 µs (default) | 329.45 / 416.65 ms | the same | the same |
+| 10 µs | 329.46 / 416.65 ms | the same | the same |
+| 100 µs | 329.55 / 416.65 ms | the same | the same, the slave's OS up to 10 µs later |
+| 900 µs | 330.35 / 416.65 ms | the same | the same, the slave's OS up to 10 µs later |
+
+Every booting run reaches the same final screen on its tier (the interpreter's 0.8 s run its
+first OS screen at 0.51 s). On the translator and interpreter tiers the rise has to come after
+the master's burst ends, 250 ns after the disable (0.25 µs is that edge); on the timed tier the
+master reads first and the rise has about 100 ms before the master's OS asks (its first request
+at 924 ms). So the boot rests on the settle time only below 0.25 µs, which a pull-up's rise does
+not reach in practice but which the unit's trace does not exclude.
+
+A consequence not measured on a unit: with the slave disabling first, the master's OS now starts
+without waiting for the slave's OS (329 ms against 443 ms on the translator tier before the
+change, when PA6 stayed low until the slave's OS took PA4). Which the unit does is open; on the
+timed tier the master's OS started first either way.
 
 Which order the hardware produces is a question of microseconds of core time on both sides,
-which the timed tier prices by trial, not by measurement; the HRM decides neither. Neither does
-it say what an `SPI_RDY` pin drives while its SPI is disabled: a diagnostic build that reads
-PA6 high (deasserted) whenever SPI2 is disabled boots the factory chain on the timed tier at 25,
-50 and 100 ns, the master's OS waiting for the slave's, but that is an assumption to check on a
-unit, not a fix. Before the change the timed tier stalled the same way at `fine_quantum_ns = 25`
-and booted at 100. The interpreter and translator tiers boot both chains, and the timed tier
-boots waffle-boot's.
+which the timed tier prices by trial, not by measurement; the HRM decides neither. Before PA6 read
+high for a disabled SPI2, the master's OS took the observed low as the slave ready, clocked its
+first request into the disabled SPI2, and the timed tier's factory boot stalled at every fine
+quantum (the screen at 0.61 s). `cli/tests/timed_factory_boot.rs` (ignored; release) boots it
+from reset at 25, 50 and 100 ns so that stall cannot come back unnoticed.
 
 The OS board therefore runs a fine quantum (`[os] fine_quantum_ns`, default 50 ns) while the
 bridge may have an edge in flight, and 10 µs otherwise (`board::os::QuantumPolicy`). Two
@@ -218,7 +245,7 @@ inputs.
 | From | To | Kind | Meaning |
 | --- | --- | --- | --- |
 | master PC11 (out) | slave PB15 (in) | level | chip select, active low; the slave arms a transfer only while it is high ("master ready", `spi_bridge_bfs_send`) |
-| slave PA4 (out, or SPI2's select input while FER4 is set) | master PA6 (in) | low when FER | ready line: high = busy; low while SPI2 owns the pin (the master's `slave_busy()`) |
+| slave PA4 (out, or SPI2's `SPI2_RDY` while FER4 is set) | master PA6 (in) | low when FER | ready line: high = busy; while SPI2 owns the pin, SPI2's flow-control output, high once SPI2 is disabled (assumption 1) |
 | slave PB2 (out) | master PC5 (in) | level | attention: low while a finished asynchronous request waits for `GetAsyncStatus` |
 
 ## The transfer
@@ -254,21 +281,38 @@ firmware's ISRs drive it (the acceptance test `tests/bridge_link.rs` performs ea
 
 ## Assumptions
 
-1. **What drives PA4 low while SPI2 owns it.** The master's `bfs_wait_ready` and the bridge's
-   `slave_busy()` read PA6 low as "ready", and the reference emulator drives PA6 low when the slave
-   arms a transfer and high when it finishes; the slave's firmware hands the pin to SPI2
-   (`FER_SET`) exactly then. Which signal pulls the pin low in that state (the master's SSEL3,
-   a pull-down) is not visible in software; the mirror models the observed level. The HRM
-   points at SPI2's flow-control output: the slave's `CTL` writes (`0x2510`, `0x2_2511`) set
-   FCEN (bit 13) with FCPL (bit 15) clear, which makes `SPI_RDY` an active-low output in
-   slave mode, deasserted at the `FCWM` FIFO watermark (Table 29-17, p. 29-9). PA4's function
-   2 is SPI2_RDY (data sheet Table 8). The mirror drives SPI2's output while PA4's FER
-   is set, its `PORT_MUX` is function 2 and SPI2 drives one (an enabled slave with FCEN), and
-   the observed low otherwise ([spi.md](spi.md), "Flow control at the slave"). The master's `CTL` (`0x2592`) also sets
-   FCEN, and its stall on `SPI_RDY` is modelled ([spi.md](spi.md)): it samples PA6 when PA6 is
-   routed to `SPI0_RDY` (FER, mux function 2). The factory OS does not route it (the factory
-   bootloader does, until 752 ms); other bootloaders may. See 7 for what stands in for the
-   slave's watermark on the receive side.
+1. **What PA6 reads while SPI2 owns PA4.** The master's `bfs_wait_ready` and the bridge's
+   `slave_busy()` read PA6 low as "ready", and the reference emulator drives PA6 low when the
+   slave arms a transfer and high when it finishes; the slave's firmware hands the pin to SPI2
+   (`FER_SET`) exactly then. The HRM points at SPI2's flow-control output: the slave's `CTL`
+   writes (`0x2510`, `0x2_2511`) set FCEN (bit 13) with FCPL (bit 15) clear, which makes
+   `SPI_RDY` an active-low output in slave mode, deasserted at the `FCWM` FIFO watermark (Table
+   29-17, p. 29-9). PA4's function 2 is SPI2_RDY (data sheet Table 8). While PA4's FER is set
+   and its `PORT_MUX` is function 2:
+   - **SPI2 an enabled slave with FCEN:** the mirror carries SPI2's output (low armed, high at
+     the watermark; [spi.md](spi.md), "Flow control at the slave"). From the HRM; a driven
+     pin, so a fall is immediate.
+   - **SPI2 disabled (`CTL.EN` clear):** SPI2 drives nothing and PA6 reads high. Measured on a
+     unit on 2026-12-21 (waffle-boot 0.9.66, 1 ms resolution): with the slave's PA4 handed to
+     its disabled SPI2 from its server stop, the master read PA6 high from the release until
+     the slave's OS took the line 378 ms later. Not measured: a control with the pin driven low
+     in the same setup, and anything under 1 ms. So the line holds its level for a settle time,
+     the rise through a pull-up (`bridge::UNDRIVEN_RISE_NS`, 1 µs, assumed; the trace bounds it
+     at under 1 ms), and then reads high; the boot does not depend on the value in that range
+     ("The quantum near the bridge"). A pending rise is cancelled when the pin is driven again
+     (SPI2 enabled with FCEN) or changes owner (`FER_CLR`, another `PORT_MUX` function), and a
+     new undriven spell starts its own.
+   - **SPI2 enabled without FCEN, or enabled as a master:** it drives no slave `SPI_RDY`; the
+     mirror keeps the observed low. Neither the HRM nor a measurement settles these states, and
+     no firmware seen uses them with PA4 handed over.
+   - With another `PORT_MUX` function the pin is not `SPI2_RDY`; the observed low, also not
+     settled.
+
+   With FER clear the pin is a GPIO and PA6 follows its output. The master's `CTL` (`0x2592`)
+   also sets FCEN, and its stall on `SPI_RDY` is modelled ([spi.md](spi.md)): it samples PA6
+   when PA6 is routed to `SPI0_RDY` (FER, mux function 2). The factory OS does not route it (the
+   factory bootloader does, until 752 ms); other bootloaders may. See 7 for what stands in for
+   the slave's watermark on the receive side.
 2. **The word-count enables.** `TXCTL`/`RXCTL` bit 3 (TWCEN/RWCEN, Tables 29-35/29-29) are not
    consulted: a non-zero `TWC`/`RWC` is the count, zero means unlimited with TF after each
    transfer. The slave's bridge never sets bit 3 yet writes `TWC` and expects TF after that
@@ -330,4 +374,8 @@ the HRM, not measured; [spi.md](spi.md), "Multi-I/O timing").
 PA6 through the mirror, the link snapshot); `tests/bridge_link.rs` (the exchange above on two
 buses and two null cores in one machine, at a 1 µs and a 100 µs quantum, identical traces
 across runs; a header and payload in one burst drained by a re-armed DMA, and a byte DMA ending
-mid-word).
+mid-word; `pa6_follows_pa4_in_each_state`, `release_read_first_then_the_master_waits_for_the_slave`,
+`an_undriven_ready_line_rises_after_the_settle_time`,
+`a_pending_rise_is_cancelled_when_the_pin_is_driven_or_changes_owner` and
+`a_rise_survives_a_snapshot_and_older_snapshots_restore` for assumption 1);
+`cli/tests/timed_factory_boot.rs` (the factory chain on the timed tier, ignored).
