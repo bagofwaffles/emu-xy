@@ -1,0 +1,5 @@
+# hw-sweep known differences, case pass case-coretimer with K3 alone: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-coretimer-k3.tsv against emu-xy's (sweep.py emu --pass case-coretimer
+# --cases K3 --timed; or with --reference-compatible). Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+K3	1	the routine's IMASK check reads 8800 with the reference-compatible setting ([strict] imask_hardware = false); the unit reads 881f, as emu-xy's default does	none: the reference's reading	reference-compatible

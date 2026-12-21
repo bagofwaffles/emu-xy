@@ -38,7 +38,9 @@ reset values and the other measured behaviour from them (`docs/devices/measured.
   `known-dense.tsv`, `known-fault-status.tsv`, `known-fault-status-clear.tsv` and
   `-clear2.tsv` (the clear pass, its first and second run), `known-mask.tsv`, `known-mask-2.tsv`,
   `known-case-timer.tsv` and `known-slave.tsv` the same for the other passes (the case list by
-  case and step).
+  case and step); the records of 2026-12-20 have `known-case-timer2.tsv`, `known-case-timer6.tsv`
+  (`-u2`, `-unarmed`), `known-case-coretimer.tsv` (`-k3`, `-unarmed`), `known-mask-bits.tsv`
+  and `known-stage-bootloader.tsv` (`-slave`).
 - `test_sweep.py`: tests of `sweep.py` on small made-up files.
 
 ## The read pass
@@ -614,9 +616,9 @@ tier; on the others each side is still checked against the manual. The test
 
 T6's abrupt stop misses its tolerance of 150 counts on both sides (unit 162): the poll's first
 read saw the timer stopped, and the 162 counts are the cost of the op that wrote `RUN_CLR`
-(about 520 core cycles a case op on the unit) and the read. Widen it to 250 before the next unit
-run of the cases (changing it changes the plan's hash, so the fixture's plan would no longer
-match).
+(about 520 core cycles a case op on the unit) and the read. This pass's plan keeps it (changing it
+would change the plan's hash, so the fixture's plan would no longer match); `case-timer2` runs T6
+again with 250, and both sides met it there on 2026-12-20 (unit 134, emu-xy 90): resolved.
 
 From the design: `TIMER0_RUN` itself and `STOP_CFG` are not writable by a case (a write to either
 reaches every timer); the cases use the `_SET` and `_CLR` registers, so the design's T6(d) and
@@ -845,7 +847,28 @@ At the unit, after steps 1 to 3 of "On a unit" (the ram-boot of the test OS):
 
 ## Timer cases, second set (`--pass case-timer2`, `--pass case-timer6`)
 
-Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+Run on a unit on 2026-12-20 with waffle-boot 0.9.66 (the fixtures
+`crates/cli/tests/hw_sweep/unit-master-p2-case-timer2.tsv`, `unit-master-p2-case-timer6.tsv`,
+and the runs before the whole pass, `-case-timer6-unarmed` (U0 alone after a power-on) and
+`-case-timer6-u2` (U2 alone)). What they showed:
+
+- T6 with the tolerance of 250: the abrupt stop at 134 counts on the unit, 90 in emu-xy; the
+  graceful stops as before. T6's tolerance question of `case-timer` is resolved.
+- T8m: `ERR_TYPE` `c000`, `8000`, `c000` whatever the mask, as predicted; `STAT_ILAT` 0 while
+  masked and 0 once unmasked for the errors at the start and at the 1000-count rollover, but
+  `80` once unmasked with `PER` 1. A masked error leaves no latch (as a masked data request, T5);
+  with `PER` 1 the `PER` error comes again at every rollover, one count apart, so it latched as
+  soon as the mask was off. emu-xy now raises it at each rollover (hardware-true timer rules,
+  `docs/devices/timer.md`).
+- T13, U1 to U4: as emu-xy.
+- U0 read `TMR6_CNT` `216` (534) in the whole pass, 1 in the unarmed run after a power-on: the
+  whole pass ran after U2 on the same boot (step 5, then 6 below), and U2's abrupt stop came
+  4534 counts after its start, 534 into its second period; timer 6 held that count. emu-xy's pass
+  starts from a fresh boot and reads 1 (`known-case-timer6.tsv`); the model holds the count of a
+  stop as the unit did.
+
+`known-case-timer2.tsv` is empty; `known-case-timer6.tsv` has U0's count. The cli tests run each
+record's pass (the whole pass, `--cases U2`, `--cases U0`) under both settings.
 
 Two more case passes, each a tier of its own with its own `case` rows in `writes.tsv`, its own
 build of the same `cases.S` (`build/cases-case-timer2.bin`, `build/cases-case-timer6.bin`), plan,
@@ -913,7 +936,7 @@ for `case-timer6`): every case `done`, every register put back.
   are `report` rows.
 - U1 to U4: as T1, T3c, T4 and T6 (a) on timer 7.
 
-### At the unit (not yet run)
+### At the unit (run on 2026-12-20)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3. The least risky first:
 timer 7 again (already run on this unit), then timer 6's read-only case, then one armed case of
@@ -951,7 +974,15 @@ written, stop and report.
 
 ## Single-bit masks (`--pass mask-bits`)
 
-Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+Run on a unit on 2026-12-20 with waffle-boot 0.9.66 (the fixture
+`crates/cli/tests/hw_sweep/unit-master-p2-mask-bits.tsv`): every bit of the six registers held
+alone exactly where tier 2's `ones` read-back had it (`00000007`, `00000007`, `00000003`,
+`0001bffe`, `00007fff`, `0000801f`), no bit showed another, every zeros write read 0 and every
+restore held. The kept bits are now write masks (`crates/bus/src/measured/write_masks.tsv`,
+source `measured`; `CNT0_CFG` also keeps its `EN`, bit 0, which no pass writes and the HRM gives
+as R/W), and their `known-mask-2.tsv` rows are gone. SPORT1's same registers are not given them:
+the table's manual rows follow the HRM, which leaves those bits reserved. `known-mask-bits.tsv`
+is empty under both settings.
 
 Tier 2 left six registers keeping bits the HRM's field tables do not explain
 (`known-mask-2.tsv`): `SPORT0_CTL2_A` and `_B` (bits 2:0, the HRM has 1:0), `EPPI0_CTL2` (1:0,
@@ -989,7 +1020,7 @@ kept-clear bit, a register not on tier 2 refused), that the tables compiled in a
 the pass names, the go for tier 2, the dry run, and a session with the stand-in (bits kept as the
 unit showed, every register restored).
 
-### At the unit (not yet run)
+### At the unit (run on 2026-12-20)
 
 After steps 1 to 3 of "On a unit", and only with the owner's go for tier 2:
 
@@ -1008,7 +1039,20 @@ understood), `BLOCK N DID NOT ANSWER` (power switch, "On a unit" steps 1 to 3, `
 
 ## The boot stage's read pass (`--stage bootloader`)
 
-Not yet run on a unit. Built and tested in emu-xy and against a stand-in only.
+Run on a unit on 2026-12-20 with waffle-boot 0.9.66 (the fixtures
+`crates/cli/tests/hw_sweep/unit-master-stage-bootloader.tsv` and
+`unit-slave-stage-bootloader.tsv`): every word read on both chips. 12 words differ from emu-xy on
+the master and 8 on the slave, each in `known-stage-bootloader.tsv` and
+`known-stage-bootloader-slave.tsv` with the stage its value comes from. waffle-boot's source
+writes none of them, so each value is there before it runs: `RCU0_STAT` bit 13 (both chips),
+`CGU0` +014 (`7600`), `PADS0_PCFG0` (1) and the core word `1fc09000` (1) are a reset value or the
+ROM's or the factory first stage's; `DMC0_STAT` the DDR controller's state after the first stage
+set it up; `L1DM_DSTAT` (both) and the slave's `DCPLB_FAULT_ADDR` (`c`) a fault recorded before
+the held mode; the ports and PINTs the board's pin levels and the edges latched since reset. The
+slave's `RCU0` +024 read `2201`, its `RCU0_STAT` read just before, not `SVECT0`: the master read
+`SVECT0` there at the same point and the slave did under the test OS, so the aliasing stays and
+the word is listed to be read again. `SMC0`'s +000, its bank controls and `EVT_OVERRIDE`, which
+an earlier comparison listed, already read as the unit.
 
 The read pass reads the registers under the test OS, after the factory first stage, waffle-boot
 and the test OS have each set some. This pass reads a short list of them one stage earlier, at
@@ -1063,7 +1107,7 @@ the unit then `--resume` after the power switch (left out, never sent again), a 
 lost, the guard, a failed bridge word, the dry run opening nothing, and (with `WAFFLE_BOOT_DIR`)
 that the frames and the session names are waffle-boot's.
 
-### At the unit (not yet run)
+### At the unit (run on 2026-12-20)
 
 Before the unit: `export WAFFLE_BOOT_DIR=...`, `sweep.py plan --stage bootloader` and the same
 with `--core slave` (the lists), and the two `emu --stage bootloader` runs.
@@ -1093,7 +1137,11 @@ switch it off with the power switch and on again, steps 2 and 3 again, and the s
 
 ## The core timer (`--pass case-coretimer`)
 
-Not yet run on a unit. Built and tested in emu-xy and against the stand-in monitor only.
+Run on a unit on 2026-12-20 with waffle-boot 0.9.66 (the fixtures
+`crates/cli/tests/hw_sweep/unit-master-p2-case-coretimer.tsv`, and the runs before the whole pass,
+`-case-coretimer-unarmed` (K0 alone) and `-case-coretimer-k3` (K3 alone)): no difference from
+emu-xy under the default. With `--reference-compatible` only the `IMASK` reads differ (`8800`,
+the reference's reading; `known-case-coretimer*.tsv`).
 
 A case pass of its own (`cases/coretimer.case`, `build/cases-case-coretimer.bin`) on the core
 timer: `TCNTL`, `TPERIOD`, `TSCALE`, `TCOUNT` and its latch, `ILAT` bit 6 (IVTMR). The other
@@ -1151,7 +1199,7 @@ wrong write to the SEC's fault registers can reset the chip. Neither can be show
 routine's side, so `writes.tsv` keeps SEC0 denied to every tier. What can be had without a
 write is in `case-timer6`'s U0 (`SEC0_SCTL16` to `19` and `SSTAT16` to `19`, read only).
 
-### At the unit (not yet run)
+### At the unit (run on 2026-12-20)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3.
 

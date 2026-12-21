@@ -1,0 +1,10 @@
+# hw-sweep known differences, case pass case-coretimer: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-coretimer.tsv against emu-xy's pass on the timed tier (sweep.py emu --pass
+# case-coretimer --timed, the default; or --reference-compatible --timed; then compare --known).
+# Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+K0	5	IMASK reads 8800 with the reference-compatible setting ([strict] imask_hardware = false), as the reference boot emulator has it; the unit reads bits 4:0 set (881f), as emu-xy's default does	none: the reference's reading	reference-compatible
+K1	1	the routine's IMASK check reads 8800 with the reference-compatible setting ([strict] imask_hardware = false); the unit reads 881f, as emu-xy's default does	none: the reference's reading	reference-compatible
+K2	1	the routine's IMASK check reads 8800 with the reference-compatible setting ([strict] imask_hardware = false); the unit reads 881f, as emu-xy's default does	none: the reference's reading	reference-compatible
+K3	1	the routine's IMASK check reads 8800 with the reference-compatible setting ([strict] imask_hardware = false); the unit reads 881f, as emu-xy's default does	none: the reference's reading	reference-compatible
+K4	1	the routine's IMASK check reads 8800 with the reference-compatible setting ([strict] imask_hardware = false); the unit reads 881f, as emu-xy's default does	none: the reference's reading	reference-compatible

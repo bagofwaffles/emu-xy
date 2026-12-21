@@ -205,6 +205,20 @@ class KnownSettings(unittest.TestCase):
         self.assertEqual(meta['setting'], 'hardware-true')
         self.assertNotIn('strict', meta)
 
+    def test_the_stage_pass_names_its_setting(self):
+        spec = sweep.stage_spec('bootloader', 'master')
+        self.assertNotIn('setting', sweep.stage_meta(spec))
+        meta = sweep.stage_meta(spec, 'emu', bootloader=os.devnull)
+        self.assertEqual(meta['setting'], 'hardware-true')
+        self.assertNotIn('strict', meta)
+        sweep.STRICT_KEYS.append('hardware_true = false')
+        try:
+            meta = sweep.stage_meta(spec, 'emu', bootloader=os.devnull)
+        finally:
+            sweep.STRICT_KEYS.clear()
+        self.assertEqual((meta['setting'], meta['strict']),
+                         ('reference-compatible', 'hardware_true=false'))
+
     def test_entries_hold_under_their_setting(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, 'known.tsv')

@@ -1,0 +1,6 @@
+# hw-sweep known differences, case pass case-timer6: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-timer6.tsv against emu-xy's pass on the timed tier (sweep.py emu --pass
+# case-timer6 --timed, the default; or --reference-compatible --gp-timer-hardware --timed; then
+# compare --known). Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+U0	9	TMR6_CNT read 216 (534) on the unit: the count timer 6 held from the U2 run before it on the same boot (README, step 5 then 6), whose abrupt stop came 4534 counts after its start, 534 into its second period; U0 after a power-on read 1 (unit-master-p2-case-timer6-unarmed.tsv), as emu-xy, whose pass starts from a fresh boot, reads it	a pass that runs U2 before U0 on the same boot, or none needed: the model holds the count of a stop (timer.rs, timer6_holds_the_count_of_an_abrupt_stop)	

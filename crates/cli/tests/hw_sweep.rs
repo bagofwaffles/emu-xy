@@ -8,7 +8,11 @@
 //! other registers, SPORT0, EPPI0, four CAN mailboxes of each CAN, CNT0, HADC0), the timer
 //! cases (`tools/hw-sweep/cases/timer.case`: timer 7 driven through starts, stops, requests and
 //! errors, with the core cycle of every record), and the slave's read pass
-//! (`unit-slave-p2-read.tsv`, read through the master monitor's PEEK).
+//! (`unit-slave-p2-read.tsv`, read through the master monitor's PEEK). Those of 2026-12-20: the
+//! second timer set's and timer 6's cases (`case-timer2`, `case-timer6` with its `-u2` and
+//! `-unarmed` runs), the core timer's (`case-coretimer`, `-k3`, `-unarmed`), the single-bit mask
+//! pass (`mask-bits`) and the boot stage's read pass at waffle-boot's held mode on both chips
+//! (`unit-master-stage-bootloader.tsv`, `unit-slave-stage-bootloader.tsv`).
 //!
 //! - **The fixtures** are whole and masked: each header names its pass and the chain with the
 //!   images' SHA-256 prefixes, every row is a record, and no row a masked or skipped range of
@@ -880,4 +884,183 @@ fn the_emulator_case_timer_pass_matches_the_unit_reference_compatible() {
             "--timed",
         ],
     );
+}
+
+/// The records of 2026-12-20 (waffle-boot 0.9.66): the second timer set's and timer 6's cases,
+/// the core timer's, each with the runs of one case before the whole pass (`-u2`, `-k3`, and the
+/// unarmed read-only case, `-unarmed`), the single-bit mask pass and the boot stage's read pass
+/// on both chips.
+const FIXTURES_2026_12_20: [(&str, &str); 10] = [
+    ("master-p2-case-timer2", "case-timer2"),
+    ("master-p2-case-timer6", "case-timer6"),
+    ("master-p2-case-timer6-u2", "case-timer6"),
+    ("master-p2-case-timer6-unarmed", "case-timer6"),
+    ("master-p2-case-coretimer", "case-coretimer"),
+    ("master-p2-case-coretimer-k3", "case-coretimer"),
+    ("master-p2-case-coretimer-unarmed", "case-coretimer"),
+    ("master-p2-mask-bits", "mask-bits"),
+    ("master-stage-bootloader", "stage-bootloader"),
+    ("slave-stage-bootloader", "stage-bootloader"),
+];
+
+/// Each of them is a unit's whole record: its header names the pass and the chain's images, no
+/// unit label; every case ran to its end and every register a case or the mask pass put back
+/// held; every word of the mask and stage passes read.
+#[test]
+fn the_2026_12_20_fixtures_are_whole() {
+    for (name, pass) in FIXTURES_2026_12_20 {
+        let f = records(&fixture_named(name));
+        assert_eq!(
+            f.head.get("side").map(String::as_str),
+            Some("unit"),
+            "{name}"
+        );
+        assert_eq!(f.head.get("pass").map(String::as_str), Some(pass), "{name}");
+        assert!(!f.head.contains_key("unit"), "{name}: no unit label");
+        let chain = f.head.get("chain").expect("a chain header");
+        assert!(chain_sha(chain, "waffle-boot").is_some(), "{name}");
+        assert!(!f.rows.is_empty(), "{name}");
+        for ((a, w, step), (res, _, class)) in &f.rows {
+            assert_eq!(*w, 32, "{name} {step}");
+            let ok = match step.split('.').nth(1).unwrap_or("") {
+                "end" => res == "done",
+                // a case's restore, or the mask pass's (its class says it held)
+                "restore" => res == "held" || (res == "ok" && class == "restore=held"),
+                "stop" => res == "stopped",
+                _ => matches!(res.as_str(), "ok" | "wrote" | "saved" | "held"),
+            };
+            assert!(ok, "{name} {a:08x} {step}: {res}");
+        }
+    }
+}
+
+/// The single-bit pass kept, of each register, the bits its measured write mask gives and only
+/// those, each bit alone (the ones write of bit n read back bit n or 0, the zeros write 0).
+#[test]
+fn the_single_bit_pass_agrees_with_the_write_masks() {
+    let f = records(&fixture_named("master-p2-mask-bits"));
+    let mut regs = std::collections::BTreeSet::new();
+    for ((a, _, step), (res, val, _)) in &f.rows {
+        let (bit, kind) = step.split_once('.').unwrap();
+        let bit: u32 = bit.strip_prefix('b').unwrap().parse().unwrap();
+        let v = u32::from_str_radix(val, 16).unwrap();
+        assert_eq!(res, "ok", "{a:08x} {step}");
+        let kept = bus::WriteMasks::bf703()
+            .kept(*a)
+            .expect("a write mask for each register of the pass");
+        match kind {
+            "ones" => assert_eq!(v, kept & (1 << bit), "{a:08x} {step}"),
+            "zeros" => assert_eq!(v, 0, "{a:08x} {step}"),
+            _ => {}
+        }
+        regs.insert(*a);
+    }
+    assert_eq!(regs.len(), 6, "{regs:x?}");
+}
+
+/// emu-xy's run of a 2026-12-20 record's pass (`args`) against its fixture and known list.
+fn emulator_matches_2026_12_20(name: &str, args: &[&str], reference: bool) {
+    let known = name
+        .strip_prefix("master-p2-")
+        .unwrap_or(match name {
+            "master-stage-bootloader" => "stage-bootloader",
+            _ => "stage-bootloader-slave",
+        })
+        .to_string();
+    if reference {
+        emulator_matches_reference_compatible(name, &known, args);
+    } else {
+        emulator_matches(name, &known, args);
+    }
+}
+
+#[test]
+fn the_emulator_case_timer2_pass_matches_the_unit() {
+    let a = ["emu", "--pass", "case-timer2", "--timed"];
+    emulator_matches_2026_12_20("master-p2-case-timer2", &a, false);
+}
+
+/// The second timer set's and timer 6's cases with the reference's readings and the GP timers'
+/// hardware-true rules, as `case-timer`.
+#[test]
+fn the_emulator_case_timer2_pass_matches_the_unit_reference_compatible() {
+    let a = [
+        "emu",
+        "--pass",
+        "case-timer2",
+        "--gp-timer-hardware",
+        "--timed",
+    ];
+    emulator_matches_2026_12_20("master-p2-case-timer2", &a, true);
+}
+
+#[test]
+fn the_emulator_case_timer6_passes_match_the_unit() {
+    for (name, cases) in [("", None), ("-u2", Some("U2")), ("-unarmed", Some("U0"))] {
+        let mut a = vec!["emu", "--pass", "case-timer6", "--timed"];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-timer6{name}"), &a, false);
+    }
+}
+
+#[test]
+fn the_emulator_case_timer6_passes_match_the_unit_reference_compatible() {
+    for (name, cases) in [("", None), ("-u2", Some("U2")), ("-unarmed", Some("U0"))] {
+        let mut a = vec![
+            "emu",
+            "--pass",
+            "case-timer6",
+            "--gp-timer-hardware",
+            "--timed",
+        ];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-timer6{name}"), &a, true);
+    }
+}
+
+#[test]
+fn the_emulator_case_coretimer_passes_match_the_unit() {
+    for (name, cases) in [("", None), ("-k3", Some("K3")), ("-unarmed", Some("K0"))] {
+        let mut a = vec!["emu", "--pass", "case-coretimer", "--timed"];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-coretimer{name}"), &a, false);
+    }
+}
+
+#[test]
+fn the_emulator_case_coretimer_passes_match_the_unit_reference_compatible() {
+    for (name, cases) in [("", None), ("-k3", Some("K3")), ("-unarmed", Some("K0"))] {
+        let mut a = vec!["emu", "--pass", "case-coretimer", "--timed"];
+        a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
+        emulator_matches_2026_12_20(&format!("master-p2-case-coretimer{name}"), &a, true);
+    }
+}
+
+#[test]
+fn the_emulator_mask_bits_pass_matches_the_unit() {
+    let a = ["emu", "--pass", "mask-bits"];
+    emulator_matches_2026_12_20("master-p2-mask-bits", &a, false);
+}
+
+#[test]
+fn the_emulator_mask_bits_pass_matches_the_unit_reference_compatible() {
+    let a = ["emu", "--pass", "mask-bits"];
+    emulator_matches_2026_12_20("master-p2-mask-bits", &a, true);
+}
+
+/// The boot stage's read pass at waffle-boot's held mode, both chips.
+#[test]
+fn the_emulator_stage_passes_match_the_unit() {
+    let a = ["emu", "--stage", "bootloader"];
+    emulator_matches_2026_12_20("master-stage-bootloader", &a, false);
+    let a = ["emu", "--stage", "bootloader", "--core", "slave"];
+    emulator_matches_2026_12_20("slave-stage-bootloader", &a, false);
+}
+
+#[test]
+fn the_emulator_stage_passes_match_the_unit_reference_compatible() {
+    let a = ["emu", "--stage", "bootloader"];
+    emulator_matches_2026_12_20("master-stage-bootloader", &a, true);
+    let a = ["emu", "--stage", "bootloader", "--core", "slave"];
+    emulator_matches_2026_12_20("slave-stage-bootloader", &a, true);
 }

@@ -1,0 +1,6 @@
+# hw-sweep known differences, case pass case-timer2: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-timer2.tsv against emu-xy's pass on the timed tier (sweep.py emu --pass
+# case-timer2 --timed, the default; or --reference-compatible --gp-timer-hardware --timed; then
+# compare --known). Format as known-case-timer.tsv. None: T8m's STAT_ILAT, which read 80 once
+# unmasked on the unit, is the PER error coming again at each rollover (docs/devices/timer.md).
+case	step	reason	removes	setting

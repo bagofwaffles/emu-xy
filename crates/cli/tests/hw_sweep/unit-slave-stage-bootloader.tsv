@@ -1,0 +1,31 @@
+# hw-sweep 1
+# side unit
+# core slave
+# point bootloader-held
+# pass stage-bootloader
+# probe developer-requests v1
+# plan stage-bootloader e63d82ed4ab247c6
+# chain first-stage=factory waffle-boot=437f51098485f93e
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+1fc00000	32	r	ok	11800000	-
+1fc00008	32	r	ok	00020000	-
+1fc0000c	32	r	ok	0000000c	-
+1fc02100	32	r	ok	00008000	-
+1fc09000	32	r	ok	00000001	-
+20000004	32	r	ok	00002201	-
+20000024	32	r	ok	00002201	-
+20000060	32	r	ok	00410000	-
+20005a00-20005b34	32	r	ok	00000002	-
+20006800	32	r	ok	00000500	-
+200c8800	32	r	ok	00000500	-
+2005d01c	32	r	ok	01000000	-
+2005d02c	32	r	ok	01000000	-
+2005d03c	32	r	ok	01000000	-
+200c0008	32	r	ok	03402005	-
+20040100-20040108	32	r	ok	00003ff0	-
+2004010c	32	r	ok	00004004	-
+20040110-20040120	32	r	ok	00000004	-
+20040124-2004012c	32	r	ok	00004000	-
+20040130	32	r	ok	055aaa00	-
+20040404	32	r	ok	00000001	-

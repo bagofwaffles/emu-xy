@@ -1,0 +1,5 @@
+# hw-sweep known differences, case pass case-timer6 unarmed (U0 alone, after a power-on):
+# crates/cli/tests/hw_sweep/unit-master-p2-case-timer6-unarmed.tsv against emu-xy's (sweep.py emu
+# --pass case-timer6 --cases U0 --timed; or --reference-compatible --gp-timer-hardware). Format as
+# known-case-timer.tsv. None: TMR6_CNT reads 1 on both.
+case	step	reason	removes	setting

@@ -1,0 +1,19 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-coretimer
+# probe f2a5029560bc5439 v1
+# plan case-coretimer 4e2fb8f82e5bace5
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	K0.pin	ok	00004040	mux=30002000
+1fc03000	32	K0.1.0	ok	00000000	op=rd,cyc=771,rule=exact:value=00000000
+1fc03004	32	K0.2.0	ok	00000000	op=rd,cyc=1343,rule=exact:value=00000000
+1fc03008	32	K0.3.0	ok	00000000	op=rd,cyc=1901,rule=exact:value=00000000
+1fc0300c	32	K0.4.0	ok	00000000	op=rd,cyc=2467,rule=exact:value=00000000
+1fc02104	32	K0.5.0	ok	0000881f	op=rd,cyc=3011,rule=exact:value=0000881f
+1fc02108	32	K0.6.0	ok	00008000	op=rd,cyc=3543,rule=report
+1fc0210c	32	K0.7.0	ok	00000000	op=rd,cyc=4075,rule=exact:value=00000000
+00000000	32	K0.end	done	00000000	cyc=4495

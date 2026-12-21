@@ -1,0 +1,43 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-timer6
+# probe 44f006e9a53f0ccf v1
+# plan case-timer6 5eb7d789647f3901
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	U2.pin	ok	00004040	mux=30002000
+20043120	32	U2.1.0	saved	00000000	op=save,cyc=1026,rule=exact
+20043128	32	U2.2.0	saved	00000000	op=save,cyc=1762,rule=exact
+2004312c	32	U2.3.0	saved	00000000	op=save,cyc=2372,rule=exact
+20043130	32	U2.4.0	saved	00000000	op=save,cyc=2966,rule=exact
+2004301c	32	U2.5.0	saved	000000ff	op=save,cyc=3586,rule=exact
+20043020	32	U2.6.0	saved	000000ff	op=save,cyc=4148,rule=exact
+20043010	32	U2.7.0	saved	00000000	op=save,cyc=4694,rule=exact
+20043120	32	U2.8.0	wrote	0000083c	op=wr,cyc=5480,rule=exact
+20043128	32	U2.9.0	wrote	00000fa0	op=wr,cyc=6060,rule=exact
+2004312c	32	U2.10.0	wrote	00000001	op=wr,cyc=6744,rule=exact
+20043130	32	U2.11.0	wrote	00000000	op=wr,cyc=7342,rule=exact
+20043008	32	U2.13.0	wrote	00000040	op=wr,cyc=8250,rule=exact,label=start
+20043128	32	U2.15.0	wrote	00001f40	op=wr,cyc=11218,rule=exact,label=write
+20043128	32	U2.16.0	ok	00000fa0	op=rd,cyc=11854,rule=report
+20043128	32	U2.17.0	ok	00001f40	op=poll,cyc=24294,reads=84,rule=time:from=start:sclk=4000:tol=50
+20043124	32	U2.18.0	ok	0000008e	op=rd,cyc=24830,rule=report
+00000000	32	U2.19.0	ok	000043f3	op=sti,cyc=25045,rule=report
+20043014	32	U2.20.0	wrote	00000040	op=wr,cyc=25758,rule=exact
+2004300c	32	U2.21.0	wrote	00000040	op=wr,cyc=26388,rule=exact
+20043004	32	U2.22.0	ok	00000000	op=poll,cyc=26920,reads=1,rule=exact
+2004302c	32	U2.23.0	wrote	00000040	op=wr,cyc=27490,rule=exact
+20043004	32	U2.stop	stopped	00000000	-
+20043130	32	U2.restore	held	00000000	saved=00000000
+2004312c	32	U2.restore	held	00000000	saved=00000000
+20043128	32	U2.restore	held	00000000	saved=00000000
+20043120	32	U2.restore	held	00000000	saved=00000000
+20043020	32	U2.restore	held	000000ff	saved=000000ff
+2004301c	32	U2.restore	held	000000ff	saved=000000ff
+20043010	32	U2.restore	held	00000000	saved=00000000
+20043030	32	U2.restore	held	00000000	saved=00000000
+2004302c	32	U2.restore	held	00000000	saved=00000000
+00000000	32	U2.end	done	00000000	cyc=36998

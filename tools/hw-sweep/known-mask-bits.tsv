@@ -1,0 +1,5 @@
+# hw-sweep known differences, the single-bit mask pass: crates/cli/tests/hw_sweep/
+# unit-master-p2-mask-bits.tsv against emu-xy's pass (sweep.py emu --pass mask-bits, either
+# setting; compare --known). Format and rules as known.tsv. None: each register keeps the bits
+# crates/bus/src/measured/write_masks.tsv gives it.
+addr	width	kind	mask	reason	removes	setting

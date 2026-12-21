@@ -6045,12 +6045,17 @@ def stage_lines(spec):
 
 
 def stage_meta(spec, side='unit', label=None, bootloader=None):
-    return dict(side=side, core=spec['core'], point='bootloader-held', pass_=spec['name'],
+    meta = dict(side=side, core=spec['core'], point='bootloader-held', pass_=spec['name'],
                 probe='developer-requests v1', plan='%s %s' % (spec['name'], spec['plan_hash']),
                 chain='first-stage=%s waffle-boot=%s' % (
                     'factory' if side == 'unit' else 'emu-xy',
                     sha16(bootloader) if bootloader else 'unknown'),
                 unit=label, emu_xy=git_commit() if side == 'emu' else None)
+    if side == 'emu':
+        if STRICT_KEYS:
+            meta['strict'] = ' '.join(k.replace(' ', '') for k in STRICT_KEYS)
+        meta['setting'] = current_setting()
+    return meta
 
 
 def stage_rows(spec, values):

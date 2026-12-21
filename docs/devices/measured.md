@@ -292,7 +292,7 @@ a bit the HRM calls reserved are left as they were and listed in `known-mask-2.t
 | `EPPI0_IMSK` | bits 7:0 | bits 7:0 | Table 32-61 |
 | `CNT0_STAT` | nothing | nothing | Table 24-15 (W1C and read-only) |
 | `HADC0_CHAN_MSK`, `IMSK`, `STAT` | bits 15:0, 17:0, nothing | the same | Tables 34-7, 34-10, 34-11 |
-| `SPORT0_CTL2_A`/`_B`, `EPPI0_CTL2`, `CNT0_CFG`, `CNT0_IMSK`, `CNT0_DEBNCE` | bits the HRM gives as reserved too (`known-mask-2.tsv`) | every bit, as before | Tables 31-21, 31-22, 32-50, 24-8, 24-12, 24-11 |
+| `SPORT0_CTL2_A`/`_B`, `EPPI0_CTL2`, `CNT0_CFG`, `CNT0_IMSK`, `CNT0_DEBNCE` | bits the HRM gives as reserved too: 2:0, 2:0, 1:0, `0001BFFE`, 14:0, `0000801F` | those bits, each kept alone in the single-bit pass (2026-12-20; `CNT0_CFG` also bit 0, `EN`, R/W in the table and never written by a pass) | Tables 31-21, 31-22, 32-50, 24-8, 24-12, 24-11 |
 | `TIMER0_STAT_ILAT` | nothing (W1C) | the same with `[strict] gp_timer_hardware` only ([timer.md](timer.md)) | Table 21-31 |
 | CAN mailbox words | every bit of the pattern | every bit, as before | |
 
@@ -651,6 +651,47 @@ run normally with all of them on, and what moves is the factory chain's timing t
 timers' first request, which is the unit's behaviour. What argued for the old default was only
 the reference replay, whose `STAT`, `INEN` and `STAT_ILAT` reads were recorded from the
 reference emulator, not from a unit; it now sets the reference-compatible setting itself.
+
+## The unit records of 2026-12-20
+
+Five more passes ran on a unit on 2026-12-20 with waffle-boot 0.9.66 (fixtures in
+`crates/cli/tests/hw_sweep/`, README sections of each):
+
+- **Second timer set** (`case-timer2`, `case-timer6`, with timer 6's U2 alone and U0 unarmed
+  before the whole pass): T6's tolerance is met with 250 counts (unit 134); T8m showed that
+  `ERR_TYPE` loads with the timer masked and that a masked error leaves no `STAT_ILAT` latch, but
+  `PER` 1 latches it as soon as `STAT_IMSK` unmasks the running timer: the `PER` error comes
+  again at each rollover (Table 21-10), which the hardware-true timer rules now model
+  ([timer.md](timer.md)). U0's `TMR6_CNT` `0x216` in the whole pass is the count timer 6 held
+  from the U2 run before it on the same boot; after a power-on it read 1, as emu-xy does.
+- **Core timer** (`case-coretimer`, with K0 unarmed and K3 alone): as emu-xy under the default.
+- **Single-bit masks** (`mask-bits`): each of tier 2's unexplained bits is storage kept alone, so
+  the six registers' kept bits are now write masks (above).
+- **The boot stage** (`stage-bootloader`, at waffle-boot's held mode, both chips): every word that
+  still differs is there before waffle-boot runs, as its source writes none of them: `RCU0_STAT`
+  bit 13 (both chips; Table 35-16, pp. 1866-1867, does not list it), `CGU0` +`0x014` `0x7600`,
+  `PADS0_PCFG0` 1 and the core word at `0x1FC09000` (1) are reset values or the ROM's or the
+  factory first stage's; `DMC0_STAT` the DDR controller's state after the first stage set it up;
+  `L1DM_DSTAT` `0x20000` (both chips) with the slave's fault address `0xC` a fault recorded before
+  the held mode; the port and PINT words the boards' pins. None is modelled from this alone: a
+  reset value cannot be told from the first stage's write without a read before any stage. The
+  slave's `RCU0` +`0x24` read `0x2201` (its `RCU0_STAT`, read just before) where the master read
+  `SVECT0`: listed to be read again; `SVECT1`'s aliasing stays.
+
+The counts, each pass under both settings (the timer cases reference-compatible with
+`gp_timer_hardware`, as `case-timer`):
+
+| Pass | Rows | Differences, reference-compatible | Differences, hardware-true |
+| --- | --- | --- | --- |
+| mask tier 2 (after the new write masks) | 476 | 25 | 24 |
+| mask-bits | 764 | 0 | 0 |
+| case-timer2 (timed) | 3 cases | 0 | 0 |
+| case-timer6 (timed) | 5 cases | 1 known | 1 known |
+| case-timer6 U2, U0 unarmed | 1 case each | 0 | 0 |
+| case-coretimer (timed) | 5 cases | 5 known (`IMASK`) | 0 |
+| case-coretimer K3, K0 unarmed | 1 case each | 1 known each (`IMASK`) | 0 |
+| stage-bootloader, master | 173 | 27 | 12 |
+| stage-bootloader, slave | 106 | 10 | 8 |
 
 ## The check
 

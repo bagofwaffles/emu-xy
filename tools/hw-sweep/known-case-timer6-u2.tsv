@@ -1,0 +1,4 @@
+# hw-sweep known differences, case pass case-timer6 with U2 alone: crates/cli/tests/hw_sweep/
+# unit-master-p2-case-timer6-u2.tsv against emu-xy's (sweep.py emu --pass case-timer6 --cases U2
+# --timed; or --reference-compatible --gp-timer-hardware). Format as known-case-timer.tsv. None.
+case	step	reason	removes	setting

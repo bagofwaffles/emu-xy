@@ -1,0 +1,42 @@
+# hw-sweep 1
+# side unit
+# core master
+# point p2-monitor
+# pass case-coretimer
+# probe f2a5029560bc5439 v1
+# plan case-coretimer ec9a50667c2cc6db
+# chain first-stage=factory waffle-boot=437f51098485f93e testos=b11e9a21b2a5a599 start=ram-boot
+# masked reads.tsv b07da10405ac58e2
+addr	width	step	result	value	class
+20040000	32	K3.pin	ok	00004040	mux=30002000
+1fc02104	32	K3.1.0	ok	0000881f	op=check,cyc=808,rule=exact
+1fc03000	32	K3.2.0	saved	00000000	op=save,cyc=1651,rule=exact
+1fc03004	32	K3.3.0	saved	00000000	op=save,cyc=2281,rule=exact
+1fc03008	32	K3.4.0	saved	00000000	op=save,cyc=2903,rule=exact
+1fc0300c	32	K3.5.0	saved	00000000	op=save,cyc=3501,rule=exact
+1fc03000	32	K3.6.0	wrote	00000001	op=wr,cyc=4227,rule=exact
+1fc03008	32	K3.7.0	wrote	00000000	op=wr,cyc=4765,rule=exact
+1fc03004	32	K3.8.0	wrote	00000fa0	op=wr,cyc=5311,rule=exact
+1fc0300c	32	K3.9.0	wrote	00000fa0	op=wr,cyc=5841,rule=exact
+1fc0210c	32	K3.10.0	wrote	00000040	op=wr,cyc=6367,rule=exact
+1fc03000	32	K3.12.0	wrote	00000003	op=wr,cyc=7273,rule=exact,label=start
+1fc03000	32	K3.13.0	ok	0000000b	op=poll,cyc=11373,reads=24,rule=time:from=start:sclk=1000:tol=50
+00000000	32	K3.14.0	ok	00001331	op=sti,cyc=11583,rule=report
+1fc0300c	32	K3.15.0	ok	00000000	op=rd,cyc=12499,rule=exact:value=00000000
+1fc0210c	32	K3.16.0	ok	00000040	op=rd,cyc=13045,rule=exact:value=00000040
+1fc03000	32	K3.17.0	ok	0000000b	op=rd,cyc=13603,rule=report
+1fc03000	32	K3.18.0	wrote	00000001	op=wr,cyc=14187,rule=exact
+1fc03000	32	K3.19.0	ok	00000001	op=rd,cyc=14739,rule=exact:value=00000001
+1fc0210c	32	K3.20.0	wrote	00000040	op=wr,cyc=15269,rule=exact
+1fc0210c	32	K3.21.0	ok	00000000	op=rd,cyc=15797,rule=exact:value=00000000
+1fc03000	32	K3.22.0	wrote	00000001	op=wr,cyc=16391,rule=exact
+1fc03000	32	K3.23.0	wrote	00000000	op=wr,cyc=16977,rule=exact
+1fc0210c	32	K3.24.0	wrote	00000040	op=wr,cyc=17491,rule=exact
+20043004	32	K3.stop	stopped	00000000	-
+20043010	32	K3.restore	held	00000000	saved=00000000
+1fc03000	32	K3.restore	held	00000000	saved=00000000
+1fc03004	32	K3.restore	held	00000000	saved=00000000
+1fc03008	32	K3.restore	held	00000000	saved=00000000
+1fc0300c	32	K3.restore	held	00000000	saved=00000000
+1fc0210c	32	K3.restore	held	00000000	saved=00000000
+00000000	32	K3.end	done	00000000	cyc=24605
