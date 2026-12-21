@@ -164,7 +164,7 @@ def main():
         v = resets.get((addr, name))
         out.append('%08x\t%d\t%s\t%s\t%s\t%s' % (addr, w, src, inst, name,
                                                  '-' if v is None else '%08x' % v))
-    with open(a.out, 'w') as f:
+    with open(a.out, 'w', newline='\n') as f:
         f.write('\n'.join(out) + '\n')
     insts = sorted({r[1] for r in rows})
     by = {}

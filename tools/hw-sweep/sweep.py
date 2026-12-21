@@ -283,7 +283,7 @@ def plan(core='master'):
     data = plan_bytes(blocks)
     with open(os.path.join(BUILD, 'plan-%s.bin' % core), 'wb') as f:
         f.write(data)
-    with open(os.path.join(BUILD, 'plan-%s.json' % core), 'w') as f:
+    with open(os.path.join(BUILD, 'plan-%s.json' % core), 'w', newline='\n') as f:
         json.dump([[name, [[a, n, c, r['reason'] if r else None] for a, n, c, r in lst]]
                    for name, lst in blocks], f)
     n = sum(len(lst) for _, lst in blocks)
@@ -372,10 +372,10 @@ def assemble(src, stem, entry, core):
     tc = toolchain()
     os.makedirs(BUILD, exist_ok=True)
     s = os.path.join(BUILD, stem + '.s')
-    with open(s, 'w') as f:
+    with open(s, 'w', newline='\n') as f:
         f.write(src)
     ld = os.path.join(BUILD, stem + '.ld')
-    with open(ld, 'w') as f:
+    with open(ld, 'w', newline='\n') as f:
         f.write('OUTPUT_FORMAT("elf32-bfin")\nOUTPUT_ARCH(bfin)\nENTRY(%s)\n'
                 'SECTIONS\n{\n\t. = %#x;\n\t.text : { *(.text.entry) *(.text) }\n'
                 '\t.data : { *(.data) }\n\t_image_end = .;\n}\n' % (entry, BASE))
@@ -395,7 +395,7 @@ def assemble(src, stem, entry, core):
                 sha=hashlib.sha256(data).hexdigest()[:16], core=core)
     if BASE + len(data) > PLAN_ADDR:
         sys.exit('the routine runs into the plan at %#x' % PLAN_ADDR)
-    with open(os.path.join(BUILD, stem + '.json'), 'w') as f:
+    with open(os.path.join(BUILD, stem + '.json'), 'w', newline='\n') as f:
         json.dump(info, f, indent=1)
     print('build/%s.bin: %d bytes, entry %#x, sha256 %s'
           % (stem, len(data), info['entry'], info['sha']))
@@ -712,9 +712,9 @@ def emu_prepare(bootloader, testos, run_dir, path='ram-boot', start_ms=None):
 def emu_run(run_dir, reqs, pre, start, interp=False, label='', run_keys=(), cpu=None):
     """Run emu-xy on `reqs` sent open loop from `start`; the run's output directory."""
     text, end = script(reqs, start, pre)
-    with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
+    with open(os.path.join(run_dir, 'script.txt'), 'w', newline='\n') as f:
         f.write(text)
-    with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
+    with open(os.path.join(run_dir, 'board.toml'), 'w', newline='\n') as f:
         f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, interp, run_keys,
                            cpu))
     out_dir = os.path.join(run_dir, 'out')
@@ -972,7 +972,7 @@ def write_records(path, meta, rows):
     lines.append('addr\twidth\tstep\tresult\tvalue\tclass')
     for a, n, step, res, val, cls in rows:
         lines.append('%08x\t%d\t%s\t%s\t%s\t%s' % (a, 8 * n, step, res, val, ','.join(cls) or '-'))
-    with open(path, 'w') as f:
+    with open(path, 'w', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
 
 
@@ -1659,7 +1659,7 @@ def pass_spec(name, core='master', records=None, clear=False, only=None):
         stem = os.path.join(BUILD, 'plan-%s-%s' % (core, name))
         with open(stem + '.bin', 'wb') as f:
             f.write(plan_data)
-        with open(stem + '.json', 'w') as f:
+        with open(stem + '.json', 'w', newline='\n') as f:
             json.dump([[n, [[a, k, c, (r or {}).get('reason') or (r or {}).get('name')]
                             for a, k, c, r in lst]] for n, lst in blocks], f)
         print('build/plan-%s-%s.bin: %d blocks, %d entries, %d bytes'
@@ -3328,7 +3328,7 @@ def mask_records(src, dst, reads_path=None, compact=False):
         head.append('# masked reads.tsv %s' % hashlib.sha256(f.read()).hexdigest()[:16])
     if compact:
         rows = compact_lines(rows)
-    with open(dst, 'w') as f:
+    with open(dst, 'w', newline='\n') as f:
         f.write('\n'.join(head + ['addr\twidth\tstep\tresult\tvalue\tclass']
                           + ['\t'.join(p) for p in rows]) + '\n')
     return changed
@@ -3421,7 +3421,7 @@ def write_reset_values(unit_path, emu_path, out):
              % (hdr.get('core', '?'), hdr.get('point', '?'), hdr.get('chain', '?')),
              'addr\twidth\tvalue\tname']
     lines += ['%08x\t%d\t%08x\t%s' % v for v in vals]
-    with open(out, 'w') as f:
+    with open(out, 'w', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
     return vals
 
@@ -3442,7 +3442,7 @@ def write_read_faults(records_paths, out):
     lines += ['# Byte ranges, both ends included: a read of any width touching one raises %s.'
               % READ_FAULT, 'start\tend']
     lines += ['%08x\t%08x' % s for s in spans]
-    with open(out, 'w') as f:
+    with open(out, 'w', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
     return spans
 
@@ -3764,7 +3764,7 @@ class FakeMonitor:
         return data
 
     def cdc_log(self, path):
-        with open(path, 'w') as f:
+        with open(path, 'w', newline='\n') as f:
             f.write('\n'.join(self.log) + '\n')
 
     def request(self, seq, p):
@@ -4749,7 +4749,7 @@ class Session:
     def save_log(self):
         os.makedirs(self.sdir, exist_ok=True)
         tmp = self.log_path + '.new'
-        with open(tmp, 'w') as f:
+        with open(tmp, 'w', newline='\n') as f:
             json.dump(self.log, f, indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
@@ -5312,7 +5312,7 @@ def first_block_report(s, blocks, emu_path):
     emu_path = emu_path or os.path.join(BUILD, 'emu-master-p2-read.tsv')
     lines, diff, have = side_by_side(rows, emu_path)
     path = os.path.join(s.sdir, 'block-0.txt')
-    with open(path, 'w') as f:
+    with open(path, 'w', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
     print('block 0 (%s): %d rows, written beside the emulator\'s to %s' % (blocks[0][0], len(rows),
                                                                          path))
@@ -6122,7 +6122,7 @@ class StageSession:
         return self.link.call(p, STAGE_TIMEOUT)
 
     def save(self, log):
-        with open(self.log_path, 'w') as f:
+        with open(self.log_path, 'w', newline='\n') as f:
             json.dump(log, f, indent=1)
 
     def run(self, resume=False):
@@ -6355,9 +6355,9 @@ def stage_emu(a):
     run_dir = a.run_dir or os.path.join(BUILD, 'emu-run-stage-%s-%s' % (a.stage, a.core))
     emu_prepare(a.bootloader, a.testos, run_dir, 'os')
     text, end = stage_script(spec)
-    with open(os.path.join(run_dir, 'script.txt'), 'w') as f:
+    with open(os.path.join(run_dir, 'script.txt'), 'w', newline='\n') as f:
         f.write(text)
-    with open(os.path.join(run_dir, 'board.toml'), 'w') as f:
+    with open(os.path.join(run_dir, 'board.toml'), 'w', newline='\n') as f:
         f.write(board_file('bootloader.ldr', 'testos.ldr', end + 200_000_000, a.interp, (),
                            a.cpu))
     out_dir = os.path.join(run_dir, 'out')
@@ -6557,7 +6557,7 @@ def main():
         else:
             text, ok = report(a.files[0], a.files[1], a.known)
         if a.out:
-            with open(a.out, 'w') as f:
+            with open(a.out, 'w', newline='\n') as f:
                 f.write(text)
         else:
             sys.stdout.write(text)
