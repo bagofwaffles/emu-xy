@@ -251,7 +251,9 @@ pub struct Timer {
     rules: TimerRules,
     /// Per timer, the count a stopped timer holds.
     held: [u32; TIMERS as usize],
-    /// Per timer, the buffered `PER`, `WID`, `DLY` (index as [`REG_OFFSETS`]).
+    /// Per timer, the buffered `PER`, `WID`, `DLY` (index as [`REG_OFFSETS`]); 0 unless its
+    /// bit of `pend` is set, so that a value no longer waiting is not state (a snapshot without
+    /// the buffers, `TMR3`, then restores the timer exactly).
     buf: [[u32; 3]; TIMERS as usize],
     /// Bit `3 n + r`: timer `n`'s buffered register `r` waits to become active.
     pend: u32,
@@ -429,7 +431,7 @@ impl Timer {
             let b = 1 << (3 * t + r as u32);
             if self.pend & b != 0 {
                 ctx.set_backing_u32(cfg(t) + off, self.buf[t as usize][r]);
-                self.pend &= !b;
+                self.drop_buffer(t, r);
             }
         }
     }
@@ -548,19 +550,24 @@ impl Timer {
         if !Timer::writable(ctx.backing_u32(cfg(t)) & 0xf, r) {
             return false;
         }
-        let b = 1 << (3 * t + r as u32);
         if self.run & (1 << t) == 0 {
-            self.pend &= !b;
+            self.drop_buffer(t, r);
             return true;
         }
         // a value equal to the active one changes nothing at the period's end
-        self.buf[t as usize][r] = v;
         if v == ctx.backing_u32(cfg(t) + REG_OFFSETS[r]) {
-            self.pend &= !b;
+            self.drop_buffer(t, r);
         } else {
-            self.pend |= b;
+            self.buf[t as usize][r] = v;
+            self.pend |= 1 << (3 * t + r as u32);
         }
         false
+    }
+
+    /// Timer `t`'s buffer `r` holds nothing waiting: its pending bit clear and its value 0.
+    fn drop_buffer(&mut self, t: u32, r: usize) {
+        self.pend &= !(1 << (3 * t + r as u32));
+        self.buf[t as usize][r] = 0;
     }
 
     /// An unmasked data request latches `DATA_ILAT` bit `t` and raises the timer's source.
@@ -870,6 +877,16 @@ impl Device for Timer {
             self.stopping = r.get_u32()?;
             self.err_type = r.get_u32()?;
             self.stat_ilat = r.get_u32()?;
+            // a snapshot from before the buffers were kept at 0 when nothing waits may hold a
+            // value taken or matched long ago: not state, so it restores as a timer of now
+            // would hold it
+            for t in 0..TIMERS {
+                for r in 0..REG_OFFSETS.len() {
+                    if self.pend & (1 << (3 * t + r as u32)) == 0 {
+                        self.buf[t as usize][r] = 0;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1782,5 +1799,156 @@ mod tests {
         old[..4].copy_from_slice(b"TMR3");
         t3.restore(&mut old.as_slice()).unwrap();
         assert_eq!((t3.held[1], t3.err_type, t3.run), (1, 0, 0x80));
+    }
+
+    /// The whole bus (registers, timeline, devices) as snapshot bytes.
+    fn bus_bytes(b: &bus::SystemBus) -> Vec<u8> {
+        let mut v = Vec::new();
+        b.snapshot(&mut v).unwrap();
+        v
+    }
+
+    /// The timer's own section.
+    fn timer_bytes(b: &bus::SystemBus, tmr: DeviceId) -> Vec<u8> {
+        let mut v = Vec::new();
+        b.device(tmr).snapshot(&mut v).unwrap();
+        v
+    }
+
+    /// The factory OS's state at its fast-start mark: timer 7 running its 1 ms tick with
+    /// `PER` written again while it runs (the same value, and a new one taken at the period's
+    /// end), nothing else away from reset, so the snapshot is `TMR3`. A board restored from it
+    /// and the board that saved it then stop the timer gracefully, which holds a count and
+    /// makes the snapshot `TMR4` with the buffers in it: both must hold the same bytes. A
+    /// buffer value that no longer waited stayed in the saver and was not in `TMR3`.
+    #[test]
+    fn a_tmr3_snapshot_of_a_timer_whose_buffer_was_used_restores_exactly() {
+        for retake in [false, true] {
+            let (mut a, _la, tmr) = hw7(HW, 2, 100_000, 1, 0);
+            w32(&mut a, RUN_SET, 0x80);
+            run_events(&mut a, 10 * 500);
+            if retake {
+                w32(&mut a, per(7), 50_000);
+                run_events(&mut a, 10 * 100_000);
+                assert_eq!(r32(&mut a, per(7)), 50_000);
+            } else {
+                w32(&mut a, per(7), 100_000);
+            }
+            let saved = bus_bytes(&a);
+            assert_eq!(&timer_bytes(&a, tmr)[..4], b"TMR3", "retake {retake}");
+            let (mut b, _lb, _) = hw7(HW, 2, 100_000, 1, 0);
+            b.restore(&mut saved.as_slice()).unwrap();
+            assert_eq!(bus_bytes(&b), saved, "retake {retake}: at the restore");
+            for x in [&mut a, &mut b] {
+                w32(x, RUN_CLR, 0x80);
+                run_events(x, 10 * 400_000);
+                assert_eq!(r32(x, RUN), 0);
+            }
+            assert_eq!(&timer_bytes(&a, tmr)[..4], b"TMR4");
+            assert_eq!(
+                timer_bytes(&a, tmr),
+                timer_bytes(&b, tmr),
+                "retake {retake}"
+            );
+            assert_eq!(bus_bytes(&a), bus_bytes(&b), "retake {retake}");
+        }
+    }
+
+    /// A `TMR4` snapshot written before the buffers were kept at 0 may hold a value with no
+    /// pending bit: it restores as 0, as the timer would hold it now.
+    #[test]
+    fn an_older_tmr4_snapshot_with_a_used_buffer_restores_it_as_nothing_waiting() {
+        let mut t = Timer::with_default_clock(DeviceId(0));
+        t.held[7] = 100_000;
+        let mut s = Vec::new();
+        t.snapshot(&mut s).unwrap();
+        // the buffers follow the eight held counts; timer 7's PER is the 22nd of 24 words
+        let at = s.len() - (4 * 4 + 24 * 4) + 21 * 4;
+        s[at..at + 4].copy_from_slice(&100_000u32.to_le_bytes());
+        let mut t2 = Timer::with_default_clock(DeviceId(0));
+        t2.restore(&mut s.as_slice()).unwrap();
+        assert_eq!((t2.held[7], t2.buf[7][0], t2.pend), (100_000, 0, 0));
+        let mut s2 = Vec::new();
+        t2.snapshot(&mut s2).unwrap();
+        let mut want = Vec::new();
+        t.snapshot(&mut want).unwrap();
+        assert_eq!(s2, want);
+    }
+
+    /// A restore at any point of a timer's activity continues as the saver does: mid-period
+    /// with a request inside it due, with buffered `PER`, `WID`, `DLY` waiting, mid graceful
+    /// stop, mid single pulse with its delay request due, mid graceful stop of a pulse, and in
+    /// a `PER` error train; under both rule sets. The bus's bytes and the model lines agree at
+    /// each step after.
+    #[test]
+    fn a_timer_restored_mid_activity_continues_identically() {
+        type Setup = fn(&mut bus::SystemBus);
+        let cases: [(&str, u32, u32, u32, u32, Setup); 6] = [
+            ("mid-period, IRQMODE 1", 1, 20_000, 6000, 4000, |b| {
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 1000);
+            }),
+            ("buffers waiting", 2, 20_000, 1, 0, |b| {
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 5000);
+                w32(b, per(7), 30_000);
+                w32(b, wid(7), 7);
+                w32(b, dly(7), 3);
+            }),
+            ("graceful stop pending", 3, 20_000, 1, 0, |b| {
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 25_000);
+                w32(b, RUN_CLR, 0x80);
+                w32(b, per(7), 9000);
+            }),
+            ("single pulse, delay due", 1, 0, 300, 2000, |b| {
+                w32(b, cfg(7), 0x800 | 1 << 4 | TMODE_SINGLE_PULSE);
+                w32(b, wid(7), 300);
+                w32(b, dly(7), 2000);
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 500);
+                w32(b, wid(7), 900);
+            }),
+            ("graceful stop of a pulse", 2, 0, 300, 2000, |b| {
+                w32(b, cfg(7), 0x800 | 2 << 4 | TMODE_SINGLE_PULSE);
+                w32(b, wid(7), 300);
+                w32(b, dly(7), 2000);
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 500);
+                w32(b, RUN_CLR, 0x80);
+            }),
+            ("PER error train", 3, 1, 1, 0, |b| {
+                w32(b, RUN_SET, 0x80);
+                run_events(b, 10 * 50);
+            }),
+        ];
+        for rules in [HW, REF] {
+            for (name, irqmode, p, w, d, setup) in cases {
+                let (mut a, la, _) = hw7(rules, irqmode, p, w, d);
+                setup(&mut a);
+                let _ = model_lines(&la);
+                let saved = bus_bytes(&a);
+                let (mut b, lb, _) = hw7(rules, irqmode, p, w, d);
+                b.restore(&mut saved.as_slice()).unwrap();
+                let _ = model_lines(&lb);
+                assert_eq!(bus_bytes(&b), saved, "{rules:?} {name}: at the restore");
+                let t0 = a.timeline().now();
+                for k in 1..=8u64 {
+                    for x in [&mut a, &mut b] {
+                        run_events(x, t0 + k * 10 * 7_000);
+                        let _ = r32(x, cnt(7));
+                        if k == 3 {
+                            w32(x, DATA_ILAT, 0x80);
+                            w32(x, STAT_ILAT, 0x80);
+                        }
+                        if k == 5 {
+                            w32(x, RUN_SET, 0x80);
+                        }
+                    }
+                    assert_eq!(model_lines(&la), model_lines(&lb), "{rules:?} {name} {k}");
+                    assert_eq!(bus_bytes(&a), bus_bytes(&b), "{rules:?} {name} {k}");
+                }
+            }
+        }
     }
 }

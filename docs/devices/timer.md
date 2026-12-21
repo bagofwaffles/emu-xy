@@ -103,8 +103,12 @@ no address and print in a report limited by `[report] only` (`board::os_only`).
 
 **Snapshot:** `TMR3` as before, or `TMR4` when the held counts, the waiting buffers, a pending
 stop, `ERR_TYPE` or the hardware-true `STAT_ILAT` differ from their reset values; `TMR1` to
-`TMR3` snapshots restore with them at reset. The rule set is configuration, not state: it comes
-from the board file (and enters the config hash only when on).
+`TMR3` snapshots restore with them at reset. A buffer holds 0 unless its value waits: one taken
+at a period's end or a start, or matched by a write of the active value, is cleared, so a
+`TMR3` snapshot leaves nothing out and a restored timer holds the same state as the one saved.
+A `TMR4` snapshot from before this rule restores a buffer that does not wait as 0. The rule set
+is configuration, not state: it comes from the board file (and enters the config hash only when
+on).
 
 **Observed:**
 - `// observed:` the bootloader's only timer is timer 7, a 1 ms tick (`PER` 100,000 at SCLK0
@@ -140,7 +144,12 @@ case: `the_count_runs_one_to_the_period_and_holds_after_a_stop` (T1, T2),
 (T8), `cfg_is_kept_while_the_timer_runs` (T9),
 `a_broadcast_reaches_the_enabled_timers_through_their_buffers` (T10),
 `the_hardware_rules_have_no_floor_and_an_idle_timer_is_idle`,
-`the_snapshot_keeps_the_new_state_only_when_needed`. The hardware sweep's case pass against the
+`the_snapshot_keeps_the_new_state_only_when_needed`,
+`a_tmr3_snapshot_of_a_timer_whose_buffer_was_used_restores_exactly` (the fast start's case:
+timer 7 with a used `PER` buffer, saved as `TMR3`, then stopped),
+`an_older_tmr4_snapshot_with_a_used_buffer_restores_it_as_nothing_waiting` and
+`a_timer_restored_mid_activity_continues_identically` (mid-period, buffers waiting, a pending
+stop, a pulse in flight, a `PER` error train; both rule sets). The hardware sweep's case pass against the
 unit's record (`crates/cli/tests/hw_sweep.rs`, hardware-true rules, timed tier). The replay
 matches every tick in sequence (reference-compatible rules).
 
