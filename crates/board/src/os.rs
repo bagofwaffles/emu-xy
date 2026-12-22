@@ -219,6 +219,117 @@ pub struct SchedProf {
     /// The decoupled-time estimate (x-bc-measure, C2): per guest-time cell length
     /// ([`CELL_NS`]), the current cell and its sums, and the totals over finished cells.
     cells: [Cells; CELL_NS.len()],
+    /// Fine quanta by what each core could receive from the other in them (`schedsens:`):
+    /// indexed by phase ([`SENS_PHASES`]) times [`SENS_CLASSES`] plus the class bits
+    /// (`SENS_*`); quanta,
+    /// guest ns, host ns. Empty until the first fine quantum.
+    sens: Vec<[u64; 3]>,
+    /// Whether each core touched a register of a device that receives from the other core in
+    /// the current quantum ([`receives_from_peer`]), set by the MMR hook the profile wraps
+    /// ([`SchedProf::touch_hook`]): `TOUCH_*` bits.
+    touch: [Rc<Cell<u8>>; 2],
+    /// Both cores' OSes have been loaded (sticky: the last phase of `schedsens:`).
+    os_up: bool,
+}
+
+/// `schedsens:` phases: before 750 ms of guest time with an OS not yet loaded on both cores,
+/// from 750 ms with one not yet loaded, and from both loaded on.
+const SENS_PHASES: usize = 3;
+/// The guest time that splits the bootloader part of `schedsens:`, ns.
+const SENS_SPLIT_NS: u64 = 750_000_000;
+/// `schedsens:` class bits. The master's interrupt path for PA6 (the ready line, PINT0 bit 22)
+/// is open: its PINT mask bit, SEC source 0x14's `SCTL` SEN and IEN, `GCTL.EN`, `CCTL0.EN` and
+/// the core's IMASK IVG11 bit, at the quantum's start or end.
+const SENS_M_PA6: u16 = 1 << 0;
+/// The same for PC5 (attention, PINT1 bit 5, source 0x15).
+const SENS_M_PC5: u16 = 1 << 1;
+/// The master touched port A/C data, PINT0/1 or SPI0 in the quantum.
+const SENS_M_TOUCH: u16 = 1 << 2;
+/// The master's SPI0 had a burst on the timeline at the quantum's start or end.
+const SENS_BURST: u16 = 1 << 3;
+/// The slave was running at the quantum's start.
+const SENS_S_RUN: u16 = 1 << 4;
+/// The master was running at the quantum's start.
+const SENS_M_RUN: u16 = 1 << 5;
+/// The slave's interrupt path for PB15 (chip select, PINT0 bit 15, source 0x14) is open.
+const SENS_S_PB15: u16 = 1 << 6;
+/// The slave touched port B data, PINT0/1 or SPI2 in the quantum.
+const SENS_S_TOUCH: u16 = 1 << 7;
+/// The slave's SPI2 is armed to receive (`CTL.EN` and `RXCTL.REN`): a burst the master starts
+/// lands in it.
+const SENS_S_ARMED: u16 = 1 << 8;
+/// The slave's boot ROM is the link's receiver (it reads the master's bytes inline).
+const SENS_S_BOOT_RX: u16 = 1 << 9;
+/// The master's touch included a read of a port data register (`SENS_M_TOUCH` then also set).
+const SENS_M_PIN: u16 = 1 << 10;
+/// The master's touch included a PINT0/1 access.
+const SENS_M_PINT: u16 = 1 << 11;
+/// `schedsens:` classes per phase.
+const SENS_CLASSES: usize = 1 << 12;
+/// [`SchedProf::touch`] bits: a port data read, a PINT access, a bridge SPI access.
+const TOUCH_PIN: u8 = 1 << 0;
+const TOUCH_PINT: u8 = 1 << 1;
+const TOUCH_SPI: u8 = 1 << 2;
+
+/// Which `TOUCH_*` kind of access (0: none) an MMR access by core `k` (0 master, 1 slave) is to a
+/// device that receives from the other core: a read of the data register of a port carrying a
+/// bridge input (the master's ports A and C for PA6 and PC5, the slave's port B for PB15), any
+/// PINT0/1 register, or the core's bridge SPI (SPI0 on the master, SPI2 on the slave).
+fn receives_from_peer(k: usize, ev: &MmrEvent<'_>) -> u8 {
+    use devices::gpio::{reg, DATA};
+    let (addr, read) = match *ev {
+        MmrEvent::Read { addr, .. } => (addr, true),
+        MmrEvent::Write { addr, .. } => (addr, false),
+        MmrEvent::Line(_) => return 0,
+    };
+    let ports: &[u8] = if k == 0 { &[PORT_A, PORT_C] } else { &[PORT_B] };
+    let spi = if k == 0 {
+        devices::spi::SPI0_BASE
+    } else {
+        devices::spi::SPI2_BASE
+    };
+    let pint = devices::pint::PINT_BASE..devices::pint::PINT_BASE + 2 * devices::pint::PINT_STRIDE;
+    if read && ports.iter().any(|&p| addr == reg(p, DATA)) {
+        TOUCH_PIN
+    } else if pint.contains(&addr) {
+        TOUCH_PINT
+    } else if (spi..spi + 0x100).contains(&addr) {
+        TOUCH_SPI
+    } else {
+        0
+    }
+}
+
+/// Which of `core`'s interrupt paths from PINT0/1 pins to the core are open (`schedsens:`),
+/// for each `(block, bit, flag)` of `pins`: the PINT mask bit (read from the PINT model's
+/// snapshot, its only outside view), the SEC source's `SCTL` SEN and IEN, `GCTL.EN`, `CCTL0.EN`
+/// (the SEC's backing store) and the core's IMASK IVG11 bit.
+fn pin_irqs_open(m: &Machine, core: CoreId, pins: &[(usize, u32, u16)]) -> u16 {
+    use devices::sec::{CCTL0, GCTL, SCTL0, SCTL_SEN_IEN};
+    let bus = m.bus(core);
+    let w = |a: u32| bus.backing(a, cpu_api::Width::B4) as u32;
+    if m.cpu(core).regs().imask & (1 << 11) == 0 || w(GCTL) & 1 == 0 || w(CCTL0) & 1 == 0 {
+        return 0;
+    }
+    let Some(id) = bus.claimant(devices::pint::PINT_BASE) else {
+        return 0;
+    };
+    let mut buf = Vec::with_capacity(96);
+    if bus.device(id).snapshot(&mut buf).is_err() || buf.get(..4) != Some(b"PINT") {
+        return 0;
+    }
+    let mut open = 0;
+    for &(block, bit, flag) in pins {
+        let Some(b) = buf.get(4 + 4 * block..8 + 4 * block) else {
+            continue;
+        };
+        let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let sid = devices::pint::PINT0_SID + block as u32;
+        if mask & (1 << bit) != 0 && w(SCTL0 + 8 * sid) & SCTL_SEN_IEN == SCTL_SEN_IEN {
+            open |= flag;
+        }
+    }
+    open
 }
 
 /// Cell lengths of the decoupled-time estimate, guest ns: 10 us, 100 us, 1 ms, one audio block
@@ -320,6 +431,84 @@ impl SchedProf {
         c[4] += cyc[0];
         c[5] += cyc[1];
         c[6] += q_ns;
+    }
+
+    /// Core `k`'s MMR hook for this profile: notes accesses to a device that receives from the
+    /// other core ([`receives_from_peer`]), then passes every event to `inner`, the hook the
+    /// board installs anyway, if any.
+    fn touch_hook(&self, k: usize, mut inner: Option<cpu_api::MmrHook>) -> cpu_api::MmrHook {
+        let t = self.touch[k].clone();
+        Box::new(move |ev: &MmrEvent<'_>| {
+            let kind = receives_from_peer(k, ev);
+            if kind != 0 {
+                t.set(t.get() | kind);
+            }
+            if let Some(h) = inner.as_mut() {
+                h(ev);
+            }
+        })
+    }
+
+    /// One fine quantum for `schedsens:`: its phase, class bits, guest and host ns.
+    fn add_sens(&mut self, phase: usize, class: u16, guest_ns: u64, host_ns: u64) {
+        if self.sens.is_empty() {
+            self.sens = vec![[0; 3]; SENS_PHASES * SENS_CLASSES];
+        }
+        let e = &mut self.sens[phase * SENS_CLASSES + usize::from(class)];
+        e[0] += 1;
+        e[1] += guest_ns;
+        e[2] += host_ns;
+    }
+
+    /// `schedsens:` lines: per phase, every class of fine quanta seen (quanta, guest ns, host
+    /// ns), then the two-core totals and the parts an exact timestamped channel between the
+    /// cores would still run in step: `lead` where the master can receive (`SENS_M_PA6`,
+    /// `SENS_M_PC5`, `SENS_M_TOUCH` or `SENS_BURST`) while the slave runs, `both` where the
+    /// slave can receive too (`SENS_S_PB15`, `SENS_S_TOUCH` or `SENS_BURST`).
+    fn report_sens(&self) -> String {
+        let mut s = String::new();
+        let names = ["boot<750ms", "boot>=750ms", "os"];
+        let both_run = SENS_M_RUN | SENS_S_RUN;
+        for (p, name) in names.iter().enumerate() {
+            let mut sums = [[0u64; 3]; 3];
+            let mut classes = String::new();
+            for c in 0..SENS_CLASSES {
+                let Some(e) = self.sens.get(p * SENS_CLASSES + c).filter(|e| e[0] > 0) else {
+                    continue;
+                };
+                classes += &format!(" {c:03x}:{}/{}/{}", e[0], e[1], e[2]);
+                let c = c as u16;
+                if c & both_run != both_run {
+                    continue;
+                }
+                let lead = c & (SENS_M_PA6 | SENS_M_PC5 | SENS_M_TOUCH | SENS_BURST) != 0;
+                let follow = c
+                    & (SENS_S_PB15 | SENS_S_TOUCH | SENS_BURST | SENS_S_ARMED | SENS_S_BOOT_RX)
+                    != 0;
+                for (k, on) in [true, lead, lead && follow].into_iter().enumerate() {
+                    if on {
+                        for (a, b) in sums[k].iter_mut().zip(e) {
+                            *a += b;
+                        }
+                    }
+                }
+            }
+            s += &format!(
+                "schedsens: {name} fine2 {} {} {} lead {} {} {} both {} {} {} (quanta, guest ns, \
+                 host ns); classes{classes}\n",
+                sums[0][0],
+                sums[0][1],
+                sums[0][2],
+                sums[1][0],
+                sums[1][1],
+                sums[1][2],
+                sums[2][0],
+                sums[2][1],
+                sums[2][2]
+            );
+        }
+        s.pop();
+        s
     }
 
     /// Bridge activity seen after the last quantum: its cells count as carrying link traffic.
@@ -1859,6 +2048,11 @@ impl OsBoard {
             std::env::var_os("EMU_XY_SCHEDPROF").map(|_| Box::default());
         if let Some(p) = &prof {
             m.set_turn_probe(Some(p.probe()));
+            // the same observer hooks as above, wrapped to note what receives from the peer
+            for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+                m.bus_mut(core)
+                    .set_mmr_hook(Some(p.touch_hook(k, mmr_hook(k))));
+            }
         }
         usb.plug(&mut m, MASTER);
         let nordic_in = queues.pop().ok_or("queues")?;
@@ -2107,6 +2301,7 @@ impl OsBoard {
             eprintln!("{}", p.report());
             eprintln!("{}", p.report_class());
             eprintln!("{}", p.report_cells());
+            eprintln!("{}", p.report_sens());
         }
         end
     }
@@ -2142,6 +2337,16 @@ impl OsBoard {
             // a two-core quantum always did, so where a run stops (a snapshot, a send, a chunk)
             // does not split a turn and move the fine window's end.
             self.m.set_solo_ns(self.policy.coarse_ns);
+            // `schedsens:` (a fine quantum under the profile): the receiving paths at the start
+            let sens0 = (q == self.policy.fine_ns)
+                .then_some(())
+                .and(self.prof.as_ref())
+                .map(|pr| {
+                    for t in &pr.touch {
+                        t.set(0);
+                    }
+                    self.sens_paths()
+                });
             let t0 = self.prof.as_ref().map(|_| {
                 let mask = [MASTER, SLAVE]
                     .iter()
@@ -2185,7 +2390,8 @@ impl OsBoard {
                 self.policy.fine_quanta += 1;
                 self.policy.fine_guest_ns += self.m.now_ns() - t;
             }
-            if let (Some((h0, e0, running, solo0, c0, mask)), Some(pr)) = (t0, self.prof.as_mut()) {
+            if let (Some((h0, e0, running, solo0, c0, mask)), Some(mut pr)) = (t0, self.prof.take())
+            {
                 let st = self.m.stats();
                 let e = st.executed.iter().sum::<u64>() - e0;
                 let solo = st.solo_quanta != solo0;
@@ -2193,6 +2399,46 @@ impl OsBoard {
                 let q_ns = h0.elapsed().as_nanos() as u64;
                 pr.add(fine, q_ns, e, running);
                 pr.add_class(solo, fine, mask, cyc, q_ns, t);
+                if let Some(s0) = sens0 {
+                    let mut class = s0;
+                    for (k, bit) in [(0, SENS_M_TOUCH), (1, SENS_S_TOUCH)] {
+                        if pr.touch[k].get() != 0 {
+                            class |= bit;
+                        }
+                    }
+                    let m = pr.touch[0].get();
+                    if m & TOUCH_PIN != 0 {
+                        class |= SENS_M_PIN;
+                    }
+                    if m & TOUCH_PINT != 0 {
+                        class |= SENS_M_PINT;
+                    }
+                    // the paths again at the end only after an access that can change a PINT
+                    // (a later change of the SEC or IMASK shows at the next quantum's start)
+                    class |= if class & (SENS_M_TOUCH | SENS_S_TOUCH) != 0 {
+                        self.sens_paths()
+                    } else if self.bridge.link.borrow().burst_pending() {
+                        SENS_BURST
+                    } else {
+                        0
+                    };
+                    if mask & 1 != 0 {
+                        class |= SENS_M_RUN;
+                    }
+                    if mask & 2 != 0 {
+                        class |= SENS_S_RUN;
+                    }
+                    pr.os_up = pr.os_up || (self.os_loaded(MASTER) && self.os_loaded(SLAVE));
+                    let phase = if pr.os_up {
+                        2
+                    } else if t < SENS_SPLIT_NS {
+                        0
+                    } else {
+                        1
+                    };
+                    pr.add_sens(phase, class, self.m.now_ns() - t, q_ns);
+                }
+                self.prof = Some(pr);
             }
             let (why, marked) = take_bridge_marks(&self.marks);
             if let (Some(_), Some(pr)) = (why, self.prof.as_mut()) {
@@ -2349,6 +2595,31 @@ impl OsBoard {
                 ..
             })
         )
+    }
+
+    /// `schedsens:`'s receiving paths as they stand now: `SENS_M_PA6`, `SENS_M_PC5`,
+    /// `SENS_S_PB15` ([`pin_irqs_open`]), `SENS_BURST`, `SENS_S_ARMED` and `SENS_S_BOOT_RX`.
+    fn sens_paths(&self) -> u16 {
+        let mut s = pin_irqs_open(&self.m, MASTER, &[(0, 22, SENS_M_PA6), (1, 5, SENS_M_PC5)])
+            | pin_irqs_open(&self.m, SLAVE, &[(0, 15, SENS_S_PB15)]);
+        let l = self.bridge.link.borrow();
+        if l.burst_pending() {
+            s |= SENS_BURST;
+        }
+        if l.boot_sink() {
+            s |= SENS_S_BOOT_RX;
+        }
+        let spi2 = |r: u32| {
+            self.m
+                .bus(SLAVE)
+                .backing(devices::spi::SPI2_BASE + r, cpu_api::Width::B4)
+                & 1
+                != 0
+        };
+        if spi2(devices::spi::CTL) && spi2(devices::spi::RXCTL) {
+            s |= SENS_S_ARMED;
+        }
+        s
     }
 
     /// The ROM model's hand-overs to guest code on `core`.
@@ -3083,5 +3354,38 @@ mod tests {
         for a in [0x2004_0180, 0x2005_6004, 0x2004_1000] {
             assert!(!is_bridge_mmr(a), "{a:08x}");
         }
+    }
+
+    /// `schedsens:`: what a core's access to a device that receives from the other core is.
+    #[test]
+    fn receiving_accesses_are_the_bridge_inputs_the_pints_and_the_bridge_spi() {
+        let read = |addr| MmrEvent::Read {
+            addr,
+            width: cpu_api::Width::B4,
+            value: 0,
+        };
+        let write = |addr| MmrEvent::Write {
+            addr,
+            width: cpu_api::Width::B4,
+            value: 0,
+        };
+        // PORTA_DATA and PORTC_DATA read by the master (PA6, PC5), PORTB_DATA by the slave (PB15)
+        assert_eq!(receives_from_peer(0, &read(0x2004_000c)), TOUCH_PIN);
+        assert_eq!(receives_from_peer(0, &read(0x2004_010c)), TOUCH_PIN);
+        assert_eq!(receives_from_peer(1, &read(0x2004_008c)), TOUCH_PIN);
+        // the other core's input port, a data write, another port register: not a receive
+        assert_eq!(receives_from_peer(0, &read(0x2004_008c)), 0);
+        assert_eq!(receives_from_peer(1, &read(0x2004_000c)), 0);
+        assert_eq!(receives_from_peer(0, &write(0x2004_000c)), 0);
+        assert_eq!(receives_from_peer(0, &read(0x2004_0000)), 0);
+        // PINT0/1 either way, not PINT2
+        assert_eq!(receives_from_peer(1, &write(0x2004_1004)), TOUCH_PINT);
+        assert_eq!(receives_from_peer(0, &read(0x2004_1124)), TOUCH_PINT);
+        assert_eq!(receives_from_peer(0, &read(0x2004_1200)), 0);
+        // the core's own bridge SPI only
+        assert_eq!(receives_from_peer(0, &read(0x2005_5040)), TOUCH_SPI);
+        assert_eq!(receives_from_peer(1, &write(0x2005_7004)), TOUCH_SPI);
+        assert_eq!(receives_from_peer(0, &read(0x2005_7040)), 0);
+        assert_eq!(receives_from_peer(0, &MmrEvent::Line("idle")), 0);
     }
 }
