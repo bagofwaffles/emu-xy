@@ -98,3 +98,67 @@ fn factory_chain_reaches_the_os_screens_on_the_timed_tier() {
         );
     }
 }
+
+/// The same chain at the default quantum with the wait-loop fast-forward on and off
+/// (`EMU_XY_WAITLOOPS`, `docs/wait-loops.md`, "Under timing"): the same run, to the end state's
+/// digests (registers, instructions, cycles, bus and board hashes), the screens and the
+/// schedule. Needs and skips as the test above; `TIMED_BOOT_MS` sets the guest time.
+#[test]
+#[ignore = "seconds of guest time from reset, twice; needs OPXY_IMAGES"]
+fn factory_chain_runs_the_same_with_the_wait_loop_fast_forward_off() {
+    let Some(images) = images() else {
+        eprintln!(
+            "SKIPPED: needs OPXY_IMAGES with opxy_flash.bin, blackfin/bin/os.ldr and content"
+        );
+        return;
+    };
+    let ms: u64 = std::env::var("TIMED_BOOT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2500);
+    let text = format!(
+        "[images]\nflash = {:?}\n[cpu]\ntier = \"timed\"\n[os]\nos = {:?}\ncontent = {:?}\n\
+         stall_ms = 40000\n[run]\nlimit_ns = {}\n",
+        images.join("opxy_flash.bin"),
+        images.join("blackfin/bin/os.ldr"),
+        images.join("blackfin/content"),
+        ms * 1_000_000,
+    );
+    let mut results = Vec::new();
+    for mode in ["off", "on"] {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("timed_boot_wl_{mode}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let board = dir.join("board.toml");
+        std::fs::write(&board, &text).expect("board file");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_emu-xy"))
+            .env("EMU_XY_WAITLOOPS", mode)
+            .arg("run")
+            .arg(&board)
+            .arg("--out")
+            .arg(&dir)
+            .output()
+            .expect("emu-xy");
+        assert!(out.status.success(), "emu-xy {} with {mode}", out.status);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect(f);
+        let report = read("os_report.txt");
+        let end: Vec<&str> = report
+            .lines()
+            .skip_while(|l| !l.starts_with("now_ns"))
+            .collect();
+        assert!(!end.is_empty(), "the report's end digests with {mode}");
+        results.push((
+            end.join("\n"),
+            read("screen.txt"),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ));
+    }
+    let (off, on) = (&results[0], &results[1]);
+    assert_eq!(off.0, on.0, "the end state");
+    assert_eq!(off.1, on.1, "the screens");
+    assert_eq!(off.2, on.2, "the run's output");
+    eprintln!(
+        "{} ms: the same with the fast-forward off and on\n{}",
+        ms, on.0
+    );
+}
