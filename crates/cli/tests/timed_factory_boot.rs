@@ -6,8 +6,9 @@
 //! bootloader's (`docs/devices/bridge.md`, "The quantum near the bridge" and assumption 1).
 //!
 //! Needs `$OPXY_IMAGES` (`opxy_flash.bin`, `blackfin/bin/os.ldr`, `blackfin/content`); reports
-//! itself SKIPPED otherwise. `#[ignore]`: a few seconds of guest time per quantum; run in release
-//! with `--ignored`. `TIMED_BOOT_MS` sets the guest time (default 2500).
+//! itself SKIPPED otherwise. `#[ignore]`: a few seconds of guest time per quantum; run with
+//! `--ignored`, in either build (the same results; about 15 s of host time in release, a few
+//! minutes in debug). `TIMED_BOOT_MS` sets the guest time (default 2500).
 
 use std::path::PathBuf;
 
@@ -33,7 +34,7 @@ fn os_starts(report: &str) -> Vec<Option<u64>> {
 }
 
 #[test]
-#[ignore = "seconds of guest time from reset at three quanta; needs OPXY_IMAGES; release"]
+#[ignore = "seconds of guest time from reset at three quanta; needs OPXY_IMAGES"]
 fn factory_chain_reaches_the_os_screens_on_the_timed_tier() {
     let Some(images) = images() else {
         eprintln!(
