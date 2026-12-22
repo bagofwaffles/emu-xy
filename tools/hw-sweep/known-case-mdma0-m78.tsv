@@ -1,0 +1,17 @@
+# hw-sweep known differences, case pass case-mdma0, M7 and M8 alone (2026-12-22, routine
+# 33d5dc0a232088ca): crates/cli/tests/hw_sweep/unit-master-p2-case-mdma0-m78.tsv against emu-xy's
+# (sweep.py emu --pass case-mdma0 --cases M7,M8 --timed; or with --reference-compatible
+# --dma-stat-hardware). Under the default none: every row agrees. Format as known-case-timer.tsv.
+case	step	reason	removes	setting
+M7	68	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA17_CFG reads as written (00044223), the unit the fetched descriptor's 00100223	none: the reference's reading	reference-compatible
+M7	69	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA16_CFG reads as written (00044221), the unit the fetched descriptor's 00000221	none: the reference's reading	reference-compatible
+M7	71	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA17_DSCPTR_CUR stays as written (89ff00c0), the unit's is past the fetched set (89ff0054)	none: the reference's reading	reference-compatible
+M7	72	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA16_DSCPTR_CUR stays as written (89ff0080), the unit's is past the fetched set (89ff0014)	none: the reference's reading	reference-compatible
+M7	77	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied from the descriptors	none: the reference's reading	reference-compatible
+M7	78	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied from the descriptors	none: the reference's reading	reference-compatible
+M8	68	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA17_CFG reads as written (00035223), the unit the fetched descriptor's 00100223	none: the reference's reading	reference-compatible
+M8	69	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA17_DSCPTR_CUR stays as written (89ff00c0), the unit's is past the fetched set (89ff00d0)	none: the reference's reading	reference-compatible
+M8	70	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA16_DSCPTR_CUR stays as written (89ff0080), the unit's is past the fetched set (89ff0090)	none: the reference's reading	reference-compatible
+M8	72	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): no descriptor fetch: DMA17_ADDRSTART stays as written (89fe8000), the unit the descriptor's 89fe8400	none: the reference's reading	reference-compatible
+M8	74	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied from the descriptors	none: the reference's reading	reference-compatible
+M8	75	MDMA0 as before ([strict] mdma0_hardware = false, the reference-compatible setting): nothing is copied from the descriptors	none: the reference's reading	reference-compatible

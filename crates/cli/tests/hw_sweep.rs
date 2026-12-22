@@ -1121,10 +1121,65 @@ fn the_2026_12_21_fixtures_are_whole() {
     }
 }
 
-/// MDMA0's cases under emu-xy's default; M7 and M8 are known (not measured).
+/// The record of 2026-12-22 (waffle-boot 0.9.67 on the unit, the same test OS): MDMA0's M7 and
+/// M8 alone, with the routine whose guard lets the running channel's fetched pointer through.
+const FIXTURES_2026_12_22: [(&str, &str); 1] = [("master-p2-case-mdma0-m78", "case-mdma0")];
+
+/// It is a unit's whole record: that routine, both cases ran to their end (none refused) and
+/// put back what they kept.
+#[test]
+fn the_2026_12_22_fixture_is_whole() {
+    for (name, pass) in FIXTURES_2026_12_22 {
+        let f = records(&fixture_named(name));
+        assert_eq!(
+            f.head.get("side").map(String::as_str),
+            Some("unit"),
+            "{name}"
+        );
+        assert_eq!(f.head.get("pass").map(String::as_str), Some(pass), "{name}");
+        assert_eq!(
+            f.head.get("probe").map(String::as_str),
+            Some("33d5dc0a232088ca v1"),
+            "{name}: the routine"
+        );
+        assert!(!f.head.contains_key("unit"), "{name}: no unit label");
+        let chain = f.head.get("chain").expect("a chain header");
+        assert!(chain_sha(chain, "waffle-boot").is_some(), "{name}");
+        let mut ends = Vec::new();
+        let mut restores = 0;
+        for ((a, w, step), (res, _, _)) in &f.rows {
+            assert_eq!(*w, 32, "{name} {step}");
+            let (case, kind) = step.split_once('.').unwrap_or((step, ""));
+            let ok = match kind {
+                "end" => {
+                    ends.push(case.to_string());
+                    res == "done"
+                }
+                "restore" => {
+                    restores += 1;
+                    res == "held"
+                }
+                "stop" => res == "stopped",
+                _ => matches!(res.as_str(), "ok" | "wrote" | "saved"),
+            };
+            assert!(ok, "{name} {a:08x} {step}: {res}");
+        }
+        ends.sort();
+        assert_eq!(ends, ["M7", "M8"], "{name}");
+        assert_eq!(restores, 46, "{name}");
+    }
+}
+
+/// MDMA0's cases under emu-xy's default; M7 and M8 are known in the 2026-12-21 record (not run
+/// there) and agree in their own of 2026-12-22 (`-m78`).
 #[test]
 fn the_emulator_case_mdma0_passes_match_the_unit() {
-    for (name, cases) in [("", None), ("-m1", Some("M1")), ("-unarmed", Some("M0"))] {
+    for (name, cases) in [
+        ("", None),
+        ("-m1", Some("M1")),
+        ("-unarmed", Some("M0")),
+        ("-m78", Some("M7,M8")),
+    ] {
         let mut a = vec!["emu", "--pass", "case-mdma0", "--timed"];
         a.extend(cases.map(|c| ["--cases", c]).iter().flatten());
         emulator_matches_2026_12_20(&format!("master-p2-case-mdma0{name}"), &a, false);
@@ -1135,7 +1190,12 @@ fn the_emulator_case_mdma0_passes_match_the_unit() {
 /// `STAT` row differs by its bus widths): what differs is MDMA0's own model, listed.
 #[test]
 fn the_emulator_case_mdma0_passes_match_the_unit_reference_compatible() {
-    for (name, cases) in [("", None), ("-m1", Some("M1")), ("-unarmed", Some("M0"))] {
+    for (name, cases) in [
+        ("", None),
+        ("-m1", Some("M1")),
+        ("-unarmed", Some("M0")),
+        ("-m78", Some("M7,M8")),
+    ] {
         let mut a = vec![
             "emu",
             "--pass",
@@ -1187,10 +1247,9 @@ fn the_emulator_case_sec_passes_match_the_unit_reference_compatible() {
 
 /// The case passes written for the next unit session and not yet run on a unit as they stand:
 /// (pass, the routine's SHA-256 prefix, the plan's), as the README's session commands name
-/// them. A change to either is a change to what the owner is asked to run. case-mdma0's M7 and
-/// M8 wait for the routine whose guard lets the running channel's fetched pointer through.
-const NOT_YET_RUN: [(&str, &str, &str); 1] =
-    [("case-mdma0", "33d5dc0a232088ca", "742c7d69b2254826")];
+/// them. A change to either is a change to what the owner is asked to run. None now:
+/// case-mdma0's M7 and M8, the last, ran on 2026-12-22 with the routine `33d5dc0a232088ca`.
+const NOT_YET_RUN: [(&str, &str, &str); 0] = [];
 
 /// `sweep.py emu --pass PASS --timed` (and `--reference-compatible`) into `dir`: the record
 /// file, or None (SKIPPED) without the images, the toolchain or python3, or with images other

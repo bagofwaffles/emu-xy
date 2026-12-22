@@ -710,10 +710,10 @@ default, each off under `hardware_true = false` ([board.md](../board.md), "Stric
 The MDMA0 rate rests on two timed points (M1 and M5) and is a straight line through them, less
 the routine's poll: 348 core cycles plus 39.5 a destination element. The untimed cases (M2 to M4,
 the stop in M6) land within 6 % of it; nothing measured says how it scales with the element size
-beyond those two (4-byte and 8-byte words). Not measured: M7 and M8 (descriptor list and array),
-refused on the unit by the routine's guard (the destination's own fetch advanced its
-`DSCPTR_CUR`); the guard now bounds a running channel's pointer to the descriptor block and they
-wait for a second run. The `RCU0` echo was seen on the slave only, in one order of reads; the
+beyond those two (4-byte and 8-byte words). M7 and M8 (descriptor list and array) were refused
+on the unit by the routine's guard (the destination's own fetch advanced its `DSCPTR_CUR`); the
+guard now bounds a running channel's pointer to the descriptor block, and they ran on 2026-12-22
+(below). The `RCU0` echo was seen on the slave only, in one order of reads; the
 master's passes read `+0x20` just before `+0x24`, where both readings agree.
 
 What the keys change elsewhere (2026-12-21): the reference replay (`hold_ui3/orig`,
@@ -731,6 +731,17 @@ that only the new keys show):
 | case-sec S1 alone | 2 | 0 | 2 known |
 | unarmed M0, S0 before and after | 0 | 0 | 0 |
 | stage-bootloader, slave | 8 | 8 known (`+0x24` now `RCU0_STAT`'s bit 13 only) | 10 known |
+
+## The unit record of 2026-12-22
+
+MDMA0's M7 and M8 ran on a unit on 2026-12-22 with the routine whose guard lets the running
+channel's fetched pointer through (`33d5dc0a232088ca`), test OS `b11e9a21` started by ram-boot
+(waffle-boot 0.9.67 on the unit; the cases do not run on it). Fixture
+`unit-master-p2-case-mdma0-m78.tsv`: both cases `done`, all 46 restore rows `held`, every `exact`
+row as the manual predicts (the descriptors' `CFG` loaded, `DSCPTR_CUR` past the set, the array's
+`ADDRSTART` and the words copied; the README's "MDMA0 memory to memory"). emu-xy's descriptor
+fetch under `mdma0_hardware` agrees on every row: 0 differences (tree `f3082d8`); the
+reference-compatible setting, which fetches no descriptor, 12 known. No model change came of it.
 
 ## The check
 
