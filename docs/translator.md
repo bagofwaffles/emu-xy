@@ -335,7 +335,11 @@ entry (its entry test is `budget >= UNIT`), past the budget by less than its cos
 takes an overrun off the core's next turn. So a turn never ends in one-instruction steps, which
 would start each instruction with an empty scoreboard and lose the stalls between them, and
 every block is priced as a whole. The dispatcher's single steps (an instruction that does not
-translate) run while a cycle is left, as the model tier's interpreter does.
+translate) run while a cycle is left, as the model tier's interpreter does. An interrupt the
+dispatcher takes is charged its entry (`EVT-IRQ-ENTRY`) at once; an entry that reaches the hard
+budget ends the run there, at the handler's first instruction, past the budget by less than the
+entry's cost (it started with a cycle left, so every run makes progress), and the next run starts
+at the handler (`timed_translator.rs`, `an_interrupt_entry_past_the_runs_end_ends_the_run`).
 
 **The estimate's memory costs.** A cacheable page outside L1 is granted to translated code with
 `map::E`, and the access's path looks its 32-byte line up in the model's table of recent lines
