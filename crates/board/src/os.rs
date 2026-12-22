@@ -66,6 +66,13 @@ pub const DEFAULT_FINE_QUANTUM_NS: u64 = 50;
 /// instructions are 50 ns, one fine quantum; `docs/devices/bridge.md` has why the bridge's
 /// races still resolve.
 pub const DEFAULT_OVERRUN: u64 = 20;
+/// The default idle close of the `"events"` window, guest us (`[os] fine_idle_us`;
+/// `docs/devices/bridge.md`, "Idle close"). The longest quiet gap inside an exchange (a wire
+/// off rest, then a change or link word with one still off) is about 10 ms on both chains and
+/// tiers (the factory boot's first, at 0.5 ms); the longest with wires off rest before they
+/// return to it is the factory boot's OS handover, about 196 ms. 300 ms leaves both alone, so
+/// the factory chain's schedule does not move; waffle-boot's two-second stall closes.
+pub const DEFAULT_FINE_IDLE_US: u64 = 300_000;
 /// The default fine window, guest us (`[os] fine_window_us`).
 pub const DEFAULT_FINE_WINDOW_US: u64 = 100;
 /// The slave SPORT0's frame rate, the codec's sample rate (44.1 kHz, observed from the OS's
@@ -89,10 +96,33 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
-    /// Whether a transfer can have an edge in flight: a wire off rest, or a burst pending.
-    pub fn in_flight(&self) -> bool {
-        self.watch.off_rest() != 0 || self.link.borrow().burst_pending()
+    /// What the `"events"` policy reads at a quantum's end ([`QuantumPolicy::bridge`]).
+    pub fn now(&self) -> BridgeNow {
+        BridgeNow {
+            off_rest: self.watch.off_rest() != 0,
+            burst: self.link.borrow().burst_pending(),
+            changes: self.changes(),
+        }
     }
+
+    /// The bridge's activity count: the watch's wire changes and the words the link has moved
+    /// either way (a transfer can move data with no wire changing and no burst pending: the
+    /// boot ROM's receive, a burst that completes at once).
+    pub fn changes(&self) -> u64 {
+        let l = self.link.borrow();
+        self.watch.changes() + l.words_m2s + l.words_s2m
+    }
+}
+
+/// The bridge as the `"events"` policy sees it at a quantum's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeNow {
+    /// A wire off its rest level.
+    pub off_rest: bool,
+    /// A master SPI burst pending.
+    pub burst: bool,
+    /// The activity count ([`BridgeState::changes`]).
+    pub changes: u64,
 }
 
 /// The board's quantum: the coarse one, and a fine one for a window after bridge activity.
@@ -113,6 +143,12 @@ impl BridgeState {
 /// its rest level on either side, or a master SPI burst pending ([`BridgeState`]); the start
 /// of a transfer ends the running turn at once ([`Machine::set_edge_signal`]). `"window"` (the
 /// legacy one) opens a `window_ns` window after any bridge MMR write or SPI event.
+///
+/// Under `"events"`, with `idle_ns` set (`[os] fine_idle_us`), a window held open only by wires
+/// off rest closes once no wire has changed, no word has crossed the link and no burst has been
+/// pending for `idle_ns` of guest time (seen at quantum ends): a firmware that leaves a wire off rest between transfers
+/// (waffle-boot) would otherwise run fine quanta with nothing in flight. The next wire change
+/// ends the running turn as the first wire leaving rest does, and reopens the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuantumPolicy {
     /// Windows follow the bridge state (`"events"`) rather than activity marks (`"window"`).
@@ -123,6 +159,12 @@ pub struct QuantumPolicy {
     pub fine_ns: u64,
     /// A window's length after the last activity, ns.
     pub window_ns: u64,
+    /// `"events"`: how long wires off rest with no change keep the window open, ns; 0: as long
+    /// as they stay off rest.
+    pub idle_ns: u64,
+    /// The bridge's activity count at the last quantum end ([`BridgeState::changes`]; not
+    /// state: a restore sets it, [`QuantumPolicy::seen`]).
+    seen_changes: u64,
     /// The open window's end (board state: `os_snap` saves it).
     pub(crate) fine_until_ns: u64,
     /// Fine quanta run, and the guest time they covered (counters, not state).
@@ -142,6 +184,8 @@ impl QuantumPolicy {
             coarse_ns,
             fine_ns,
             window_ns,
+            idle_ns: 0,
+            seen_changes: 0,
             fine_until_ns: 0,
             fine_quanta: 0,
             fine_guest_ns: 0,
@@ -158,17 +202,50 @@ impl QuantumPolicy {
         }
     }
 
+    /// The same with wires still for `idle_ns` closing a window (0: never).
+    pub fn with_idle(self, idle_ns: u64) -> QuantumPolicy {
+        QuantumPolicy { idle_ns, ..self }
+    }
+
+    /// Take the bridge's activity count as seen (after a restore, whose wire levels count as
+    /// changes).
+    pub fn seen(&mut self, changes: u64) {
+        self.seen_changes = changes;
+    }
+
+    /// Whether the window is closed at `now_ns` while a wire is off rest: then every wire
+    /// change, not only the first leaving rest, must end the running turn.
+    pub fn idle_closed(&self, now_ns: u64, off_rest: bool) -> bool {
+        self.idle_ns > 0 && off_rest && now_ns >= self.fine_until_ns
+    }
+
     /// Note the bridge state at the end of the quantum that ended at `now_ns` (`"events"`):
-    /// with an edge in flight the window is open with no end (`u64::MAX`); once none is, it
-    /// ends at `now_ns`, and stays there until the next transfer.
-    pub fn bridge(&mut self, now_ns: u64, in_flight: bool) {
-        let open = self.fine_until_ns == u64::MAX;
-        if in_flight && !open {
-            self.fine_until_ns = u64::MAX;
+    /// with a burst pending the window is open with no end (`u64::MAX`), and with a wire off
+    /// rest too unless `idle_ns` is set; then it stays open to `idle_ns` after the last wire
+    /// change or burst end. With nothing in flight it ends at `now_ns`, and stays there until
+    /// the next transfer.
+    pub fn bridge(&mut self, now_ns: u64, b: BridgeNow) {
+        let changed = b.changes != self.seen_changes;
+        self.seen_changes = b.changes;
+        let until = self.fine_until_ns;
+        let open = until > now_ns;
+        let end = if b.burst || (b.off_rest && self.idle_ns == 0) {
+            u64::MAX
+        } else if b.off_rest {
+            if changed || until == u64::MAX {
+                now_ns.saturating_add(self.idle_ns)
+            } else {
+                until
+            }
+        } else if open {
+            now_ns
+        } else {
+            until
+        };
+        if end > now_ns && !open {
             self.windows_opened += 1;
-        } else if !in_flight && open {
-            self.fine_until_ns = now_ns;
         }
+        self.fine_until_ns = end;
     }
 
     /// Note bridge activity seen in the quantum that ended at `now_ns`: open (or extend) a
@@ -230,7 +307,18 @@ pub struct SchedProf {
     touch: [Rc<Cell<u8>>; 2],
     /// Both cores' OSes have been loaded (sticky: the last phase of `schedsens:`).
     os_up: bool,
+    /// `schedgap:`: the bridge at the last quantum end that changed it (guest ns, the watch's
+    /// change count, a burst pending, a wire off rest), the quiet gaps since a change that
+    /// left a transfer in flight, by power of two of their guest ns, and the longest gaps ended
+    /// by a change that left one in flight (inside an exchange) or none (its end).
+    gap_last: Option<(u64, u64, bool, bool)>,
+    gaps: Vec<u64>,
+    gap_inside: Vec<(u64, u64)>,
+    gap_end: Vec<(u64, u64)>,
 }
+
+/// How many of the longest gaps of each kind `schedgap:` lists.
+const GAP_TOP: usize = 12;
 
 /// `schedsens:` phases: before 750 ms of guest time with an OS not yet loaded on both cores,
 /// from 750 ms with one not yet loaded, and from both loaded on.
@@ -458,6 +546,53 @@ impl SchedProf {
         e[0] += 1;
         e[1] += guest_ns;
         e[2] += host_ns;
+    }
+
+    /// `schedgap:`: note the bridge at the end of a quantum ending at `now_ns`.
+    fn note_gap(&mut self, now_ns: u64, b: BridgeNow) {
+        let last = self.gap_last;
+        let changed = last.is_none_or(|(_, c, burst, _)| c != b.changes || burst != b.burst);
+        if !changed {
+            return;
+        }
+        if let Some((t, _, burst, off)) = last {
+            if burst || off {
+                let gap = now_ns - t;
+                self.gaps.resize(64, 0);
+                self.gaps[63 - gap.max(1).leading_zeros() as usize] += 1;
+                let top = if b.burst || b.off_rest {
+                    &mut self.gap_inside
+                } else {
+                    &mut self.gap_end
+                };
+                top.push((gap, t));
+                top.sort_unstable_by(|a, b| b.cmp(a));
+                top.truncate(GAP_TOP);
+            }
+        }
+        self.gap_last = Some((now_ns, b.changes, b.burst, b.off_rest));
+    }
+
+    /// The `schedgap:` lines.
+    fn report_gap(&self) -> String {
+        let hist: Vec<String> = (0..self.gaps.len())
+            .filter(|&k| self.gaps[k] > 0)
+            .map(|k| format!("2^{k}:{}", self.gaps[k]))
+            .collect();
+        let top = |v: &[(u64, u64)]| {
+            v.iter()
+                .map(|(g, t)| format!("{g}@{t}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        format!(
+            "schedgap: quiet gaps in flight (guest ns, by power of two) {}\n\
+             schedgap: longest inside an exchange (gap@start ns) {}\n\
+             schedgap: longest before the wires' return to rest {}",
+            hist.join(" "),
+            top(&self.gap_inside),
+            top(&self.gap_end)
+        )
     }
 
     /// `schedsens:` lines: per phase, every class of fine quanta seen (quanta, guest ns, host
@@ -713,6 +848,10 @@ pub struct OsSection {
     /// `fine_policy`: `"events"` (the default: fine while a bridge transfer is in flight) or
     /// `"window"` (the legacy window after bridge activity); see [`QuantumPolicy`].
     pub fine_policy: Option<String>,
+    /// `fine_idle_us`: under `"events"`, how long bridge wires off rest with no change and no
+    /// burst keep the fine window open, guest us (0: while they stay off rest); see
+    /// [`DEFAULT_FINE_IDLE_US`].
+    pub fine_idle_us: Option<u64>,
     /// `overrun`: the turn-end cap, instructions (0: exact budgets); see [`DEFAULT_OVERRUN`].
     pub overrun: Option<u64>,
     /// `restore`: a board snapshot (`os_snap`) to start from instead of reset.
@@ -1390,7 +1529,7 @@ pub struct OsBoard {
     pub(crate) marks: [Rc<RefCell<Marks>>; 2],
     pub(crate) policy: QuantumPolicy,
     /// What the `"events"` policy reads of the bridge.
-    bridge: BridgeState,
+    pub(crate) bridge: BridgeState,
     /// Host-time profile of the schedule (`EMU_XY_SCHEDPROF` only).
     pub(crate) prof: Option<Box<SchedProf>>,
     /// What watches the board ([`Observers`]).
@@ -1607,6 +1746,7 @@ impl OsBoard {
             )
         } else {
             QuantumPolicy::events(coarse, fine)
+                .with_idle(os.fine_idle_us.unwrap_or(DEFAULT_FINE_IDLE_US) * 1_000)
         };
         // The `"window"` policy opens windows on bridge MMR writes, which the MMR hooks mark:
         // there they shape the schedule and are installed whatever watches.
@@ -2302,6 +2442,7 @@ impl OsBoard {
             eprintln!("{}", p.report_class());
             eprintln!("{}", p.report_cells());
             eprintln!("{}", p.report_sens());
+            eprintln!("{}", p.report_gap());
         }
         end
     }
@@ -2448,7 +2589,16 @@ impl OsBoard {
                 self.policy.both_marked += 1;
             }
             if self.policy.events {
-                self.policy.bridge(self.m.now_ns(), self.bridge.in_flight());
+                let b = self.bridge.now();
+                if let Some(pr) = self.prof.as_mut() {
+                    pr.note_gap(self.m.now_ns(), b);
+                }
+                self.policy.bridge(self.m.now_ns(), b);
+                if self.policy.idle_ns > 0 {
+                    self.bridge
+                        .watch
+                        .set_idle(self.policy.idle_closed(self.m.now_ns(), b.off_rest));
+                }
             } else if let Some(why) = why {
                 if let Some(pr) = self.prof.as_mut() {
                     pr.trigger(why, self.m.now_ns() >= self.policy.fine_until_ns);
@@ -3335,6 +3485,50 @@ mod tests {
         );
         marks[1].borrow_mut().bridge = true;
         assert_eq!(take_bridge_marks(&marks), (Some(1 << 32 | 0x2004_0111), 1));
+    }
+
+    #[test]
+    fn wires_still_off_rest_close_the_events_window_after_idle_ns() {
+        let b = |off_rest, burst, changes| BridgeNow {
+            off_rest,
+            burst,
+            changes,
+        };
+        // without `idle_ns` the window stays open while a wire is off rest
+        let mut p = QuantumPolicy::events(10_000, 50);
+        p.bridge(1_000, b(true, false, 1));
+        p.bridge(9_000_000, b(true, false, 1));
+        assert_eq!(p.quantum(9_000_000), 50);
+        p.bridge(9_000_050, b(false, false, 2));
+        assert_eq!(p.quantum(9_000_050), 10_000);
+        assert_eq!(p.windows_opened, 1);
+        // with it, the window ends `idle_ns` after the last change or burst
+        let mut p = QuantumPolicy::events(10_000, 50).with_idle(100_000);
+        p.bridge(1_000, b(true, false, 1));
+        assert_eq!(p.fine_until_ns, 101_000);
+        p.bridge(50_000, b(true, false, 2));
+        assert_eq!(p.fine_until_ns, 150_000, "a change moves the end");
+        p.bridge(60_000, b(true, true, 2));
+        assert_eq!(p.fine_until_ns, u64::MAX, "a burst holds it open");
+        p.bridge(70_000, b(true, false, 3));
+        assert_eq!(p.fine_until_ns, 170_000, "from the burst's end");
+        p.bridge(169_950, b(true, false, 3));
+        assert_eq!(p.quantum(169_950), 50);
+        assert!(!p.idle_closed(169_950, true));
+        p.bridge(170_000, b(true, false, 3));
+        assert_eq!(p.quantum(170_000), 10_000, "still for idle_ns: closed");
+        assert!(p.idle_closed(170_000, true));
+        assert!(!p.idle_closed(170_000, false));
+        assert_eq!(p.windows_opened, 1);
+        p.bridge(500_000, b(true, false, 4));
+        assert_eq!(p.fine_until_ns, 600_000, "the next change reopens it");
+        assert_eq!(p.windows_opened, 2);
+        p.bridge(500_050, b(false, false, 5));
+        assert_eq!(p.fine_until_ns, 500_050, "back at rest: closed at once");
+        // a restore's count is taken as seen, not as a change
+        p.seen(9);
+        p.bridge(800_000, b(true, false, 9));
+        assert_eq!(p.quantum(800_000), 10_000);
     }
 
     #[test]

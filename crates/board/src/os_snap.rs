@@ -101,6 +101,14 @@ pub fn config_hash(file: &BoardFile) -> u64 {
     } else {
         fnv64(h, b"fine_policy events")
     };
+    // the idle close of the `"events"` window (`[os] fine_idle_us`): 0 (off) hashes as before
+    // it existed
+    let idle = os.fine_idle_us.unwrap_or(crate::os::DEFAULT_FINE_IDLE_US);
+    let h = if idle == 0 || os.fine_policy.as_deref() == Some("window") {
+        h
+    } else {
+        fnv64(fnv64(h, b"fine_idle_us"), &idle.to_le_bytes())
+    };
     // the peers' CRC table and whitening (`[os] crc_table`/`crc_whiten`) change their
     // replies; a file without them hashes as before
     let h = match (os.crc_table, os.crc_whiten) {
@@ -458,6 +466,10 @@ impl OsBoard {
             return Err(bad("snapshot: header time differs from the machine's"));
         }
         self.policy.fine_until_ns = fine_until;
+        self.policy.seen(self.bridge.changes());
+        let off_rest = self.bridge.watch.off_rest() != 0;
+        let idle = self.policy.events && self.policy.idle_closed(self.m.now_ns(), off_rest);
+        self.bridge.watch.set_idle(idle);
         self.sent = h.sent;
         self.from_machine = None;
         let now = self.m.now_ns();
@@ -814,6 +826,10 @@ impl OsBoard {
         }
         self.m.set_suspension(c.suspension);
         self.policy.fine_until_ns = fine_until;
+        self.policy.seen(self.bridge.changes());
+        let off_rest = self.bridge.watch.off_rest() != 0;
+        let idle = self.policy.events && self.policy.idle_closed(self.m.now_ns(), off_rest);
+        self.bridge.watch.set_idle(idle);
         self.sent = sent;
         self.from_machine = None;
         let now = self.m.now_ns();
@@ -1681,6 +1697,27 @@ mod tests {
 
     /// `[os] crc`: `"s06"` is taken, everything else refused, it is refused beside the
     /// table keys, and it enters the hash while a file without it hashes as before.
+    /// `[os] fine_idle_us` enters the hash when not 0 under the `"events"` policy: the default
+    /// hashes as the value written out, 0 as before the key existed, and the `"window"` policy
+    /// ignores it.
+    #[test]
+    fn the_fine_idle_key_enters_the_hash() {
+        let parse = |s: &str| BoardFile::parse(s, Path::new("/")).unwrap();
+        let base = parse("[os]\nos = \"a.ldr\"\n");
+        let dflt = parse(&format!(
+            "[os]\nos = \"a.ldr\"\nfine_idle_us = {}\n",
+            crate::os::DEFAULT_FINE_IDLE_US
+        ));
+        let off = parse("[os]\nos = \"a.ldr\"\nfine_idle_us = 0\n");
+        let other = parse("[os]\nos = \"a.ldr\"\nfine_idle_us = 5\n");
+        assert_eq!(config_hash(&base), config_hash(&dflt));
+        assert_ne!(config_hash(&base), config_hash(&off));
+        assert_ne!(config_hash(&base), config_hash(&other));
+        let w = parse("[os]\nos = \"a.ldr\"\nfine_policy = \"window\"\n");
+        let w5 = parse("[os]\nos = \"a.ldr\"\nfine_policy = \"window\"\nfine_idle_us = 5\n");
+        assert_eq!(config_hash(&w), config_hash(&w5));
+    }
+
     #[test]
     fn the_peers_computed_crc_key() {
         let parse = |s: &str| BoardFile::parse(s, Path::new("/"));
@@ -1695,11 +1732,16 @@ mod tests {
         // a file without the key hashes as before the key existed: this is the config hash in
         // the header of a snapshot written before then for a board with this `fine_quantum_ns` and no other
         // hashed key, so such a snapshot still restores, with the hardware-true keys off as they
-        // were by default then (`[strict] hardware_true = false`, `reference_config_hash`)
-        let before = parse(&format!("{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")).unwrap();
+        // were by default then (`[strict] hardware_true = false`, `reference_config_hash`), and
+        // the idle close of the fine window off as it was then (`fine_idle_us = 0`; its
+        // default, on, has its own hash)
+        let before = parse(&format!(
+            "{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\nfine_idle_us = 0\n"
+        ))
+        .unwrap();
         assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let opt_out = parse(&format!(
-            "{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n[strict]\nhardware_true = false\n"
+            "{F}[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\nfine_idle_us = 0\n[strict]\nhardware_true = false\n"
         ))
         .unwrap();
         assert_eq!(config_hash(&opt_out), 0xbd7a_6f99_76f3_59e1);
@@ -1734,7 +1776,7 @@ mod tests {
             (None, vec![], false)
         );
         let before =
-            parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")
+            parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\nfine_idle_us = 0\n")
                 .unwrap();
         assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let one = parse("[os]\nos = \"a.ldr\"\nemmc_flush_fail = 2\n").unwrap();
@@ -1777,7 +1819,7 @@ mod tests {
     fn the_measured_keys_parse_and_enter_the_hash() {
         let parse = |s: &str| BoardFile::parse(s, Path::new("/"));
         let before =
-            parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\n")
+            parse("[images]\nflash = \"f.bin\"\n[os]\nos = \"a.ldr\"\nfine_quantum_ns = 50\nfine_idle_us = 0\n")
                 .unwrap();
         assert_eq!(reference_config_hash(&before), 0xbd7a_6f99_76f3_59e1);
         let base = parse("[os]\nos = \"a.ldr\"\n").unwrap();

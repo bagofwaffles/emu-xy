@@ -139,6 +139,24 @@ policies decide when:
   slave at most one instruction late. The slave's attention fall while the master is also
   running stays up to one coarse quantum late; the OS polls attention with `GetAsyncStatus`, so
   it is not a race.
+
+  **Idle close** (`[os] fine_idle_us`, default below). A firmware may leave a wire off its
+  rest level between transfers: waffle-boot holds ready or CS off rest for seconds at a time
+  with nothing moving, and the window above would run fine quanta all that while. With
+  `fine_idle_us` set, a window held open only by wires off rest closes once no wire has changed,
+  no word has moved over the link and no burst has been pending for that long, in guest time
+  (`QuantumPolicy::bridge`, at quantum ends; `BridgeState::changes` counts wire changes and link
+  words). While it is closed that way every wire change raises the edge flag, as the first wire
+  leaving rest does (`BridgeWatch::set_idle`), and the board reopens the window at the end of
+  that quantum; a burst or link word reopens it at the end of the quantum it happened in, as a
+  burst from rest does. Like the window it shortens, the rule is seen at quantum ends, so where
+  a window closes depends on the quantum size. The default, 300 ms (`DEFAULT_FINE_IDLE_US`), is
+  chosen from `EMU_XY_SCHEDPROF`'s `schedgap:` lines on both chains and on the timed and
+  translator tiers: the longest quiet gap inside an exchange is about 10 ms (the factory boot's
+  first, at 0.5 ms; waffle-boot's are under 2 ms past its first), and the longest with wires off
+  rest before they return to it is the factory boot's OS handover, about 196 ms, so the factory
+  chain's schedule is unchanged. What it closes is waffle-boot's stall with a wire off rest from
+  about 0.06 s to 2.15 s of its boot (timed tier; 0.01 s to 0.82 s on the translator).
 - **`"window"`**: a window (`[os] fine_window_us`, default 100 µs) after any MMR write to GPIO
   ports A-C or to SPI0/SPI2 on either core, and after a fired event of the bridge SPI (the
   master's SPI0 burst completing, the slave's SPI2 told its words were clocked). The window

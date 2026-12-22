@@ -265,7 +265,10 @@ of an `[os]` board with no output ([cli.md](cli.md)). `Observers::REPORT` is `re
 with `log` and `link`. One hook is not an observer and is always installed: with
 `[os] fine_policy = "window"` the MMR hooks mark bridge MMR writes, which open fine windows and
 so shape the schedule; with the default `"events"` policy the windows follow the bridge's own
-state and the marks are only counted (`both_marked`, `EMU_XY_STATS`). The machine's event hook
+state and the marks are only counted (`both_marked`, `EMU_XY_STATS`). Under `"events"`, `[os] fine_idle_us`
+closes a window that only wires left off rest hold open once the bridge has been still that long
+in guest time ([devices/bridge.md](devices/bridge.md), "Idle close"); like the window, where it
+closes depends on the quantum size. The machine's event hook
 (a bridge SPI event marks activity) is cheap and stays.
 
 **Exactness.** No observer feeds the guest: the cores report a function entry after the
@@ -524,7 +527,8 @@ by the next window of the same build, board file and images.
 Format (`OPXYSNAP`, version 1, little-endian):
 
 1. Header: magic, `u32` version, `u64` config hash (`[cpu] hz`, `[run] quantum_ns`,
-   `[os] fine_quantum_ns`, `fine_window_us` and `overrun` (when not 0), `crc_table`,
+   `[os] fine_quantum_ns`, `fine_window_us` and `overrun` (when not 0), `fine_idle_us` (when not
+   0, under the `"events"` policy), `crc_table`,
    `crc_whiten` and `crc` (when given: the peers' replies), `reset_memory` (when `"lost"`),
    `emmc_flush_ns`, `emmc_flush_fail` and `emmc_cache` (when given: the card's answers), the contents
    of `otp` and `otp_slave` (when given: what the guest reads from OTP; "OTP contents" below),

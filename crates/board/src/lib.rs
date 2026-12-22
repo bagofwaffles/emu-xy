@@ -295,6 +295,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "log_from_ms",
             "fine_quantum_ns",
             "fine_window_us",
+            "fine_idle_us",
             "fine_policy",
             "overrun",
             "restore",
@@ -601,6 +602,7 @@ impl BoardFile {
                 log_from_ms: uint("os", "log_from_ms")?,
                 fine_quantum_ns: uint("os", "fine_quantum_ns")?,
                 fine_window_us: uint("os", "fine_window_us")?,
+                fine_idle_us: uint("os", "fine_idle_us")?,
                 fine_policy: match t.str("os", "fine_policy") {
                     None => None,
                     Some(v @ ("events" | "window")) => Some(v.to_string()),
