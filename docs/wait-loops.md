@@ -141,6 +141,14 @@ not, through calls with stack frames, with BPEN either way. Not covered: status-
 `CYCLES` deadline loops, and any loop with a block reaching an address the registers at the
 block's entry do not give.
 
+Measured (host cycles, `tools/cycles.py`, on and off the same run to the report and output
+md5s): the factory bootloader's held menu, 10 s: the master skips 417 M of its 532 M
+instructions, about 1 % fewer host cycles (its RAM poll costs little in pinned code; the slave's
+main loop has blocks the witness may not run, through pointers formed inside the block and,
+those aside, others, so it is not skipped); the factory boot to the
+OS's screens, 3 s: the same within the noise; waffle-boot's held menu: its loops read `CYCLES` or
+poll MMRs, nothing is skipped, and the witnesses cost nothing measurable.
+
 ## Proofs kept across runs
 
 A witness costs some 30 to 100 translated trips (the interpreter's per-instruction cost), and a
