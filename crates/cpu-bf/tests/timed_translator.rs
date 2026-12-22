@@ -285,3 +285,63 @@ fn a_skipped_lsetuplez_costs_what_the_model_charges() {
         assert_eq!(rt.0, ri.0, "{count}: cycles");
     }
 }
+
+/// `JUMP.S 0`, a loop of one instruction.
+const SPIN: u16 = 0x2000;
+
+/// A timed translator spinning in IVG15 at `CODE_BASE` with IVG14 unmasked and latched, its
+/// handler (spinning too) at the address returned.
+fn irq_pending() -> (Translator, RamBus, u32) {
+    let handler = CODE_BASE + 0x40;
+    let (mut t, mut bus) = timed_code(&[SPIN]);
+    bus.write_mem(handler, &bytes(&[SPIN]));
+    t.interp_mut().cec_mut().evt[14] = handler;
+    let r = t.regs_mut();
+    r.ipend = 1 << 15;
+    r.imask |= 1 << 14;
+    r.ilat |= 1 << 14;
+    (t, bus, handler)
+}
+
+/// An interrupt taken with fewer cycles left than its entry costs (EVT-IRQ-ENTRY): the entry is
+/// charged past the run's end and the run ends there, at the handler, without running any of
+/// it (the remaining budget once underflowed: a panic in a debug build, and in a release build
+/// a dispatch given the most cycles one may have). The runs after go on with their own limits.
+#[test]
+fn an_interrupt_entry_past_the_runs_end_ends_the_run() {
+    let entry = TimingModel::new(block_cfg()).interrupt_entry();
+    assert!(entry > 1);
+    for budget in [1, entry / 2, entry - 1, entry] {
+        let (mut t, mut bus, handler) = irq_pending();
+        let (n, exit) = t.run(&mut bus, Budget::cycles(budget));
+        assert_eq!(exit, Exit::Budget, "budget {budget}");
+        assert_eq!(t.regs().pc, handler, "budget {budget}: the event is taken");
+        assert_ne!(t.regs().ipend & (1 << 14), 0, "budget {budget}: in IVG14");
+        assert_eq!(
+            n, entry,
+            "budget {budget}: the run ends right after the entry"
+        );
+        // The handler runs on in runs of one cycle: each charges at least its cycle and no
+        // more than one pass of the loop (a block runs whole on any cycle left).
+        for _ in 0..50 {
+            let (n, exit) = t.run(&mut bus, Budget::cycles(1));
+            assert_eq!(exit, Exit::Budget);
+            assert!(
+                (1..=8).contains(&n),
+                "budget {budget}: a run of one cycle charged {n}"
+            );
+            assert_eq!(t.regs().pc, handler);
+        }
+    }
+}
+
+/// With room for the entry the run goes on into the handler, as before.
+#[test]
+fn an_interrupt_entry_inside_the_run_goes_on() {
+    let entry = TimingModel::new(block_cfg()).interrupt_entry();
+    let (mut t, mut bus, handler) = irq_pending();
+    let (n, exit) = t.run(&mut bus, Budget::cycles(entry + 40));
+    assert_eq!(exit, Exit::Budget);
+    assert_eq!(t.regs().pc, handler);
+    assert!((entry + 40..entry + 48).contains(&n), "charged {n}");
+}

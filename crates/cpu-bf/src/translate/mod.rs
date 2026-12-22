@@ -2555,6 +2555,17 @@ impl Translator {
                     {
                         self.charge_cycles(c, &mut n);
                     }
+                    // An entry that reaches the hard budget ends the run here, at the
+                    // handler's first instruction: the entry is indivisible, so its cycles past
+                    // the end are charged (as a block's past its last cycle are) and nothing
+                    // more runs. The entry costs at least the cycle `n < hard` left, so the run
+                    // made progress; the next one starts at the handler with the event taken.
+                    if n >= hard {
+                        if self.slow_ops.is_some() {
+                            self.stats.hard_ends += 1;
+                        }
+                        return (n, Exit::Budget);
+                    }
                 }
             }
             let pc = self.interp.regs.pc;
@@ -2601,6 +2612,8 @@ impl Translator {
                 }
             }
 
+            // `n < hard`: checked at the loop's top, and after an event's entry.
+            debug_assert!(n < hard);
             let remaining = hard - n;
             let sup = self.interp.supervisor();
             let mut id = self.get_block(bus, pc, sup, false);
