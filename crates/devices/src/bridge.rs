@@ -479,6 +479,11 @@ pub struct Mirror {
 pub struct BridgeWatch {
     off_rest: Cell<u32>,
     edge: Rc<Cell<bool>>,
+    /// Changes of `off_rest` so far (a counter the board's policy compares, not state).
+    changes: Cell<u64>,
+    /// Whether any change, not only the first wire leaving rest, raises `edge`: set by the board
+    /// while its fine window is closed with wires off rest (`bridge.md` "Fine windows").
+    idle: Cell<bool>,
 }
 
 impl BridgeWatch {
@@ -497,11 +502,26 @@ impl BridgeWatch {
         self.edge.clone()
     }
 
+    /// How many times the set of wires off rest has changed (a counter, not state: a restore
+    /// that sets the bits counts too).
+    pub fn changes(&self) -> u64 {
+        self.changes.get()
+    }
+
+    /// While `idle`, every change raises the edge flag, as the first wire leaving rest does.
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.set(idle);
+    }
+
     fn set(&self, mask: u32, off: bool) {
         let before = self.off_rest.get();
         let after = if off { before | mask } else { before & !mask };
+        if after == before {
+            return;
+        }
         self.off_rest.set(after);
-        if before == 0 && after != 0 {
+        self.changes.set(self.changes.get() + 1);
+        if before == 0 || self.idle.get() {
             self.edge.set(true);
         }
     }
@@ -872,6 +892,17 @@ mod tests {
         edge.set(false);
         watch.set(1, true);
         assert_eq!((watch.off_rest(), edge.get()), (3, false));
+        // unless the board's window is closed with wires off rest: then every change raises it
+        watch.set_idle(true);
+        watch.set(1, false);
+        assert_eq!((watch.off_rest(), edge.get()), (2, true));
+        edge.set(false);
+        watch.set(1, false); // no change, nothing raised or counted
+        assert_eq!(
+            (watch.off_rest(), edge.get(), watch.changes()),
+            (2, false, 5)
+        );
+        watch.set_idle(false);
         // restore: bits from the saved level, the flag untouched
         let w2 = BridgeWatch::new();
         let mut m2 = PinMirror::new("m2", vec![pa4]).with_watch(w2.clone(), vec![Some((2, false))]);
