@@ -77,8 +77,10 @@ if that is longer; its DDR bytes reach the cores' timing models at that rate whi
   is enabled), a start address not aligned to `MSIZE` an alignment error (`ERRC` 2, `0x6022`,
   cleared with `IRQERR`); nothing moves and no SEC source is raised;
 - descriptor list and array: the channel fetches its `NDSIZE + 1` words at its enable and
-  `DSCPTR_CUR` is left past them, the fetched `CFG` running the unit (not measured: the unit's
-  M7 and M8 were refused by the routine's guard because of that fetch, README).
+  `DSCPTR_CUR` is left past them, the fetched `CFG` running the unit (measured: the unit's M7
+  and M8, refused by the routine's guard on 2026-12-21 because of that fetch, ran on 2026-12-22
+  and agree on every row: the fetched `CFG`, `DSCPTR_NXT`, `DSCPTR_CUR`, the array's
+  `ADDRSTART` and the words copied; README).
 Not modelled: `FIFOFILL` from one moment to the next (M1 run alone read 3 mid-stream where the
 whole pass read 7), the source's run ahead into its FIFO, `XCNT_CUR` while running, other error
 conditions. The snapshot is `DMA2` (MDMA0's stream added) once such a stream has run. Off

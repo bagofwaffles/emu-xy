@@ -347,11 +347,12 @@ case M7
   predict 19-15) on both channels from DSCPTR_NXT (p. 780). The fetched CFG (stop flow) takes
   predict over: CFG reads the descriptor's word; DSCPTR_NXT the fetched NXT; DSCPTR_CUR points
   predict past the set, base + 20 (p. 768). 64 words copied; IRQDONE from the destination's
-  predict descriptor CFG (INT on X count). Not measured: on a unit (2026-12-21) the routine
-  predict refused the source's start, the destination having fetched its set and moved its
-  predict DSCPTR_CUR on; the guard now lets the running channel's pointer through (README).
-  emu emu-xy's MDMA0 under the unit's rules fetches each channel's set at its enable (dma.rs;
-  emu not measured).
+  predict descriptor CFG (INT on X count). On a unit (2026-12-21) the routine refused the
+  predict source's start, the destination having fetched its set and moved its DSCPTR_CUR on;
+  predict the guard now lets the running channel's pointer through (README). Run again on
+  predict 2026-12-22 with that guard: as predicted, every row.
+  emu emu-xy's MDMA0 under the unit's rules fetches each channel's set at its enable (dma.rs);
+  emu the unit's run of 2026-12-22 agrees with it on every row.
   include setup
   wr DMA17_CFG 0x00044223             # EN | WNR | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
   wr DMA16_CFG 0x00044221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW list | NDSIZE 4
@@ -377,8 +378,8 @@ case M8
   predict 19-14) from DSCPTR_CUR (p. 769: no copy of DSCPTR_NXT). DSCPTR_CUR ends at base + 16.
   predict The source set starts at source word 64, the destination set at 400 bytes in: the
   predict destination's 64 words from there are source words 64 to 127.
-  predict Not measured, as M7.
-  emu emu-xy's MDMA0 descriptor fetch, as M7.
+  predict Refused on 2026-12-21 and run on 2026-12-22, as M7: as predicted, every row.
+  emu emu-xy's MDMA0 descriptor fetch, as M7: the unit agrees on every row.
   include setup
   wr DMA17_CFG 0x00035223
   wr DMA16_CFG 0x00035221 @start      # EN | PSIZE 4 | MSIZE 4 | FLOW array | NDSIZE 3

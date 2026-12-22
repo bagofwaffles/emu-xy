@@ -1222,10 +1222,11 @@ and report) and the same messages as `case-timer`.
 
 ## MDMA0 memory to memory (`--pass case-mdma0`)
 
-Run on a unit on 2026-12-21 (routine `69773c2a4586f4b1`; M7 and M8 refused by its guard, below:
-they wait for a second run with routine `33d5dc0a232088ca`). A case pass of its own
+Run on a unit on 2026-12-21 (routine `69773c2a4586f4b1`; M7 and M8 refused by its guard, below),
+and M7 and M8 again on 2026-12-22 with routine `33d5dc0a232088ca`. A case pass of its own
 (`cases/mdma0.case`, `build/cases-case-mdma0.bin`, routine `33d5dc0a232088ca`, plan
-`742c7d69b2254826`, M1 alone `cf0cae3c537516e3`, M0 alone `c6e1d570a42af6cf`) on memory DMA
+`742c7d69b2254826`, M1 alone `cf0cae3c537516e3`, M0 alone `c6e1d570a42af6cf`, M7 and M8 alone
+`2acd20f88e59bc40`) on memory DMA
 stream 0: DMA16 its source (memory read), DMA17 its destination (memory write) (HRM Table 19-5).
 The other tiers' rows, routines and plans are unchanged (their builds are byte for byte as
 before; the new code is in this tier's build only). The expectations are the ADSP-BF70x HRM's,
@@ -1275,7 +1276,8 @@ Why this is safe on the test OS. The test OS does not use MDMA0: its display pat
   inside the descriptor sets (`89ff0000`-`89ff00fc`, word aligned). On the unit the destination
   of M7 and M8, enabled first in a descriptor flow, fetched its set at its enable and left
   `DSCPTR_CUR` past it (`89ff0054`, `89ff00d0`), outside that word's exact bound, so the source's
-  start was refused and neither case ran. The exception is safe: the channel being started is
+  start was refused and neither case ran (with the exception both ran on 2026-12-22, below). The
+  exception is safe: the channel being started is
   always held to the exact value; the other channel has already passed the guard at its own
   start and has fetched its set, whose `CFG` word the masks keep at `FLOW` stop and `NDSIZE` 0,
   so it never reads its pointer again; and the pointer still cannot leave the descriptor block.
@@ -1320,27 +1322,45 @@ source `76000` after its own stop, 73 words read. M9 and M10: the errors as the 
 error stays while the channel is enabled. M11: the source waits with its FIFO full (`76200`),
 streams at `16200`, then the copy as M1. M7 and M8: refused at the source's start (above).
 
+M7 and M8 again (2026-12-22, routine `33d5dc0a232088ca`, the same test OS `b11e9a21` started by
+ram-boot; fixture `unit-master-p2-case-mdma0-m78.tsv`): both `done`, all 46 restore rows `held`,
+every `exact` row as the manual predicts. M7: `DMA17_CFG` `00100223` and `DMA16_CFG` `00000221`
+(the descriptors' words), `DMA17_DSCPTR_NXT` the fetched `89ff0040`, `DSCPTR_CUR` past the
+five-word sets (`89ff0054`, `89ff0014`), the 64 words copied and nothing past them. M8: the
+array's sets from `DSCPTR_CUR` (`89ff00d0`, `89ff0090` after them), `DMA17_DSCPTR_NXT` untouched,
+`DMA17_ADDRSTART` the descriptor's `89fe8400` and the 64 words there, nothing at the register's
+own start. The unarmed M0 before them read as on 2026-12-21 (its `exact` rows the same; only the
+`report` and timer sample values moved; not kept as a fixture). The bootloader on the unit was
+waffle-boot 0.9.67 this time; the cases run on the test OS, and the record's `chain` header names
+the image given to `sweep.py` (0.9.66's `437f51098485f93e`, the one the other fixtures name).
+
 In emu-xy (`sweep.py emu --pass case-mdma0 --timed`, about 45 s; two runs give the same
 records): MDMA0 now follows the unit under `[strict] mdma0_hardware` (on by default;
 `docs/devices/dma.md`): every case `done`, every register put back, and no difference from the
-unit but M7 and M8, which the unit did not run (`known-case-mdma0.tsv`). The stream's time is
+unit but M7 and M8, which the unit did not run in that record (`known-case-mdma0.tsv`); against
+their own run of 2026-12-22 (`sweep.py emu --pass case-mdma0 --cases M7,M8 --timed`) none
+(`known-case-mdma0-m78.tsv` lists nothing for the default). The stream's time is
 348 core cycles plus 39.5 an element, fitted to M1 and M5 (two points; M1 2628 counts against the
 unit's 2724, M5 5161 against 5141). M7 and M8 run as the manual predicts (the descriptors' `CFG`
-loaded, `DSCPTR_CUR` past the set, the words copied): not measured. M1 run alone: `FIFOFILL` 7
+loaded, `DSCPTR_CUR` past the set, the words copied), as the unit did. M1 run alone: `FIFOFILL` 7
 where the unit read 3 (known: the fill level from one moment to the next is not modelled).
 
 With `--reference-compatible --dma-stat-hardware` (the reference's readings but DMA `STAT`'s, so
 that only MDMA0's own model shows) MDMA0 is as before: the time 4000 core cycles whatever the
 length (1041 and 1033 counts), the stop not stopping the copy, no errors, the source first
 completing alone and M11 copying nothing, no `SSTAT54`: 15 entries of the known list, their
-`setting` `reference-compatible`. Plain `--reference-compatible` also reads `STAT` without its
+`setting` `reference-compatible`. M7 and M8 alone: no descriptor fetch (`CFG`, `DSCPTR_CUR` and
+M8's `ADDRSTART` read as written, nothing copied, `STAT` done): the 12 entries of
+`known-case-mdma0-m78.tsv`. Plain `--reference-compatible` also reads `STAT` without its
 bus-width fields (`0000` for `6000`).
 
 Counts, against `unit-master-p2-case-mdma0.tsv` (`compare`, no known list): before (tree
 `4269bed`) 44 differences (15 rows of M1, M5, M6, M9, M10, M11 and 29 of M7 and M8); after 29
 (M7 and M8 alone); the reference-compatible setting with `--dma-stat-hardware` 44, as before.
+Against `unit-master-p2-case-mdma0-m78.tsv` (tree `f3082d8`): 0 under the default, 12 with
+`--reference-compatible --dma-stat-hardware`.
 
-### At the unit: M7 and M8 again
+### At the unit: M7 and M8 again (run on 2026-12-22)
 
 With the test OS started from RAM as under "On a unit", steps 1 to 3 (build `b11e9a21`), and the
 owner's go for tier `case-mdma0`. Nothing else in the plan changed (plan `742c7d69b2254826`);
