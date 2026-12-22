@@ -70,8 +70,9 @@ state, does the same; and so on, **until something outside the core changes. Ins
   inner run (`rom::RomCore` traps the ROM window), so no trip crosses one; each core has its own
   bus and RAM, and the other core does not run during this core's turn.
 - The step controller, `insn`/`block` hooks and the zero-trip skip send `run` to the
-  interpreter's loop; a timing model, a `mem` hook, the flat test memory and the machine's
-  stepping slot turn the fast-forward off (`wl_enabled`).
+  interpreter's loop; a `mem` hook, the flat test memory and the machine's stepping slot turn the
+  fast-forward off, and so does a timing model except as "Under timing" below allows
+  (`wl_enabled`).
 
 So after a steady trip ending at instruction `n` of a run with soft budget `soft`, the dispatcher
 skips `k = (soft - n - 1) / L` trips at once (`waitloop::trips`): `n`, `Interp::insns` and the
@@ -84,6 +85,61 @@ so no point where the run could have ended (`n >= hard`, or `n >= soft` after a 
 inside the skipped trips, and the run goes on executing from the same instruction in the same
 state, to the same end (`docs/translator.md`, "Budgets"). Device time stays right because the next
 access reports the whole progress (`Bus::elapse` sums), and a skipped read reaches no device.
+
+## Under timing
+
+On the timed tier with the estimate (`[cpu] tier = "timed"`, the default build), on a host with
+the pinned tier (Apple silicon), the fast-forward runs and stays exact: a run with it on is the run
+with it off, to the cycle, the tick carry, `CYCLES` and every output (`wl_timed_ok`). It stays off
+under the exact pricing (`timing-fetch`, `timing-data`: an access's price there depends on the
+model's clocks and caches), in the census, on the Cranelift tier (which leaves the estimates out of
+`CYCLES`), on other hosts, and while a debugger breakpoint or step is armed (blocks then run on
+Cranelift). What changes:
+
+- **The witness runs whole blocks on tier 0** (`run_tier0`), which charges a block as pinned code
+  does: its static cost, the fetch estimate at its entry, each data estimate through the
+  recent-line table, the exit cost by BPEN, and `CYCLES` with all of it. A block qualifies only
+  when compiled in the pinned tier with every estimate through the table
+  (`PinTier::estimates_exact`: an access that found no free register charges the miss price
+  outright), with no pinned entry pending a decline, and with ASTAT such that the pinned entry
+  would not decline (`wl_tier_ok`).
+- **And only a block that observes no time** (`wl_quiet`). Tier 0 and pinned code agree on what a
+  block costs, but not on the time an access in the middle of it reports to the bus (pinned code
+  the budget before the instruction, tier 0 the count after its cost), nor on `CYCLES` read in
+  the middle of a dispatch. So every access of the block must be placed, from the registers at
+  its entry, in a RAM window (not an MMR, not the bus) where the CPLBs allow it (checked without
+  the check's side effects), and the block reads no `CYCLES` and writes no SYSCFG. An address
+  register written earlier in the block makes the access unknown, except SP and FP moved by
+  pushes, pops, LINK and UNLINK, which are followed. Any other block ends the witness before it
+  runs (cause `tier`), so what runs is the pinned tier's run.
+- **Dispatches.** The witness runs each block as a dispatch of its own where the pinned tier
+  chains them. The budget carries the run's tick carry (`docs/translator.md`, "One budget for
+  cycles, ticks and instructions"), so where dispatches begin changes none of the budget's
+  tests and no end of a run.
+- **The trip's price** is its ticks, `16 (n - n0) + carry - carry0`. A trip is steady only if
+  `CYCLES` advanced by the whole cycles the run's count did (CCEN on) or not at all, and every
+  slot of the recent-line table it looked up holds at its end the line it held at the trip's
+  first look there (cause `line-table`): then the next trip looks the same lines up in the same
+  table, hits and misses alike, and costs the same ticks. Two lines taking turns in one slot
+  qualify (every trip misses both); a slot taken by a handler between runs does not, and the
+  trip that refills it is witnessed again at once, once a run.
+- **The skip** charges `k` trips' ticks through `charge_ticks`, with
+  `k = (16 (soft - n - 1) + 15 - carry) / ticks` (`waitloop::trips_timed`), the most that leave
+  `n < soft`: the run's count, the carry and `CYCLES` advance as `k` executions would have
+  advanced them (the carry's arithmetic is the same however the ticks are split).
+- **A proof** is used again only while no block has been recompiled since it was made (the code
+  epoch), no pinned entry is pending a decline, every table slot the trip looked up holds the
+  line it held then, and the pricing it was made under is the one in force (proof checks failed,
+  reason 6).
+- **MMR polls are refused.** The model prices an MMR access by its pipeline state (the access
+  stream, the order of MMR writes), not by a constant, and the access reports its time to the
+  device; the witness gives such a block up before it runs (above), and an MMR access a witness
+  meets anyway ends it (cause `priced`). `CYCLES` loops likewise.
+
+Covered: RAM polls and loops over L1 and RAM-window memory, cacheable (priced by the table) or
+not, through calls with stack frames, with BPEN either way. Not covered: status-register polls,
+`CYCLES` deadline loops, and any loop with a block reaching an address the registers at the
+block's entry do not give.
 
 ## Proofs kept across runs
 
@@ -150,7 +206,8 @@ the `schedule:` and report md5s are the test.
 
 ## Switches
 
-- `EMU_XY_WAITLOOPS`: unset or `on` skips; `off` executes everything; `census` runs every
+- `EMU_XY_WAITLOOPS`: unset or `on` skips (on the timed tier too, as "Under timing" allows);
+  `off` executes everything; `census` (not under timing) runs every
   instruction on the interpreter inside a probe and prints, when the core is dropped, the share of
   instructions in steady trips, what an in-turn skip would skip, and the rest by cause, with the
   top loops (addresses: diagnostics, never for committed files). Census probes cross run ends and

@@ -321,12 +321,20 @@ block, the tier thresholds and the code cache do not change the cycles a run tak
 SYSCFG write does); the dispatcher passes it in `Ctx::bp` and a block whose two exit prices
 differ selects between them.
 
-**One budget for cycles and instructions.** The chain's budget counts both: a dispatch enters with
-`UNIT * c + (UNIT - 1)` for `c` cycles left (`UNIT` = 2^20) and an instruction takes
-`UNIT * cost + 1`. The cycles left are the budget's whole units and the instructions run are what
-the low part lost, exact while a dispatch runs fewer than `UNIT` instructions (a dispatch gets
-at most 2^19 cycles, and every instruction costs at least one). Translated code charges its
-blocks by constants as before, so the static costs cost nothing per block over untimed code. The
+**One budget for cycles, ticks and instructions.** The chain's budget counts all three: a
+dispatch enters with `UNIT * c + TICK * (15 - carry) + (TICK - 1)` for `c` cycles left (`UNIT` =
+2^20; at most `CAP` = 2^15 cycles a dispatch) and the run's tick carry (`TICK` = 2^16, a sixteenth
+of a cycle; the carry is the run's count's remainder in sixteenths, under 16), an instruction
+takes `UNIT * cost + 1` and an estimate `TICK` a sixteenth. The instructions run are what the part
+below `TICK` lost, exact while a dispatch runs fewer than `TICK` instructions (`CAP` is below
+`TICK`, and every instruction costs at least one cycle); the ticks run are what the budget lost
+in whole `TICK`s, which the dispatcher adds to its count after the dispatch with the carry. With
+the carry in the budget, the cycles a dispatch has run, which its entry tests, the turn-end rule
+and the time a helper reports to the bus use, are the whole cycles of the carry and its ticks: the
+dispatcher's own count, wherever the dispatch began. (Without it a dispatch counted its ticks
+as if the carry were 15, so a run that split the same code into other dispatches, as the
+wait-loop witness does, could end a block earlier or later.) Translated code charges its blocks
+by constants as before, so the static costs cost nothing per block over untimed code. The
 dispatcher's `n` counts cycles, the turn-end rule's overrun is in cycles, and `run` returns
 cycles.
 
@@ -427,8 +435,8 @@ machine: 18 % more than untimed (a fixed average per access instead of the table
 0.85 of untimed in wall time. The exact pricing matched block mode to 0.1 % on machine
 (81.1 / 80.6) at 0.54x.
 
-The wait-loop fast-forward (below) stays off under timing: idle runs at 1.70x timed against
-1.94x untimed.
+The wait-loop fast-forward (below) runs under the estimate, on the pinned tier, exactly: the same
+run as with it off (`docs/wait-loops.md`, "Under timing"); it stays off under the exact pricing.
 
 ## Wait loops
 
