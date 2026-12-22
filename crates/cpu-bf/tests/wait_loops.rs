@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use cpu_api::{Budget, Cpu, Exit, HaltReason, Hooks};
 use cpu_bf::interp::Interp;
+use cpu_bf::timing::TimingConfig;
 use cpu_bf::translate::Translator;
 use cpu_bf::waitloop::Mode;
 use harness::*;
@@ -26,6 +27,8 @@ struct Trace {
     log: Vec<BusAccess>,
     entries: Vec<u32>,
     insns: Option<u64>,
+    /// The timed translator's tick carry at the end (0 for the interpreter).
+    carry: u64,
 }
 
 /// How the test drives a program: the turn's cycle budget and overrun, when (after how many
@@ -57,6 +60,12 @@ struct Drive {
     /// The bus offers its steady record; the polled MMR's reads advance a count.
     steady: bool,
     counting: bool,
+    /// Flip SYSCFG.BPEN between turns, after every third turn (as a handler between two turns
+    /// might leave it): a proof kept from a turn is met under the other setting.
+    bpen_flip: bool,
+    /// Raise IVG12 after every this many turns (lowered after the next): `wl_l2_poll.s`'s
+    /// handler takes the polled line's slot in the timed translator's table of recent lines.
+    evict: Option<usize>,
 }
 
 const MAX_TURNS: usize = 100_000;
@@ -146,6 +155,12 @@ fn drive_with(cpu: &mut dyn Cpu, bus: &mut RamBus, d: Drive, batch: bool) -> Tra
         if d.clobber && turns.len() % 3 == 0 {
             bus.write_mem(LOCAL, &(turns.len() as u32 ^ 0xdead_beef).to_le_bytes());
         }
+        if d.bpen_flip && turns.len() % 3 == 0 {
+            cpu.regs_mut().syscfg ^= 0x100;
+        }
+        if let Some(k) = d.evict {
+            bus.set_irq(12, turns.len() % k == 0);
+        }
     }
     let entries = entries.borrow().clone();
     Trace {
@@ -155,6 +170,10 @@ fn drive_with(cpu: &mut dyn Cpu, bus: &mut RamBus, d: Drive, batch: bool) -> Tra
         log: bus.log.clone(),
         entries,
         insns: cpu.instructions(),
+        carry: cpu
+            .as_any()
+            .downcast_ref::<Translator>()
+            .map_or(0, |t| t.tick_carry()),
     }
 }
 
@@ -199,6 +218,7 @@ fn assert_trace_eq(name: &str, d: Drive, tier: u32, want: &Trace, got: &Trace, t
     assert_eq!(want.log, got.log, "{ctx}: MMR log");
     assert_eq!(want.entries, got.entries, "{ctx}: function entries");
     assert_eq!(want.insns, got.insns, "{ctx}: instruction count");
+    assert_eq!(want.carry, got.carry, "{ctx}: tick carry");
 }
 
 /// Turn lengths 1 to 48 (several trips of each loop: every phase, and the budget's tail), a few
@@ -235,6 +255,8 @@ fn wake(at: u64) -> Drive {
         track_at: None,
         steady: false,
         counting: false,
+        bpen_flip: false,
+        evict: None,
     }
 }
 
@@ -539,4 +561,293 @@ fn the_census_runs_as_the_interpreter_does() {
         assert_trace_eq("wl_call", d, 128, &want, &got, &t);
         assert_eq!(t.wait_loop_stats().insns, 0);
     }
+}
+
+// ---- under timing (`docs/wait-loops.md`, "Under timing") ----------------------------------
+
+/// The timing model's configuration of the timed translator's tests (`timed_translator.rs`).
+fn block_cfg() -> TimingConfig {
+    let mut c = TimingConfig::new();
+    c.block_mode = true;
+    c
+}
+
+/// Whether the host has the pinned tier, where the fast-forward runs under timing.
+const PINNED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+/// Under timing there is no reference interpreter at block costs: the timed translator with the
+/// fast-forward off is the reference, and with it on every turn must take the same cycles and
+/// end the same, with the same registers (CYCLES included), memory, bus log, entries,
+/// instruction count and tick carry. At tier thresholds 1 and 128 (tier 0 then the pinned
+/// tier). The instructions skipped in all.
+fn compare_timed(name: &str, d: Drive) -> Option<u64> {
+    let mut skipped = 0;
+    for tier in [1, 128] {
+        let mut traces = Vec::new();
+        for mode in [Mode::Off, Mode::Skip] {
+            let (mut t, mut bt, _) = load_translator_tier(name, tier)?;
+            t.keep_timing_model(block_cfg());
+            t.set_wait_loops(mode);
+            let tr = drive_with(&mut t, &mut bt, d, tier > 1);
+            if mode == Mode::Skip {
+                skipped += t.wait_loop_stats().insns;
+                let want = &traces[0];
+                assert!(
+                    matches!(tr.turns.last(), Some((_, Exit::Halt(_), _))),
+                    "{name}: the program ends within {MAX_TURNS} turns of {}",
+                    d.budget
+                );
+                assert_trace_eq(name, d, tier, want, &tr, &t);
+            }
+            traces.push(tr);
+        }
+    }
+    Some(skipped)
+}
+
+/// Turn lengths in cycles: 1 to 40, a few to 300, and long turns where a skip has room.
+fn timed_drives(base: Drive) -> Vec<Drive> {
+    let mut v = Vec::new();
+    for overrun in [0, 20] {
+        for budget in (1..=40)
+            .chain((47..=300).step_by(23))
+            .chain([500, 1000, 1001, 1003, 4000, 4007, 20_000])
+        {
+            v.push(Drive {
+                budget,
+                overrun,
+                ..base
+            });
+        }
+    }
+    v
+}
+
+fn check_timed(name: &str, base: Drive, skips: bool) {
+    let mut skipped = 0;
+    for d in timed_drives(base) {
+        let Some(s) = compare_timed(name, d) else {
+            return;
+        };
+        skipped += s;
+    }
+    if skips && PINNED {
+        assert!(skipped > 0, "{name}: the long turns skip trips");
+    } else {
+        assert_eq!(skipped, 0, "{name}: nothing skipped");
+    }
+}
+
+/// A RAM poll in L1 (no memory price) ended by a handler: skipped under timing, every turn
+/// length exact (the interrupt, and its entry's cost, at every phase of the loop).
+#[test]
+fn under_timing_a_ram_poll_runs_as_without_the_fast_forward() {
+    check_timed("wl_ram_poll", wake(20_011), true);
+}
+
+/// The loop through calls with a stack frame: skipped under timing, exact.
+#[test]
+fn under_timing_a_loop_with_a_call_runs_as_without_the_fast_forward() {
+    check_timed("wl_call", wake(30_007), true);
+}
+
+/// A proof kept across turns met after a write behind the core's back: exact under timing.
+#[test]
+fn under_timing_a_ram_poll_ended_behind_the_core_runs_as_without_the_fast_forward() {
+    check_timed(
+        "wl_ram_poll",
+        Drive {
+            wake: None,
+            poke: Some(20_011),
+            ..wake(0)
+        },
+        true,
+    );
+}
+
+/// A poll that reads cacheable L2 memory, priced by the table of recent lines: its first trip
+/// misses (the witness is taken again at once), later trips hit and are skipped, CYCLES on.
+#[test]
+fn under_timing_a_poll_whose_lines_stay_held_is_skipped_exactly() {
+    check_timed("wl_l2_poll", wake(20_011), true);
+}
+
+/// The same with the line taken from the table between turns (an interrupt handler reads one
+/// that shares its slot): a proof kept from an earlier turn is not used while the line is not
+/// held, and a witness whose trip misses is taken again at once and skips from the next trip.
+#[test]
+fn under_timing_a_poll_whose_line_is_evicted_between_turns_runs_as_without_the_fast_forward() {
+    check_timed(
+        "wl_l2_poll",
+        Drive {
+            evict: Some(5),
+            ..wake(20_011)
+        },
+        true,
+    );
+}
+
+/// Two lines sharing a slot of the table: every trip misses twice and leaves the slot as it
+/// found it, so every trip costs the same and is skipped, exactly.
+#[test]
+fn under_timing_a_trip_missing_the_same_lines_every_time_is_skipped_exactly() {
+    check_timed("wl_l2_conflict", wake(20_011), true);
+}
+
+/// A witness given up after a block that cost a fraction of a cycle: that block ran as its own
+/// dispatch, the next as another, where the pinned tier would have run both in one. The budget
+/// carries the tick carry into every dispatch, so every turn ends where it would have.
+#[test]
+fn under_timing_a_witness_given_up_mid_trip_ends_every_turn_where_it_would() {
+    check_timed("wl_split", wake(20_011), false);
+}
+
+/// Short turns with a long overrun, the line taken from the table by a handler that ends a turn:
+/// the next turn's witness starts at the loop with the slot holding the other line, so its trip
+/// changes the table (another price than the next trip's). That trip is not used; the witness
+/// is taken again at once, and the trips after it are skipped. Every turn as without the
+/// fast-forward.
+#[test]
+fn under_timing_a_trip_that_changes_the_line_table_is_witnessed_again() {
+    let mut fails = 0;
+    let mut skipped = 0;
+    for (budget, k) in [(100u64, 4usize), (110, 3), (130, 5), (160, 2), (200, 4)] {
+        let d = Drive {
+            budget,
+            overrun: 1000,
+            evict: Some(k),
+            ..wake(20_011)
+        };
+        if load_translator_tier("wl_l2_poll", 1).is_none() {
+            return;
+        }
+        for tier in [1, 128] {
+            let mut traces = Vec::new();
+            for mode in [Mode::Off, Mode::Skip] {
+                let (mut t, mut bt, _) = load_translator_tier("wl_l2_poll", tier).unwrap();
+                t.keep_timing_model(block_cfg());
+                t.set_wait_loops(mode);
+                let tr = drive_with(&mut t, &mut bt, d, false);
+                if mode == Mode::Skip {
+                    let st = t.wait_loop_stats();
+                    fails += st.fails[12];
+                    skipped += st.insns;
+                    assert_trace_eq("wl_l2_poll", d, tier, &traces[0], &tr, &t);
+                }
+                traces.push(tr);
+            }
+        }
+    }
+    if PINNED {
+        assert!(fails > 0, "a witness's trip changed the table");
+        assert!(skipped > 0, "the trips after it were skipped");
+    }
+}
+
+/// BPEN on (the loop's exit priced with the predictor) and flipped between turns: a proof kept
+/// from a turn under one setting is not used under the other (SYSCFG is in the key), and the
+/// runs are exact.
+#[test]
+fn under_timing_a_bpen_dependent_exit_is_priced_as_executed() {
+    check_timed(
+        "wl_bpen",
+        Drive {
+            bpen_flip: true,
+            ..wake(20_011)
+        },
+        true,
+    );
+}
+
+/// A loop whose store changes memory, and one reading CYCLES: never skipped under timing.
+#[test]
+fn under_timing_unsteady_loops_are_not_skipped() {
+    check_timed("wl_store", wake(20_011), false);
+    check_timed(
+        "wl_cycles",
+        Drive {
+            wake: None,
+            ..wake(0)
+        },
+        false,
+    );
+}
+
+/// An MMR poll (the model prices an MMR read by its own state): never skipped under timing, even
+/// with a bus that shows its reads stable.
+#[test]
+fn under_timing_an_mmr_poll_is_not_skipped() {
+    check_timed(
+        "wl_mmr",
+        Drive {
+            wake: None,
+            mmr_at: Some(25_013),
+            steady: true,
+            ..wake(0)
+        },
+        false,
+    );
+}
+
+/// The blocks of an MMR poll and of a CYCLES poll observe the time, which an access in the
+/// middle of a block reports differently on the interpreter than in pinned code: the witness
+/// never runs them (the run is the pinned tier's alone), so it gives them up before their
+/// first instruction.
+#[test]
+fn under_timing_the_witness_runs_no_block_that_observes_the_time() {
+    for (name, base) in [
+        (
+            "wl_mmr",
+            Drive {
+                wake: None,
+                mmr_at: Some(25_013),
+                steady: true,
+                ..wake(0)
+            },
+        ),
+        (
+            "wl_cycles",
+            Drive {
+                wake: None,
+                ..wake(0)
+            },
+        ),
+    ] {
+        for budget in [500, 1000, 4000] {
+            let d = Drive { budget, ..base };
+            let Some((mut t, mut bt, _)) = load_translator_tier(name, 128) else {
+                return;
+            };
+            t.keep_timing_model(block_cfg());
+            t.set_wait_loops(Mode::Skip);
+            drive_with(&mut t, &mut bt, d, true);
+            let s = t.wait_loop_stats();
+            assert_eq!(
+                s.witness_insns, 0,
+                "{name}: no instruction witnessed: {s:?}"
+            );
+            if PINNED {
+                assert!(s.witnesses > 0, "{name}: witnesses started: {s:?}");
+            }
+        }
+    }
+}
+
+/// Without the pinned tier (Cranelift under timing leaves the estimates out of CYCLES) the
+/// fast-forward stays off under timing.
+#[test]
+fn under_timing_without_the_pinned_tier_nothing_is_skipped() {
+    let d = Drive {
+        budget: 4000,
+        overrun: 20,
+        ..wake(20_011)
+    };
+    let Some((mut t, mut bt, _)) = load_translator_tier("wl_ram_poll", 1) else {
+        return;
+    };
+    t.set_pinned(false);
+    t.keep_timing_model(block_cfg());
+    t.set_wait_loops(Mode::Skip);
+    drive_with(&mut t, &mut bt, d, false);
+    assert_eq!(t.wait_loop_stats().witnesses, 0);
 }

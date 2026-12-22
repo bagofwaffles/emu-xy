@@ -124,6 +124,9 @@ pub struct Out {
     pub links: Vec<(usize, u32, usize)>,
     /// Instructions compiled as a call-out.
     pub callouts: usize,
+    /// Some data estimate charges the miss price without the recent-line table
+    /// (`line_estimate` with no scratch register free).
+    pub est_fixed: bool,
 }
 
 /// An upper bound of the words a block's code takes (the reservation `compile` makes).
@@ -362,6 +365,9 @@ struct E<'a> {
     fail: bool,
     /// The instruction whose emission failed (it becomes a call-out).
     failed: Option<usize>,
+    /// A data estimate charged the miss price without the recent-line table (no scratch
+    /// register free, `line_estimate`): this block's estimates are not the table's.
+    est_fixed: bool,
 }
 
 /// Emit block `b` in `form` for placement at `base`, with the shared stubs at `stubs`.
@@ -481,6 +487,7 @@ fn emit_inner(b: &BlockIn, form: Form, base: u64, stubs: Stubs) -> Option<Out> {
             exits_spec: [vec![None; n], vec![None; n]],
             fail: false,
             failed: None,
+            est_fixed: false,
         };
         if e.block().is_none() {
             match e.failed {
@@ -535,6 +542,7 @@ fn finish(mut e: E, base: u64) -> Option<Out> {
         hot,
         links,
         callouts,
+        est_fixed: e.est_fixed,
     })
 }
 
@@ -2203,7 +2211,10 @@ impl E<'_> {
                 self.a.bind(found);
                 self.add_any(BUD, BUD, -TICK * hit as i64, T1);
             }
-            None => self.add_any(BUD, BUD, -TICK * miss as i64, T1),
+            None => {
+                self.est_fixed = true;
+                self.add_any(BUD, BUD, -TICK * miss as i64, T1);
+            }
         }
         self.free = saved;
         self.a.bind(skip);

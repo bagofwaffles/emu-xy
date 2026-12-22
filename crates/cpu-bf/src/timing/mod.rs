@@ -1155,16 +1155,28 @@ impl TimingModel {
     /// ([`Self::line_table`], updated on a miss); else the region's read latency. Whole cycles and
     /// sixteenths of a cycle.
     pub fn estimate(&mut self, addr: u32, mmu: &Mmu) -> (u64, u64) {
+        let (c, t, _) = self.estimate_line(addr, mmu);
+        (c, t)
+    }
+
+    /// [`Self::estimate`], and for an access priced by the recent-line table its slot and what
+    /// the slot held before it (a hit leaves the slot as it was; a miss takes it). The wait-loop
+    /// fast-forward's witness notes it (`docs/wait-loops.md`, "Under timing").
+    pub fn estimate_line(&mut self, addr: u32, mmu: &Mmu) -> (u64, u64, Option<(u32, u32)>) {
         match mem::region(addr) {
-            Region::L1Data | Region::L1Inst | Region::CoreMmr | Region::SysMmr => (0, 0),
+            Region::L1Data | Region::L1Inst | Region::CoreMmr | Region::SysMmr => (0, 0, None),
             r => match self.data_page(mmu, addr).0 {
                 mem::DataProps::WriteBack | mem::DataProps::WriteThrough => {
                     let line = addr >> 5;
                     let k = (line as usize) & (LINES - 1);
-                    let hit = self.lines[k] == line;
+                    let before = self.lines[k];
                     self.lines[k] = line;
                     let (h, m) = self.est_data();
-                    (0, if hit { h } else { m })
+                    (
+                        0,
+                        if before == line { h } else { m },
+                        Some((k as u32, before)),
+                    )
                 }
                 _ => (
                     match r {
@@ -1174,9 +1186,15 @@ impl TimingModel {
                         _ => 0,
                     },
                     0,
+                    None,
                 ),
             },
         }
+    }
+
+    /// The line the recent-line table's slot `slot` holds now (`u32::MAX` for none).
+    pub fn line_at(&self, slot: u32) -> u32 {
+        self.lines[slot as usize & (LINES - 1)]
     }
 
     /// EST-DATA-HIT and EST-DATA-MISS for this core, sixteenths of a cycle.

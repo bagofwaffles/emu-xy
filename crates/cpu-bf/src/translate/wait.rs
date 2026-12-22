@@ -17,8 +17,9 @@ use cpu_api::{Bus, Exit, MmrEvent, TrapSlot, Width};
 
 use super::{plan, Translator};
 use crate::waitloop::{
-    trips, Census, Key, Mode, Probe, Proof, Recorder, WlStats, C_CUT, C_CYCLES, C_EVENT, C_FATAL,
-    C_KEY, C_LONG, C_MMR_UNSTABLE, C_NOWIN, C_ROM, C_STORE, L_MAX,
+    trips, trips_timed, Census, Key, Mode, Probe, Proof, Recorder, WlStats, C_CUT, C_CYCLES,
+    C_EVENT, C_FATAL, C_KEY, C_LONG, C_MISS, C_MMR_UNSTABLE, C_NOWIN, C_ROM, C_STORE, C_TIER,
+    L_MAX,
 };
 
 /// What the dispatcher does after the fast-forward looked at a dispatch.
@@ -95,6 +96,9 @@ pub(crate) struct WaitLoops {
     /// The pc of the instruction the last witness or resync step ran.
     last: u32,
     pub(crate) census: Option<Box<Census>>,
+    /// Under timing: this run has witnessed again a trip whose only fault was a line the
+    /// recent-line table did not hold (`wl_judge`).
+    pub(crate) retried: bool,
     pub(crate) stats: WlStats,
     /// With `EMU_XY_STATS`: the first run of bytes that failed a proof's check, by address
     /// (diagnostics).
@@ -117,6 +121,7 @@ impl WaitLoops {
             resync: 0,
             last: 0,
             census: (mode == Mode::Census).then(Box::default),
+            retried: false,
             stats: WlStats::default(),
             miss: std::env::var_os("EMU_XY_STATS").map(|_| Default::default()),
         }
@@ -151,23 +156,232 @@ impl Translator {
         self.wl.stats
     }
 
+    /// The timed translator's sixteenths of a cycle charged and not yet a whole cycle (the
+    /// carry of `charge_ticks`): part of a timed run's result, which the tests compare.
+    pub fn tick_carry(&self) -> u64 {
+        self.tick_carry
+    }
+
     /// Forget every proof (a mode change; the trap set changes bump the epoch instead).
     fn wl_drop_proofs(&mut self) {
         self.wl.epoch = self.wl.epoch.wrapping_add(1);
     }
 
-    /// Whether this run may fast-forward: not with a timing model (cycles are not
-    /// instructions), a memory hook (every access is reported), the flat test memory, the
-    /// machine's stepping slot armed, or the data cache modelled (a skipped trip's accesses and
-    /// cache instructions would not reach it).
+    /// Whether this run may fast-forward: not with a memory hook (every access is reported),
+    /// the flat test memory, the machine's stepping slot armed, or the data cache modelled (a
+    /// skipped trip's accesses and cache instructions would not reach it); with a timing model
+    /// only as [`Translator::wl_timed_ok`] allows.
     #[inline]
     pub(super) fn wl_enabled(&self) -> bool {
         self.wl.mode != Mode::Off
             && !self.interp.dc_on
             && !self.interp.flat
-            && self.interp.timing.is_none()
             && self.interp.hooks.mem.is_none()
             && self.interp.slot_free(TrapSlot::Step)
+            && (self.interp.timing.is_none() || self.wl_timed_ok())
+    }
+
+    /// Under a timing model (`docs/wait-loops.md`, "Under timing"): only the timed translator's
+    /// estimate (the exact pricing's costs depend on the model's clock and caches), only
+    /// skipping (the census steps every instruction, which would price each as its own block),
+    /// and only where the pinned tier runs the blocks (no debugger breakpoint or step armed):
+    /// there a block costs the same cycles, tick carry and CYCLES as on the interpreter's tier
+    /// 0, which runs the witness. The Cranelift tier leaves the estimates out of CYCLES, so a
+    /// witness there would not be the run's real execution.
+    fn wl_timed_ok(&self) -> bool {
+        self.timed.is_some()
+            && !super::timed::EXACT_DATA
+            && !super::timed::EXACT_FETCH
+            && self.wl.mode == Mode::Skip
+            && self.pin_takes(false)
+    }
+
+    /// Under timing: whether block `id`, dispatched now, is one the witness may run on the
+    /// interpreter for the real execution: compiled in the pinned tier with every data estimate
+    /// through the recent-line table, no pinned entry pending a decline (`pin_skip`), and ASTAT
+    /// such that the pinned tier's entry would not decline (AC0 with its copy and V with its,
+    /// as `pin::PinTier`'s trampoline tests).
+    fn wl_tier_ok(&self, id: u32) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let a = self.interp.regs.astat;
+            let bit = |b: u32| (a >> b) & 1;
+            self.pin.as_ref().is_some_and(|p| p.estimates_exact(id))
+                && self.pin_skip.is_none()
+                && bit(12) == bit(2)
+                && bit(24) == bit(3)
+                && self.wl_quiet(id)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Under timing: whether block `id`, run now from the registers as they are, observes no
+    /// time. Tier 0 and pinned code agree on what a block costs, but not on the time an access
+    /// in the middle of it reports to the bus (pinned code reports the budget before the
+    /// instruction, without the tick carry; tier 0 the count after its cost, with the carry),
+    /// nor on CYCLES read in the middle of a dispatch. So the witness runs a block only when
+    /// every access it makes is known from the registers at its entry to take the host pointer
+    /// (a RAM window; not an MMR, not the bus) and to pass the CPLB check, and it reads no
+    /// CYCLES and writes no SYSCFG. An address register written earlier in the block makes the
+    /// access unknown, except SP and FP moved by pushes, pops, LINK and UNLINK, which are
+    /// followed. A block that fails is never run by the witness, so the run is as without it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn wl_quiet(&self, id: u32) -> bool {
+        use crate::decode::{Reg, ResSet};
+        use plan::{AddrPlan, Loc, Opnd, Plan};
+        let Some(b) = self.blocks[id as usize].as_ref() else {
+            return false;
+        };
+        let Some(compiled) = self.pin.as_ref().and_then(|p| p.plans(id)) else {
+            return false;
+        };
+        if compiled.len() != b.insns.len() {
+            return false;
+        }
+        let i = &self.interp;
+        let sup = i.supervisor();
+        let r = &i.regs;
+        // SP and FP as pushes, pops, LINK and UNLINK leave them (`None`: unknown).
+        let (mut sp, mut fp) = (Some(r.sp), Some(r.fp));
+        let mut dirty = ResSet::EMPTY;
+        let loc_val = |dirty: ResSet, (sp, fp): (Option<u32>, Option<u32>), l: Loc| {
+            let Loc::Off(off) = l else {
+                return None;
+            };
+            if dirty.iter().any(|g| plan::loc(g) == Some(l)) {
+                return None;
+            }
+            match l {
+                _ if plan::loc(Reg::Sp) == Some(l) => sp,
+                _ if plan::loc(Reg::Fp) == Some(l) => fp,
+                _ => Some(super::pin::reg_value(r, off)),
+            }
+        };
+        let quiet = |lo: u32, n: u32, write: bool| -> bool {
+            use crate::timing::mem::{region, Region};
+            let hi = lo.wrapping_add(n - 1);
+            hi >= lo
+                && !matches!(region(lo), Region::CoreMmr | Region::SysMmr)
+                && !matches!(region(hi), Region::CoreMmr | Region::SysMmr)
+                && i.ram.holds(lo, n, write)
+                && i.mmu.data_allowed(lo, write, sup)
+                && i.mmu.data_allowed(hi, write, sup)
+        };
+        for (k, d) in b.insns.iter().enumerate() {
+            if d.insn.reads.contains(Reg::Cycles)
+                || d.insn.reads.contains(Reg::Cycles2)
+                || d.insn.writes.contains(Reg::Syscfg)
+            {
+                return false;
+            }
+            if d.slow && d.insn.mem().next().is_some() {
+                return false;
+            }
+            let mut plans = vec![compiled[k]];
+            plans.extend(d.par.into_iter().flatten());
+            // The accesses, from the registers before the instruction (a bundle's slots all
+            // read them before any writes).
+            let (sp0, fp0) = (sp, fp);
+            // The registers the SP and FP tracking accounts for, and the memory slots seen.
+            let mut kept = ResSet::EMPTY;
+            let mut seen = 0i64;
+            let sp_at = |off: u32, n: u32, write: bool| {
+                sp0.is_some_and(|s| s % 4 == 0 && quiet(s.wrapping_add(off), n, write))
+            };
+            for p in &plans {
+                let opnd = |o: Opnd| match o {
+                    Opnd::Imm(v) => Some(v),
+                    Opnd::Reg(l) => loc_val(dirty, (sp0, fp0), l),
+                    _ => None,
+                };
+                let addr = |a: AddrPlan| -> Option<u32> {
+                    match a {
+                        AddrPlan::Plain(o) => opnd(o),
+                        AddrPlan::Post(l, _) => loc_val(dirty, (sp0, fp0), l),
+                        AddrPlan::Offset(x, y) => Some(opnd(x)?.wrapping_add(opnd(y)?)),
+                        AddrPlan::FpMinus(k) => Some(fp0?.wrapping_sub(k)),
+                        AddrPlan::Push => Some(sp0?.wrapping_sub(4)),
+                        AddrPlan::Pop => sp0,
+                    }
+                };
+                let regs = |d: u8, p: u8| (8 - u32::from(d.min(8))) + (6 - u32::from(p.min(6)));
+                let sp_reg = |o: Opnd| matches!(o, Opnd::Reg(l) if plan::loc(Reg::Sp) == Some(l));
+                let ok = match *p {
+                    Plan::Load { addr: a, width, .. } => {
+                        addr(a).is_some_and(|x| x % width == 0 && quiet(x, width, false))
+                    }
+                    Plan::Store { addr: a, width, .. } => {
+                        addr(a).is_some_and(|x| x % width == 0 && quiet(x, width, true))
+                    }
+                    Plan::Push { .. } | Plan::PushSys { .. } => {
+                        kept = kept.union(ResSet::of(Reg::Sp));
+                        sp = sp.map(|s| s.wrapping_sub(4));
+                        sp_at(4u32.wrapping_neg(), 4, true)
+                    }
+                    Plan::Pop { dst } if !sp_reg(dst) => {
+                        kept = kept.union(ResSet::of(Reg::Sp));
+                        sp = sp.map(|s| s.wrapping_add(4));
+                        sp_at(0, 4, false)
+                    }
+                    Plan::PopSys { .. } => {
+                        kept = kept.union(ResSet::of(Reg::Sp));
+                        sp = sp.map(|s| s.wrapping_add(4));
+                        sp_at(0, 4, false)
+                    }
+                    Plan::PushMulti { d, p } => {
+                        kept = kept.union(ResSet::of(Reg::Sp));
+                        let n = regs(d, p);
+                        sp = sp.map(|s| s.wrapping_sub(4 * n));
+                        n == 0 || sp_at((4 * n).wrapping_neg(), 4 * n, true)
+                    }
+                    Plan::PopMulti { d, p } => {
+                        kept = kept.union(ResSet::of(Reg::Sp));
+                        let n = regs(d, p);
+                        sp = sp.map(|s| s.wrapping_add(4 * n));
+                        n == 0 || sp_at(0, 4 * n, false)
+                    }
+                    Plan::Link { frame } => {
+                        kept = kept.union(ResSet::of(Reg::Sp)).union(ResSet::of(Reg::Fp));
+                        fp = sp0.map(|s| s.wrapping_sub(8));
+                        sp = sp0.map(|s| s.wrapping_sub(8).wrapping_sub(frame));
+                        sp_at(8u32.wrapping_neg(), 8, true)
+                    }
+                    Plan::Unlink => {
+                        kept = kept.union(ResSet::of(Reg::Sp)).union(ResSet::of(Reg::Fp));
+                        sp = fp0.map(|f| f.wrapping_add(8));
+                        fp = None;
+                        fp0.is_some_and(|f| f % 4 == 0 && quiet(f, 8, false))
+                    }
+                    // Not an access this follows: it must make none.
+                    _ => {
+                        seen -= 1;
+                        true
+                    }
+                };
+                seen += 1;
+                if !ok {
+                    return false;
+                }
+            }
+            // Every slot that accesses memory was one of the forms above.
+            if seen != d.insn.slots().iter().filter(|s| s.mem.is_some()).count() as i64 {
+                return false;
+            }
+            let mut w = d.insn.writes;
+            w = ResSet(w.0 & !kept.0);
+            if w.contains(Reg::Sp) {
+                sp = None;
+            }
+            if w.contains(Reg::Fp) {
+                fp = None;
+            }
+            dirty = dirty.union(w);
+        }
+        true
     }
 
     /// [`Translator::wl_probe`], and the step it asks for.
@@ -225,6 +439,7 @@ impl Translator {
         match r {
             Wl::Normal => Go::On,
             Wl::Skipped => Go::Again { stepped: false },
+            Wl::Step if self.timed.is_some() => self.wl_step_block(bus, pc, n),
             Wl::Step => match self.wl_step(bus, pc, n) {
                 Some(exit) => Go::Return(exit),
                 None => Go::Again { stepped: true },
@@ -249,7 +464,7 @@ impl Translator {
             if took {
                 self.wl_abandon(bus, C_EVENT);
             } else if pc == p.anchor && steps > 0 {
-                let r = self.wl_judge(bus, n, soft);
+                let r = self.wl_judge(bus, pc, n, soft);
                 if self.wl.census.is_none() {
                     return r;
                 }
@@ -267,7 +482,7 @@ impl Translator {
         }
         if self.wl.census.is_some() {
             let sup = self.interp.supervisor();
-            self.wl_start(bus, pc, sup);
+            self.wl_start(bus, pc, sup, *n);
             return Wl::Step;
         }
         Wl::Normal
@@ -321,7 +536,11 @@ impl Translator {
         };
         if let Some(mut p) = b.wl_proof.take() {
             self.wl.proofs -= 1;
-            let k = trips(soft, *n, p.len);
+            let k = if p.ticks != 0 {
+                trips_timed(soft, *n, self.tick_carry, p.ticks)
+            } else {
+                trips(soft, *n, p.len)
+            };
             let mut skipped = false;
             // A check costs about as much as executing a few dozen instructions: only for a
             // skip of at least `MIN_ROOM`.
@@ -361,7 +580,7 @@ impl Translator {
             b.wl_wait = 1 << (b.wl_fails + FIRST_WAIT);
             return Wl::Normal;
         }
-        self.wl_start(bus, pc, sup);
+        self.wl_start(bus, pc, sup, *n);
         Wl::Step
     }
 
@@ -376,8 +595,8 @@ impl Translator {
         (f != 0).then(|| 1 << f.trailing_zeros())
     }
 
-    /// Begin a witness at `pc`.
-    fn wl_start(&mut self, bus: &mut dyn Bus, pc: u32, sup: bool) {
+    /// Begin a witness at `pc`, the run's count at `n`.
+    fn wl_start(&mut self, bus: &mut dyn Bus, pc: u32, sup: bool, n: u64) {
         self.wl.stats.witnesses += 1;
         let mut rec = self.wl.spare.take().unwrap_or_default();
         rec.clear();
@@ -390,6 +609,8 @@ impl Translator {
             sup,
             i0: self.interp.insns,
             cyc0: self.interp.regs.cycles64(),
+            n0: n,
+            carry0: self.tick_carry,
             key,
             bus: bus_ok,
             masks: vec![(self.interp.regs.imask, self.interp.regs.ipend)],
@@ -419,9 +640,57 @@ impl Translator {
         out
     }
 
-    /// The witness is back at its anchor after `n - n0` instructions: judge the trip, and skip
-    /// what fits when it is steady.
-    fn wl_judge(&mut self, bus: &mut dyn Bus, n: &mut u64, soft: u64) -> Wl {
+    /// Under timing, the witness's next step: the whole block at `pc` on the interpreter's tier 0
+    /// (`run_tier0`), which charges what the pinned tier's dispatch of it charges (the run's
+    /// count, the tick carry and CYCLES), with its instructions noted as fetched (tier 0 runs the
+    /// block's decode, not a fetch). A block the pinned tier would not run so ends the witness
+    /// there (`C_TIER`), at a block start, where the dispatcher goes on as without it.
+    fn wl_step_block(&mut self, bus: &mut dyn Bus, pc: u32, n: &mut u64) -> Go {
+        let sup = self.interp.supervisor();
+        let Some(id) = self
+            .lookup(pc, sup, false)
+            .filter(|&id| self.wl_tier_ok(id))
+        else {
+            self.wl_abandon(bus, C_TIER);
+            return Go::On;
+        };
+        self.wl_note_code(id);
+        self.wl.last = pc;
+        let i0 = self.interp.insns;
+        let r = self.run_tier0(bus, id, n);
+        self.wl.stats.witness_insns += self.interp.insns - i0;
+        match r {
+            Some(exit) => Go::Return(exit),
+            None => Go::Again { stepped: true },
+        }
+    }
+
+    /// Block `id`'s instructions, as fetched, into the witness's record (from the RAM windows,
+    /// where translated code's bytes are; a byte outside them makes the trip not reusable).
+    fn wl_note_code(&mut self, id: u32) {
+        let Some(b) = self.blocks[id as usize].as_ref() else {
+            return;
+        };
+        let Some(w) = self.interp.wit.as_deref_mut() else {
+            return;
+        };
+        let ram = &mut self.interp.ram;
+        for d in &b.insns {
+            let len = d.next.wrapping_sub(d.pc).min(8) as u8;
+            let mut raw = 0u64;
+            for i in 0..u32::from(len) {
+                match ram.read(d.pc.wrapping_add(i), Width::B1) {
+                    Some(v) => raw |= v << (8 * i),
+                    None => w.flags |= C_NOWIN,
+                }
+            }
+            w.fetch(d.pc, len, raw);
+        }
+    }
+
+    /// The witness is back at its anchor `pc` after `n - n0` instructions: judge the trip, and
+    /// skip what fits when it is steady.
+    fn wl_judge(&mut self, bus: &mut dyn Bus, pc: u32, n: &mut u64, soft: u64) -> Wl {
         let Some(p) = self.wl.probe.take() else {
             return Wl::Normal;
         };
@@ -447,7 +716,31 @@ impl Translator {
             rec.first_store = Some(changed);
         }
         let dc = self.interp.regs.cycles64().wrapping_sub(p.cyc0);
-        if dc != 0 && dc != len {
+        // Under timing: the trip's price in sixteenths of a cycle, and CYCLES advanced by the
+        // cycles the run's count took (counter on) or not at all.
+        let timed = self.timed.is_some();
+        let ticks = if timed {
+            (16 * (*n - p.n0) + self.tick_carry).saturating_sub(p.carry0)
+        } else {
+            0
+        };
+        if timed {
+            let want = if self.interp.regs.cycle_counter_enabled() {
+                *n - p.n0
+            } else {
+                0
+            };
+            if dc != want || ticks == 0 {
+                flags |= C_CYCLES;
+            }
+            // Every slot the trip's estimates looked up holds what it held at the trip's start:
+            // the next trip, from the same state, finds the same hits and misses.
+            if let Some(t) = self.interp.timing.as_deref() {
+                if rec.lines.iter().any(|&(k, l)| t.line_at(k) != l) {
+                    flags |= C_MISS;
+                }
+            }
+        } else if dc != 0 && dc != len {
             flags |= C_CYCLES;
         }
         if !self.interp.wl_key_eq(&p.key, 0) {
@@ -457,7 +750,11 @@ impl Translator {
             flags &= C_NOWIN;
         }
         let steady = flags & !C_NOWIN == 0;
-        let k = if steady { trips(soft, *n, len) } else { 0 };
+        let k = match (steady, timed) {
+            (false, _) => 0,
+            (true, false) => trips(soft, *n, len),
+            (true, true) => trips_timed(soft, *n, self.tick_carry, ticks),
+        };
         let anchor = p.anchor;
         let mut out = Wl::Normal;
         if self.wl.census.is_some() {
@@ -482,7 +779,10 @@ impl Translator {
             if steady {
                 self.wl.stats.steady += 1;
                 let gen = self.interp.ram.gen();
-                let proof = Proof::new(&rec, &bytes, gen, p.masks, len, dc, p.key, self.wl.epoch);
+                let mut proof =
+                    Proof::new(&rec, &bytes, gen, p.masks, len, dc, p.key, self.wl.epoch);
+                proof.ticks = ticks;
+                proof.tier_epoch = self.wl.code_epoch;
                 if k > 0 {
                     self.wl_skip(bus, &proof, k, n, true);
                     out = Wl::Skipped;
@@ -498,6 +798,19 @@ impl Translator {
                         }
                         b.wl_proof = Some(Box::new(proof));
                     }
+                }
+            } else if timed && flags & !C_NOWIN == C_MISS && !self.wl.retried {
+                // The trip changed the recent-line table's slots it looks up (the first trip
+                // after other lines took them): the next trip, from the same state, starts from
+                // the table this one left. Witness it at once (once a run), with room for it,
+                // rather than back off.
+                self.wl_failed(C_MISS, len);
+                self.wl.retried = true;
+                let room = MIN_ROOM.max(ROOM_TRIPS * len);
+                if soft.saturating_sub(*n) >= room {
+                    self.wl.spare = Some(rec);
+                    self.wl_start(bus, pc, p.sup, *n);
+                    return Wl::Step;
                 }
             } else {
                 self.wl_failed(flags & !C_NOWIN, len);
@@ -524,7 +837,8 @@ impl Translator {
         } else {
             self.wl_failed(cause, self.interp.insns - p.i0);
             self.wl_backoff(p.anchor, p.sup, 0);
-            if cause != C_EVENT {
+            // Under timing the witness ran whole blocks: it stopped at a block start.
+            if cause != C_EVENT && self.timed.is_none() {
                 self.wl.resync = RESYNC;
             }
         }
@@ -558,7 +872,7 @@ impl Translator {
     /// A failed witness of `len` instructions, by its first cause.
     fn wl_failed(&mut self, flags: u32, len: u64) {
         self.wl.stats.wasted += len;
-        let k = (flags.trailing_zeros() as usize).min(9);
+        let k = (flags.trailing_zeros() as usize).min(self.wl.stats.fails.len() - 1);
         self.wl.stats.fails[k] += 1;
     }
 
@@ -581,9 +895,15 @@ impl Translator {
     /// as `k` executions would have advanced them, and the hooks see each trip's events again
     /// (`bus`: the bus's record of the witness is the one to replay, which holds only right
     /// after the witness; a proof checked again has no bus reads).
+    /// Under timing (`proof.ticks`), the run's count, the tick carry and CYCLES advance as `k`
+    /// trips of `ticks` sixteenths of a cycle each would have advanced them (`charge_ticks`).
     fn wl_skip(&mut self, bus: &mut dyn Bus, proof: &Proof, k: u64, n: &mut u64, bus_rec: bool) {
         let adv = k * proof.len;
-        *n += adv;
+        if proof.ticks != 0 {
+            self.charge_ticks(k * proof.ticks, n, true);
+        } else {
+            *n += adv;
+        }
         self.interp.insns += adv;
         // The skipped trips' stores, for the written-page statistic (it may have been turned on
         // since the witness): the same ranges every trip stores to.
@@ -592,7 +912,7 @@ impl Translator {
                 self.interp.note_written(a, e);
             }
         }
-        if proof.dc != 0 {
+        if proof.dc != 0 && proof.ticks == 0 {
             let c = self
                 .interp
                 .regs
@@ -664,11 +984,34 @@ impl Translator {
             crate::waitloop::Ev::Entry(_) => true,
         }) {
             5
+        } else if (proof.ticks != 0) != self.timed.is_some()
+            || proof.ticks != 0 && !self.wl_timed_valid(proof)
+        {
+            6
         } else {
             return true;
         };
         self.wl.stats.check_fails[why] += 1;
         false
+    }
+
+    /// Under timing, whether a proof's price still holds: no translation dropped since the
+    /// witness (so every block of the trip is still the pinned one it checked), no pinned entry
+    /// pending a decline, and every slot of the recent-line table the trip looks up holding
+    /// the line it held at the witness's start (the same hits and misses, and the table left
+    /// as it was). ASTAT and SYSCFG (BPEN, CCEN) are in the key.
+    fn wl_timed_valid(&self, proof: &Proof) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let skip_pending = self.pin_skip.is_some();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let skip_pending = true;
+        proof.tier_epoch == self.wl.code_epoch
+            && !skip_pending
+            && self
+                .interp
+                .timing
+                .as_deref()
+                .is_some_and(|t| proof.lines.iter().all(|&(k, l)| t.line_at(k) == l))
     }
 
     /// The stores of a trip skipped on a proof checked again: every byte the trip writes before

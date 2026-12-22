@@ -42,7 +42,7 @@ pub(crate) const C_LINE: u32 = 1 << 6;
 /// The state key differs after the trip.
 pub(crate) const C_KEY: u32 = 1 << 7;
 /// The causes a witness can stop at as soon as they happen: the trip is already unprovable.
-pub(crate) const C_FATAL: u32 = C_MMR_WRITE | C_CYCLES | C_LINE;
+pub(crate) const C_FATAL: u32 = C_MMR_WRITE | C_CYCLES | C_LINE | C_PRICED;
 
 /// No return to the anchor within [`L_MAX`] instructions.
 pub(crate) const C_LONG: u32 = 1 << 8;
@@ -51,9 +51,20 @@ pub(crate) const C_CUT: u32 = 1 << 9;
 /// A RAM access outside the RAM windows: the trip is steady but cannot be re-checked (or its
 /// stores re-made) in a later run (not a failure).
 pub(crate) const C_NOWIN: u32 = 1 << 10;
+/// Under timing (`docs/wait-loops.md`, "Under timing"): an access the timing model priced by
+/// its own state (an MMR, the exact pricing) or an exception's entry, whose cost a later trip
+/// need not repeat.
+pub(crate) const C_PRICED: u32 = 1 << 11;
+/// Under timing: the trip left a slot of the recent-line table holding another line than it
+/// found there (the next trip would find other hits and misses, so another price).
+pub(crate) const C_MISS: u32 = 1 << 12;
+/// Under timing: a block of the trip that would not run in a tier charging CYCLES as the run's
+/// count (not compiled in the pinned tier, its estimates not the table's, an entry the pinned
+/// tier would decline).
+pub(crate) const C_TIER: u32 = 1 << 13;
 
-/// The census's names for the causes, by bit.
-pub(crate) const CAUSES: [&str; 10] = [
+/// The census's names for the causes, by bit (bit 10, `C_NOWIN`, is no failure).
+pub(crate) const CAUSES: [&str; 14] = [
     "event",
     "rom",
     "mmr-write",
@@ -64,6 +75,10 @@ pub(crate) const CAUSES: [&str; 10] = [
     "key",
     "long",
     "cut",
+    "nowin",
+    "priced",
+    "line-table",
+    "tier",
 ];
 
 /// What the fast-forward does (`EMU_XY_WAITLOOPS`: unset or `on` = [`Mode::Skip`], `off`,
@@ -146,6 +161,9 @@ pub(crate) struct Recorder {
     /// A store that left its location changed: (pc, address, byte before the trip, byte
     /// after) (the census's table).
     pub(crate) first_store: Option<(u32, u32, u64, u64)>,
+    /// Under timing: the slots of the recent-line table the trip's estimates looked up, each
+    /// with the line it held at the trip's first look.
+    pub(crate) lines: Vec<(u32, u32)>,
 }
 
 impl Recorder {
@@ -159,6 +177,17 @@ impl Recorder {
         self.mmr = false;
         self.first_store = None;
         self.regs = crate::decode::ResSet::EMPTY;
+        self.lines.clear();
+    }
+
+    /// Under timing: an access the recent-line table priced, through `slot`, which held
+    /// `before`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn line(&mut self, slot: u32, before: u32) {
+        if !self.lines.iter().any(|&(s, _)| s == slot) {
+            self.lines.push((slot, before));
+        }
     }
 
     /// The instruction about to execute: `CYCLES` is the one register the key leaves out, so a
@@ -349,6 +378,14 @@ pub(crate) struct Proof {
     pub(crate) mmr: bool,
     /// The translator's trap epoch at the witness.
     pub(crate) epoch: u64,
+    /// Under timing: sixteenths of a cycle per trip (the run's count and its tick carry
+    /// advance by `ticks` a trip), the slots of the recent-line table the trip looks up with
+    /// the lines they hold at its start and again at its end (so every trip finds the same
+    /// hits and misses), and the translator's code epoch at the witness (while it holds, every
+    /// block of the trip is still the pinned one the witness checked). `ticks` 0: untimed.
+    pub(crate) ticks: u64,
+    pub(crate) lines: Vec<(u32, u32)>,
+    pub(crate) tier_epoch: u64,
     /// The event return registers no instruction of the trip reads or writes ([`ret_free`]):
     /// left out of the key when the proof is checked again, since an interrupt taken between
     /// two runs rewrites RETI without touching anything the trip depends on.
@@ -428,6 +465,9 @@ impl Proof {
             free: ret_free(rec.regs),
             mmr: rec.mmr,
             epoch,
+            ticks: 0,
+            lines: rec.lines.clone(),
+            tier_epoch: 0,
         }
     }
 
@@ -455,10 +495,10 @@ pub struct WlStats {
     pub witness_insns: u64,
     pub wasted: u64,
     /// Failed witnesses by first cause (`CAUSES`).
-    pub fails: [u64; 10],
+    pub fails: [u64; 14],
     /// Proof checks that failed: the trap epoch, the key, a yield, memory, code, a
-    /// core-served register.
-    pub check_fails: [u64; 6],
+    /// core-served register, under timing the tier or a line the table no longer holds.
+    pub check_fails: [u64; 7],
 }
 
 /// The witness in progress (one per core).
@@ -469,6 +509,9 @@ pub(crate) struct Probe {
     /// The core's instruction count (`Interp::insns`) at the anchor, and `CYCLES` there.
     pub(crate) i0: u64,
     pub(crate) cyc0: u64,
+    /// Under timing: the run's count and the translator's tick carry at the anchor.
+    pub(crate) n0: u64,
+    pub(crate) carry0: u64,
     pub(crate) key: Key,
     /// The bus keeps a steady record (`Bus::steady_begin`).
     pub(crate) bus: bool,
@@ -723,4 +766,15 @@ pub(crate) fn trips(soft: u64, n: u64, len: u64) -> u64 {
         return 0;
     }
     (soft - n - 1) / len
+}
+
+/// Under timing: trips of `ticks` sixteenths of a cycle each that fit before the soft budget,
+/// the run's count at `n` and the tick carry at `carry`, with at least one cycle to spare: after
+/// them the count is `n + (carry + k * ticks) / 16 < soft`.
+#[inline]
+pub(crate) fn trips_timed(soft: u64, n: u64, carry: u64, ticks: u64) -> u64 {
+    if ticks == 0 || soft <= n {
+        return 0;
+    }
+    (16 * (soft - n - 1) + 15 - carry) / ticks
 }

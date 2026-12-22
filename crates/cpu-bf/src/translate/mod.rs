@@ -2514,6 +2514,7 @@ impl Translator {
         // The wait-loop fast-forward (`wait.rs`): looked at on a run's first dispatch, at
         // a block holding a proof, and on every dispatch while a witness runs.
         self.wl.on = self.wl_enabled();
+        self.wl.retried = false;
         loop {
             self.graveyard.clear();
             if self.jit.bytes > CODE_LIMIT || self.pin_full() {

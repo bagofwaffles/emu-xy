@@ -311,6 +311,36 @@ impl Mmu {
         r
     }
 
+    /// Whether [`Mmu::check_data`] would pass the access, without its side effects (the memo,
+    /// the fault registers).
+    pub(crate) fn data_allowed(&self, addr: u32, write: bool, supervisor: bool) -> bool {
+        if self.restricted(addr) {
+            return false;
+        }
+        if self.dctl & ENCPLB == 0 {
+            return true;
+        }
+        let ok = |d: u32, sw: u32, ur: u32, uw: u32| match (supervisor, write) {
+            (true, false) => true,
+            (true, true) => d & sw != 0,
+            (false, false) => d & ur != 0,
+            (false, true) => d & uw != 0,
+        };
+        match lookup(&self.dcplb_addr, &self.dcplb_data, addr) {
+            Hit::None => {
+                let d = self.dcplb_dflt;
+                let (eom, uread, uwrite, swrite) = if in_l1(addr) {
+                    (L1_EOM, L1_UREAD, L1_UWRITE, L1_SWRITE)
+                } else {
+                    (SYS_EOM, SYS_UREAD, SYS_UWRITE, SYS_SWRITE)
+                };
+                d & eom != 0 && ok(d, swrite, uread, uwrite)
+            }
+            Hit::Many => false,
+            Hit::One(k) => ok(self.dcplb_data[k], SWRITE, UREAD, UWRITE),
+        }
+    }
+
     /// Whether `addr` is L1 data SRAM the current `CFG` gives to the cache, which only `ENX`
     /// lets a load or store reach (see the module doc).
     fn restricted(&self, addr: u32) -> bool {

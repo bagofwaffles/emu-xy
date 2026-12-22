@@ -147,6 +147,8 @@ struct Compiled {
     plans: Vec<Plan>,
     /// In the table and linkable (a supervisor block).
     linked: bool,
+    /// The fast form's data estimates are not all the recent-line table's (`emit::Out`).
+    est_fixed: bool,
 }
 
 pub struct PinTier {
@@ -515,6 +517,24 @@ impl PinTier {
         self.blocks.get(id as usize).is_some_and(|b| b.is_some())
     }
 
+    /// Whether block `id` is compiled here with every data estimate through the recent-line
+    /// table, as the interpreter's (`TimingModel::estimate`): a dispatch of it costs what the
+    /// block run on the interpreter (tier 0) costs (the wait-loop witness under timing).
+    pub fn estimates_exact(&self, id: u32) -> bool {
+        self.blocks
+            .get(id as usize)
+            .and_then(|b| b.as_ref())
+            .is_some_and(|c| !c.est_fixed)
+    }
+
+    /// The plans block `id` was compiled from, one an instruction.
+    pub fn plans(&self, id: u32) -> Option<&[Plan]> {
+        self.blocks
+            .get(id as usize)
+            .and_then(|b| b.as_ref())
+            .map(|c| c.plans.as_slice())
+    }
+
     /// Compile block `id`; false when the emitter does not cover it.
     pub fn compile(&mut self, id: u32, b: &BlockIn) -> bool {
         let t0 = std::time::Instant::now();
@@ -574,6 +594,7 @@ impl PinTier {
             spec: f.spec,
             plans: b.plans.to_vec(),
             linked,
+            est_fixed: f.est_fixed,
         });
         if self.precise_eager {
             self.emit_precise(id, b.insns, true);
@@ -778,6 +799,11 @@ pub unsafe fn enter(
 }
 
 /// A `u32` register of `regs` by its byte offset (a `Plan`'s `Loc::Off`).
+/// The address register at `Regs` offset `o` ([`reg_at`]; `u32::MAX` for another).
+pub(crate) fn reg_value(regs: &Regs, o: u32) -> u32 {
+    reg_at(regs, o)
+}
+
 fn reg_at(regs: &Regs, o: u32) -> u32 {
     let r = |k: usize, v: &[u32]| v[k];
     let at = |base: usize, n: usize| (o as usize).wrapping_sub(base) / 4 < n;

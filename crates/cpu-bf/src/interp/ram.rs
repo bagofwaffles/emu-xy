@@ -118,6 +118,16 @@ impl RamView {
         self.live = 0;
     }
 
+    /// Whether one window (a writable one for `write`) holds `addr..addr + n` entirely: an
+    /// access there takes the host pointer, not the bus.
+    pub(crate) fn holds(&self, addr: u32, n: u32, write: bool) -> bool {
+        self.wins[..self.live].iter().any(|w| {
+            addr >= w.base()
+                && u64::from(addr - w.base()) + u64::from(n) <= u64::from(w.len())
+                && (!write || w.writable())
+        })
+    }
+
     /// The window holding `addr..addr + n` entirely, and the offset of `addr` in it.
     #[inline]
     fn find(&mut self, addr: u32, n: u32) -> Option<(RamWindow, usize)> {

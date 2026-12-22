@@ -797,10 +797,16 @@ impl Interp {
             let mpwen = self.regs.syscfg & 0x200 != 0;
             if crate::translate::timed::EXACT_DATA || Self::is_mmr(addr) {
                 self.timed_extra += t.access(pc, at, addr, width, write, mpwen, &self.mmu);
+                if let Some(w) = self.wit.as_deref_mut() {
+                    w.flags |= crate::waitloop::C_PRICED;
+                }
             } else {
-                let (c, ticks) = t.estimate(addr, &self.mmu);
+                let (c, ticks, line) = t.estimate_line(addr, &self.mmu);
                 self.timed_extra += c;
                 self.timed_ticks += ticks;
+                if let (Some(w), Some((slot, before))) = (self.wit.as_deref_mut(), line) {
+                    w.line(slot, before);
+                }
             }
         }
     }
