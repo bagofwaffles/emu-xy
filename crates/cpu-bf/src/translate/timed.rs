@@ -7,13 +7,16 @@
 //! the pinned tier), the interpreted tier-0 blocks, budget-tail singles and the dispatcher's
 //! single steps. So the cycles a run takes do not depend on which tier ran a block.
 //!
-//! **One budget for cycles and instructions.** The chain's budget counts both at once: a
-//! dispatch enters with `UNIT * c + (UNIT - 1)` for `c` cycles left, and each instruction takes
-//! `UNIT * cost + 1`. The cycles left are `budget.div_euclid(UNIT)` and the instructions run
-//! are `UNIT - 1 - budget.rem_euclid(UNIT)`, exact while a dispatch runs fewer than `UNIT`
+//! **One budget for cycles, ticks and instructions.** The chain's budget counts all three: a
+//! dispatch enters with [`encode`]`(c, carry)` = `UNIT * c + TICK * (15 - carry) + (TICK - 1)`
+//! for `c` cycles left and the run's tick carry, each instruction takes `UNIT * cost + 1` and
+//! each sixteenth of a cycle of an estimate `TICK`. The cycles done are what the budget lost in
+//! whole [`UNIT`]s: the whole cycles of the carry and the ticks, as the dispatcher's count `n`
+//! takes them, so a dispatch's tests do not depend on where it began. The instructions run are
+//! `TICK - 1 - budget.rem_euclid(TICK)`, exact while a dispatch runs fewer than [`TICK`]
 //! instructions, which [`CAP`] guarantees (every instruction costs at least one cycle). A
-//! block's entry test `budget >= UNIT * cycles` is then "the cycles fit", and translated code
-//! charges its blocks by constants as before, at no cost per block.
+//! block's entry test is then "the cycles fit", and translated code charges its blocks by
+//! constants as before, at no cost per block.
 
 use crate::decode::Insn;
 use crate::timing::{Timeline, TimingConfig};
@@ -346,9 +349,12 @@ pub(crate) fn priced_page(i: &crate::interp::Interp, addr: u32, write: bool) -> 
     }
 }
 
-/// The encoded budget a dispatch enters with for `cycles` cycles left.
-pub(crate) fn encode(cycles: u64) -> i64 {
-    UNIT * cycles.min(CAP) as i64 + (TICK - 1)
+/// The encoded budget a dispatch enters with for `cycles` cycles left, the run's tick carry
+/// being `carry` (under 16): the carry is in the budget, so the cycles the dispatch has run
+/// (`cycles_done`, the budget's tests) are the whole cycles of the carry and its ticks, as the
+/// run's count `n` takes them (`Translator::charge_ticks`), wherever dispatches begin and end.
+pub(crate) fn encode(cycles: u64, carry: u64) -> i64 {
+    UNIT * cycles.min(CAP) as i64 + TICK * (15 - carry.min(15) as i64) + (TICK - 1)
 }
 
 /// The cycles left in an encoded budget (negative after an exit cost past it).
@@ -384,21 +390,45 @@ mod tests {
 
     #[test]
     fn the_budget_carries_cycles_ticks_and_instructions_apart() {
-        let b0 = encode(1000);
+        let b0 = encode(1000, 0);
         // three instructions costing 1, 4 and 2 cycles, an exit cost of 4, and an estimate of
         // 11 eighths of a cycle (22 ticks)
         let b = b0 - (UNIT + 1) - (4 * UNIT + 1) - (2 * UNIT + 1) - 4 * UNIT - 22 * TICK;
         assert_eq!(ticks_run(b0, b), 11 * 16 + 22);
         assert_eq!(instructions_run(b), 3);
         // past the budget: the cycles left go negative, the count stays exact
-        let b = encode(2) - 3 * (UNIT + 1) - 8 * UNIT;
+        let b = encode(2, 15) - 3 * (UNIT + 1) - 8 * UNIT;
         assert_eq!(cycles_left(b), -9);
         assert_eq!(instructions_run(b), 3);
     }
 
+    /// With the carry in the budget, a dispatch's tests see the run's own count: the cycles
+    /// done are the whole cycles of the carry and the ticks, and where a dispatch began does not
+    /// change the budget it reaches (up to the instructions in the low part).
+    #[test]
+    fn the_budget_holds_the_tick_carry() {
+        let hard = 1000u64;
+        for carry in 0..16u64 {
+            for ticks in [0u64, 1, 5, 15, 16, 17, 31, 160, 1237] {
+                let b0 = encode(hard, carry);
+                let b = b0 - TICK * ticks as i64;
+                assert_eq!(
+                    (b0.div_euclid(UNIT) - b.div_euclid(UNIT)) as u64,
+                    (carry + ticks) / 16
+                );
+                // the same ticks from a dispatch that began `ticks / 2` later, as the run's
+                // count and carry then were
+                let (t1, t2) = (ticks / 2, ticks - ticks / 2);
+                let (n1, c1) = ((carry + t1) / 16, (carry + t1) % 16);
+                let split = encode(hard - n1, c1) - TICK * t2 as i64;
+                assert_eq!(split.div_euclid(TICK), b.div_euclid(TICK));
+            }
+        }
+    }
+
     #[test]
     fn a_dispatch_is_capped_below_the_tick() {
-        assert_eq!(cycles_left(encode(u64::MAX)), CAP as i64);
+        assert_eq!(cycles_left(encode(u64::MAX, 0)), CAP as i64);
         assert!(CAP < TICK as u64);
     }
 }

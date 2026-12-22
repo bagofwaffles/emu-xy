@@ -2726,7 +2726,7 @@ impl Translator {
                 self.stats.after[prev] += 1;
             }
             self.ctx.budget = if timed {
-                timed::encode(remaining)
+                timed::encode(remaining, self.tick_carry)
             } else {
                 remaining.min(i64::MAX as u64 / 2) as i64
             };
