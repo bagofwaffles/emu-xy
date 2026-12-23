@@ -247,6 +247,73 @@ pub fn diff(
     Ok(out)
 }
 
+/// The yaffs2 objects at the paths a caller of [`diff`] leaves out, so that it can tell without
+/// reading the volume again (a scan reads a place in every chunk: some 0.1 s) that all the OS
+/// wrote was theirs.
+#[derive(Clone, Debug, Default)]
+pub struct Skipped {
+    /// The folders `skip` names themselves, and everything in them.
+    tops: BTreeSet<u32>,
+    ids: BTreeSet<u32>,
+}
+
+impl Skipped {
+    /// Those of `card` as it stands.
+    pub fn new(card: &dyn CardRead, skip: &dyn Fn(&str) -> bool) -> Skipped {
+        let s = card::yaffs_scan(card);
+        let ids: BTreeSet<u32> = s
+            .objects
+            .keys()
+            .copied()
+            .filter(|&id| s.path(id).is_some_and(|p| !p.is_empty() && skip(&p)))
+            .collect();
+        let tops = ids
+            .iter()
+            .copied()
+            .filter(|id| !ids.contains(&s.objects[id].parent))
+            .collect();
+        Skipped { tops, ids }
+    }
+
+    /// Whether everything `written` (user-area sectors of the yaffs2 volume, in order) belongs
+    /// to them on `card`, which has it: chunks of their data, their headers, new files in
+    /// their folders. yaffs2 writes each chunk to a fresh place and names its object beside it,
+    /// so nothing else on the volume has changed then. An erased or unreadable chunk, or a file
+    /// moved out of a folder, answers no: scan again.
+    pub fn have(&mut self, card: &dyn CardRead, written: &[u64]) -> bool {
+        // the volume starts the card
+        const { assert!(emmc::YAFFS_FIRST_SECTOR == 0) };
+        let per = yaffs::SECTORS_PER_CHUNK as u64;
+        let mut chunks: Vec<u64> = written.iter().map(|l| l / per).collect();
+        chunks.dedup();
+        let mut data = Vec::new();
+        let mut b = vec![0u8; yaffs::CHUNK_BYTES];
+        for c in chunks {
+            card::read_bytes(card, 0, c * yaffs::CHUNK_BYTES as u64, &mut b);
+            let tags = yaffs::Tags::decode(&b[yaffs::DATA_BYTES..]);
+            if tags.seq == 0 || !(yaffs::SEQ_LOWEST..=yaffs::SEQ_HIGHEST).contains(&tags.seq) {
+                return false;
+            }
+            let id = tags.object();
+            if !tags.is_header() {
+                data.push(id);
+                continue;
+            }
+            let parent = crate::le::u32_at(&b, yaffs::oh::PARENT);
+            if self.tops.contains(&id) {
+                if parent != yaffs::OBJ_ROOT {
+                    return false;
+                }
+            } else if self.ids.contains(&parent) {
+                self.ids.insert(id);
+            } else {
+                return false;
+            }
+        }
+        data.iter().all(|id| self.ids.contains(id))
+    }
+}
+
 /// Copy the sectors of `touched` that `which` picks from `from` to `to`.
 fn copy(to: &mut EmmcImage, from: &dyn CardRead, touched: &[u64], which: impl Fn(u64) -> bool) {
     let mut s = [0u8; SECTOR];
@@ -533,6 +600,30 @@ mod tests {
         c.put(Volume::Yaffs, "logs/log_0.txt", b"l");
         let k = keep(&a, &c, &c.touched(), &logs).unwrap();
         assert_eq!(k.partition(Partition::User), a.partition(Partition::User));
+    }
+
+    /// What is written to the log's folder is told by the chunks alone; anything else is not
+    /// taken for it.
+    #[test]
+    fn writes_of_the_log_are_known_without_a_scan() {
+        let mut b = Live::of(&base());
+        b.put(Volume::Yaffs, "logs/log_0.txt", b"first");
+        let mut s = Skipped::new(&b, &logs);
+        let write = |b: &mut Live, s: &mut Skipped, path: &str, n: usize| {
+            b.touched.borrow_mut().clear();
+            b.put(Volume::Yaffs, path, &vec![b'l'; n]);
+            s.have(b, &b.touched())
+        };
+        // `put` replaces a file (deletes the old object: its parent is no folder of theirs)
+        assert!(write(&mut b, &mut s, "logs/log_1.txt", 30_000));
+        assert!(write(&mut b, &mut s, "logs/more/log_2.txt", 30_000));
+        assert!(!write(&mut b, &mut s, "logs/log_1.txt", 10), "a deletion");
+        assert!(!write(&mut b, &mut s, "user/new.json", 10));
+        assert!(!write(&mut b, &mut s, "user/op1.json", 10));
+        assert!(!write(&mut b, &mut s, "logsheet", 10));
+        // a block erased
+        assert!(!s.have(&b, &[emmc::YAFFS_FIRST_SECTOR + 1_000_000]));
+        assert!(s.have(&b, &[]));
     }
 
     #[test]

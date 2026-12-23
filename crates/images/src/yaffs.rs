@@ -83,7 +83,7 @@ pub const MODE_DIR: u32 = 0o40777;
 pub const MODE_SYMLINK: u32 = 0o120777;
 
 /// `yaffs_obj_hdr` field offsets.
-mod oh {
+pub(crate) mod oh {
     pub const TYPE: usize = 0x00;
     pub const PARENT: usize = 0x04;
     pub const NAME: usize = 0x0a;

@@ -28,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use devices::rsi::{CardDelta, CardHandle, CardStore};
 use images::card::{CardRead, Volume};
-use images::changes::{self, Change, What};
-use images::emmc::{EmmcImage, Partition, SECTOR};
+use images::changes::{self, Change, Skipped, What};
+use images::emmc::{EmmcImage, Partition, SECTOR, YAFFS_SECTORS};
 
 /// How often the emulation thread hands over what was written.
 const HAND_OVER: Duration = Duration::from_secs(1);
@@ -307,6 +307,12 @@ struct Worker {
     live: Changes,
     /// What the next start comes up with: the storage file, or the card at the fast-start mark.
     clean: Changes,
+    /// What differed at the last look, by volume (as [`Volume::ALL`]), and the sectors written
+    /// since; `None`: to be compared again.
+    found: [Option<Vec<Change>>; 2],
+    fresh: BTreeSet<u64>,
+    /// The log's files, for telling that only they were written.
+    log: Skipped,
     on: bool,
     path: PathBuf,
     board: String,
@@ -352,10 +358,12 @@ impl Worker {
     fn delta(&mut self, d: CardDelta) {
         if d.whole {
             self.live.clear();
+            self.found = [None, None];
         }
         let user = Partition::User as u8;
         for ((p, l), v) in d.sectors {
             if p == user {
+                self.fresh.insert(l);
                 self.live.insert(l, v);
             }
         }
@@ -379,14 +387,36 @@ impl Worker {
         t
     }
 
+    /// The card as it stands is the clean one from now on.
+    fn now_clean(&mut self) {
+        self.clean = self.live.clone();
+        self.found = [None, None];
+    }
+
     /// What differs from the clean card, the log aside.
-    fn differs(&self) -> Vec<Change> {
-        let t = self.touched();
-        let (a, b) = (View(&self.base, &self.clean), View(&self.base, &self.live));
-        Volume::ALL
-            .into_iter()
-            .flat_map(|v| {
-                changes::diff(&a, &b, v, &t, &skip).unwrap_or_else(|e| {
+    fn differs(&mut self) -> Vec<Change> {
+        let fresh: Vec<u64> = std::mem::take(&mut self.fresh).into_iter().collect();
+        let (yaffs, fat) = fresh.split_at(fresh.partition_point(|&l| l < YAFFS_SECTORS));
+        let live = View(&self.base, &self.live);
+        // the OS writes its log all the time and the rest seldom
+        if !self.log.have(&live, yaffs) {
+            self.found[0] = None;
+        }
+        if !fat.is_empty() {
+            self.found[1] = None;
+        }
+        if self.found.iter().any(Option::is_none) {
+            let t = self.touched();
+            let clean = View(&self.base, &self.clean);
+            for (found, v) in self.found.iter_mut().zip(Volume::ALL) {
+                if found.is_some() {
+                    continue;
+                }
+                if v == Volume::Yaffs {
+                    self.log = Skipped::new(&live, &skip);
+                }
+                let d = changes::diff(&clean, &live, v, &t, &skip);
+                *found = Some(d.unwrap_or_else(|e| {
                     // a volume caught half written: look again later, save it at a flush
                     vec![Change {
                         volume: v,
@@ -394,9 +424,10 @@ impl Worker {
                         what: What::Changed,
                         hash: e.0.len() as u64 ^ t.len() as u64,
                     }]
-                })
-            })
-            .collect()
+                }));
+            }
+        }
+        self.found.iter().flatten().flatten().cloned().collect()
     }
 
     fn save(&mut self, what: &[Change]) -> bool {
@@ -431,7 +462,7 @@ impl Worker {
                     let kept = previous(&self.path);
                     line += &format!("; another window's storage is kept as {}", kept.display());
                 }
-                self.clean = self.live.clone();
+                self.now_clean();
                 format!("{line} ({} ms)", now.elapsed().as_millis())
             }
             Err(e) => {
@@ -465,13 +496,13 @@ impl Worker {
                 Ok(Msg::On { as_it_is }) => {
                     self.on = true;
                     if as_it_is {
-                        self.clean = self.live.clone();
+                        self.now_clean();
                     }
                 }
                 Ok(Msg::Off) => self.on = false,
                 Ok(Msg::End) => return,
                 Ok(Msg::Loaded) => {
-                    self.clean = self.live.clone();
+                    self.now_clean();
                     self.pacing = Pacing::default();
                     self.loaded = true;
                 }
@@ -557,6 +588,9 @@ impl Keeper {
             base: c.base(),
             live: Changes::new(),
             clean: Changes::new(),
+            found: [None, None],
+            fresh: BTreeSet::new(),
+            log: Skipped::default(),
             on: false,
             path: path.to_path_buf(),
             board: board.to_string(),

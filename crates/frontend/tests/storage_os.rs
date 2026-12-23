@@ -6,16 +6,22 @@
 //! - both volumes list, and a file added to the FAT volume is in the storage file and, on the
 //!   board built again (the restart), listed and saved out byte for byte;
 //! - the boot partitions still come from the board file; Reset deletes the file and the next
-//!   board is the factory one again.
+//!   board is the factory one again;
+//! - what is written to the card as the OS writes it is in the storage file once the machine is
+//!   left ([`Platform::leave`]), an edit in the Storage tab keeps it, and a window snapshot
+//!   brings its own card back though the storage has changed since.
 //!
 //! Needs `$OPXY_IMAGES` (`opxy_flash.bin`, `blackfin/bin/os.ldr`); reports itself SKIPPED
 //! otherwise.
 
 use board::BoardFile;
+use devices::rsi::CardHandle;
 use frontend::os::OsPlatform;
-use frontend::platform::Platform;
+use frontend::platform::{Input, Platform};
+use frontend::saves;
 use frontend::storage::{self, Edit, StorageCommand, StorageListing};
-use images::card::{Kind, Volume};
+use images::card::{self, CardIo, CardRead, Kind, Volume};
+use images::emmc::Partition;
 use std::path::{Path, PathBuf};
 
 fn images() -> Option<PathBuf> {
@@ -42,6 +48,29 @@ fn start(images: &Path, content: &Path, board: &Path, dir: &Path) -> (OsPlatform
     let mut p = OsPlatform::new(&f).expect("board");
     p.set_storage(stored, board);
     (p, f)
+}
+
+/// The card as the guest writes it, under a running machine.
+struct Guest(CardHandle);
+impl CardRead for Guest {
+    fn read(&self, lba: u64, buf: &mut [u8]) {
+        self.0.borrow().read(Partition::User, lba, buf)
+    }
+}
+impl CardIo for Guest {
+    fn write(&mut self, lba: u64, data: &[u8]) {
+        self.0.borrow_mut().write(Partition::User, lba, data)
+    }
+}
+
+fn guest_writes(p: &mut OsPlatform, name: &str, data: &[u8]) {
+    let it = card::Item {
+        name: name.into(),
+        mtime: 5,
+        body: card::Body::File(data.to_vec()),
+    };
+    let mut g = Guest(p.board().card.clone());
+    card::add(&mut g, Volume::Fat, "PROJECTS", &[it], 5).expect("written");
 }
 
 fn listing(p: &mut OsPlatform) -> StorageListing {
@@ -297,5 +326,125 @@ fn a_batch_of_edits_is_made_whole_or_not_at_all() {
         assert_eq!(file(Yaffs, "content/mine/a.preset"), None);
         assert_eq!(file(Yaffs, "content/presets"), None);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_the_unit_writes_is_kept_and_a_snapshot_brings_its_own_card() {
+    let Some(images) = images() else {
+        eprintln!("SKIPPED: needs OPXY_IMAGES with opxy_flash.bin and blackfin/bin/os.ldr");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("emu-xy-storage-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let content = dir.join("content");
+    std::fs::create_dir_all(&content).unwrap();
+    std::fs::write(content.join("op1.json"), b"{}").unwrap();
+    let store = dir.join("storage");
+    let board = dir.join("board.toml");
+    std::fs::write(&board, "").unwrap();
+    let file = storage::storage_file(&store, &board);
+    let keep = |keep: bool| {
+        let (mut p, _) = start(&images, &content, &board, &store);
+        p.keep_storage(keep);
+        // somebody uses the unit: also what it writes while it boots counts
+        p.push_input(Input::Key {
+            index: 0,
+            down: true,
+        });
+        p
+    };
+    let has = |p: &mut OsPlatform, name: &str| {
+        find(&listing(p), Volume::Fat, &format!("PROJECTS/{name}")).is_some()
+    };
+
+    // a run that keeps nothing: only the machine has it
+    let mut p = keep(false);
+    guest_writes(&mut p, "lost.xy", b"lost");
+    assert_eq!(p.leave(false), None);
+    assert!(!file.exists());
+
+    let mut p = keep(true);
+    guest_writes(&mut p, "one.xy", b"one");
+    let snap = dir.join("one.snap");
+    p.save_snapshot(&snap).unwrap();
+    guest_writes(&mut p, "two.xy", b"two");
+    assert_eq!(p.leave(false), None);
+    assert!(file.is_file());
+
+    // the next start has both; the snapshot of before brings the card of before
+    let mut q = keep(true);
+    assert!(has(&mut q, "one.xy") && has(&mut q, "two.xy"));
+    assert!(!has(&mut q, "lost.xy"));
+    guest_writes(&mut q, "three.xy", b"three");
+    q.load_snapshot(&snap).unwrap();
+    assert!(has(&mut q, "one.xy"));
+    assert!(!has(&mut q, "two.xy") && !has(&mut q, "three.xy"));
+    assert_eq!(q.leave(false), None);
+    // which is not what is stored: the unit has saved nothing on it
+    let mut r = keep(true);
+    assert!(has(&mut r, "two.xy") && has(&mut r, "three.xy"));
+
+    // one that does not say its card is refused here, and the guest left as it was
+    let old = dir.join("old.snap");
+    let mut bytes = Vec::new();
+    r.board().machine().snapshot(&mut bytes).unwrap();
+    std::fs::write(&old, bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(&old).unwrap();
+    f.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let e = r.load_snapshot(&old).unwrap_err().to_string();
+    assert!(e.contains("which storage"), "{e}");
+    assert!(has(&mut r, "three.xy"));
+
+    // an edit in the tab takes what the unit wrote along; the file of before it is kept
+    guest_writes(&mut r, "four.xy", b"four");
+    let at = |n: &str| (Volume::Fat, format!("PROJECTS/{n}"));
+    r.storage(StorageCommand::Edit(vec![
+        Edit::Move {
+            from: at("three.xy"),
+            to: at("3.xy"),
+            over: false,
+        },
+        Edit::Move {
+            from: at("four.xy"),
+            to: at("4.xy"),
+            over: false,
+        },
+    ]))
+    .unwrap();
+    r.storage(StorageCommand::Delete {
+        items: vec![at("two.xy")],
+    })
+    .unwrap();
+    assert_eq!(r.leave(false), None);
+    let mut s = keep(true);
+    for (name, there) in [
+        ("one.xy", true),
+        ("two.xy", false),
+        ("three.xy", false),
+        ("3.xy", true),
+        ("four.xy", false),
+        ("4.xy", true),
+    ] {
+        assert_eq!(has(&mut s, name), there, "{name}");
+    }
+    let before = images::emmc::EmmcImage::open(&saves::previous(&file)).unwrap();
+    let l = card::list(&before, Volume::Fat).unwrap();
+    assert!(l.find("PROJECTS/two.xy").is_some());
+
+    // the reset sets the storage aside, with what the unit wrote just before it, and nothing
+    // of it comes back
+    guest_writes(&mut s, "five.xy", b"five");
+    s.storage(StorageCommand::Reset).unwrap();
+    assert_eq!(s.leave(false), None);
+    drop(s);
+    assert!(!file.exists());
+    let mut t = keep(true);
+    for name in ["one.xy", "4.xy", "five.xy"] {
+        assert!(!has(&mut t, name), "{name}");
+    }
+    let before = images::emmc::EmmcImage::open(&saves::previous(&file)).unwrap();
+    let l = card::list(&before, Volume::Fat).unwrap();
+    assert!(l.find("PROJECTS/4.xy").is_some() && l.find("PROJECTS/five.xy").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
