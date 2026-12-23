@@ -1060,7 +1060,7 @@ impl Platform for OsPlatform {
                         .into_iter()
                         .map(|volume| storage::VolumeListing {
                             volume,
-                            listing: Err("reset to factory: Refresh to see it".into()),
+                            listing: Err("reset to factory: restart the unit to see it".into()),
                         })
                         .collect(),
                 };
@@ -1096,10 +1096,14 @@ impl Platform for OsPlatform {
                             .map(|(_, p)| p.clone())
                             .collect();
                         if !paths.is_empty() {
-                            all.extend(
-                                images::card::read_items(&LiveCard(&card), v, &paths)
-                                    .map_err(|e| PlatformError::Failed(e.0))?,
-                            );
+                            // what is listed: the changed copy, once there is one
+                            let r = match &self.pending {
+                                Some(Pending::Edited(img)) => {
+                                    images::card::read_items(img, v, &paths)
+                                }
+                                _ => images::card::read_items(&LiveCard(&card), v, &paths),
+                            };
+                            all.extend(r.map_err(|e| PlatformError::Failed(e.0))?);
                         }
                     }
                 }
@@ -1129,7 +1133,9 @@ impl Platform for OsPlatform {
                     ..StorageOutcome::default()
                 })
             }
-            StorageCommand::Add { .. } | StorageCommand::Delete { .. } => {
+            StorageCommand::Add { .. }
+            | StorageCommand::Delete { .. }
+            | StorageCommand::Edit(_) => {
                 let path = self.user_area.clone().ok_or_else(|| {
                     PlatformError::Failed(
                         "this board keeps no storage file (it starts from a snapshot, [os] restore)"
@@ -1142,7 +1148,7 @@ impl Platform for OsPlatform {
                     Some(Pending::Edited(img)) => img.clone(),
                     Some(Pending::Reset) => {
                         return Err(PlatformError::Failed(
-                            "the reset to factory is waiting: Refresh first".into(),
+                            "the reset to factory is waiting: restart the unit first".into(),
                         ))
                     }
                     None => self.b.card.borrow().contents(),
@@ -1154,7 +1160,7 @@ impl Platform for OsPlatform {
                 self.pending = Some(Pending::Edited(img));
                 self.listed = None;
                 Ok(StorageOutcome {
-                    message: Some(format!("{msg}; Refresh to start the unit on it")),
+                    message: Some(format!("{msg}; restart the unit to use it")),
                     stop: true,
                     listing: None,
                 })
@@ -1170,12 +1176,12 @@ impl Platform for OsPlatform {
                 Ok(StorageOutcome {
                     message: Some(if had {
                         format!(
-                            "storage: reset to factory ({} deleted); Refresh to start the unit on it",
+                            "storage: reset to factory ({} deleted); restart the unit to use it",
                             path.display()
                         )
                     } else {
-                        "storage: reset to factory (there was no storage file); Refresh to start \
-                         the unit on it"
+                        "storage: reset to factory (there was no storage file); restart the unit \
+                         to use it"
                             .into()
                     }),
                     stop: true,

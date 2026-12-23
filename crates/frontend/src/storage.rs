@@ -27,14 +27,14 @@
 use std::path::{Path, PathBuf};
 
 use devices::rsi::CardStore;
-use images::card::{self, CardRead, Listing, Volume};
+use images::card::{self, CardError, CardRead, Listing, Volume};
 use images::emmc::{EmmcImage, Partition};
 
 /// What the window asks about the storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageCommand {
     /// List both volumes; sent back when they changed since the last listing, or always with
-    /// `force` (the Refresh button).
+    /// `force` (the first listing, and Look again).
     List { force: bool },
     /// Copy entries (volume, path) to the host folder `dest`, folders whole.
     Export {
@@ -42,16 +42,59 @@ pub enum StorageCommand {
         dest: PathBuf,
     },
     /// Add host files and folders into folder `dir` of `volume`; the machine stops until it is
-    /// refreshed.
+    /// restarted.
     Add {
         volume: Volume,
         dir: String,
         sources: Vec<PathBuf>,
     },
-    /// Delete entries (volume, path); the machine stops until it is refreshed.
+    /// Delete entries (volume, path); the machine stops until it is restarted.
     Delete { items: Vec<(Volume, String)> },
-    /// Delete the storage file (the factory card at the next refresh); the machine stops.
+    /// Make these changes in order, all of them or, if one fails, none; the machine stops until
+    /// it is restarted.
+    Edit(Vec<Edit>),
+    /// Delete the storage file (the factory card at the next restart); the machine stops.
     Reset,
+}
+
+/// A place on the storage: the volume and the path from its root (`a/b/c`).
+pub type Entry = (Volume, String);
+
+/// One change of a [`StorageCommand::Edit`]. The new path is always given whole, so the window
+/// decides every name and the emulator does exactly that; its folder must be there. `over`:
+/// what is at the new path is replaced (a folder takes the new one's files in among its own);
+/// without it a taken path fails the whole edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    NewFolder(Entry),
+    /// A host file, or a folder with everything in it, to a path.
+    Add {
+        source: PathBuf,
+        to: Entry,
+        over: bool,
+    },
+    /// A rename, or a move to another folder: in place on one volume, a copy and a deletion
+    /// between the two.
+    Move {
+        from: Entry,
+        to: Entry,
+        over: bool,
+    },
+    Copy {
+        from: Entry,
+        to: Entry,
+        over: bool,
+    },
+}
+
+impl StorageCommand {
+    /// Whether it changes the storage (and so stops the machine) by [`edit`].
+    pub fn is_edit(&self) -> bool {
+        matches!(
+            self,
+            StorageCommand::Add { .. } | StorageCommand::Delete { .. } | StorageCommand::Edit(_)
+        )
+    }
 }
 
 /// One volume as listed, or why it could not be.
@@ -68,20 +111,20 @@ pub struct StorageListing {
     /// The storage file and whether it exists (`None`: this machine keeps no storage file:
     /// a board restored from a snapshot, or the fake).
     pub stored: Option<(PathBuf, bool)>,
-    /// The storage was changed and the machine is stopped until it is refreshed (restarted
+    /// The storage was changed and the machine is stopped until it is restarted (restarted
     /// on the changed storage); the volumes are the changed ones.
     pub changed: bool,
 }
 
-/// What the machine stops with after a storage edit, until it is refreshed.
-pub const STOPPED: &str = "storage changed: Refresh to start the unit on it";
+/// What the machine stops with after a storage edit, until it is restarted.
+pub const STOPPED: &str = "storage changed; restart the unit to use it (Storage tab)";
 
 /// What a [`StorageCommand`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageOutcome {
     pub listing: Option<StorageListing>,
     pub message: Option<String>,
-    /// The storage changed: stop the machine until it is refreshed.
+    /// The storage changed: stop the machine until it is restarted.
     pub stop: bool,
 }
 
@@ -263,8 +306,85 @@ pub fn edit(img: &mut EmmcImage, cmd: &StorageCommand) -> Result<String, String>
                 if n == 1 { "y" } else { "ies" }
             ))
         }
+        StorageCommand::Edit(edits) => {
+            let mut e = card::Editor::new(img, now);
+            for x in edits {
+                one_edit(&mut e, x).map_err(|e| e.0)?;
+            }
+            e.finish();
+            Ok(format!("storage: {}", edits_text(edits)))
+        }
         _ => Err("not an edit".into()),
     }
+}
+
+fn one_edit(e: &mut card::Editor, x: &Edit) -> Result<(), CardError> {
+    /// `it` at `to`.
+    fn put(
+        e: &mut card::Editor,
+        mut it: card::Item,
+        (v, path): &Entry,
+        over: bool,
+    ) -> Result<(), CardError> {
+        let (dir, name) = card::split_path(path);
+        if !over && e.kind(*v, path)?.is_some() {
+            return Err(CardError(format!("{path}: already there")));
+        }
+        it.name = name.to_string();
+        e.put(*v, dir, &it).map(|_| ())
+    }
+    match x {
+        Edit::NewFolder((v, path)) => e.mkdir(*v, path),
+        Edit::Add { source, to, over } => put(e, card::Item::from_host(source)?, to, *over),
+        Edit::Copy { from, to, over } => {
+            let it = e.read(from.0, &from.1)?;
+            put(e, it, to, *over)
+        }
+        Edit::Move { from, to, over } if from.0 == to.0 => {
+            if *over {
+                e.rename_over(from.0, &from.1, &to.1).map(|_| ())
+            } else {
+                e.rename(from.0, &from.1, &to.1)
+            }
+        }
+        Edit::Move { from, to, over } => {
+            if e.has_links(from.0, &from.1)? {
+                return Err(CardError(format!(
+                    "{}: links can't leave the system files",
+                    from.1
+                )));
+            }
+            let it = e.read(from.0, &from.1)?;
+            put(e, it, to, *over)?;
+            e.delete(from.0, &from.1).map(|_| ())
+        }
+    }
+}
+
+/// What `edits` did, for the status bar: `added 2, moved 1`.
+fn edits_text(edits: &[Edit]) -> String {
+    let name = |p: &Entry| card::split_path(&p.1).1.to_string();
+    if let [x] = edits {
+        return match x {
+            Edit::NewFolder(to) => format!("made the folder {}", name(to)),
+            Edit::Add { to, .. } => format!("added {}", name(to)),
+            Edit::Copy { to, .. } => format!("copied {}", name(to)),
+            Edit::Move { from, to, .. } if name(from) == name(to) => format!("moved {}", name(to)),
+            Edit::Move { from, to, .. } => format!("renamed {} to {}", name(from), name(to)),
+        };
+    }
+    let count = |f: fn(&Edit) -> bool| edits.iter().filter(|x| f(x)).count();
+    [
+        (count(|x| matches!(x, Edit::NewFolder(_))), "folders made"),
+        (count(|x| matches!(x, Edit::Add { .. })), "added"),
+        (count(|x| matches!(x, Edit::Copy { .. })), "copied"),
+        (count(|x| matches!(x, Edit::Move { .. })), "moved"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 #[cfg(test)]

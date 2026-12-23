@@ -34,7 +34,7 @@ use frontend::gui::face_view::{self, FaceView};
 use frontend::gui::menu;
 use frontend::gui::panel::{self, PanelEvent};
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
-use frontend::gui::storage::{StorageEvent, StorageView};
+use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
 use frontend::keyedit::{KeyEditor, KeyOutcome, VolumeSync};
@@ -891,6 +891,7 @@ fn run(t0: Instant) -> Result<(), String> {
         click_up: None,
         help_on: false,
         storage: StorageView::default(),
+        storage_keys: storage_keys::Watch::default(),
         storage_on: start_storage,
         storage_asked: None,
         editor: KeyEditor::default(),
@@ -1155,6 +1156,7 @@ struct Gui {
     /// when the listing was last asked for (it is asked again every 2 s while shown; the
     /// emulator answers only when something changed).
     storage: StorageView,
+    storage_keys: storage_keys::Watch,
     storage_on: bool,
     storage_asked: Option<Instant>,
     volume_sync: VolumeSync,
@@ -1378,6 +1380,12 @@ impl eframe::App for Gui {
         let settings = self.on_settings();
         let on_page = settings && page::has_keyboard(ctx);
         self.page_keys = on_page;
+        // the file browser's: every key it takes (`gui::storage::keys`)
+        if self.browser_keys() {
+            raw.events
+                .retain(|e| storage_keys::passes(e, cfg!(target_os = "macos")));
+            return;
+        }
         raw.events.retain(|e| match e {
             egui::Event::Key { key, modifiers, .. } if settings => {
                 page::takes_key(on_page, *key == egui::Key::Tab, modifiers.ctrl)
@@ -1478,6 +1486,11 @@ impl Gui {
         self.link.send(c);
     }
 
+    /// Whether the computer's keys are the file browser's now, not the unit's.
+    fn browser_keys(&self) -> bool {
+        self.geo.panel && self.tab() == Tab::Storage && self.storage.has_keys()
+    }
+
     /// The tab the side panel shows: the debugger's or the key editor's while open.
     fn tab(&self) -> Tab {
         if self.dbg.open {
@@ -1562,6 +1575,7 @@ impl Gui {
         let settings = self.on_settings();
         let on_page = settings && self.page_keys;
         let mut to_page = false;
+        let browsing = self.browser_keys();
         let raw: Vec<KeyIn> = self
             .keys
             .lock()
@@ -1596,6 +1610,10 @@ impl Gui {
             // the Settings page has the keyboard, or Tab gives it: egui works its controls
             if settings && page::takes_key(on_page, name == "Tab", ctrl) {
                 to_page = true;
+                continue;
+            }
+            // the file browser has the keyboard: egui gives it the key, the unit never sees it
+            if storage_keys::takes(browsing, name, ctrl, shift, cfg!(target_os = "macos")) {
                 continue;
             }
             // where the key goes (`ui::route_key`): a hotkey, the debugger's command line, the
@@ -1642,9 +1660,14 @@ impl Gui {
                 }
             }
         }
-        // the command line, the key editor or the Settings page took the keyboard: the device's
-        // held keys are released
-        if (self.dbg.focused && !was_focused) || (self.editor.on && !was_editing) || to_page {
+        // the command line, the key editor, the Settings page or the file browser took the
+        // keyboard: the device's held keys are released
+        let to_browser = self.storage_keys.just_taken(browsing);
+        if (self.dbg.focused && !was_focused)
+            || (self.editor.on && !was_editing)
+            || to_page
+            || to_browser
+        {
             for name in std::mem::take(&mut self.held) {
                 if let Some(i) = self.mapper.host_key(&name, false) {
                     inputs.push(i);
@@ -1835,7 +1858,11 @@ impl Gui {
                     }
                 }
                 if !add.is_empty() {
-                    msg.push(format!("{} to add to the storage", add.len()));
+                    msg.push(format!(
+                        "{} to add to {}",
+                        add.len(),
+                        self.storage.here_name()
+                    ));
                     self.storage.ask_add(add);
                 }
                 self.note = Some((format!("dropped: {}", msg.join("; ")), Instant::now()));
@@ -2548,13 +2575,14 @@ impl Gui {
     fn storage_event(&mut self, ev: StorageEvent) {
         match ev {
             // the unit on the changed storage; the listing again once it runs
-            StorageEvent::Refresh => {
+            StorageEvent::Restart => {
                 self.send(Command::Restart { bootloader: false });
-                self.storage.listing = None;
+                self.storage.restarted();
             }
+            StorageEvent::Look => {}
             StorageEvent::PickFiles => {
                 if let Some(v) = rfd::FileDialog::new()
-                    .set_title("Add files to the emulated unit's storage")
+                    .set_title(format!("Add files to {}", self.storage.here_name()))
                     .pick_files()
                 {
                     self.storage.ask_add(v);
@@ -2562,7 +2590,7 @@ impl Gui {
             }
             StorageEvent::PickFolder => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Add a folder to the emulated unit's storage")
+                    .set_title(format!("Add a folder to {}", self.storage.here_name()))
                     .pick_folder()
                 {
                     self.storage.ask_add(vec![p]);
@@ -2585,13 +2613,14 @@ impl Gui {
     /// While the Storage tab is shown: the listing asked for every 2 s (forced the first time).
     fn storage_poll(&mut self) {
         if !(self.geo.panel && self.tab() == Tab::Storage) {
+            self.storage.leave();
             return;
         }
         let due = self
             .storage_asked
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if due {
-            let force = self.storage_asked.is_none() && self.storage.listing.is_none();
+            let force = self.storage_asked.is_none() && !self.storage.listed();
             self.send(Command::Storage(StorageCommand::List { force }));
             self.storage_asked = Some(Instant::now());
         }
@@ -2635,6 +2664,7 @@ impl Gui {
             if let Some(l) = p.storage.take() {
                 self.storage.set_listing(l);
             }
+            self.storage.hear(&p.status.message);
         }
         // the window's volume to each boot, at the fast start's mark
         if self.volume_sync.update(&self.snap.status) {

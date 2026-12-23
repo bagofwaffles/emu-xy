@@ -649,8 +649,6 @@ fn made_up_storage(changed: bool) -> gui::storage::StorageView {
             },
         ],
     });
-    v.open.insert((Volume::Fat, "kits".into()));
-    v.selected.insert((Volume::Fat, "kits/kick-one.wav".into()));
     v
 }
 

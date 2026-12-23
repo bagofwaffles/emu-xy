@@ -29,7 +29,7 @@ pub enum Action {
     Zoom(DisplayZoom),
     /// The Audio section's view.
     AudioView(AudioView),
-    /// File > Import files to storage…: the Storage tab, then its file dialog.
+    /// File > Add files to storage…: the Storage tab, then its file dialog.
     AddToStorage,
     /// File > Reset storage to factory…: the Storage tab, then its question.
     ResetStorage,
@@ -273,7 +273,7 @@ pub fn tree(s: &State) -> Vec<Menu> {
         Separator,
         item(
             "file.storage_add",
-            "Import files to storage…",
+            "Add files to storage…",
             "",
             None,
             Action::AddToStorage,

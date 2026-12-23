@@ -739,7 +739,7 @@ pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 
 /// `name` with what volume `v` cannot hold replaced by `_` (a host file may be called
 /// `what?.wav`; FatFs could not open that).
-fn fitting_name(v: Volume, name: &str) -> String {
+pub fn fitting_name(v: Volume, name: &str) -> String {
     if name_problem(v, name).is_none() {
         return name.to_string();
     }
@@ -896,6 +896,18 @@ impl<'a> Editor<'a> {
     /// What is at `path`.
     pub fn kind(&mut self, v: Volume, path: &str) -> Result<Option<Kind>, CardError> {
         Ok(self.find(v, path)?.map(|f| f.kind()))
+    }
+
+    /// Whether a link is at `path` or anywhere in it ([`Editor::read`] leaves links out, and
+    /// FAT has none).
+    pub fn has_links(&mut self, v: Volume, path: &str) -> Result<bool, CardError> {
+        fn any(s: &ScannedVolume, id: u32) -> bool {
+            kind_of(&s.objects[&id]) == Kind::Link || s.children(id).any(|k| any(s, k.id))
+        }
+        Ok(match self.need(v, path)? {
+            Found::Yaffs(id, _) => any(&self.yaffs().0.vol, id),
+            Found::Fat(..) => false,
+        })
     }
 
     /// The names in the folder `id` ([`Editor::folder`]).

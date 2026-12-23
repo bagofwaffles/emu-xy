@@ -23,7 +23,7 @@ use crate::metrics::{
 };
 use crate::platform::{Battery, Frame, Input, Power, LEDS};
 use crate::runner::{Command, Published, Startup, Status};
-use crate::storage::{StorageCommand, StorageListing, VolumeListing};
+use crate::storage::{Edit, StorageCommand, StorageListing, VolumeListing};
 use crate::ui::AudioReport;
 use cpu_api::Regs;
 use images::card::{Kind, Listing, Node, Volume};
@@ -334,6 +334,10 @@ fn storage_command(e: &mut Enc, s: &StorageCommand) {
             entries(e, items);
         }
         StorageCommand::Reset => e.u8(5),
+        StorageCommand::Edit(edits) => {
+            e.u8(6);
+            e.vec(edits, storage_edit);
+        }
     }
 }
 
@@ -354,7 +358,56 @@ fn read_storage_command(d: &mut Dec) -> io::Result<StorageCommand> {
             items: read_entries(d)?,
         },
         5 => StorageCommand::Reset,
+        6 => StorageCommand::Edit(d.vec(read_storage_edit)?),
         t => return Err(bad(&format!("storage command {t}"))),
+    })
+}
+
+fn storage_edit(e: &mut Enc, x: &Edit) {
+    let entry = |e: &mut Enc, (v, p): &(Volume, String)| {
+        volume(e, *v);
+        e.str(p);
+    };
+    match x {
+        Edit::NewFolder(at) => {
+            e.u8(1);
+            entry(e, at);
+        }
+        Edit::Add { source, to, over } => {
+            e.u8(2);
+            path(e, source);
+            entry(e, to);
+            e.bool(*over);
+        }
+        Edit::Move { from, to, over } | Edit::Copy { from, to, over } => {
+            e.u8(if matches!(x, Edit::Move { .. }) { 3 } else { 4 });
+            entry(e, from);
+            entry(e, to);
+            e.bool(*over);
+        }
+    }
+}
+
+fn read_storage_edit(d: &mut Dec) -> io::Result<Edit> {
+    let entry = |d: &mut Dec| -> io::Result<_> { Ok((read_volume(d)?, d.str()?)) };
+    Ok(match d.u8()? {
+        1 => Edit::NewFolder(entry(d)?),
+        2 => Edit::Add {
+            source: PathBuf::from(d.str()?),
+            to: entry(d)?,
+            over: d.bool()?,
+        },
+        3 => Edit::Move {
+            from: entry(d)?,
+            to: entry(d)?,
+            over: d.bool()?,
+        },
+        4 => Edit::Copy {
+            from: entry(d)?,
+            to: entry(d)?,
+            over: d.bool()?,
+        },
+        t => return Err(bad(&format!("storage edit {t}"))),
     })
 }
 
@@ -1378,6 +1431,24 @@ mod tests {
                 items: vec![(Volume::Yaffs, "content/x".into())],
             }),
             Command::Storage(StorageCommand::Reset),
+            Command::Storage(StorageCommand::Edit(vec![
+                Edit::NewFolder((Volume::Fat, "a/b".into())),
+                Edit::Add {
+                    source: "/a/b.wav".into(),
+                    to: (Volume::Fat, "a/b.wav".into()),
+                    over: true,
+                },
+                Edit::Move {
+                    from: (Volume::Yaffs, "x".into()),
+                    to: (Volume::Fat, "y".into()),
+                    over: false,
+                },
+                Edit::Copy {
+                    from: (Volume::Fat, "y".into()),
+                    to: (Volume::Fat, "y 2".into()),
+                    over: false,
+                },
+            ])),
             Command::StartReplay("x.rec".into()),
             Command::Quit,
             Command::Detach,

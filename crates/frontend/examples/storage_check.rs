@@ -5,7 +5,9 @@
 //! the card after the OS has mounted its volumes (the OS formats a FAT volume it cannot mount,
 //! so a bad write would show as the file gone and a new serial number). A control boots a card
 //! whose FAT volume is erased and checks that the OS formats it within the same time, so the
-//! OS does mount the volume in that window.
+//! OS does mount the volume in that window. Between the two, a batch of the file browser's edits
+//! (new folders, renames, moves within and between the volumes, a copy, a deletion) and another
+//! boot: what the OS finds is what the edits left, the files with their bytes.
 //!
 //! `cargo run --release -p frontend --example storage_check -- BOARD.toml [BOOT_MS] [--png DIR]
 //! [--store DIR]`
@@ -17,7 +19,7 @@
 
 use frontend::os::{load_board_file, OsPlatform};
 use frontend::platform::Platform;
-use frontend::storage::{self, StorageCommand, StorageListing};
+use frontend::storage::{self, Edit, StorageCommand, StorageListing};
 use frontend::view::{self, ViewOpts};
 use images::card::{self, Kind, Volume};
 use images::emmc::{self, Partition, SECTOR};
@@ -191,6 +193,101 @@ fn main() {
     let changed = a.board().card.borrow().changed_sectors();
     println!("restarted: {changed} sectors written by the OS during the boot");
 
+    // 3b. the file browser's edits, then the restart and a boot
+    let at = |v: Volume, p: &str| (v, p.to_string());
+    let mv = |from, to| Edit::Move {
+        from,
+        to,
+        over: false,
+    };
+    let (fat, yaffs) = (Volume::Fat, Volume::Yaffs);
+    // the folders the OS made on the FAT volume
+    let made: Vec<String> = l
+        .volumes
+        .iter()
+        .find(|x| x.volume == fat)
+        .and_then(|x| x.listing.as_ref().ok())
+        .map(|li| (0..li.nodes.len()).map(|i| li.path(i)).collect())
+        .unwrap_or_default();
+    println!("on the FAT volume after the boot: {}", made.join(", "));
+    let t0 = Instant::now();
+    let o = a
+        .storage(StorageCommand::Edit(vec![
+            Edit::NewFolder(at(fat, "Check kits")),
+            Edit::NewFolder(at(fat, "Check kits/deep")),
+            mv(
+                at(fat, "emu-xy tone.wav"),
+                at(fat, "Check kits/deep/a long name for the tone.wav"),
+            ),
+            mv(at(fat, "Check kits"), at(fat, "Renamed kits")),
+            Edit::Copy {
+                from: at(fat, "Renamed kits/deep/a long name for the tone.wav"),
+                to: at(fat, "copy.wav"),
+                over: false,
+            },
+            mv(
+                at(yaffs, "content/added.txt"),
+                at(yaffs, "content/kept.txt"),
+            ),
+            Edit::Copy {
+                from: at(yaffs, "content/kept.txt"),
+                to: at(fat, "gone.txt"),
+                over: false,
+            },
+        ]))
+        .expect("edits");
+    println!(
+        "{} ({} ms with the save)",
+        o.message.unwrap_or_default(),
+        t0.elapsed().as_millis()
+    );
+    a.storage(StorageCommand::Delete {
+        items: vec![at(fat, "gone.txt")],
+    })
+    .expect("delete");
+    let before = listing(&mut a);
+    a = start(&board, &store);
+    boot(&mut a, boot_ms, "after the edits");
+    let l = listing(&mut a);
+    let mut edits_ok = true;
+    for (v, path, want) in [
+        (
+            fat,
+            "Renamed kits/deep/a long name for the tone.wav",
+            Some(tone.len() as u64),
+        ),
+        (fat, "copy.wav", Some(tone.len() as u64)),
+        (fat, "gone.txt", None),
+        (fat, "Check kits", None),
+        (fat, "emu-xy tone.wav", None),
+        (yaffs, "content/kept.txt", Some(29)),
+        (yaffs, "content/added.txt", None),
+    ] {
+        let got = find(&l, v, path).map(|x| x.1);
+        edits_ok &= got == want && find(&before, v, path).map(|x| x.1) == want;
+        println!("after the edits: {}:/{path} {got:?}", v.name());
+    }
+    // nothing of what was there is lost, and the OS did not format the volume
+    for p in made.iter().filter(|p| *p != "emu-xy tone.wav") {
+        if find(&l, fat, p).is_none() {
+            println!("after the edits: {p} is gone");
+            edits_ok = false;
+        }
+    }
+    let moved = {
+        let c = a.board().card.borrow();
+        card::read_items(
+            &storage::LiveCard(&c),
+            fat,
+            &["Renamed kits/deep/a long name for the tone.wav".into()],
+        )
+    };
+    edits_ok &= matches!(moved.as_deref(), Ok([it]) if it.body == card::Body::File(tone.clone()));
+    let serial = fat_serial(&mut a);
+    println!("after the edits: FAT serial {serial:08x?}, edits ok {edits_ok}");
+    edits_ok &= serial == serial0;
+    shot(&a, &png, "3-edited");
+
     // 4. control: an erased FAT volume is formatted by the OS within the same boot
     let mut ctl = {
         let mut img = a.board().card.borrow().image().clone();
@@ -209,6 +306,7 @@ fn main() {
     let ok = f == Some((Kind::File, tone.len() as u64))
         && y == Some((Kind::File, 29))
         && same
+        && edits_ok
         && serial1 == serial0
         && serial2.is_some();
     println!("{}", if ok { "PASS" } else { "FAIL" });

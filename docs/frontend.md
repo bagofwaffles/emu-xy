@@ -1425,47 +1425,69 @@ being the config's). A file that does not parse is reported and the built-in map
 
 ## Storage
 
-The side panel's **Storage** tab (View > Storage; `crate::gui::storage`, `crate::storage`)
-shows the emulated unit's internal storage: both volumes of the slave's eMMC card, read from
-the card's sectors directly (`images::card`, [images.md](images.md), "The storage browser"), so it
-works whatever firmware runs and never asks the OS.
+The side panel's **Storage** tab (View > Storage; `crate::gui::storage`, `crate::storage`) is a
+file browser for the emulated unit's internal storage: both volumes of the slave's eMMC card,
+read from the card's sectors directly (`images::card`, [images.md](images.md), "The storage
+browser"), so it works whatever firmware runs and never asks the OS.
 
-- **The tree:** "Internal (yaffs2)" (`/yaffs2`: the OS's files and the factory content) and
-  "Samples (FAT)" (the FAT32 samples volume, label `XY`), each with its space used and free,
-  then its folders and files with size and modification time (UTC). A triangle opens a folder
-  (a double click on its name too); the column headings sort by name, size or date (again:
-  reversed), folders first. A click selects; Cmd/Ctrl+click adds to the selection. A volume
-  that cannot be read says why (a FAT volume still erased: "not formatted yet").
+- **The places** at the left, each with its free space: "Your files", the FAT volume (the unit's
+  `/fat32`: samples, projects, presets), and "System files", the yaffs2 volume (`/yaffs2`: the
+  factory content, settings, logs), where a change can stop the unit from starting; the page says
+  so. In a narrow panel they are above the list.
+- **The folder** shown, with its path above it (each part a button). A double click or Enter opens
+  a folder; "Back to ..." is the first row in one. Folders come first, with the number of items in
+  them; the column headings sort (again: reversed). A date is UTC, and a dash when there is none
+  or only a clock's first day. **Search** finds names in the whole place and shows each one's
+  folder.
+- **Selecting:** a click, Shift+click for a range, Cmd/Ctrl+click for one more, Cmd/Ctrl+A.
+- **The toolbar:** Add files, Add folder, New folder; Rename, Duplicate, Move to, Save to Mac
+  ("Save to computer" elsewhere), Delete, which are for the selection. A button that can do nothing
+  now says why when pointed at. **More** has Copy, Paste, Select all, Copy path, Get info and Reset
+  to factory. A right click has the same on a file or folder (selecting it first), on the empty
+  part of the list and on a place; all of them are one table (`gui::storage::actions`).
+- **Adding** (the buttons, File > Add files to storage…, or files dropped on the window while the
+  tab is shown; a dropped `.snap` still loads and a `.rec` still replays) always goes into the
+  folder shown, which the line under the list names. Folders go in whole (names starting with
+  `.` left out).
+- **Moving:** Move to, or dragging rows onto a folder, "Back to ...", a part of the path or a
+  place. On one volume it is a rename in place; between the two, a copy and a deletion.
+- **Rename and New folder** take the name in the list. One that the volume can't hold, or that is
+  taken (FAT does not tell `A` from `a`), is refused with the reason beside it. Escape gives up;
+  a new folder is made only once it has its name.
+- **A name that is taken** when adding, moving or pasting asks: Replace (Merge for two folders),
+  Keep both (`name 2.ext`) or Skip, for this one or all of them. Duplicate always keeps both.
+- **Save to Mac** copies the selection (folders whole) into a folder chosen in the system's
+  dialog, as the list shows it. Nothing on the Mac is overwritten: a name already there becomes
+  `name 2.ext`. The files are written off the emulation thread; the line under the list says when
+  they are. Dragging files out of the window is not supported.
+- **Delete** always asks, naming what goes and how many files are in it.
+- **Reset to factory** (in More, on "System files", and in the File menu) always asks and deletes
+  the storage file: the card is the one the board file builds again.
 - **The listing** is asked for every 2 s while the tab is shown, and sent back only when
   something changed (a scan of the yaffs2 tags and the FAT directories: a few ms on the
   emulation thread, read-only).
-- **The toolbar:** Import File, Import Folder, Export, Delete, four buttons of one width (in
-  two rows when the panel is too narrow for one); Reset to factory sits at the right of the
-  storage line below them, enabled once there is a storage file.
-- **Export** copies the selection (folders whole) into a folder chosen in the system's
-  dialog, from the card as it stands. Nothing on the Mac is overwritten: a name already there
-  becomes `name 2.ext`. The files are written off the emulation thread; the status bar says
-  when they are. Dragging files out of the window is not supported.
-- **Import File, Import Folder,** File > Import files to storage…, or files dropped on the window
-  while the tab is shown (a dropped `.snap` still loads and a `.rec` still replays) go into the
-  selected folder (the folder of a selected file), else the FAT volume's root. Folders go in
-  whole (names starting with `.` left out); a file replaces one of the same name, a folder
-  merges into one.
-- **Delete** removes the selection, folders with everything in them.
-- **Reset to factory** (also in the File menu) deletes the storage file: the card is the one
-  the board file builds again.
 
-**Importing, deleting and resetting stop the unit until it is refreshed,** and each asks first
-("Changing the storage stops the emulated unit"). The running OS has its volumes mounted and
+**The keyboard** is the browser's after a click in the tab: the list has a blue edge and the line
+under it says "Typing goes here, not to the unit". Then no key reaches the unit (the keys it held
+are let go), and the arrows, Home, End, Enter (open), F2 (rename), Delete or Backspace, Cmd/Ctrl+A,
++C, +V, +F (search) and Cmd/Ctrl+Up (the folder above) are the list's. The window's own Ctrl
+hotkeys go on working, but for those five letters where Ctrl is the shortcut key (not on macOS).
+A click outside the tab, another tab, a restart, or Escape once there is nothing left to cancel
+gives the keyboard back (`gui::storage::keys`).
+
+**A change stops the unit until it is restarted;** the first one says so and asks, those after it
+don't. The running OS has its volumes mounted and
 caches their directories and FAT; writing beside it could be lost or corrupt the volume. So at
 the first change the emulator takes a copy of the card as it stands (with everything the OS has
 written), edits the copy, writes the copy's user area to the storage file and stops the machine
 (`Status::stopped`; the status bar says STOPPED). Later changes edit the same copy, and the tab
-lists it, under a banner: "Storage changed: the unit is stopped", with a **Refresh** button.
-Refresh restarts the machine on the storage file (`Start::Restart`, as Ctrl+Shift+R, which does
-the same): the OS boots and mounts the changed volumes as after a power cycle. What the OS had
+lists it, under a bar: "2 changes saved. The unit is stopped until you restart it.", with
+**Restart unit**. What is asked for at once (`StorageCommand::Edit`) is one change, done whole or,
+if a part of it fails, not at all.
+Restart unit restarts the machine on the storage file (`Start::Restart`, as Ctrl+Shift+R, which
+does the same): the OS boots and mounts the changed volumes as after a power cycle. What the OS had
 not yet written out when the first change stopped it is lost, as at a power cut. After a reset
-the tab shows nothing until the refresh, and further changes wait for it. The
+the tab shows nothing until the restart, and further changes wait for it. The
 first boot on a changed card is a boot from reset (the fast-start file is keyed on the card's
 hash), which writes a new fast-start file at the mark; later starts restore it. Snapshots taken
 on the card before the change are refused after it (another image hash).

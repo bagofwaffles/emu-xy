@@ -14,7 +14,7 @@
 use board::BoardFile;
 use frontend::os::OsPlatform;
 use frontend::platform::Platform;
-use frontend::storage::{self, StorageCommand, StorageListing};
+use frontend::storage::{self, Edit, StorageCommand, StorageListing};
 use images::card::{Kind, Volume};
 use std::path::{Path, PathBuf};
 
@@ -193,5 +193,109 @@ fn files_added_to_the_storage_wait_for_the_refresh_survive_it_and_reset_goes_bac
     let (mut r, _) = start(&images, &content, &board, &store);
     assert_eq!(ident(&mut r), ident(&mut plain));
     assert_eq!(find(&listing(&mut r), Volume::Fat, "mine/tone.wav"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file browser's edits: a batch is done whole or not at all, on both volumes and between
+/// them, and what is saved out before the restart is the changed storage, not the running one.
+#[test]
+fn a_batch_of_edits_is_made_whole_or_not_at_all() {
+    let Some(images) = images() else {
+        eprintln!("SKIPPED: needs OPXY_IMAGES with opxy_flash.bin and blackfin/bin/os.ldr");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("emu-xy-storage-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let content = dir.join("content");
+    std::fs::create_dir_all(content.join("presets")).unwrap();
+    std::fs::write(content.join("presets/a.preset"), vec![7u8; 5000]).unwrap();
+    let host = dir.join("tone.wav");
+    std::fs::write(&host, vec![9u8; 70_000]).unwrap();
+    let store = dir.join("storage");
+    let board = dir.join("board.toml");
+    let (mut p, _) = start(&images, &content, &board, &store);
+    let at = |v: Volume, p: &str| (v, p.to_string());
+    use Volume::{Fat, Yaffs};
+    let add = |to: &str| Edit::Add {
+        source: host.clone(),
+        to: at(Fat, to),
+        over: false,
+    };
+    let mv = |from, to, over| Edit::Move { from, to, over };
+
+    // the last of these cannot be done: nothing is, and the unit goes on
+    let e = p.storage(StorageCommand::Edit(vec![
+        Edit::NewFolder(at(Fat, "kits")),
+        add("kits/tone.wav"),
+        add("kits/tone.wav"),
+    ]));
+    assert!(e.is_err_and(|e| e.to_string().contains("already there")));
+    let l = listing(&mut p);
+    assert!(!l.changed && find(&l, Fat, "kits").is_none());
+    assert!(!storage::storage_file(&store, &board).exists());
+
+    let o = p
+        .storage(StorageCommand::Edit(vec![
+            Edit::NewFolder(at(Fat, "kits")),
+            add("kits/tone.wav"),
+            add("tone 2.wav"),
+        ]))
+        .unwrap();
+    assert!(o.stop);
+    let msg = o.message.unwrap();
+    assert!(msg.contains("2 added"), "{msg}");
+    p.storage(StorageCommand::Edit(vec![
+        // renamed with what is in it, on each volume; moved between them; copied; replaced
+        mv(at(Fat, "kits"), at(Fat, "Drum kits"), false),
+        mv(
+            at(Yaffs, "content/presets"),
+            at(Yaffs, "content/mine"),
+            false,
+        ),
+        mv(
+            at(Yaffs, "content/mine/a.preset"),
+            at(Fat, "a.preset"),
+            false,
+        ),
+        Edit::Copy {
+            from: at(Fat, "a.preset"),
+            to: at(Fat, "b.preset"),
+            over: false,
+        },
+        mv(at(Fat, "tone 2.wav"), at(Fat, "b.preset"), true),
+    ]))
+    .unwrap();
+
+    // saved out before the restart: the changed storage
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    p.storage(StorageCommand::Export {
+        items: vec![at(Fat, "Drum kits")],
+        dest: out.clone(),
+    })
+    .unwrap();
+    let saved = out.join("Drum kits/tone.wav");
+    for _ in 0..200 {
+        if std::fs::metadata(&saved).is_ok_and(|m| m.len() == 70_000) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(&saved).unwrap(), vec![9u8; 70_000]);
+
+    // the same before and after the restart
+    let (mut q, _) = start(&images, &content, &board, &store);
+    for l in [listing(&mut p), listing(&mut q)] {
+        let file = |v, p| find(&l, v, p).map(|x| x.1);
+        assert_eq!(file(Fat, "Drum kits/tone.wav"), Some(70_000));
+        assert_eq!(file(Fat, "a.preset"), Some(5000));
+        assert_eq!(file(Fat, "b.preset"), Some(70_000));
+        for gone in ["kits", "tone 2.wav"] {
+            assert_eq!(file(Fat, gone), None, "{gone}");
+        }
+        assert_eq!(find(&l, Yaffs, "content/mine"), Some((Kind::Dir, 0)));
+        assert_eq!(file(Yaffs, "content/mine/a.preset"), None);
+        assert_eq!(file(Yaffs, "content/presets"), None);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

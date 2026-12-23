@@ -726,15 +726,17 @@ mod tests {
             ],
         });
         h.run();
-        assert!(h.query_by_label_contains("Internal (yaffs2)").is_some());
-        assert!(h.query_by_label("content/").is_some());
-        assert!(h.query_by_label("not formatted yet").is_some());
-        h.get_by_label("Refresh").click();
+        // the user's own place first, saying why it is empty; the unit's beside it
+        assert!(h.query_by_label("Your files is not ready yet").is_some());
+        h.get_by_label("System files").click();
+        h.run();
+        assert!(h.query_by_label("content").is_some());
+        h.get_by_label("Restart unit").click();
         h.run();
         assert_eq!(
             h.state().events.last(),
             Some(&UiEvent::Storage(
-                super::super::storage::StorageEvent::Refresh
+                super::super::storage::StorageEvent::Restart
             ))
         );
     }
@@ -793,16 +795,12 @@ mod tests {
                 listing: Ok(Listing {
                     nodes: vec![
                         node(0, "kit", Kind::Dir),
-                        node(1, "a-long-sample-name-for-the-name-column.wav", Kind::File),
+                        node(0, "a-long-sample-name-for-the-name-column.wav", Kind::File),
                     ],
                     ..Listing::default()
                 }),
             }],
         });
-        h.state_mut()
-            .storage
-            .open
-            .insert((Volume::Fat, "kit".into()));
         for _ in 0..30 {
             h.step();
         }
