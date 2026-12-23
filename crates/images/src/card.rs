@@ -43,7 +43,7 @@ impl CardIo for EmmcImage {
 }
 
 /// Bytes `off..off + buf.len()` of the user area from sector `first` on, any alignment.
-fn read_bytes(card: &dyn CardRead, first: u64, off: u64, buf: &mut [u8]) {
+pub(crate) fn read_bytes(card: &dyn CardRead, first: u64, off: u64, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
     }
@@ -83,7 +83,7 @@ impl VolumeIo for YaffsOn<'_> {
     }
 }
 
-fn yaffs_scan(card: &dyn CardRead) -> ScannedVolume {
+pub(crate) fn yaffs_scan(card: &dyn CardRead) -> ScannedVolume {
     ScannedVolume::scan_meta(yaffs::VOLUME_BLOCKS, |o, b| {
         read_bytes(card, emmc::YAFFS_FIRST_SECTOR, o, b)
     })
@@ -110,9 +110,9 @@ impl SectorIo for FatOn<'_> {
 }
 
 /// Read-only [`SectorIo`] for listing (its writes are never called).
-struct FatRead<'a> {
-    card: &'a dyn CardRead,
-    base: u64,
+pub(crate) struct FatRead<'a> {
+    pub(crate) card: &'a dyn CardRead,
+    pub(crate) base: u64,
 }
 
 impl SectorIo for FatRead<'_> {
@@ -145,7 +145,7 @@ fn fat_read(card: &dyn CardRead, s: u64, buf: &mut [u8]) {
 }
 
 /// The FAT volume's boot sector (FatFs sector), or why there is none.
-fn fat_base(card: &dyn CardRead) -> Result<u64, CardError> {
+pub(crate) fn fat_base(card: &dyn CardRead) -> Result<u64, CardError> {
     let mut s0 = [0u8; SECTOR];
     fat_read(card, 0, &mut s0);
     if s0.iter().all(|&b| b == 0) {
@@ -427,7 +427,7 @@ fn walk_fat(
     Ok(())
 }
 
-fn join(prefix: &str, name: &str) -> String {
+pub(crate) fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_string()
     } else {
@@ -435,7 +435,7 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
-fn components(path: &str) -> Vec<&str> {
+pub(crate) fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|c| !c.is_empty()).collect()
 }
 

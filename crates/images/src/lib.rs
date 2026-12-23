@@ -17,6 +17,7 @@
 //! - [`crc32`]: zlib's CRC-32, which the firmware uses for flash slots and the eMMC OS header.
 
 pub mod card;
+pub mod changes;
 pub mod crc32;
 pub mod emmc;
 pub mod fat;
