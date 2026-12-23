@@ -228,6 +228,16 @@ impl Tags {
         (Lookup::Miss { victim_dirty }, base + way)
     }
 
+    /// The line a fill of `addr`, which is not present, pushes out, if any (no state change).
+    pub fn victim(&self, addr: u32) -> Option<u32> {
+        let set = ((addr >> 5) as usize) % self.sets;
+        let ways = &self.line[set * self.ways..(set + 1) * self.ways];
+        if ways.contains(&u32::MAX) {
+            return None;
+        }
+        Some(ways[self.next[set] as usize % self.ways])
+    }
+
     /// The slot holding the line of `addr`, if present.
     pub fn slot_of(&self, addr: u32) -> Option<usize> {
         let l = addr >> 5;

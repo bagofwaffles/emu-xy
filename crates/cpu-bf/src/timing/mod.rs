@@ -15,6 +15,7 @@
 //!   operand/result classification the hazard rules key on;
 //! - [`mem`]: regions, CPLB cacheability, L1 sub-banks, cache tag arrays;
 //! - [`profile`]: counters, the opt-in profile and the cost report;
+//! - [`waits`]: which code waited for memory, and for what address (`emu-xy memory-report`);
 //! - [`block`]: [`BlockCost`], the static per-block summary for the translator tier.
 //!
 //! The interpreter calls [`TimingModel::pre`] after decoding an instruction and before
@@ -36,6 +37,7 @@ pub mod profile;
 pub mod rules;
 #[cfg(test)]
 mod tests;
+pub mod waits;
 
 use std::io::{Read, Write};
 
@@ -282,7 +284,10 @@ impl TimingModel {
             *slot = (
                 page,
                 e,
-                mem::data_props(mmu, addr),
+                mem::data_props(
+                    mmu,
+                    self.assume.as_deref().map_or(addr, |a| a.like(addr, false)),
+                ),
                 mem::dcache_block(mmu, addr),
             );
         }
@@ -299,7 +304,11 @@ impl TimingModel {
             *slot = (
                 page,
                 e,
-                mem::icache_on(mmu) && mem::inst_cacheable(mmu, addr),
+                mem::icache_on(mmu)
+                    && mem::inst_cacheable(
+                        mmu,
+                        self.assume.as_deref().map_or(addr, |a| a.like(addr, true)),
+                    ),
             );
         }
         slot.2
@@ -340,6 +349,7 @@ struct Access {
 #[derive(Clone, Debug, Default)]
 struct Pending {
     active: bool,
+    pc: u32,
     start: u64,
     issue_at: u64,
     accesses: Vec<Access>,
@@ -475,6 +485,11 @@ pub struct TimingModel {
     /// ([`Self::note_slack`]). Derived from the code, not state: kept across a reset and a
     /// restore.
     slack: std::collections::HashMap<u32, u16>,
+    /// Who waits for which memory, when asked for ([`Self::record_waits`]). An observation:
+    /// not in a snapshot, kept across a reset and a restore, as `assume` is.
+    waits: Option<Box<waits::Recorder>>,
+    /// Address ranges priced as if in another memory ([`Self::assume`]).
+    assume: Option<Box<waits::Assume>>,
 }
 
 impl Default for TimingModel {
@@ -518,6 +533,50 @@ impl TimingModel {
             acc: (u32::MAX, 0, 0, u64::MAX),
             lines: vec![u32::MAX; LINES].into_boxed_slice(),
             slack: std::collections::HashMap::new(),
+            waits: None,
+            assume: None,
+        }
+    }
+
+    /// Record who waits for which memory from here on, by these address ranges. Only the
+    /// interpreter's pricing is recorded (the `model` tier), and only what this build's
+    /// features price.
+    pub fn record_waits(&mut self, spans: Vec<waits::Span>) {
+        let mut w = Box::new(waits::Recorder::new(spans));
+        w.start(&self.stats);
+        self.waits = Some(w);
+    }
+
+    /// Count from here, keeping what is known of the caches ([`Self::record_waits`]).
+    pub fn restart_waits(&mut self) {
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.start(&self.stats);
+        }
+    }
+
+    pub fn waits(&self) -> Option<&waits::Recorder> {
+        self.waits.as_deref()
+    }
+
+    /// Price these address ranges as if they were in another memory, in the interpreter's
+    /// pricing (the `model` tier).
+    pub fn assume(&mut self, a: Option<waits::Assume>) {
+        self.assume = a.map(Box::new);
+        *self.page_memo = PageMemo::default();
+    }
+
+    /// The address the model prices `addr` at ([`Self::assume`]).
+    fn priced(&self, addr: u32) -> u32 {
+        match self.assume.as_deref() {
+            None => addr,
+            Some(a) => a.priced(addr),
+        }
+    }
+
+    /// The boot ROM's next routine works for the code at `pc` ([`Self::rom_routine`]).
+    pub(crate) fn rom_caller(&mut self, pc: u32) {
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.set_caller(pc);
         }
     }
 
@@ -552,9 +611,14 @@ impl TimingModel {
         let cfg = self.cfg.clone();
         let prof = self.profile.is_some();
         let slack = std::mem::take(&mut self.slack);
+        let (mut waits, assume) = (self.waits.take(), self.assume.take());
         *self = TimingModel::new(cfg);
         self.set_profiling(prof);
         self.slack = slack;
+        if let Some(w) = waits.as_deref_mut() {
+            w.restarted();
+        }
+        (self.waits, self.assume) = (waits, assume);
     }
 
     /// The cycles of the boot ROM routine at `pc` that the ROM model served without running
@@ -588,6 +652,9 @@ impl TimingModel {
         let c = self.charge(rule);
         self.pipe.now = self.pipe.now.max(at) + c;
         self.stats.cycles += c;
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.ran(w.caller(), 0, c);
+        }
         c
     }
 
@@ -604,6 +671,7 @@ impl TimingModel {
         self.pipe.now = start;
         let call = self.charge(RuleId::BaseRomMemCall);
         self.pipe.now += call;
+        let waited = self.waits.as_deref().map(waits::Recorder::total);
         let len = n.min(MAX);
         let words_ok = src.is_none_or(|s| (s ^ dst) & 3 == 0);
         let head = if words_ok { (4 - (dst & 3)) & 3 } else { len }.min(len);
@@ -621,9 +689,14 @@ impl TimingModel {
                 if let Some(s) = src {
                     let s = s.wrapping_add(off);
                     self.rom_access(s, width, false, mmu);
-                    if let (Some(a), Some(b)) = (mem::sub_bank(s), prev.and_then(mem::sub_bank)) {
+                    let bank = |a: u32| mem::sub_bank(self.priced(a));
+                    if let (Some(a), Some(b)) = (bank(s), prev.and_then(bank)) {
                         if a == b {
-                            self.pipe.now += self.charge(RuleId::SubBank);
+                            let c = self.charge(RuleId::SubBank);
+                            self.pipe.now += c;
+                            if let Some(w) = self.waits.as_deref_mut() {
+                                w.wait(w.caller(), s, waits::Charge::fixed(waits::Wait::Bank, c));
+                            }
                         }
                     }
                 }
@@ -638,6 +711,18 @@ impl TimingModel {
             self.pipe.now = start + c;
         }
         self.stats.cycles += c;
+        if let (Some(w), Some(before)) = (self.waits.as_deref_mut(), waited) {
+            // The part of a long copy that was not walked is charged like the part that was.
+            let here = w.total() - before;
+            let rest = here * u64::from(n - len) / u64::from(len.max(1));
+            w.wait(
+                w.caller(),
+                dst,
+                waits::Charge::fixed(waits::Wait::Uncached, rest),
+            );
+            w.counts.uncounted += c - call - here - rest;
+            w.ran(w.caller(), 0, c);
+        }
         c
     }
 
@@ -648,6 +733,11 @@ impl TimingModel {
         {
             self.cur.issue_at = self.pipe.now;
             self.cur.load_data = None;
+            if self.waits.is_some() {
+                self.rom_access_recorded(Access { addr, width, write }, mmu);
+                return;
+            }
+            let addr = self.priced(addr);
             let a = Access { addr, width, write };
             let e = self.data_access(a, mmu);
             self.pipe.now += e;
@@ -707,18 +797,26 @@ impl TimingModel {
     pub fn pre(&mut self, pc: u32, insn: &Insn, regs: &Regs, mmu: &Mmu) -> u64 {
         let start = self.pipe.now;
         self.cur.active = true;
+        self.cur.pc = pc;
         self.cur.start = start;
         self.cur.accesses.clear();
         self.cur.replay.clear();
         self.cur.new_block = self.next_pc != Some(pc);
         #[cfg(feature = "timing-fetch")]
         {
-            let f = self.fetch_cost(pc, insn, regs, mmu);
+            let f = if self.waits.is_some() {
+                self.fetch_recorded(pc, insn, regs, mmu)
+            } else {
+                self.fetch_cost(pc, insn, regs, mmu)
+            };
             self.pipe.delay(f);
         }
         #[cfg(not(feature = "timing-fetch"))]
         let _ = mmu;
         let cfg = &self.cfg;
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.operands(pc, insn, &mut self.pipe, &|r| cfg.value(r));
+        }
         // rules exposed by back-to-back pairs, once per instruction (a bit per rule)
         let mut exposed = 0u128;
         let issue = self.pipe.issue(insn, &|r| cfg.value(r), &mut |r| {
@@ -784,6 +882,13 @@ impl TimingModel {
         };
         #[cfg_attr(not(feature = "timing-data"), allow(unused_mut))]
         let mut cost = 0;
+        let own = addr;
+        let addr = self.priced(addr);
+        if let Some(w) = self.waits.as_deref_mut() {
+            if t.starts_with("flushinv") || t.starts_with("iflush") {
+                w.flushing(t.starts_with("iflush"), own, addr);
+            }
+        }
         if t.starts_with("flushinv") {
             #[cfg(feature = "timing-data")]
             {
@@ -929,7 +1034,8 @@ impl TimingModel {
         self.cur.mpwen = regs.syscfg & 0x200 != 0;
         self.cur.mmr = false;
         extra += self.memory_cost(insn, mmu);
-        extra += std::mem::take(&mut self.cur.extra);
+        let flush = std::mem::take(&mut self.cur.extra);
+        extra += flush;
         self.pipe.delay(extra);
         if leader || self.cur.mmr {
             if self.cfg.block_mode {
@@ -940,6 +1046,10 @@ impl TimingModel {
         let cost = self.pipe.now - self.cur.start;
         self.stats.cycles += cost;
         self.stats.insns += 1;
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.flush_wait(pc, flush);
+            w.ran(pc, 1, cost);
+        }
         self.cur.active = false;
         #[cfg(feature = "timing-fetch")]
         {
@@ -1044,6 +1154,9 @@ impl TimingModel {
         let c = self.charge(RuleId::EventIrq);
         self.pipe.delay(c);
         self.stats.cycles += c;
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.counts.entries += c;
+        }
         self.next_pc = None;
         #[cfg(feature = "timing-fetch")]
         {
@@ -1089,6 +1202,10 @@ impl TimingModel {
         self.stats.cycles += total;
         if let Some(p) = self.profile.as_mut() {
             p.instruction(pc, new_block, total, began);
+        }
+        if let Some(w) = self.waits.as_deref_mut() {
+            w.ran(pc, 0, total);
+            w.counts.uncounted += 1;
         }
         c
     }
@@ -1390,11 +1507,19 @@ impl TimingModel {
             .iter()
             .any(|s| s.timing == crate::decode::TimingClass::TestSet);
         for a in &accesses {
-            extra += self.access_cost(*a, testset, mmu);
+            extra += self.access_priced(*a, testset, mmu);
         }
         #[cfg(feature = "timing-data")]
         {
-            extra += self.bank_collisions(insn, &accesses);
+            let c = self.bank_collisions(insn, &accesses);
+            extra += c;
+            if let (Some(w), Some(a)) = (self.waits.as_deref_mut(), accesses.last()) {
+                w.wait(
+                    self.cur.pc,
+                    a.addr,
+                    waits::Charge::fixed(waits::Wait::Bank, c),
+                );
+            }
         }
         let loads = accesses.iter().any(|a| !a.write);
         // Loads complete in order: a load's data, from L1 or a line, comes no sooner than that
@@ -1413,11 +1538,29 @@ impl TimingModel {
         };
         if let Some(d) = data {
             // After the instruction's own delay: the fill was started at its time.
+            #[cfg(feature = "timing-data")]
+            if self.waits.is_some() {
+                self.arrival_recorded(insn, d);
+            }
             self.pipe.load_arrives(insn, d);
         }
         self.cur.accesses = accesses;
         self.cur.accesses.clear();
         extra
+    }
+
+    /// [`Self::access_cost`] of an access the program makes, at the address it is priced at.
+    fn access_priced(&mut self, a: Access, testset: bool, mmu: &Mmu) -> u64 {
+        let p = Access {
+            addr: self.priced(a.addr),
+            ..a
+        };
+        #[cfg(feature = "timing-data")]
+        if self.waits.is_some() && !matches!(mem::region(p.addr), Region::CoreMmr | Region::SysMmr)
+        {
+            return self.access_recorded(self.cur.pc, a, p, testset, mmu);
+        }
+        self.access_cost(p, testset, mmu)
     }
 
     /// One access of [`Self::memory_cost`] (`testset`: the instruction is a TESTSET).
@@ -1717,7 +1860,7 @@ impl TimingModel {
         let loads: Vec<u32> = accesses
             .iter()
             .filter(|a| !a.write)
-            .filter_map(|a| mem::sub_bank(a.addr))
+            .filter_map(|a| mem::sub_bank(self.priced(a.addr)))
             .collect();
         let mut extra = 0;
         for i in 0..loads.len() {
@@ -1762,7 +1905,7 @@ impl TimingModel {
                 self.stats.charge(RuleId::LoopBuffer, 0);
                 continue;
             }
-            let addr = line << 3;
+            let addr = self.priced(line << 3);
             if mem::region(addr) == Region::L1Inst {
                 extra += self.charge(RuleId::FetchL1);
             } else if self.inst_page(mmu, addr) {
@@ -1785,6 +1928,218 @@ impl TimingModel {
             }
         }
         extra
+    }
+
+    /// The rule values [`waits::Recorder`] compares other memories by.
+    #[cfg(any(feature = "timing-data", feature = "timing-fetch"))]
+    fn wait_values(&self) -> waits::Values {
+        waits::Values {
+            l2_fill: self.v(RuleId::MemL2Fill),
+            l2_beat: self.v(RuleId::MemL2Beat),
+            l2_read: self.v(RuleId::MemL2),
+            l2_drain: self.v(RuleId::WriteL2),
+            l2_fetch: self.v(RuleId::FetchMissL2),
+            ddr_fill: self.v(RuleId::MemDdrFill),
+            ddr_read: self.v(RuleId::MemDdr),
+            ddr_drain: self.v(RuleId::WriteDdr),
+            ddr_fetch: self.v(RuleId::FetchMissDdr),
+            ddr_fetch_jump: self.v(RuleId::FetchMissDdrJump),
+        }
+    }
+
+    /// [`Self::fetch_cost`], telling the recorder what was fetched and what it waited for.
+    #[cfg(feature = "timing-fetch")]
+    fn fetch_recorded(&mut self, pc: u32, insn: &Insn, regs: &Regs, mmu: &Mmu) -> u64 {
+        let Some(mut w) = self.waits.take() else {
+            return 0;
+        };
+        let v = self.wait_values();
+        let (first, last) = (pc >> 3, pc.wrapping_add(u32::from(insn.len) - 1) >> 3);
+        // What each new 64-bit group finds, before the fetch changes it: its address, the one
+        // it is priced at, and for a line the cache lacks what it will push out.
+        let mut new = [None; 2];
+        for (n, line) in new.iter_mut().zip(first..=last) {
+            if self.fetch.line == Some(line) {
+                continue;
+            }
+            let own = line << 3;
+            let addr = self.priced(own);
+            let cached = mem::region(addr) != Region::L1Inst && self.inst_page(mmu, addr);
+            let missing = cached && !self.fetch.icache.present(addr);
+            let victim = if missing {
+                self.fetch.icache.victim(addr)
+            } else {
+                None
+            };
+            *n = Some((own, addr, cached, missing, victim));
+        }
+        let m = &self.stats.mem;
+        let (misses, uncached, hits) = (m.icache_misses, m.fetch_uncached, m.icache_hits);
+        let buffered = self.stats.rule_hits[RuleId::LoopBuffer as usize];
+        let c = self.fetch_cost(pc, insn, regs, mmu);
+        let m = &self.stats.mem;
+        let misses = m.icache_misses - misses;
+        let looked = misses + (m.icache_hits - hits);
+        let uncached = m.fetch_uncached - uncached;
+        let from_buffer = self.stats.rule_hits[RuleId::LoopBuffer as usize] > buffered;
+        let mut blame = None;
+        let mut before = None;
+        for (own, addr, cached, missing, victim) in new.into_iter().flatten() {
+            if from_buffer {
+                continue;
+            }
+            let id = w.id_of(own);
+            w.fetched(own, id, waits::near(own) && waits::near(addr), &v);
+            let mut by = None;
+            if cached && looked > 0 {
+                // The second group of one line finds what the first brought.
+                let missing = missing && before != Some(addr >> 5);
+                before = Some(addr >> 5);
+                let words = 3u8 << ((addr >> 2) & 7);
+                by = w.cached(true, addr >> 5, id, words, missing, victim);
+                if missing {
+                    w.missed(pc, id);
+                }
+            }
+            if (missing || !cached) && blame.is_none() {
+                blame = Some((id, by));
+            }
+        }
+        if c > 0 {
+            let (id, by) = blame.unwrap_or_else(|| (w.id_of(pc), None));
+            let l2 = misses * v.l2_fetch + uncached * v.l2_read;
+            w.fetch_wait(pc, id, by, waits::Charge::new(waits::Wait::Fetch, c, l2));
+        }
+        self.waits = Some(w);
+        c
+    }
+
+    /// [`Self::access_cost`] of the access `a` by the code at `pc`, priced as `p`, telling the
+    /// recorder what it was and what it waited for. Not for memory-mapped registers.
+    #[cfg(feature = "timing-data")]
+    fn access_recorded(&mut self, pc: u32, a: Access, p: Access, testset: bool, mmu: &Mmu) -> u64 {
+        use mem::DataProps;
+        use waits::{Charge, Wait};
+        let Some(mut w) = self.waits.take() else {
+            return 0;
+        };
+        let v = self.wait_values();
+        let id = w.accessed(pc, a.addr, a.width, a.write);
+        let l1 = mem::region(p.addr) == Region::L1Data;
+        if waits::near(a.addr) && waits::near(p.addr) {
+            let block = mem::dcache_block(mmu, a.addr);
+            w.demoted_data(block, a.addr, id, a.write, &v);
+        }
+        // What the access will find in the cache.
+        let mut looked = None;
+        if !l1 && !testset {
+            if let (props @ (DataProps::WriteBack | DataProps::WriteThrough), Some(b)) =
+                self.data_page(mmu, p.addr)
+            {
+                let missing = !self.dcache[b].present(p.addr);
+                if !missing || !a.write || props == DataProps::WriteBack {
+                    let victim = if missing {
+                        self.dcache[b].victim(p.addr)
+                    } else {
+                        None
+                    };
+                    looked = Some((missing, victim));
+                }
+            }
+        }
+        const SPLIT: [(RuleId, Wait); 6] = [
+            (RuleId::FillBuffers, Wait::Busy),
+            (RuleId::MemBeat, Wait::Load),
+            (RuleId::WriteBuffer, Wait::Store),
+            (RuleId::Victim, Wait::Busy),
+            (RuleId::Crossed, Wait::Split),
+            (RuleId::DmaCollision, Wait::Dma),
+        ];
+        let before = SPLIT.map(|(r, _)| self.stats.rule_cycles[r as usize]);
+        let now = self.pipe.now;
+        let extra = self.access_cost(p, testset, mmu);
+        let mut by = None;
+        if let Some((missing, victim)) = looked {
+            let lines = if (mmu.dctl >> 2) & 3 == 3 { 1024 } else { 512 };
+            w.data_cache(lines);
+            let from = (p.addr >> 2) & 7;
+            let n = (((p.addr & 3) + u32::from(a.width.max(1)) - 1) / 4).min(7 - from);
+            let words = (((1u16 << (n + 1)) - 1) << from) as u8;
+            by = w.cached(false, p.addr >> 5, id, words, missing, victim);
+            if missing {
+                w.missed(pc, id);
+            }
+        }
+        let mut rest = extra;
+        for (k, (r, kind)) in SPLIT.into_iter().enumerate() {
+            let c = self.stats.rule_cycles[r as usize] - before[k];
+            rest -= c;
+            let charge = match kind {
+                Wait::Split | Wait::Dma => Charge::fixed(kind, c),
+                Wait::Load => Charge::new(kind, c, w.beat_in_l2(p.addr, now, &v)),
+                Wait::Store => Charge::new(kind, c, c * v.l2_drain / v.ddr_drain.max(1)),
+                _ => Charge::new(kind, c, c * v.l2_fill / v.ddr_fill.max(1)),
+            };
+            w.wait(pc, a.addr, charge);
+        }
+        // What is left is the read latency of an uncached access.
+        w.wait(pc, a.addr, Charge::new(Wait::Uncached, rest, v.l2_read));
+        if looked.is_some_and(|l| l.0) {
+            w.fill(p.addr, id, pc, by, now);
+        }
+        self.waits = Some(w);
+        extra
+    }
+
+    /// [`Self::rom_access`] for the recorder.
+    #[cfg(feature = "timing-data")]
+    fn rom_access_recorded(&mut self, a: Access, mmu: &Mmu) {
+        let pc = self.waits.as_deref().map_or(0, waits::Recorder::caller);
+        let p = Access {
+            addr: self.priced(a.addr),
+            ..a
+        };
+        let e = if matches!(mem::region(p.addr), Region::CoreMmr | Region::SysMmr) {
+            self.data_access(p, mmu)
+        } else {
+            self.access_recorded(pc, a, p, false, mmu)
+        };
+        self.pipe.now += e;
+        if let Some(d) = self.cur.load_data.take() {
+            let now = self.pipe.now;
+            if d > now {
+                let v = self.wait_values();
+                if let Some(w) = self.waits.as_deref_mut() {
+                    w.rom_load(a.addr, p.addr >> 5, now, d, &v);
+                }
+                self.pipe.now = d;
+            }
+        }
+    }
+
+    /// Tell the recorder that the values `insn` loads arrive at cycle `data`, and which line
+    /// on its way holds them up (before [`PipeState::load_arrives`]).
+    #[cfg(feature = "timing-data")]
+    fn arrival_recorded(&mut self, insn: &Insn, data: u64) {
+        let v = self.wait_values();
+        // A line's critical word, or another beat of it the load asked for.
+        let line = self
+            .pipe
+            .fills
+            .iter()
+            .rev()
+            .find(|f| f.data == data)
+            .or_else(|| {
+                self.pipe
+                    .fills
+                    .iter()
+                    .rev()
+                    .find(|f| (f.data..=f.end()).contains(&data))
+            })
+            .map(|f| f.line);
+        if let (Some(w), Some(line)) = (self.waits.as_deref_mut(), line) {
+            w.arrives(insn, &self.pipe, line, data, &v);
+        }
     }
 
     /// Report a DMA access to L1 (`timing-dma`): the sub-bank holding `addr` is busy for
@@ -1966,9 +2321,11 @@ impl TimingModel {
         let cfg = TimingConfig::read_from(r)?;
         let prof = self.profile.is_some();
         let slack = std::mem::take(&mut self.slack);
+        let (waits, assume) = (self.waits.take(), self.assume.take());
         *self = TimingModel::new(cfg);
         self.set_profiling(prof);
         self.slack = slack;
+        (self.waits, self.assume) = (waits, assume);
         let p = &mut self.pipe;
         p.now = r.get_u64()?;
         for k in 0..p.ready.len() {

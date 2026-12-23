@@ -1375,3 +1375,343 @@ fn block_mode_forgets_hazards_at_a_leader() {
     assert!(c.block_mode);
     assert!(c.parse_overrides("MODE fast\n").is_err());
 }
+
+/// The recorder of who waits for which memory (`waits`).
+#[cfg(all(feature = "timing-fetch", feature = "timing-data"))]
+mod waits_recorded {
+    use super::super::waits::{Assume, Miss, Place, Recorder, Span, Wait};
+    use super::*;
+
+    const CODE: u32 = 0x8d00_0000;
+    const TABLE: u32 = 0x8100_0000;
+    const OTHER: u32 = 0x8200_0000;
+    const NEAR: u32 = 0x0800_0000;
+    const FAST: u32 = 0x1180_0000;
+
+    fn cached() -> Mmu {
+        let mut mmu = Mmu::default();
+        mmu.dctl = 2 | (1 << 2); // ENCPLB, block A as cache
+        mmu.ictl = 2 | (1 << 2);
+        mmu.dcplb_dflt = 1; // everything write-back cacheable
+        mmu.icplb_dflt = 1;
+        mmu
+    }
+
+    fn spans() -> Vec<Span> {
+        let s = |start, len, id| Span {
+            start,
+            end: start + len,
+            id,
+        };
+        vec![
+            s(CODE, 0x100, 1),
+            s(CODE + 0x100, 0x100, 2),
+            s(TABLE, 0x1_0000, 3),
+            s(OTHER, 0x1_0000, 4),
+            s(NEAR, 0x1000, 5),
+            s(FAST, 0x4000, 6),
+        ]
+    }
+
+    fn recorded() -> TimingModel {
+        let mut m = TimingModel::default();
+        m.record_waits(spans());
+        m
+    }
+
+    fn check(m: &TimingModel) -> &Recorder {
+        let w = m.waits().unwrap();
+        assert_eq!(w.total(), w.model_total(m.stats()));
+        let ran: u64 = w.counts.objects.values().map(|o| o.cycles).sum();
+        assert_eq!(ran + w.counts.entries, m.stats().cycles);
+        w
+    }
+
+    /// `r0 = [p0]` at `pc`, from `a`.
+    fn load(m: &mut TimingModel, mmu: &Mmu, pc: u32, a: u32) {
+        let i = ins(&LOAD_R0);
+        one_mem(m, pc, &i, Outcome::Fall, &regs(), mmu, &[(a, 4, false)]);
+    }
+
+    fn nops(m: &mut TimingModel, mmu: &Mmu, pc: u32, n: u32) {
+        for _ in 0..n {
+            one_mem(m, pc, &ins(&NOP), Outcome::Fall, &regs(), mmu, &[]);
+        }
+    }
+
+    #[test]
+    fn a_miss_costs_what_its_reader_waits_not_its_latency() {
+        let mmu = cached();
+        // The code is in L1, so nothing but the load can wait.
+        let pc = BASE;
+        for (between, want) in [(0, 64), (20, 44), (200, 0)] {
+            let mut m = recorded();
+            load(&mut m, &mmu, pc, TABLE);
+            nops(&mut m, &mmu, pc, between);
+            one_mem(
+                &mut m,
+                pc,
+                &ins(&ADD_R1_R0),
+                Outcome::Fall,
+                &regs(),
+                &mmu,
+                &[],
+            );
+            let page = 13; // the first access opens its DDR row
+            let w = check(&m);
+            let o = &w.counts.objects[&3];
+            let want = if want == 0 { 0 } else { want + page };
+            assert_eq!(o.waits[Wait::Load as usize], want, "{between} between");
+            assert_eq!(o.saved_in_l1, want);
+            // From L2 the word would have been there 22 cycles after the load.
+            let l2 = 22u64.saturating_sub(u64::from(between));
+            assert_eq!(o.saved_in_l2, want.saturating_sub(l2), "{between}");
+            assert_eq!(o.misses[Miss::First as usize], 1);
+        }
+    }
+
+    #[test]
+    fn the_wait_goes_to_the_line_that_held_the_value_up() {
+        // An L1 load after a miss completes after it: its reader waits for the miss's line.
+        let mmu = cached();
+        let mut m = recorded();
+        let i = ins(&LOAD_P0);
+        one_mem(
+            &mut m,
+            BASE,
+            &i,
+            Outcome::Fall,
+            &regs(),
+            &mmu,
+            &[(TABLE, 4, false)],
+        );
+        load(&mut m, &mmu, BASE, FAST);
+        one_mem(
+            &mut m,
+            BASE,
+            &ins(&ADD_R1_R0),
+            Outcome::Fall,
+            &regs(),
+            &mmu,
+            &[],
+        );
+        let w = check(&m);
+        assert!(w.counts.objects[&3].waited() > 60);
+        assert_eq!(w.counts.objects[&6].waited(), 0);
+    }
+
+    #[test]
+    fn code_fetches_and_uncached_reads_are_charged_to_what_was_read() {
+        let mmu = cached();
+        let mut m = recorded();
+        nops(&mut m, &mmu, CODE + 0x100, 1);
+        let w = check(&m);
+        assert_eq!(w.counts.objects[&2].waits[Wait::Fetch as usize], 64 + 13);
+        assert_eq!(w.counts.pairs[&(2, 2)].misses, 1);
+        let mut m = recorded();
+        load(&mut m, &Mmu::default(), BASE, NEAR);
+        let w = check(&m);
+        assert_eq!(w.counts.objects[&5].waits[Wait::Uncached as usize], 9);
+    }
+
+    #[test]
+    fn two_things_that_push_each_other_out_are_named() {
+        // Three lines of one set of a two-way cache, one of TABLE and two of OTHER.
+        let mmu = cached();
+        let mut m = recorded();
+        for _ in 0..10 {
+            for a in [TABLE, OTHER, OTHER + 0x2000] {
+                load(&mut m, &mmu, BASE, a);
+                one_mem(
+                    &mut m,
+                    BASE,
+                    &ins(&ADD_R1_R0),
+                    Outcome::Fall,
+                    &regs(),
+                    &mmu,
+                    &[],
+                );
+            }
+        }
+        let w = check(&m);
+        let o = &w.counts.objects[&3];
+        assert_eq!(o.misses, [1, 0, 9, 0], "first use, then conflicts");
+        assert_eq!(w.counts.evictions[&(3, 4)].misses, 9);
+        assert!(w.counts.evictions[&(3, 4)].cycles > 0);
+        assert!(
+            !w.counts.evictions.contains_key(&(4, 3)) || w.counts.evictions[&(4, 3)].misses > 0
+        );
+    }
+
+    #[test]
+    fn a_wide_step_uses_little_of_each_line_and_is_seen() {
+        let mmu = cached();
+        let mut m = recorded();
+        for k in 0..2048 {
+            load(&mut m, &mmu, BASE, TABLE + (k % 1024) * 64);
+        }
+        let w = check(&m);
+        let o = &w.counts.objects[&3];
+        assert_eq!(o.words_used, o.lines_out, "one word of each line");
+        assert!(o.lines_out > 1000);
+        assert_eq!(o.misses[Miss::Capacity as usize], 1024);
+        let s = &w.counts.sites[&BASE];
+        assert_eq!((s.step, s.id), (64, 3));
+        assert!(s.same_step > 2000);
+    }
+
+    #[test]
+    fn assumed_addresses_are_priced_elsewhere_and_named_as_before() {
+        let mmu = cached();
+        let run = |a: Option<Place>| {
+            let mut m = recorded();
+            m.assume(
+                a.map(|p| Assume::new(&[(TABLE, TABLE + 0x1_0000, p)], NEAR, OTHER, CODE).unwrap()),
+            );
+            for k in 0..64 {
+                load(&mut m, &mmu, BASE, TABLE + k * 32);
+                one_mem(
+                    &mut m,
+                    BASE,
+                    &ins(&ADD_R1_R0),
+                    Outcome::Fall,
+                    &regs(),
+                    &mmu,
+                    &[],
+                );
+            }
+            let o = check(&m).counts.objects[&3].clone();
+            (m.stats().cycles, o)
+        };
+        let (real, o) = run(None);
+        let (l1, in_l1) = run(Some(Place::L1Data));
+        let (l2, in_l2) = run(Some(Place::L2));
+        assert_eq!(o.reads, in_l1.reads);
+        assert_eq!(in_l1.waited(), 0);
+        assert_eq!(real - l1, o.saved_in_l1);
+        assert_eq!(real - l2, o.saved_in_l2);
+        assert_eq!(in_l2.missed(), 64);
+        assert!(Assume::new(&[(0, 8, Place::L2), (4, 6, Place::L2)], 0, 0, 0).is_err());
+        assert!(Assume::new(&[(0, 0x20_0000, Place::L1Code)], 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn the_boot_rom_s_copies_are_charged_to_their_caller() {
+        let mmu = cached();
+        let mut m = recorded();
+        m.rom_caller(CODE + 0x104);
+        m.rom_routine(0x0402_01c4, [FAST, TABLE, 256], 0, &mmu);
+        let w = check(&m);
+        assert!(w.counts.pairs[&(2, 3)].cycles > 0);
+        assert_eq!(w.counts.objects[&3].reads, 64);
+        assert_eq!(w.counts.objects[&6].writes, 64);
+        // a copy too long to walk in full
+        let mut m = recorded();
+        m.rom_caller(CODE);
+        m.rom_routine(0x0402_2ea8, [OTHER, 0, (1 << 22) + 4096], 0, &mmu);
+        check(&m);
+    }
+
+    /// Mixed code and data in every memory: the sum of the waits is the model's own total,
+    /// recording changes no cycle, and with everything in L1 only what L1 itself costs is left.
+    #[test]
+    fn the_waits_add_up_and_recording_changes_nothing() {
+        let mmu = cached();
+        let code = [
+            ins(&LOAD_R0),
+            ins(&LOAD_P0),
+            ins(&STORE_R0),
+            ins(&ADD_R1_R0),
+            ins(&BUNDLE_PMU),
+            ins(&CSYNC),
+            ins(&SSYNC),
+            ins(&NOP),
+            ins(&JUMP_S),
+        ];
+        let run = |record: bool, l1: bool| {
+            let mut m = TimingModel::default();
+            if record {
+                m.record_waits(spans());
+            }
+            if l1 {
+                let a = [
+                    (CODE, CODE + 0x200, Place::L1Code),
+                    (TABLE, TABLE + 0x1_0000, Place::L1Data),
+                    (OTHER, OTHER + 0x1_0000, Place::L1Data),
+                    (NEAR, NEAR + 0x1000, Place::L1Data),
+                ];
+                m.assume(Some(Assume::new(&a, NEAR, OTHER, CODE).unwrap()));
+            }
+            let mut x = 12345u32;
+            let mut next = |n: u32| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) % n
+            };
+            for k in 0..20_000 {
+                let i = &code[next(9) as usize];
+                let pc = CODE + next(0x1f0) / 2 * 2;
+                let mut a = || {
+                    let (base, len) = [
+                        (TABLE, 0x1_0000),
+                        (OTHER, 0x1_0000),
+                        (NEAR, 0x1000),
+                        (FAST, 0x4000),
+                    ][next(4) as usize];
+                    base + next(len - 8) / 2 * 2
+                };
+                let acc: Vec<(u32, u8, bool)> = match i.slots() {
+                    s if s.len() > 1 => vec![(a(), 4, false), (a(), 4, false)],
+                    s => match s[0].mem {
+                        Some(mem) => vec![(a(), 4, mem.kind == crate::decode::MemKind::Store)],
+                        None => vec![],
+                    },
+                };
+                let out = if *i == code[8] {
+                    Outcome::Taken(CODE)
+                } else {
+                    Outcome::Fall
+                };
+                one_mem(&mut m, pc, i, out, &regs(), &mmu, &acc);
+                if k % 500 == 0 {
+                    m.rom_caller(pc);
+                    m.rom_routine(0x0402_01c4, [OTHER + k, TABLE + k * 2, 200], 0, &mmu);
+                    m.interrupt_entry();
+                    m.exception(pc);
+                }
+            }
+            m
+        };
+        let (plain, m) = (run(false, false), run(true, false));
+        assert_eq!(plain.stats(), m.stats());
+        let w = check(&m);
+        assert!(w.total() > 100_000);
+        let near = run(true, true);
+        let left = check(&near);
+        let l1_only = [Wait::Bank, Wait::Split].map(|k| {
+            left.counts
+                .objects
+                .values()
+                .map(|o| o.waits[k as usize])
+                .sum::<u64>()
+        });
+        assert_eq!(left.total(), l1_only.iter().sum::<u64>());
+        // Waits hide others, so taking them all away wins at most their sum.
+        let won = m.stats().cycles - near.stats().cycles;
+        assert!(won <= w.total(), "{won} of {}", w.total());
+        assert!(won * 10 > w.total() * 8, "{won} of {}", w.total());
+    }
+
+    #[test]
+    fn counting_restarts_without_forgetting_the_caches() {
+        let mmu = cached();
+        let mut m = recorded();
+        load(&mut m, &mmu, BASE, TABLE);
+        m.restart_waits();
+        load(&mut m, &mmu, BASE, TABLE);
+        let w = m.waits().unwrap();
+        assert_eq!(w.total(), w.model_total(m.stats()));
+        assert_eq!(w.counts.objects[&3].missed(), 0);
+        assert_eq!(w.insns(m.stats()), 1);
+        assert_eq!(w.touched(), [(TABLE, 0xf)]);
+    }
+}

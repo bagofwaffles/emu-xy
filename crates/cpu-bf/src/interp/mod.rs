@@ -1828,9 +1828,11 @@ impl Cpu for Interp {
         };
         let args = [self.regs.r[0], self.regs.r[1], self.regs.r[2]];
         let mmu = &self.mmu;
-        self.timing
-            .as_deref_mut()
-            .map_or(0, |t| t.rom_routine(pc, args, at, mmu))
+        let caller = self.regs.rets;
+        self.timing.as_deref_mut().map_or(0, |t| {
+            t.rom_caller(caller);
+            t.rom_routine(pc, args, at, mmu)
+        })
     }
 
     fn timing_report(&self) -> Option<String> {
