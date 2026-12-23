@@ -522,7 +522,17 @@ impl Desk {
                     .running
                     .as_ref()
                     .filter(|_| matches!(self.mode, Mode::Setup | Mode::Board(_)))
-                    .is_some_and(|r| Source::of(&r.boot) == source),
+                    .is_some_and(|r| {
+                        // the file the row names, not another one chosen since
+                        Source::of(&r.boot) == source
+                            && match &r.boot {
+                                BootChoice::Bootloader(p) => {
+                                    self.bootloader_file.as_ref() == Some(p)
+                                }
+                                BootChoice::Flash(p) => self.flash_file.as_ref() == Some(p),
+                                BootChoice::WaffleBoot | BootChoice::Firmware => true,
+                            }
+                    }),
                 line: Line::default(),
                 file: None,
                 enabled: true,
@@ -1086,6 +1096,17 @@ mod tests {
             let b = d.bar(None);
             assert!(!b.waiting && !b.undo && !b.restart, "{b:?}");
             assert!(b.line.text.starts_with("Running firmware 1.2.1 with "));
+
+            // another file is chosen: the row names one that does not run
+            if matches!(s, Source::BootloaderFile | Source::FlashDump) {
+                let f = dir.join("another.bin");
+                std::fs::write(&f, b"y").unwrap();
+                d.chose_file(s, f).unwrap();
+                let r = row(&d, s);
+                assert!(r.chosen && !r.running, "{r:?}");
+                d.undo().unwrap();
+                assert!(row(&d, s).running);
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
