@@ -4,11 +4,13 @@
 //! the files that differ from the start.
 //!
 //! `cargo run --release -p frontend --example card_writes -- BOARD.toml UNTIL_MS
-//! [--replay SCRIPT] [--fast DIR] [--store DIR [--save]] [--png DIR --shot-ms MS,MS...]`
+//! [--replay SCRIPT] [--fast DIR] [--store DIR [--save]] [--export DIR]
+//! [--png DIR --shot-ms MS,MS...]`
 //!
 //! `--replay` queues an input script's events; `--fast` starts from (or writes) the fast-start
 //! file in DIR; `--store` takes the storage file in DIR, as the window does with its own, and
-//! `--save` writes the card there at the end. The PNGs are derived from the images: keep them
+//! `--save` writes the card there at the end; `--export` copies the top-level entries something
+//! changed in to DIR. The PNGs are derived from the images: keep them
 //! out of the repository.
 
 use board::os_snap::{fnv64, FNV0};
@@ -23,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-type Changes = BTreeMap<(u8, u64), Vec<u8>>;
+type Changes = devices::rsi::Sectors;
 
 /// What the sectors that differ between `a` and `b` belong to.
 fn describe(p: &mut OsPlatform, a: &Changes, b: &Changes) -> String {
@@ -176,6 +178,26 @@ fn main() {
     }
     for k in before.keys().filter(|k| !after.contains_key(*k)) {
         println!("gone     {k}");
+    }
+    if let Some(d) = opt("--export") {
+        let card = p.board().card.borrow();
+        for v in images::card::Volume::ALL {
+            let top: BTreeSet<String> = after
+                .iter()
+                .filter(|(k, x)| before.get(*k) != Some(x))
+                .filter_map(|(k, _)| k.strip_prefix(&format!("{}:/", v.name())))
+                .map(|k| k.split('/').next().unwrap_or(k).to_string())
+                .collect();
+            let top: Vec<String> = top.into_iter().collect();
+            if top.is_empty() {
+                continue;
+            }
+            let to = d.join(v.name());
+            std::fs::create_dir_all(&to).expect("export dir");
+            for it in images::card::read_items(&LiveCard(&card), v, &top).expect("read") {
+                it.write_to(&to).expect("write");
+            }
+        }
     }
     if args.iter().any(|a| a == "--save") {
         let path = stored.expect("--save needs --store");

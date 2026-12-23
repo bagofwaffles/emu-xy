@@ -531,15 +531,22 @@ impl Spawned {
     }
 
     /// Start the emulator again with the same arguments (a fast start applies as at the first
-    /// start): what is left of the old process is killed and reaped, `link` is pointed at a new
-    /// channel and `shared` emptied until the new process publishes.
+    /// start): an old process still running is told to quit, so that it saves what the unit
+    /// wrote ([`crate::saves`]), and killed only when it does not within [`QUIT_WAIT`]; `link` is
+    /// pointed at a new channel and `shared` emptied until the new process publishes.
     pub fn restart(
         &mut self,
         link: &CommandLink,
         shared: &Arc<Mutex<Published>>,
     ) -> io::Result<()> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        link.send(Command::Quit);
+        // one whose socket is closed has saved, and is about to end if it has not
+        let limit = if self.ended() {
+            Duration::from_secs(2)
+        } else {
+            QUIT_WAIT
+        };
+        wait_or_kill(&mut self.child, limit);
         let (tx, rx) = channel();
         // the old writer's channel closes with its sender, so it ends
         link.replace(tx);
@@ -573,8 +580,9 @@ impl Spawned {
 }
 
 /// How long a quitting window waits for its emulator process before it kills it. A clean quit
-/// (the code cache written, the process ended) takes well under a second.
-pub const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// (the code cache written, the process ended) takes well under a second, one that saves the
+/// unit's storage a second or two; the rest is for a slow disk, since a save cut short is lost.
+pub const QUIT_WAIT: Duration = Duration::from_secs(30);
 
 /// Wait up to `limit` for `child` to end; past that, kill it and reap it. Whether it ended by
 /// itself.

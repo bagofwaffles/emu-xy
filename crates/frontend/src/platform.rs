@@ -192,6 +192,12 @@ pub trait Platform {
     ) -> Result<crate::storage::StorageOutcome, PlatformError> {
         Err(unsupported(self, "the storage browser"))
     }
+    /// The machine is about to go (a quit, a restart, a reload; `running`: it was not paused or
+    /// stopped): keep what the guest saved and the host has not. The line to show when that
+    /// failed. Default: nothing is kept.
+    fn leave(&mut self, _running: bool) -> Option<String> {
+        None
+    }
     /// Start recording inputs (with their guest times) to `path`.
     fn start_recording(&mut self, _path: &Path) -> Result<(), PlatformError> {
         Err(unsupported(self, "recording"))

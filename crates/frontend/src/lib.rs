@@ -66,6 +66,7 @@ pub mod rewind;
 pub mod ring;
 pub mod runner;
 pub mod sampling;
+pub mod saves;
 pub mod settings;
 pub mod setup;
 pub mod spectrum;

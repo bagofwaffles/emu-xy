@@ -12,15 +12,17 @@
 //! after a power cycle. The running OS is never written under: its file systems cache
 //! directory and FAT sectors, and a write beside them could be lost or corrupt the volume.
 //! What the OS had not yet written out when the first edit stopped it is lost, as at a power
-//! cut.
+//! cut. What the OS itself writes is kept too, by [`crate::saves`].
 //!
 //! **The storage file** is a card container (`docs/images.md`) holding only the user area,
 //! `storage/<board>.emmc` in the per-user directory beside `keymap.txt`
 //! (`~/Library/Application Support/emu-xy/` on macOS), one per board file (a hash of its
 //! path; a `.txt` beside it names the board). The window's emulator sets `[os] user_area` to it,
 //! so the board takes the yaffs2 and FAT volumes from it when it exists and the boot partitions
-//! (the OS) from the board file as always. Until something is added the file does not exist and
-//! the guest sees exactly the card it saw before; "Reset storage to factory" deletes it. A board
+//! (the OS) from the board file as always. Until something is
+//! added or the unit saves something the file does not exist and
+//! the guest sees exactly the card it saw before; "Reset storage to factory" sets it
+//! aside ([`crate::saves::reset`]). A board
 //! file that names `[os] user_area` itself keeps its storage there. `emu-xy run` reads the key
 //! only when the board file has it.
 
@@ -53,7 +55,7 @@ pub enum StorageCommand {
     /// Make these changes in order, all of them or, if one fails, none; the machine stops until
     /// it is restarted.
     Edit(Vec<Edit>),
-    /// Delete the storage file (the factory card at the next restart); the machine stops.
+    /// Set the storage file aside (the factory card at the next restart); the machine stops.
     Reset,
 }
 
@@ -211,24 +213,10 @@ pub fn apply(file: &mut board::BoardFile, board: &Path, dir: Option<&Path>) -> O
     Some(p)
 }
 
-/// Write `card`'s user area to `path` as a container (written beside it and renamed, so a
-/// reader never sees half a file), and `path` with `.txt` naming the board.
+/// Write `card`'s user area to `path` as a container, and `path` with `.txt` naming the board
+/// ([`crate::saves::replace`]: whole or not at all; no copy of the old one is kept).
 pub fn save_user_area(card: &EmmcImage, path: &Path, board: &str) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut ua = EmmcImage::new(card.geometry);
-    ua.set_partition(Partition::User, card.partition(Partition::User).clone());
-    let tmp = path.with_extension("emmc.tmp");
-    ua.write_to(&tmp)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    std::fs::rename(&tmp, path)?;
-    let note = format!(
-        "# emu-xy: the emulated unit's storage (yaffs2 and FAT volumes) for this board file;\n\
-         # the window writes it when files are added or deleted, and deletes it at\n\
-         # \"Reset storage to factory\".\nboard = {board}\n"
-    );
-    std::fs::write(path.with_extension("txt"), note)
+    crate::saves::replace(path, card, board, &[])
 }
 
 /// Remove the storage file at `path` (and its note); whether there was one.

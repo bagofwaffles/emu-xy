@@ -27,9 +27,11 @@ use crate::metrics::{self, CoreMetrics, CoreRun, Metrics, Names, RegionUse};
 use crate::platform::{Frame, Input, Platform, PlatformError, Power, Saved, LEDS};
 use crate::runner::Startup;
 use crate::sampling::{inner, Runs, Sampler};
+use crate::saves::{self, Keeper};
 use crate::storage::{self, LiveCard, StorageCommand, StorageListing, StorageOutcome};
 use board::os::{board_from_file, End, Observers, OsBoard};
 use board::os_io::OsIo;
+use board::os_snap::CardBase;
 use board::{BoardFile, Tier};
 use cpu_api::Cpu;
 use devices::display::{GRAM_H, GRAM_W};
@@ -116,7 +118,7 @@ pub fn with_usb_audio(file: &mut BoardFile) -> bool {
 }
 
 /// The OS board as a [`Platform`].
-/// The storage edits waiting for the refresh (the machine is stopped meanwhile): the edited
+/// The storage edits waiting for the restart (the machine is stopped meanwhile): the edited
 /// card (what the storage file now holds), or a reset to factory.
 enum Pending {
     Edited(images::emmc::EmmcImage),
@@ -185,6 +187,16 @@ pub struct OsPlatform {
         std::sync::mpsc::Sender<String>,
         std::sync::mpsc::Receiver<String>,
     ),
+    /// Saves what the OS writes to its card in the storage file ([`crate::saves`]).
+    keeper: Option<Keeper>,
+    /// The storage file is the window's own (not one the board file names): the edits that
+    /// replace it keep the one before.
+    copies: bool,
+    /// The board file, for the card it describes without a storage file, and whether this
+    /// board has one; and what a snapshot says of this board's card (built at the first).
+    file: BoardFile,
+    stored_card: bool,
+    card_base: Option<CardBase>,
 }
 
 /// [`OsPlatform`]'s rewind checkpoint: the board's, and whether the next step leaves a
@@ -358,6 +370,7 @@ impl OsPlatform {
                     Restored::Done(line) => {
                         messages.push(line);
                         fast_started = true;
+                        saves::has_start();
                     }
                     Restored::Refused(line) => {
                         report(Startup::new("Building the board", line.clone()));
@@ -445,6 +458,14 @@ impl OsPlatform {
             listed: None,
             pending: None,
             saved: std::sync::mpsc::channel(),
+            keeper: None,
+            copies: false,
+            file: file.clone(),
+            stored_card: file
+                .os
+                .as_ref()
+                .is_some_and(|o| o.user_area.is_some() && o.restore.is_none()),
+            card_base: None,
         })
     }
 
@@ -477,6 +498,72 @@ impl OsPlatform {
     pub fn set_storage(&mut self, file: Option<PathBuf>, board: &Path) {
         self.user_area = file;
         self.storage_board = board.display().to_string();
+    }
+
+    /// Save what the OS writes to its card in the storage file of [`OsPlatform::set_storage`]
+    /// from now on ([`crate::saves`]; a file only the window writes: edits keep the one
+    /// before). With `unit` false only the Storage tab's edits write it.
+    pub fn keep_storage(&mut self, unit: bool) {
+        let Some(path) = self.user_area.clone().filter(|_| self.keeper.is_none()) else {
+            return;
+        };
+        self.copies = true;
+        if !unit {
+            return;
+        }
+        let mark_ns = FastStart::new(&self.file, PathBuf::new(), Mode::On).mark_ns;
+        // restored at the mark: the card as it stands is what the next start comes up with
+        let mark = (self.now == 0).then_some(mark_ns);
+        let out = self.saved.0.clone();
+        match Keeper::new(&self.b.card, &path, &self.storage_board, mark, out) {
+            Ok(k) => self.keeper = Some(k),
+            Err(e) => self.note(format!("storage: the unit's saves are not kept: {e}")),
+        }
+    }
+
+    /// What a snapshot taken now says of the card its changes lie on.
+    fn card_base(&mut self) -> Result<&CardBase, String> {
+        if self.card_base.is_none() {
+            let here = self.b.card.borrow().base();
+            self.card_base = Some(if self.stored_card {
+                CardBase::new(&here, &board::os::factory_card(&self.file)?)
+            } else {
+                CardBase::new(&here, &here)
+            });
+        }
+        Ok(self.card_base.as_ref().expect("just made"))
+    }
+
+    /// The machine of the window snapshot `buf` (the file at `path`), with its card.
+    fn restore_window_snapshot(&mut self, buf: &[u8], path: &Path) -> Result<(), String> {
+        let mut s = buf;
+        self.b
+            .machine()
+            .restore(&mut s)
+            .map_err(|e| e.to_string())?;
+        if s.is_empty() {
+            // one of a build that did not name its card: right only on the same storage
+            let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let stored = self.user_area.as_deref().filter(|_| self.stored_card);
+            return match stored {
+                Some(u) if time(u) > time(path) => Err(
+                    "it does not say which storage it was taken on, and the storage has changed \
+                     since: it cannot be put on this one"
+                        .into(),
+                ),
+                _ => Ok(()),
+            };
+        }
+        let c = CardBase::read(&mut s).map_err(|e| e.to_string())?;
+        if !s.is_empty() {
+            return Err(format!("{} bytes left over", s.len()));
+        }
+        let factory = if self.stored_card && !c.is_on(&self.b.card.borrow().base()) {
+            Some(board::os::factory_card(&self.file)?)
+        } else {
+            None
+        };
+        self.b.rebase_card(&c, factory.as_ref())
     }
 
     /// Lines the threads saving files to the host sent, for the status line.
@@ -528,6 +615,23 @@ impl OsPlatform {
         &mut self.b
     }
 
+    /// Do `write`, which replaces the storage file, with nothing of this machine written to it
+    /// from there on; after an error the machine goes on as before.
+    fn write_storage<T>(
+        &mut self,
+        write: impl FnOnce(&OsPlatform) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let on = self.keeper.as_ref().is_some_and(Keeper::is_on);
+        if let Some(k) = &mut self.keeper {
+            k.off();
+        }
+        let r = write(self);
+        if let (Err(_), true, Some(k)) = (&r, on, &mut self.keeper) {
+            k.on_again();
+        }
+        r
+    }
+
     /// Note that `what` reached the guest from outside (the first one is kept).
     fn touch(&mut self, what: &'static str) {
         self.touched.get_or_insert(what);
@@ -574,10 +678,13 @@ impl OsPlatform {
         let line = match fast_start::save_decision(self.now, *mark_ns, self.touched) {
             Save::NotYet => return,
             Save::Write => match fast_start::write(path, |p| self.b.snapshot_file(p)) {
-                Ok(l) => match fast_start::prune(path) {
-                    0 => l,
-                    n => format!("{l}, {n} older of this configuration deleted"),
-                },
+                Ok(l) => {
+                    saves::has_start();
+                    match fast_start::prune(path) {
+                        0 => l,
+                        n => format!("{l}, {n} older of this configuration deleted"),
+                    }
+                }
                 Err(l) => l,
             },
             Save::Skip(l) => l,
@@ -643,6 +750,9 @@ impl Platform for OsPlatform {
         match end {
             End::Limit | End::Reached | End::Stall => {
                 self.fast_start_save();
+                if let Some(k) = &mut self.keeper {
+                    k.step(&self.b.card, self.now, self.touched.is_some());
+                }
                 Ok(())
             }
             // one of the debugger's breakpoints: the board's run reports a trap as a halt of
@@ -743,6 +853,9 @@ impl Platform for OsPlatform {
             .machine()
             .snapshot(&mut buf)
             .map_err(|e| PlatformError::Failed(format!("snapshot: {e}")))?;
+        self.card_base()
+            .and_then(|c| c.write(&mut buf).map_err(|e| e.to_string()))
+            .map_err(|e| PlatformError::Failed(format!("snapshot: {e}")))?;
         std::fs::write(path, buf)
             .map_err(|e| PlatformError::Failed(format!("{}: {e}", path.display())))
     }
@@ -750,11 +863,21 @@ impl Platform for OsPlatform {
     fn load_snapshot(&mut self, path: &Path) -> Result<(), PlatformError> {
         let buf = std::fs::read(path)
             .map_err(|e| PlatformError::Failed(format!("{}: {e}", path.display())))?;
-        self.b
-            .machine()
-            .restore(&mut buf.as_slice())
-            .map_err(|e| PlatformError::Failed(format!("restore: {e}")))?;
+        if let Some(k) = &mut self.keeper {
+            k.before_load(&self.b.card, self.touched.is_some());
+        }
+        // one that does not load leaves the guest as it was
+        let before = self.b.checkpoint(None);
+        if let Err(e) = self.restore_window_snapshot(&buf, path) {
+            self.b
+                .restore_checkpoint(&before)
+                .map_err(|e| PlatformError::Failed(format!("restore: going back: {e}")))?;
+            return Err(PlatformError::Failed(format!("restore: {e}")));
+        }
         self.touch("a snapshot load");
+        if let Some(k) = &mut self.keeper {
+            k.after_load(&self.b.card);
+        }
         self.now = self.b.machine().now_ns();
         self.sampler.clear();
         Ok(())
@@ -779,9 +902,15 @@ impl Platform for OsPlatform {
             .data
             .downcast_ref::<OsSaved>()
             .ok_or_else(|| PlatformError::Failed("rewind: not this platform's".into()))?;
+        if let Some(k) = &mut self.keeper {
+            k.before_load(&self.b.card, self.touched.is_some());
+        }
         self.b
             .restore_checkpoint(&s.cp)
             .map_err(|e| PlatformError::Failed(format!("rewind: {e}")))?;
+        if let Some(k) = &mut self.keeper {
+            k.after_load(&self.b.card);
+        }
         // the guest no longer runs as an untouched boot would
         self.touch("a rewind");
         self.now = self.b.machine().now_ns();
@@ -1151,11 +1280,19 @@ impl Platform for OsPlatform {
                             "the reset to factory is waiting: restart the unit first".into(),
                         ))
                     }
+                    None if self.copies => saves::copy_to_edit(&self.b.card.borrow()),
                     None => self.b.card.borrow().contents(),
                 };
                 let msg = storage::edit(&mut img, &cmd).map_err(PlatformError::Failed)?;
-                storage::save_user_area(&img, &path, &self.storage_board)
-                    .map_err(|e| PlatformError::Failed(format!("{}: {e}", path.display())))?;
+                self.write_storage(|p| {
+                    if p.copies {
+                        let first = p.pending.is_none();
+                        saves::replace_edited(&path, &img, &p.storage_board, first)
+                    } else {
+                        storage::save_user_area(&img, &path, &p.storage_board)
+                    }
+                })
+                .map_err(|e| PlatformError::Failed(format!("{}: {e}", path.display())))?;
                 eprintln!("emu-xy-gui: {msg}; storage file {}", path.display());
                 self.pending = Some(Pending::Edited(img));
                 self.listed = None;
@@ -1169,12 +1306,31 @@ impl Platform for OsPlatform {
                 let path = self.user_area.clone().ok_or_else(|| {
                     PlatformError::Failed("this board keeps no storage file".into())
                 })?;
-                let had = storage::reset(&path)
+                let copies = self.copies;
+                // what the unit saved in the last minute belongs in the copy that is kept
+                let touched = self.touched.is_some();
+                if let Some(k) = &mut self.keeper {
+                    k.flush(&self.b.card, touched);
+                }
+                let had = self
+                    .write_storage(|_| {
+                        if copies {
+                            saves::reset(&path)
+                        } else {
+                            storage::reset(&path)
+                        }
+                    })
                     .map_err(|e| PlatformError::Failed(format!("{}: {e}", path.display())))?;
                 self.pending = Some(Pending::Reset);
                 self.listed = None;
                 Ok(StorageOutcome {
-                    message: Some(if had {
+                    message: Some(if had && copies {
+                        format!(
+                            "storage: reset to factory (the storage of before is kept as {}); \
+                             restart the unit to use it",
+                            saves::previous(&path).display()
+                        )
+                    } else if had {
                         format!(
                             "storage: reset to factory ({} deleted); restart the unit to use it",
                             path.display()
@@ -1188,6 +1344,31 @@ impl Platform for OsPlatform {
                     listing: None,
                 })
             }
+        }
+    }
+
+    /// The OS writes a burst at a time (its log each second); a moment without one is a better
+    /// place to end than the middle of a file, so a running guest goes on for up to 0.3 s of
+    /// its time until the card has been quiet for 50 ms.
+    fn leave(&mut self, running: bool) -> Option<String> {
+        self.keeper.as_ref().filter(|k| k.is_on())?;
+        let revision = |p: &OsPlatform| p.b.card.borrow().revision();
+        let (mut last, mut quiet) = (revision(self), 0);
+        for _ in 0..30 {
+            if !running || quiet >= 5 || self.step(10_000_000).is_err() {
+                break;
+            }
+            let r = revision(self);
+            quiet = if r == last { quiet + 1 } else { 0 };
+            last = r;
+        }
+        let touched = self.touched.is_some();
+        let ok = self.keeper.as_mut()?.flush(&self.b.card, touched);
+        let line = self.saved_lines();
+        if ok {
+            None
+        } else {
+            Some(line.unwrap_or_else(|| "storage: NOT SAVED: the save has not ended".into()))
         }
     }
 
@@ -1227,6 +1408,15 @@ impl Platform for OsPlatform {
         // A recording made from power-on keeps its times on a fresh board; one replayed later
         // is shifted so that its first input lands now, keeping the gaps.
         self.touch("a replay");
+        // the replayed run is not the user's: what was saved before it stays
+        if let Some(k) = self.keeper.as_mut().filter(|k| k.is_on()) {
+            k.before_load(&self.b.card, true);
+            k.off();
+            self.messages.push(
+                "storage: what the unit writes from this replay on is not kept (until a restart)"
+                    .into(),
+            );
+        }
         let first = events.iter().map(|e| e.at_ns).min().unwrap_or(0);
         let shift = self.now.saturating_sub(first);
         for e in events {

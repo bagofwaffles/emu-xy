@@ -727,6 +727,11 @@ impl CardBase {
         })
     }
 
+    /// Whether [`OsBoard::rebase_card`] needs no factory card on a board loaded with `card`.
+    pub fn is_on(&self, card: &EmmcImage) -> bool {
+        [self.base, self.factory].contains(&user_area_hash(card))
+    }
+
     /// What the card it is for has otherwise than `here`, by (partition, LBA): empty when it is
     /// `here`. The rest of that card comes from `here` when that is the factory card, else from
     /// `factory`; an error when neither is the one it was taken on.
@@ -734,7 +739,7 @@ impl CardBase {
         &self,
         here: &EmmcImage,
         factory: Option<&EmmcImage>,
-    ) -> Result<std::collections::BTreeMap<(u8, u64), Vec<u8>>, String> {
+    ) -> Result<devices::rsi::Sectors, String> {
         use images::emmc::{Partition, SECTOR};
         let hash = user_area_hash(here);
         if hash == self.base {
@@ -764,7 +769,7 @@ impl CardBase {
             let page = p.unwrap_or_else(|| vec![0; images::sparse::PAGE].into());
             for (i, s) in page.chunks(SECTOR).enumerate() {
                 let lba = off / SECTOR as u64 + i as u64;
-                out.insert((Partition::User as u8, lba), s.to_vec());
+                out.insert((Partition::User as u8, lba), s.into());
             }
         }
         Ok(out)

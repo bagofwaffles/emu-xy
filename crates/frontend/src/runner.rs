@@ -979,6 +979,12 @@ impl<P: Platform> Engine<P> {
         !self.status.paused && self.status.stopped.is_none()
     }
 
+    /// [`Platform::leave`].
+    fn leave(&mut self) -> Option<String> {
+        let running = self.running();
+        self.p.leave(running)
+    }
+
     /// Step one slice and move its audio and MIDI out.
     pub fn run_slice(&mut self) -> Result<(), PlatformError> {
         if self.rewind.is_some() {
@@ -1227,6 +1233,9 @@ fn run<P, F>(
     let mut d =
         Driver::new(Engine::new(p, cfg, audio), rx, shared, gdb).with_builder(Box::new(factory));
     while d.tick() {}
+    if let Some(m) = d.eng.leave() {
+        eprintln!("emu-xy-gui: {m}");
+    }
 }
 
 /// The emulation thread's loop around an [`Engine`]: the command channel, the pacing, the
@@ -1315,12 +1324,16 @@ impl<P: Platform> Driver<P> {
         self.eng.status.message = format!("{what}: building the platform");
         self.publish(None);
         let t0 = Instant::now();
+        let unsaved = self.eng.leave();
         let built = self.build.as_mut().map(|b| b(start));
         match built.expect("checked") {
             Ok(p) => {
                 self.eng.replace_platform(p);
                 let ms = t0.elapsed().as_millis();
                 self.eng.status.message = format!("{} ({ms} ms)", self.eng.status.message);
+                if let Some(m) = unsaved {
+                    self.eng.status.message += &format!("; {m}");
+                }
                 eprintln!("emu-xy-gui: {}", self.eng.status.message);
             }
             Err(e) => {

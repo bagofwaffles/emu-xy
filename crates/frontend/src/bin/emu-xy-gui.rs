@@ -141,6 +141,8 @@ here wins for this run and is not remembered.
                          snapshot); recording starts at once if given
   --boot-from-reset      boot from reset even if there is a fast-start snapshot, and write it again
                          at the main screen (`[os] fast_start_ms`, default 10000)
+  --no-save-storage      do not keep what the unit itself saves (projects, presets, settings) in the
+                         storage file: gone when the window quits (docs/frontend.md, \"Storage\")
   --no-fast-start        neither restore nor write the fast-start snapshot (docs/frontend.md)
   --precompile           when the code cache holds no file of this build (a new build, an empty
                          cache), translate the firmware ahead of time before the board starts,
@@ -190,6 +192,11 @@ struct Args {
     record: Option<PathBuf>,
     boot_from_reset: bool,
     no_fast_start: bool,
+    /// `--no-save-storage`: the unit's own writes last only as long as the emulator.
+    no_save_storage: bool,
+    /// `--prepare-start` (internal): write the fast-start snapshot of the storage as it is and
+    /// end ([`prepare_start`]).
+    prepare_start: bool,
     /// `--precompile`: the translation ahead of time on the emulation thread, if missing.
     precompile: bool,
     scenario: Option<PathBuf>,
@@ -260,6 +267,8 @@ fn parse_args() -> Result<Args, String> {
         record: None,
         boot_from_reset: false,
         no_fast_start: false,
+        no_save_storage: false,
+        prepare_start: false,
         precompile: false,
         scenario: None,
         quit_after: None,
@@ -383,6 +392,8 @@ fn parse_args() -> Result<Args, String> {
                 a.no_fast_start = true;
                 a.given.push(Change::FastStart(false));
             }
+            "--no-save-storage" => a.no_save_storage = true,
+            "--prepare-start" => a.prepare_start = true,
             "--precompile" => a.precompile = true,
             "--scenario" => a.scenario = Some(val("--scenario")?.into()),
             "--single-process" => a.single_process = true,
@@ -465,6 +476,7 @@ fn main() -> ExitCode {
     // what the fast start's timing lines count from (docs/frontend.md "Fast start")
     let t0 = Instant::now();
     frontend::os::keep_compiled_blocks();
+    host::at_signal(frontend::saves::flush_all);
     match run(t0) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -563,14 +575,16 @@ fn run(t0: Instant) -> Result<(), String> {
     }
     // The settings: the file's under the command line's. An emulator process takes them when a
     // window started it, so that a restart takes up what changed; a --listen one is its command
-    // line's alone.
+    // line's alone, and so is a --prepare-start, which is given what its emulator ran with.
     let settings_path = settings::settings_path();
-    let (file, bad_settings) =
-        if args.listen.is_none() && (args.engine.is_none() || args.window_settings) {
-            Settings::load(settings_path.as_deref())
-        } else {
-            Default::default()
-        };
+    let (file, bad_settings) = if args.listen.is_none()
+        && !args.prepare_start
+        && (args.engine.is_none() || args.window_settings)
+    {
+        Settings::load(settings_path.as_deref())
+    } else {
+        Default::default()
+    };
     let prefs = Prefs::new(file, std::mem::take(&mut args.given), settings_path);
     args.use_settings(prefs.now());
     // Without --board (and not --fake, an emulator process or an attached window) the window
@@ -651,6 +665,9 @@ fn run(t0: Instant) -> Result<(), String> {
         (Some(p), Some(f)) => Some(scenario_events(p, f)?),
         _ => None,
     };
+    if let (true, Some(f), Some(p)) = (args.prepare_start, &board, &args.board) {
+        return prepare_start(f, p);
+    }
     #[cfg(unix)]
     if let Some(socket) = &args.engine {
         return run_engine(&args, board.as_ref(), scenario, t0, socket);
@@ -2874,7 +2891,7 @@ impl Gui {
         } else {
             Command::Quit
         });
-        emu.join();
+        emu.join(&self.args);
         self.midi = None;
     }
 }
@@ -3034,6 +3051,9 @@ fn spawn_emulation(
             let boot = args.boot.clone();
             let history = args.history;
             let precompile = args.precompile;
+            // a scripted run (a scenario, a recording from the start) leaves the storage as
+            // it is; a recording started in the window does not change what is kept
+            let keep = !args.no_save_storage && args.scenario.is_none() && args.record.is_none();
             // set at once by a Quit (the window closed) or a closed channel, even while the
             // pass below runs (`RunConfig::quit`)
             let quit = cfg.quit.clone();
@@ -3076,7 +3096,13 @@ fn spawn_emulation(
                     // (`frontend::storage`); none until something is added
                     let mut file = file;
                     let store_dir = frontend::storage::storage_dir();
+                    // a board that names its storage keeps it: only the Storage tab writes it
+                    let own = file.os.as_ref().is_some_and(|o| o.user_area.is_some());
                     let stored = frontend::storage::apply(&mut file, &path, store_dir.as_deref());
+                    if let Some(p) = &stored {
+                        // this start boots the board itself: a process at it stops
+                        let _ = std::fs::remove_file(frontend::saves::preparing(p));
+                    }
                     if let Some(p) = stored.as_ref().filter(|p| p.is_file()) {
                         eprintln!(
                             "emu-xy-gui: storage: the unit's storage from {}",
@@ -3104,6 +3130,9 @@ fn spawn_emulation(
                     }
                     if let Ok(pl) = &mut p {
                         pl.set_storage(stored.clone(), &path);
+                        if !own {
+                            pl.keep_storage(keep);
+                        }
                     }
                     if let (Ok(pl), Some(events)) = (&mut p, events) {
                         let n = pl.apply_scenario(events)?;
@@ -3241,6 +3270,66 @@ fn precompile_if_missing(
     }
 }
 
+/// After the emulator ended: when it saved something, the storage it leaves has no fast-start
+/// snapshot, and the next start would boot from reset. A process of its own, which nobody waits
+/// for, boots the board on it now and writes that snapshot ([`prepare_start`]).
+fn prepare_next_start(args: &Args) {
+    let Some(board) = args.board.as_ref().filter(|_| !args.no_fast_start) else {
+        return;
+    };
+    let dir = frontend::storage::storage_dir();
+    let mark = dir.map(|d| frontend::saves::preparing(&frontend::storage::storage_file(&d, board)));
+    let (Some(mark), true) = (mark, frontend::saves::next_start_is_slow()) else {
+        return;
+    };
+    let run = || -> std::io::Result<()> {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        c.arg("--prepare-start").arg("--board").arg(board);
+        c.args(args.boot.iter().flat_map(|b| b.to_options()));
+        c.args(args.usb_midi.then_some("--usb-midi"));
+        c.args(args.usb_audio.then_some("--usb-audio"));
+        let null = std::process::Stdio::null;
+        c.stdin(null()).stdout(null()).stderr(null());
+        #[cfg(unix)]
+        {
+            // not the terminal's to interrupt with this one
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        std::fs::write(&mark, "")?;
+        c.spawn().map(|_| ())
+    };
+    if let Err(e) = run() {
+        let _ = std::fs::remove_file(&mark);
+        eprintln!("emu-xy-gui: fast start: not prepared for the next start: {e}");
+    }
+}
+
+/// `--prepare-start` (`docs/frontend.md` "Fast start"): boot the board from reset on its
+/// storage as it is, write its fast-start snapshot at the mark as a window's first start does,
+/// and end. It ends early when a window starts on the board (which takes the note
+/// `frontend::saves::preparing` away) or after two minutes.
+fn prepare_start(file: &BoardFile, path: &Path) -> Result<(), String> {
+    use frontend::platform::Platform as _;
+    let mut file = file.clone();
+    let dir = frontend::storage::storage_dir();
+    let stored = frontend::storage::apply(&mut file, path, dir.as_deref())
+        .ok_or("--prepare-start: the board keeps no storage file")?;
+    let note = frontend::saves::preparing(&stored);
+    let cache = file.cpu.code_cache_dir().ok_or("no code cache directory")?;
+    let fast = FastStart::new(&file, cache, fast_start::Mode::On);
+    let t0 = Instant::now();
+    let mut p = OsPlatform::start(&file, Some(&fast)).map_err(|e| e.to_string())?;
+    let mut sound = Vec::new();
+    while p.guest_ns() < fast.mark_ns && note.exists() && t0.elapsed().as_secs() < 120 {
+        p.step(1_000_000).map_err(|e| e.to_string())?;
+        sound.clear();
+        p.pull_audio(&mut sound);
+    }
+    let _ = std::fs::remove_file(note);
+    Ok(())
+}
+
 /// `--watch-images`: the watcher thread (`frontend::reload`), sending to the emulation thread.
 fn start_watcher(args: &Args, send: impl Fn(Command) -> bool + Send + 'static) {
     if let (true, Some(board)) = (args.watch_images, &args.board) {
@@ -3273,6 +3362,7 @@ fn run_engine(
     frontend::remote::engine_side(stream, shared, tx, &emu, report)
         .map_err(|e| format!("emulator process: {e}"))?;
     let _ = emu.join();
+    prepare_next_start(args);
     Ok(())
 }
 
@@ -3343,13 +3433,14 @@ fn run_listen(
     let report = || audio.as_ref().map(AudioOut::report);
     let r = frontend::remote::serve_windows(listener, socket, shared, tx, &emu, report);
     let _ = emu.join();
+    prepare_next_start(args);
     let _ = std::fs::remove_file(socket);
     r.map_err(|e| format!("--listen: {e}"))
 }
 
 /// How long a quitting window waits for its emulator (`frontend::remote::QUIT_WAIT` for a
 /// process).
-const QUIT_WAIT: Duration = Duration::from_secs(10);
+const QUIT_WAIT: Duration = Duration::from_secs(30);
 
 /// Where the emulator runs.
 enum Emu {
@@ -3483,7 +3574,9 @@ impl Emu {
     }
 
     /// Wait for it to end (after `Command::Quit`, or `Command::Detach` when attached).
-    fn join(self) {
+    fn join(self, args: &Args) {
+        #[cfg(not(unix))]
+        let _ = args;
         match self {
             // a thread blocked in the system (an image's open waiting on an access prompt)
             // never reads the Quit: past the wait it is left, and ends with the process
@@ -3494,6 +3587,7 @@ impl Emu {
                 }
                 if h.is_finished() {
                     let _ = h.join();
+                    prepare_next_start(args);
                 } else {
                     eprintln!(
                         "emu-xy-gui: the emulation thread did not end within {} s of the quit; \

@@ -244,15 +244,18 @@ impl CardState {
     }
 }
 
+/// Sectors by (partition, LBA), each 512 bytes, shared: a write puts new ones in place.
+pub type Sectors = BTreeMap<(u8, u64), Arc<[u8]>>;
+
 /// The card's contents: the image as loaded plus everything written since, sector by sector,
 /// so a snapshot carries only the changes. Shared with the board and tests.
 pub struct CardStore {
     /// Shared so that a host thread can read it beside the machine ([`CardStore::base`]).
     base: Arc<EmmcImage>,
-    overlay: BTreeMap<(u8, u64), Vec<u8>>,
+    overlay: Sectors,
     /// Writes and erases held in the card's volatile cache since the last successful flush
     /// (`RsiConfig::cache` with CACHE_CTRL on): read back, not yet in `overlay`.
-    cache: BTreeMap<(u8, u64), Vec<u8>>,
+    cache: Sectors,
     /// What [`CardStore::emmc_log`] writes: every CMD6 and every loss of cached data.
     /// Diagnostics: kept across resets, not in a snapshot (like `reset.log`).
     log: Vec<EmmcEvent>,
@@ -279,8 +282,7 @@ pub struct CardDelta {
     /// `sectors` is every sector written or erased since the image was loaded, not only the
     /// ones since the last look (the first look, or a restore in between).
     pub whole: bool,
-    /// (partition, LBA) and its 512 bytes.
-    pub sectors: Vec<((u8, u64), Vec<u8>)>,
+    pub sectors: Sectors,
 }
 
 /// One CMD6 SWITCH as the card took it (`emmc.log`, `docs/devices/rsi.md`).
@@ -443,7 +445,7 @@ impl CardStore {
         CardDelta {
             whole: t.all,
             sectors: if t.all {
-                self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect()
+                self.overlay.clone()
             } else {
                 t.keys
                     .iter()
@@ -478,7 +480,7 @@ impl CardStore {
         for (i, s) in data.chunks(SECTOR).enumerate() {
             let mut v = vec![0u8; SECTOR];
             v[..s.len()].copy_from_slice(s);
-            self.overlay.insert((p as u8, lba + i as u64), v);
+            self.overlay.insert((p as u8, lba + i as u64), v.into());
         }
         if !data.is_empty() {
             let last = lba + data.len().div_ceil(SECTOR) as u64 - 1;
@@ -490,7 +492,7 @@ impl CardStore {
     pub fn erase(&mut self, p: Partition, from: u64, to: u64) {
         self.changed(Some((p as u8, from..=to)));
         for l in from..=to {
-            self.overlay.insert((p as u8, l), vec![0u8; SECTOR]);
+            self.overlay.insert((p as u8, l), [0u8; SECTOR].into());
         }
     }
 
@@ -499,14 +501,14 @@ impl CardStore {
         for (i, s) in data.chunks(SECTOR).enumerate() {
             let mut v = vec![0u8; SECTOR];
             v[..s.len()].copy_from_slice(s);
-            self.cache.insert((p as u8, lba + i as u64), v);
+            self.cache.insert((p as u8, lba + i as u64), v.into());
         }
     }
 
     /// Erase sectors `[from, to]` to zero in the volatile cache (not yet committed).
     pub fn cache_erase(&mut self, p: Partition, from: u64, to: u64) {
         for l in from..=to {
-            self.cache.insert((p as u8, l), vec![0u8; SECTOR]);
+            self.cache.insert((p as u8, l), [0u8; SECTOR].into());
         }
     }
 
@@ -578,12 +580,12 @@ impl CardStore {
     /// The sectors written or erased, by (partition, LBA). With [`CardStore::set_changes`], how
     /// a board carries the card across a restore of the RSI's power-on state (a reset,
     /// `docs/board.md` "Resets").
-    pub fn changes(&self) -> BTreeMap<(u8, u64), Vec<u8>> {
+    pub fn changes(&self) -> Sectors {
         self.overlay.clone()
     }
 
     /// Put back what [`CardStore::changes`] returned.
-    pub fn set_changes(&mut self, changes: BTreeMap<(u8, u64), Vec<u8>>) {
+    pub fn set_changes(&mut self, changes: Sectors) {
         self.overlay = changes;
         self.changed(None);
     }
@@ -637,7 +639,7 @@ impl CardStore {
             let l = r.get_u64()?;
             let mut v = vec![0u8; SECTOR];
             r.read_exact(&mut v)?;
-            self.cache.insert((p, l), v);
+            self.cache.insert((p, l), v.into());
         }
         self.flushes = r.get_u32()?;
         Ok(())
@@ -654,7 +656,7 @@ impl CardStore {
             let l = r.get_u64()?;
             let mut v = vec![0u8; SECTOR];
             r.read_exact(&mut v)?;
-            self.overlay.insert((p, l), v);
+            self.overlay.insert((p, l), v.into());
         }
         Ok(())
     }
@@ -2245,6 +2247,7 @@ mod tests {
     #[test]
     fn take_changed_hands_over_every_change_once() {
         let card = CardStore::new(EmmcImage::new(Geometry::opxy(1)));
+        let sector = |b: u8| -> Arc<[u8]> { [b; SECTOR].into() };
         let user = |l: u64| (Partition::User as u8, l);
         assert_eq!(card.borrow_mut().take_changed(), CardDelta::default());
         card.borrow_mut().write(Partition::User, 5, &[1; SECTOR]);
@@ -2256,7 +2259,7 @@ mod tests {
         card.borrow_mut().track_changes();
         let d = card.borrow_mut().take_changed();
         assert!(d.whole, "the first is everything so far");
-        assert_eq!(d.sectors, vec![(user(5), vec![1; SECTOR])]);
+        assert_eq!(d.sectors, Sectors::from([(user(5), sector(1))]));
         assert_eq!(card.borrow_mut().take_changed(), CardDelta::default());
 
         let r = card.borrow().revision();
@@ -2271,24 +2274,24 @@ mod tests {
         assert!(!d.whole);
         assert_eq!(
             d.sectors,
-            vec![
-                (user(5), vec![0; SECTOR]),
-                (user(6), vec![3; SECTOR]),
-                (user(7), vec![2; SECTOR])
-            ],
+            Sectors::from([
+                (user(5), sector(0)),
+                (user(6), sector(3)),
+                (user(7), sector(2))
+            ]),
             "as they stand now, without the volatile cache"
         );
         card.borrow_mut().commit();
         let d = card.borrow_mut().take_changed();
-        assert_eq!(d.sectors, vec![(user(9), vec![4; SECTOR])]);
+        assert_eq!(d.sectors, Sectors::from([(user(9), sector(4))]));
 
         // the contents replaced: everything, not what was noted before it
-        let before = BTreeMap::from([(user(1), vec![7; SECTOR])]);
+        let before = BTreeMap::from([(user(1), sector(7))]);
         card.borrow_mut().erase(Partition::User, 2, 2);
         card.borrow_mut().set_changes(before);
         let d = card.borrow_mut().take_changed();
         assert!(d.whole);
-        assert_eq!(d.sectors, vec![(user(1), vec![7; SECTOR])]);
+        assert_eq!(d.sectors, Sectors::from([(user(1), sector(7))]));
     }
 
     #[test]

@@ -104,6 +104,15 @@ pub fn start_periodic_save(period: Duration) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// What a program saves of its own at a signal ([`at_signal`]).
+static AT_SIGNAL: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Have [`save_on_signals`]' thread call `f` too, before the code cache's save (the window's
+/// storage file). One per program: the first stays.
+pub fn at_signal(f: fn()) {
+    let _ = AT_SIGNAL.set(f);
+}
+
 /// On SIGINT or SIGTERM, write every changed store and end the process with the shell's status
 /// for the signal (130, 143), from a thread that polls a flag the signal sets (every 20 ms); a
 /// second signal while the save runs ends the process at once.
@@ -123,6 +132,9 @@ pub fn save_on_signals(what: &'static str) -> std::io::Result<()> {
         .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(20));
             if let Some((sig, _)) = flags.iter().find(|(_, f)| f.load(Ordering::Relaxed)) {
+                if let Some(f) = AT_SIGNAL.get() {
+                    f();
+                }
                 let (t, errs) = timed_save();
                 eprintln!(
                     "{what}: signal {sig}: code cache saved ({} files, {} changes, {} ms)",
