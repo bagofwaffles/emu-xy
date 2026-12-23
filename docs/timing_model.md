@@ -362,6 +362,36 @@ The translator adds `LOOP-BACK`, `LOOP-FIRST-SOFF` and `LOOP-EXIT` at the loop-b
 
 With the default rule values item 1 is 0 cycles. For a block with `dynamic == false` the static figure equals the interpreter's per-instruction sum exactly (`timing::tests::block_cost_matches_the_per_instruction_sum`). When overrides make hazards non-zero, item 1 is bounded per block entry by the largest hazard latency in force.
 
+## Who waits for which memory
+
+`TimingModel::record_waits(spans)` (`timing/waits.rs`; with `timing-fetch` and `timing-data`) charges
+every cycle the model adds for memory to two things: the function whose instruction waited and the
+span (a function, a variable, a section's rest) whose bytes it waited for. `emu-xy memory-report`
+(`docs/cli.md`) is its user. It is observation, as the profile is: off by default, it changes no cycle,
+is not in a snapshot and survives a restore.
+
+- **A late value is charged at its reader.** A data miss's latency is not a wait: it moves the time
+  the register is ready. The recorder keeps, per register, the line that made it late, and charges
+  the reader's operand stall less the stall it would have had from an L1 hit.
+- **The rest is charged where it happens:** fetches, uncached reads, no free fill buffer, a full write
+  buffer, two accesses to one L1 bank, an access across an 8-byte boundary, DMA, flushes. MMR
+  accesses are not memory and are left out. The boot ROM's copies are charged to their caller.
+- **The check.** The charges equal the model's total: its cycles, plus the cycles hidden in hazards,
+  less the instructions' own and less every rule of items 1 to 3 (`Recorder::model_total`).
+- **Kinds of misses.** Beside the real tags runs a fully associative cache of the same size with
+  perfect LRU: a miss it would have had too is one of size, else of placement, and then the line's
+  last evictor is recorded.
+- **What another memory would save.** The same stall is computed again with only that span's lines
+  arriving as from L1 or as from L2. What something in L1 or L2 would cost in DDR2 comes from a second
+  set of tags that sees only such accesses, so it leaves out their pressure on the real cache.
+
+`TimingModel::assume(Assume)` prices address ranges as if they were elsewhere: before pricing, an
+address in one of them is replaced by a stand-in inside the other memory, with the cacheability the
+program gave that memory. The program itself reads and writes where it always did.
+
+A fetch from L2 that does not follow the last fill has no measured cost and is charged as a
+sequential one (`F-FETCH-L2`, 0 cycles), so savings of code moved to L2 are upper bounds.
+
 ## The cost report
 
 `emu-xy cost` (the `cli` crate's binary, `crates/cli/src/main.rs`; the library is `cli::cost`):

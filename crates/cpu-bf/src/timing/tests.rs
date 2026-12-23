@@ -1707,11 +1707,11 @@ mod waits_recorded {
         let mut m = recorded();
         load(&mut m, &mmu, BASE, TABLE);
         m.restart_waits();
-        load(&mut m, &mmu, BASE, TABLE);
+        load(&mut m, &mmu, BASE, TABLE + 4);
         let w = m.waits().unwrap();
         assert_eq!(w.total(), w.model_total(m.stats()));
         assert_eq!(w.counts.objects[&3].missed(), 0);
         assert_eq!(w.insns(m.stats()), 1);
-        assert_eq!(w.touched(), [(TABLE, 0xf)]);
+        assert_eq!(w.touched(), [(BASE, 0xff), (TABLE, 0xff)], "since the start");
     }
 }

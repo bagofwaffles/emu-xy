@@ -187,8 +187,8 @@ pub struct Counts {
     pub objects: Map<u32, ObjectStat>,
     /// `(who waited, for what)`.
     pub pairs: Map<(u32, u32), PairStat>,
-    /// `(whose line was gone, who had pushed it out)`: the misses and what they made the core
-    /// wait, in the data cache and in the instruction cache.
+    /// `(whose line was gone, who had pushed it out)`, of the [`Miss::Conflict`] misses: how
+    /// many, and what they made the core wait.
     pub evictions: Map<(u32, u32), PairStat>,
     pub sites: Map<u32, SiteStat>,
     /// Cycles of interrupt entries, which belong to no code.
@@ -399,11 +399,11 @@ impl Recorder {
     }
 
     /// Forget the counts and count from here. What the caches held and why is kept, so a line
-    /// first used before this point is no first use after it.
+    /// first used before this point is no first use after it, and so is what was ever used
+    /// ([`Self::touched`]).
     pub(crate) fn start(&mut self, stats: &Stats) {
         self.counts = Counts::default();
         self.base = stats.clone();
-        self.touched.clear();
     }
 
     /// The core was reset: the model's counters, clock and caches start again.
@@ -433,7 +433,8 @@ impl Recorder {
         }
     }
 
-    /// The 32-byte lines the program used since counting started, as (address, bit per byte).
+    /// The 32-byte lines the program used since the recorder was made, as (address, bit per
+    /// byte).
     pub fn touched(&self) -> Vec<(u32, u32)> {
         let mut v: Vec<_> = self.touched.iter().map(|(&l, &m)| (l << 5, m)).collect();
         v.sort_unstable();
@@ -561,8 +562,8 @@ impl Recorder {
     }
 
     /// An access to the priced line `line` through the data (`code`: the instruction) cache,
-    /// which `missed` or not and pushed `victim` out. Returns who had pushed the line out
-    /// before, for a miss caused by that.
+    /// which `missed` or not and pushed `victim` out. For a [`Miss::Conflict`], who had pushed
+    /// the line out.
     pub(crate) fn cached(
         &mut self,
         code: bool,
@@ -605,6 +606,7 @@ impl Recorder {
             o.words_used += u64::from(used.count_ones());
         }
         self.counts.objects.entry(id).or_default().misses[kind as usize] += 1;
+        let by = by.filter(|_| kind == Miss::Conflict);
         if let Some(t) = by {
             self.counts.evictions.entry((id, t)).or_default().misses += 1;
         }
