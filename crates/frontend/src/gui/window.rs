@@ -1,8 +1,7 @@
 //! The window's chrome in egui: a menu bar with every window command and its hotkey, a
-//! status bar (state, guest time, speed, the message), the side panel with four tabs
+//! status bar (state, guest time, speed, the message), the side panel with five tabs
 //! (Monitors, Debugger, Keys: the panel model's sections, `crate::gui::panel`; Storage:
-//! `crate::gui::storage`), resizable and
-//! hidden with Ctrl+D, the debugger's command line pinned at the panel's foot, the help as a
+//! `crate::gui::storage`; Settings: `crate::gui::settings`), hidden with Ctrl+D, the debugger's command line pinned at the panel's foot, the help as a
 //! window of its own, and the column in the middle where the face and the displays are painted
 //! (`crate::gui::face_view`). What a click asks for comes back as [`UiEvent`]s; the window's
 //! loop (`src/bin/emu-xy-gui.rs`) does it, through the same code as the hotkeys.
@@ -28,7 +27,7 @@ pub enum Tab {
     Keys,
     /// The storage browser (View > Storage, [`super::storage`]).
     Storage,
-    /// The firmware and the bootloader (`crate::setup`, `crate::ui::settings_sections`).
+    /// The settings ([`super::settings`]).
     Settings,
 }
 
@@ -52,6 +51,8 @@ pub enum UiEvent {
     LineFocus(bool),
     /// The Storage tab, or a storage item of the menus.
     Storage(super::storage::StorageEvent),
+    /// The Settings tab.
+    Settings(super::settings::SettingsEvent),
 }
 
 /// The view's switches the menus show checked.
@@ -77,8 +78,8 @@ pub struct Chrome<'a> {
     pub monitors: &'a [Section],
     pub debugger: &'a [Section],
     pub keys: &'a [Section],
-    /// The Settings tab's sections.
-    pub settings: &'a [Section],
+    /// The Settings tab's page (needed while it is the tab shown).
+    pub settings: Option<&'a super::settings::SettingsView>,
     /// The Storage tab's state (`None`: the tab is not offered).
     pub storage: Option<&'a mut super::storage::StorageView>,
     /// The debugger's last error or output, and its colour.
@@ -97,9 +98,6 @@ pub struct Chrome<'a> {
     pub debugger_to_top: bool,
     /// How long the start-up phase in the status has been shown (`crate::gui::startup`).
     pub startup_elapsed: std::time::Duration,
-    /// The first-run card's lines (`crate::bootsrc::SettingsView::welcome`), while the window
-    /// shows the test pattern for want of a setup; under a start-up card if there is one.
-    pub welcome: Option<&'a [(String, bool)]>,
     /// The meter drawn live and the audio view.
     pub live: panel::Live<'a>,
     /// The menu bar drawn in the window (not on macOS: the menus are the system's,
@@ -298,6 +296,15 @@ fn side(ui: &mut Ui, c: &mut Chrome, d: &mut Drawn) {
         }
         return;
     }
+    if c.tab == Tab::Settings {
+        if let Some(v) = c.settings {
+            let menus = super::menu::tree(&menu_state(c));
+            let mut ev = Vec::new();
+            super::settings::show(ui, v, &super::settings::shortcuts(&menus), &mut ev);
+            d.events.extend(ev.into_iter().map(UiEvent::Settings));
+        }
+        return;
+    }
     let mut ev = Vec::new();
     if c.tab == Tab::Debugger {
         egui::Panel::bottom("command-line")
@@ -308,8 +315,7 @@ fn side(ui: &mut Ui, c: &mut Chrome, d: &mut Drawn) {
     let (secs, salt) = match c.tab {
         Tab::Monitors => (c.monitors, panel::SHADED),
         Tab::Debugger => (c.debugger, "debugger"),
-        Tab::Keys | Tab::Storage => (c.keys, "keys"),
-        Tab::Settings => (c.settings, "settings"),
+        Tab::Keys | Tab::Storage | Tab::Settings => (c.keys, "keys"),
     };
     let mut area = egui::ScrollArea::vertical()
         .id_salt(salt)
@@ -439,9 +445,6 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
     let scale = c.scale.max(1) as f32;
     if let Some(u) = &c.status.startup {
         super::startup::card(&ctx, d.column, u, c.startup_elapsed, scale);
-    } else if let Some(lines) = c.welcome {
-        let title = crate::bootsrc::WELCOME_TITLE;
-        super::startup::welcome(&ctx, d.column, title, lines, scale);
     }
     if let Some(lines) = c.help {
         help(&ctx, lines, &mut d.events);
@@ -572,7 +575,7 @@ mod tests {
                         monitors: &s.monitors,
                         debugger: &s.debugger,
                         keys: &[],
-                        settings: &[],
+                        settings: None,
                         storage: Some(&mut s.storage),
                         note: None,
                         prompt: "master >",
@@ -584,7 +587,6 @@ mod tests {
                         switches: Switches::default(),
                         debugger_to_top: false,
                         startup_elapsed: std::time::Duration::ZERO,
-                        welcome: None,
                         live: panel::Live::default(),
                         menu_bar: s.menu_bar,
                     };

@@ -183,32 +183,6 @@ pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Durat
     });
 }
 
-/// The welcome card's width at UI scale 1, points.
-const WELCOME_W: f32 = 520.0;
-
-/// The first-run card (`crate::bootsrc::SettingsView::welcome`): a title and its lines, each
-/// with whether it is done (grey) or still to do (white), over the middle of `column`.
-pub fn welcome(
-    ctx: &egui::Context,
-    column: egui::Rect,
-    title: &str,
-    lines: &[(String, bool)],
-    scale: f32,
-) {
-    card_frame(ctx, column, "welcome card", WELCOME_W, scale, |ui, _| {
-        ui.label(
-            RichText::new(title)
-                .heading()
-                .strong()
-                .color(rgb(pal::WHITE)),
-        );
-        for (l, done) in lines {
-            let c = if *done { pal::GREY } else { pal::WHITE };
-            ui.add(egui::Label::new(RichText::new(l).color(rgb(c))).wrap());
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

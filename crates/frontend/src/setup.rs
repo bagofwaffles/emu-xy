@@ -152,6 +152,11 @@ impl Setup {
 
     /// What is missing before the window can run the setup: `None` when nothing is.
     pub fn missing(&self) -> Option<String> {
+        self.missing_with(board::boot::installed().is_some())
+    }
+
+    /// [`Setup::missing`], `waffle_boot` saying whether waffle-boot is downloaded.
+    pub fn missing_with(&self, waffle_boot: bool) -> Option<String> {
         let Some(fw) = &self.firmware else {
             return Some("import a firmware folder".into());
         };
@@ -162,7 +167,7 @@ impl Setup {
             ));
         }
         match self.boot_source() {
-            Some(BootSource::WaffleBoot) if board::boot::installed().is_none() => {
+            Some(BootSource::WaffleBoot) if !waffle_boot => {
                 Some("download waffle-boot, or choose another bootloader".into())
             }
             Some(BootSource::Bootloader(p) | BootSource::Flash(p)) if !p.is_file() => {

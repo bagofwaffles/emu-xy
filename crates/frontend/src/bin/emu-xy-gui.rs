@@ -23,6 +23,7 @@ use board::{BoardFile, Tier};
 use devices::script::{Event, Input};
 use eframe::egui;
 use frontend::audio::AudioOut;
+use frontend::bootsrc::{Desk, Mode, Pick, Source};
 use frontend::capture;
 use frontend::debug::DebugCommand;
 use frontend::debugger::{self, DebuggerUi, Edit};
@@ -32,6 +33,7 @@ use frontend::fast_start::{self, FastStart};
 use frontend::gui::face_view::{self, FaceView};
 use frontend::gui::menu;
 use frontend::gui::panel::{self, PanelEvent};
+use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
 use frontend::gui::storage::{StorageEvent, StorageView};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
@@ -47,7 +49,7 @@ use frontend::platform::LEDS;
 use frontend::runner::{
     self, AudioSink, Command, CommandLink, Published, RunConfig, Start, Startup,
 };
-use frontend::settings::{self, Settings};
+use frontend::settings::{self, Category, Change, Key, MidiIn, Prefs, Settings};
 use frontend::storage::StorageCommand;
 use frontend::ui::{self, Hotkey, PanelButton};
 use frontend::view::{self, Orientation, ViewOpts};
@@ -56,6 +58,9 @@ const HELP: &str = "\
 emu-xy-gui: the OP-XY emulator window (docs/frontend.md)
 
 usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
+
+Most of the window's options are also in its Settings tab, which remembers them; an option given
+here wins for this run and is not remembered.
 
   --board PATH           run the OS board of this board file (`[os]`, as `emu-xy run`)
   --flash PATH           boot from this SPI flash image (1 MiB, a unit's dump) instead of the board
@@ -161,24 +166,16 @@ struct Args {
     ui_scale: u32,
     /// `--density`; `None`: the screen's.
     density: Option<u32>,
-    /// `--display-zoom`; `None`: as saved (`settings.txt`), else the default.
-    display_zoom: Option<ui::DisplayZoom>,
     no_panel: bool,
     /// `--tab storage`: the side panel starts on the Storage tab.
     start_storage: bool,
     /// `--tab settings`.
     start_settings: bool,
-    orientation: Orientation,
-    swap_rb: bool,
-    invert: bool,
     config: Option<PathBuf>,
     dump_config: bool,
-    /// `--capture-dir`: where screenshots and videos go.
-    capture_dir: Option<PathBuf>,
     no_audio: bool,
     audio_lead_ms: u64,
     no_midi: bool,
-    midi_in: Option<String>,
     midi_out: Option<String>,
     usb_midi: bool,
     usb_audio: bool,
@@ -218,6 +215,23 @@ struct Args {
     rewind: Option<frontend::rewind::RewindConfig>,
     /// `--history N`: each core's last N executed pcs.
     history: Option<usize>,
+    /// The options that are also settings, for `frontend::settings::Prefs`; what they say is
+    /// put in the fields above by [`Args::use_settings`].
+    given: Vec<Change>,
+    /// `--window-settings` (internal): the emulator process of a window, which takes the
+    /// window's settings file under its options.
+    window_settings: bool,
+}
+
+impl Args {
+    /// Take the settings the emulator is started with (the command line's own are in them).
+    fn use_settings(&mut self, s: &Settings) {
+        self.no_audio = !s.sound;
+        self.audio_lead_ms = s.audio_delay_ms;
+        self.usb_midi = s.usb_midi;
+        self.unthrottled = !s.real_time;
+        self.no_fast_start = !s.fast_start;
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -225,20 +239,14 @@ fn parse_args() -> Result<Args, String> {
         scale: None,
         ui_scale: 1,
         density: None,
-        display_zoom: None,
         no_panel: false,
         start_storage: false,
         start_settings: false,
-        orientation: Orientation::Landscape,
-        swap_rb: false,
-        invert: false,
         config: None,
         dump_config: false,
-        capture_dir: None,
         no_audio: false,
         audio_lead_ms: 80,
         no_midi: false,
-        midi_in: None,
         midi_out: None,
         usb_midi: false,
         usb_audio: false,
@@ -265,6 +273,8 @@ fn parse_args() -> Result<Args, String> {
         watch_images: false,
         rewind: None,
         history: None,
+        given: Vec::new(),
+        window_settings: false,
     };
     let mut rewind = frontend::rewind::RewindConfig::default();
     let mut rewind_on = false;
@@ -285,9 +295,10 @@ fn parse_args() -> Result<Args, String> {
                 a.ui_scale = val("--ui-scale")?
                     .parse()
                     .map_err(|e| format!("--ui-scale: {e}"))?;
-                if !(1..=4).contains(&a.ui_scale) {
+                if !(1..=settings::MAX_TEXT_SIZE).contains(&a.ui_scale) {
                     return Err("--ui-scale: 1 to 4".into());
                 }
+                a.given.push(Change::TextSize(a.ui_scale));
             }
             "--density" => {
                 let d: u32 = val("--density")?
@@ -300,10 +311,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--display-zoom" => {
                 let v = val("--display-zoom")?;
-                a.display_zoom = Some(
-                    ui::DisplayZoom::parse(&v)
-                        .ok_or(format!("--display-zoom: off, 1, 1.5 or 2, not {v}"))?,
-                );
+                a.given
+                    .push(Change::DisplayUnder(ui::DisplayZoom::parse(&v).ok_or(
+                        format!("--display-zoom: off, 1, 1.5 or 2, not {v}"),
+                    )?));
             }
             "--no-panel" => a.no_panel = true,
             "--tab" => match val("--tab")?.as_str() {
@@ -313,28 +324,39 @@ fn parse_args() -> Result<Args, String> {
                 t => return Err(format!("--tab: monitors, storage or settings, not {t}")),
             },
             "--orientation" => {
-                a.orientation = match val("--orientation")?.as_str() {
-                    "landscape" => Orientation::Landscape,
-                    "panel" => Orientation::Panel,
-                    o => return Err(format!("--orientation: unknown {o}")),
-                }
+                a.given
+                    .push(Change::Direction(match val("--orientation")?.as_str() {
+                        "landscape" => Orientation::Landscape,
+                        "panel" => Orientation::Panel,
+                        o => return Err(format!("--orientation: unknown {o}")),
+                    }))
             }
-            "--swap-rb" => a.swap_rb = true,
-            "--invert" => a.invert = true,
+            "--swap-rb" => a.given.push(Change::SwapRb(true)),
+            "--invert" => a.given.push(Change::Invert(true)),
             "--config" => a.config = Some(val("--config")?.into()),
             "--dump-config" => a.dump_config = true,
-            "--capture-dir" => a.capture_dir = Some(val("--capture-dir")?.into()),
-            "--no-audio" => a.no_audio = true,
-            "--audio-lead-ms" => {
-                a.audio_lead_ms = val("--audio-lead-ms")?
-                    .parse()
-                    .map_err(|e| format!("--audio-lead-ms: {e}"))?
+            "--capture-dir" => {
+                let d = PathBuf::from(val("--capture-dir")?);
+                a.given.push(Change::Screenshots(Some(d.clone())));
+                a.given.push(Change::Videos(Some(d)));
             }
+            "--no-audio" => a.given.push(Change::Sound(false)),
+            "--audio-lead-ms" => a.given.push(Change::AudioDelay(
+                val("--audio-lead-ms")?
+                    .parse()
+                    .map_err(|e| format!("--audio-lead-ms: {e}"))?,
+            )),
             "--no-midi" => a.no_midi = true,
-            "--midi-in" => a.midi_in = Some(val("--midi-in")?),
+            "--midi-in" => {
+                let n = val("--midi-in")?;
+                a.given.push(Change::MidiIn(MidiIn::Named(n)));
+            }
             "--midi-out" => a.midi_out = Some(val("--midi-out")?),
             "--list-ports" => a.list_ports = true,
-            "--usb-midi" => a.usb_midi = true,
+            "--usb-midi" => {
+                a.usb_midi = true;
+                a.given.push(Change::UsbMidi(true));
+            }
             "--usb-audio" => a.usb_audio = true,
             "--board" => a.board = Some(val("--board")?.into()),
             o @ ("--flash" | "--bootloader") => {
@@ -350,11 +372,17 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("--fake-speed: {e}"))?;
                 a.fake_speed = Some(r);
             }
-            "--unthrottled" => a.unthrottled = true,
+            "--unthrottled" => a.given.push(Change::RealTime(false)),
             "--snapshot" => a.snapshot = val("--snapshot")?.into(),
             "--record" => a.record = Some(val("--record")?.into()),
-            "--boot-from-reset" => a.boot_from_reset = true,
-            "--no-fast-start" => a.no_fast_start = true,
+            "--boot-from-reset" => {
+                a.boot_from_reset = true;
+                a.given.push(Change::FastStart(true));
+            }
+            "--no-fast-start" => {
+                a.no_fast_start = true;
+                a.given.push(Change::FastStart(false));
+            }
             "--precompile" => a.precompile = true,
             "--scenario" => a.scenario = Some(val("--scenario")?.into()),
             "--single-process" => a.single_process = true,
@@ -380,6 +408,7 @@ fn parse_args() -> Result<Args, String> {
             "--listen" => a.listen = Some(val("--listen")?.into()),
             "--attach" => a.attach = Some(val("--attach")?.into()),
             "--engine" => a.engine = Some(val("--engine")?.into()),
+            "--window-settings" => a.window_settings = true,
             "--watch-images" => a.watch_images = true,
             "--rewind" => rewind_on = true,
             "--history" => {
@@ -424,6 +453,10 @@ fn parse_args() -> Result<Args, String> {
     }
     if rewind_on {
         a.rewind = Some(rewind);
+    }
+    // --no-midi opens nothing, whatever --midi-in names
+    if a.no_midi {
+        a.given.push(Change::MidiIn(MidiIn::Off));
     }
     Ok(a)
 }
@@ -528,10 +561,27 @@ fn run(t0: Instant) -> Result<(), String> {
     if args.listen.is_some() || args.attach.is_some() || args.engine.is_some() {
         return Err("--listen, --attach and --engine need Unix sockets (macOS, Linux)".into());
     }
+    // The settings: the file's under the command line's. An emulator process takes them when a
+    // window started it, so that a restart takes up what changed; a --listen one is its command
+    // line's alone.
+    let settings_path = settings::settings_path();
+    let (file, bad_settings) =
+        if args.listen.is_none() && (args.engine.is_none() || args.window_settings) {
+            Settings::load(settings_path.as_deref())
+        } else {
+            Default::default()
+        };
+    let prefs = Prefs::new(file, std::mem::take(&mut args.given), settings_path);
+    args.use_settings(prefs.now());
     // Without --board (and not --fake, an emulator process or an attached window) the window
     // runs what its Settings tab set up (`frontend::setup`): the board file it writes from it,
     // or, while something is missing, the fake pattern with the Settings tab open.
-    let board_given = args.board.clone();
+    let mode = match &args.board {
+        _ if args.attach.is_some() => Mode::Attached,
+        Some(b) => Mode::Board(b.clone()),
+        None if args.fake => Mode::Fake,
+        None => Mode::Setup,
+    };
     let setup_dir = board::boot::config_dir();
     let setup = setup_dir
         .as_deref()
@@ -620,9 +670,6 @@ fn run(t0: Instant) -> Result<(), String> {
     }
     // The map: --config, else the key editor's file (if it reads), else the built-in table.
     let user_map = keymap::user_map_path();
-    // what the window remembers (the audio view, the display's zoom)
-    let settings_path = settings::settings_path();
-    let saved = Settings::load(settings_path.as_deref());
     let map = match &args.config {
         Some(p) => {
             let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -647,6 +694,11 @@ fn run(t0: Instant) -> Result<(), String> {
         return Ok(());
     }
     let mapper = Mapper::new(map);
+    let note = (!bad_settings.is_empty()).then(|| {
+        let m = format!("settings.txt: {}", bad_settings.join("; "));
+        eprintln!("emu-xy-gui: {m}");
+        (m, Instant::now())
+    });
 
     let shared = Arc::new(Mutex::new(Published::default()));
     let (tx, rx) = channel::<Command>();
@@ -672,6 +724,7 @@ fn run(t0: Instant) -> Result<(), String> {
             } else {
                 let mut fwd: Vec<String> = std::env::args().skip(1).collect();
                 fwd.extend(setup_extra.iter().cloned());
+                fwd.push("--window-settings".into());
                 let exe = std::env::current_exe().map_err(|e| format!("emulator process: {e}"))?;
                 let p = frontend::remote::Spawned::start(
                     exe,
@@ -728,32 +781,21 @@ fn run(t0: Instant) -> Result<(), String> {
     // and the window (and a fast start's first frame) does not wait for it; the ports join
     // the loop when they are open.
     let (midi_tx, midi_rx) = channel::<Vec<u8>>();
-    let midi_want = MidiWant {
-        no_midi: args.no_midi,
-        midi_in: args.midi_in.clone(),
-        midi_out: args.midi_out.clone(),
-        usb_midi: args.usb_midi,
-    };
-    let usb_tx = link.clone();
-    let midi_open = Some(
-        std::thread::Builder::new()
-            .name("emu-xy midi".into())
-            .spawn(move || open_midi(&midi_want, &midi_tx, usb_tx))
-            .map_err(|e| format!("MIDI thread: {e}"))?,
-    );
+    let midi_open = Some(spawn_midi(
+        MidiWant::new(&args, prefs.now()),
+        Midi::default(),
+        midi_tx.clone(),
+        link.clone(),
+    )?);
 
-    let opts = ViewOpts {
-        orientation: args.orientation,
-        swap_rb: args.swap_rb,
-        invert: args.invert,
-    };
+    let opts = view_opts(prefs.now());
     // The window is sized in points; the picture and the layout are in device pixels (points
     // times the density), so that a 2x screen shows one picture pixel per device pixel.
     let geo = ui::Geometry {
         orientation: opts.orientation,
-        ui: args.ui_scale,
+        ui: prefs.now().text_size,
         density: args.density.unwrap_or(1),
-        zoom: args.display_zoom.or(saved.display_zoom).unwrap_or_default(),
+        zoom: prefs.now().zoom(),
         panel: !args.no_panel,
     };
     let (w0, h0) = ui::natural_size(
@@ -780,29 +822,39 @@ fn run(t0: Instant) -> Result<(), String> {
     let keys = Arc::new(Mutex::new(VecDeque::new()));
     let stop_waker = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let meter_shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let boot_source = board.as_ref().map(BoardFile::boot);
+    let desk = Desk::new(
+        mode,
+        setup_dir,
+        setup,
+        prefs,
+        boot_source.as_ref(),
+        waffle_boot_version(),
+    );
     let gui = Gui {
         args,
         t0,
         link,
         shared: shared.clone(),
         emu: Some(emu),
-        boot_source: board.as_ref().map(BoardFile::boot),
+        boot_source,
         downloader: Default::default(),
-        setup,
-        setup_dir,
-        board_given,
+        desk,
+        desk_at: Instant::now(),
         importer: Default::default(),
         settings_on: open_settings,
-        auto_applied: false,
-        settings_sections: Vec::new(),
         stop_shown: false,
         audio,
         mapper,
         user_map,
         saved_at,
         record_path,
+        midi_tx,
         midi_rx,
         midi_open,
+        midi_again: false,
+        midi_ports: Default::default(),
+        ports_asked: false,
         midi: Some(Midi::default()),
         opts,
         geo,
@@ -817,8 +869,6 @@ fn run(t0: Instant) -> Result<(), String> {
         ),
         mon: Monitor::new(),
         meter: MeterView::new(),
-        settings: saved,
-        settings_path,
         meter_shown: meter_shown.clone(),
         native_menu: None,
         dbg: DebuggerUi::new(),
@@ -843,7 +893,7 @@ fn run(t0: Instant) -> Result<(), String> {
         volume_sync: VolumeSync::new(mark_ns),
         last_saved: None,
         seen_video_saved: None,
-        note: None,
+        note,
         monitors: Vec::new(),
         debugger: Vec::new(),
         keys_sections: Vec::new(),
@@ -1032,17 +1082,13 @@ struct Gui {
     /// (`frontend::bootsrc`).
     boot_source: Option<board::boot::BootSource>,
     downloader: frontend::bootsrc::Downloader,
-    /// The Settings tab (`frontend::setup`): its choices, its folder (the per-user folder),
-    /// the `--board` the window was given (then the firmware is that board file's), the
-    /// firmware import, whether the tab is shown, its sections.
-    setup: frontend::setup::Setup,
-    setup_dir: Option<PathBuf>,
-    board_given: Option<PathBuf>,
+    /// The Settings tab (`frontend::gui::settings`): the settings and the setup, which the
+    /// menus and the hotkeys change too ([`Gui::change`]), when it last looked at the disk, the
+    /// firmware import, whether the tab is shown.
+    desk: Desk,
+    desk_at: Instant,
     importer: frontend::setup::Importer,
     settings_on: bool,
-    /// The first run's setup was applied by itself once (`Gui::poll_download`).
-    auto_applied: bool,
-    settings_sections: Vec<ui::Section>,
     /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
     stop_shown: bool,
     audio: Option<AudioOut>,
@@ -1050,9 +1096,16 @@ struct Gui {
     user_map: Option<PathBuf>,
     saved_at: String,
     record_path: PathBuf,
+    midi_tx: Sender<Vec<u8>>,
     midi_rx: Receiver<Vec<u8>>,
     midi_open: Option<JoinHandle<Midi>>,
+    /// The MIDI settings changed while the ports were being opened: open them again.
+    midi_again: bool,
     midi: Option<Midi>,
+    /// The computer's MIDI inputs, for the Settings tab (looked at on a thread when its page
+    /// is opened).
+    midi_ports: Arc<Mutex<Option<Vec<String>>>>,
+    ports_asked: bool,
     opts: ViewOpts,
     geo: ui::Geometry,
     board_name: Option<String>,
@@ -1062,9 +1115,6 @@ struct Gui {
     enlarged: (u32, u32, Vec<u32>),
     mon: Monitor,
     meter: MeterView,
-    /// What the window remembers (`settings.txt`) and where.
-    settings: Settings,
-    settings_path: Option<PathBuf>,
     /// The Audio section is on screen (the waker wakes the window for the meter only then).
     meter_shown: Arc<std::sync::atomic::AtomicBool>,
     /// The macOS menu bar (`None` elsewhere, or when it could not be built: the menus are then
@@ -1185,14 +1235,11 @@ impl eframe::App for Gui {
         let startup_elapsed = self
             .phase_clock
             .elapsed(self.snap.status.startup.as_ref(), Instant::now());
-        let welcome = self.first_run().then(|| self.settings_view().welcome());
-        if self.tab() == Tab::Settings {
-            self.settings_sections = ui::settings_sections(&self.settings_view());
-            if self.downloader.busy()
-                || matches!(self.importer.state(), frontend::setup::Import::Busy(..))
-            {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
+        let settings_page = self.on_settings().then(|| self.settings_view());
+        if self.downloader.busy()
+            || matches!(self.importer.state(), frontend::setup::Import::Busy(..))
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         let mut chrome = window::Chrome {
             status: &self.snap.status,
@@ -1202,7 +1249,7 @@ impl eframe::App for Gui {
             monitors: &self.monitors,
             debugger: &self.debugger,
             keys: &self.keys_sections,
-            settings: &self.settings_sections,
+            settings: settings_page.as_ref(),
             storage: Some(&mut self.storage),
             note: note.as_ref().map(|(n, c)| (n.as_str(), *c)),
             prompt: &prompt,
@@ -1221,10 +1268,9 @@ impl eframe::App for Gui {
             },
             debugger_to_top: std::mem::take(&mut self.dbg.to_top),
             startup_elapsed,
-            welcome: welcome.as_deref(),
             live: panel::Live {
                 meter: Some(&self.meter),
-                audio_view: self.settings.audio_view,
+                audio_view: self.desk.prefs.now().audio_view,
                 now_s: Some(self.start.elapsed().as_secs_f64()),
             },
             menu_bar: self.native_menu.is_none(),
@@ -1314,14 +1360,20 @@ impl eframe::App for Gui {
         }
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // The keys are the window's own (from winit, `RawKeys`). egui gets them only while the
         // debugger's command line has the keyboard, for its text, and then not those the
         // window handles itself (Enter, Escape, Tab, Up, Down) nor any with Ctrl (the
-        // hotkeys); otherwise none, so that Tab, Space and Enter never move egui's focus or
+        // hotkeys), and while the Settings page has it (`page::takes_key`: Tab moves it
+        // there); otherwise none, so that Tab, Space and Enter never move egui's focus or
         // press its widgets.
         let line = self.dbg.focused;
+        let settings = self.on_settings();
+        let on_page = settings && page::has_keyboard(ctx);
         raw.events.retain(|e| match e {
+            egui::Event::Key { key, modifiers, .. } if settings => {
+                page::takes_key(on_page, *key == egui::Key::Tab, modifiers.ctrl)
+            }
             egui::Event::Key { key, modifiers, .. } => {
                 use egui::Key as K;
                 line && !modifiers.ctrl
@@ -1330,7 +1382,7 @@ impl eframe::App for Gui {
                         K::Enter | K::Escape | K::Tab | K::ArrowUp | K::ArrowDown
                     )
             }
-            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line,
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line || on_page,
             _ => true,
         });
     }
@@ -1345,17 +1397,54 @@ impl Gui {
         self.lines_at = Instant::now() - Duration::from_secs(1);
     }
 
-    /// Write `settings.txt`; a failure is said in the status bar.
-    fn save_settings(&mut self) {
-        let Some(p) = self.settings_path.as_deref() else {
-            return;
-        };
-        if let Err(e) = self.settings.save(p) {
-            self.note = Some((
-                format!("settings: not saved: {}: {e}", p.display()),
-                Instant::now(),
-            ));
+    /// Change a setting: the one way for the Settings tab, the menus and the hotkeys. It is
+    /// saved, and what can act at once does; the rest waits for a restart
+    /// (`frontend::bootsrc::Desk::waiting`).
+    fn change(&mut self, ctx: &egui::Context, c: &Change) {
+        if let Change::RealTime(on) = c {
+            self.send(Command::SetThrottled(*on));
+            // an attached window's emulator is not this window's to remember
+            if self.desk.mode == Mode::Attached {
+                return;
+            }
         }
+        if let Err(e) = self.desk.prefs.set(c) {
+            eprintln!("emu-xy-gui: {e}");
+            self.note = Some((e, Instant::now()));
+        }
+        let p = self.desk.prefs.now();
+        self.opts = view_opts(p);
+        (self.geo.orientation, self.geo.zoom) = (p.orientation, p.zoom());
+        if self.geo.ui != p.text_size {
+            self.geo.ui = p.text_size;
+            frontend::gui::style(ctx, p.text_size);
+        }
+        if c.key() == Key::MidiIn {
+            self.open_midi();
+        }
+        self.redraw = true;
+        self.refresh();
+        ctx.request_repaint();
+    }
+
+    /// Open the MIDI ports the settings name, on a thread, in place of those open (the USB
+    /// ports stay as they are if they are still wanted).
+    fn open_midi(&mut self) {
+        if self.midi_open.is_some() {
+            self.midi_again = true;
+            return;
+        }
+        let have = self.midi.take().unwrap_or_default();
+        let want = MidiWant::new(&self.args, self.desk.prefs.now());
+        match spawn_midi(want, have, self.midi_tx.clone(), self.link.clone()) {
+            Ok(h) => self.midi_open = Some(h),
+            Err(e) => self.note = Some((e, Instant::now())),
+        }
+    }
+
+    /// Whether the Settings page is on screen.
+    fn on_settings(&self) -> bool {
+        self.geo.panel && self.tab() == Tab::Settings
     }
 
     /// The menus as they are now (the macOS menu bar is built from this at the start).
@@ -1373,7 +1462,7 @@ impl Gui {
                 help: self.help_on,
                 attached: self.emu.as_ref().is_some_and(Emu::attached),
             },
-            audio_view: self.settings.audio_view,
+            audio_view: self.desk.prefs.now().audio_view,
         })
     }
 
@@ -1462,6 +1551,9 @@ impl Gui {
     ) {
         let was_focused = self.dbg.focused;
         let was_editing = self.editor.on;
+        let settings = self.on_settings();
+        let on_page = settings && page::has_keyboard(ctx);
+        let mut to_page = false;
         let raw: Vec<KeyIn> = self
             .keys
             .lock()
@@ -1493,6 +1585,11 @@ impl Gui {
                 continue;
             }
             let (name, ctrl, shift) = (k.name, k.ctrl, k.shift);
+            // the Settings page has the keyboard, or Tab gives it: egui works its controls
+            if settings && page::takes_key(on_page, name == "Tab", ctrl) {
+                to_page = true;
+                continue;
+            }
             // where the key goes (`ui::route_key`): a hotkey, the debugger's command line, the
             // key editor or the machine; Escape is a key like any other
             let route = ui::route_key(name, ctrl, shift, self.dbg.focused, self.editor.on);
@@ -1537,9 +1634,9 @@ impl Gui {
                 }
             }
         }
-        // the command line or the key editor took the keyboard: the device's held keys are
-        // released
-        if (self.dbg.focused && !was_focused) || (self.editor.on && !was_editing) {
+        // the command line, the key editor or the Settings page took the keyboard: the device's
+        // held keys are released
+        if (self.dbg.focused && !was_focused) || (self.editor.on && !was_editing) || to_page {
             for name in std::mem::take(&mut self.held) {
                 if let Some(i) = self.mapper.host_key(&name, false) {
                     inputs.push(i);
@@ -1571,35 +1668,24 @@ impl Gui {
             }
             Some(Hotkey::Replay) => self.send(Command::StartReplay(self.record_path.clone())),
             Some(Hotkey::TogglePause) => self.send(Command::TogglePause),
-            Some(Hotkey::ToggleThrottle) => self.send(Command::SetThrottled(!status.throttled)),
+            Some(Hotkey::ToggleThrottle) => self.change(ctx, &Change::RealTime(!status.throttled)),
             Some(Hotkey::CycleOrientation) => {
-                self.opts.orientation = match self.opts.orientation {
+                let o = match self.opts.orientation {
                     Orientation::Landscape => Orientation::Panel,
                     Orientation::Panel => Orientation::Landscape,
                 };
-                self.geo.orientation = self.opts.orientation;
-                self.redraw = true;
-                self.refresh();
+                self.change(ctx, &Change::Direction(o));
             }
             Some(Hotkey::CycleZoom) => {
-                self.geo.zoom = self.geo.zoom.next();
-                self.settings.display_zoom = Some(self.geo.zoom);
-                self.save_settings();
-                self.refresh();
+                self.change(ctx, &Change::DisplayUnder(self.geo.zoom.next()));
             }
             Some(Hotkey::TogglePanel) => {
                 // the window keeps its size: the face takes the panel's room, or gives it back
                 self.geo.panel = !self.geo.panel;
                 self.refresh();
             }
-            Some(Hotkey::SwapRb) => {
-                self.opts.swap_rb = !self.opts.swap_rb;
-                self.redraw = true;
-            }
-            Some(Hotkey::Invert) => {
-                self.opts.invert = !self.opts.invert;
-                self.redraw = true;
-            }
+            Some(Hotkey::SwapRb) => self.change(ctx, &Change::SwapRb(!self.opts.swap_rb)),
+            Some(Hotkey::Invert) => self.change(ctx, &Change::Invert(!self.opts.invert)),
             Some(Hotkey::ToggleHelp) => self.help_on = !self.help_on,
             Some(Hotkey::Screenshot) if shift => actions.push(PanelButton::ShotWindow),
             Some(Hotkey::Screenshot) => actions.push(PanelButton::ShotDisplay),
@@ -1660,10 +1746,7 @@ impl Gui {
         match e {
             UiEvent::Hotkey(h, shift) => self.hotkey(ctx, Some(h), shift, actions, quit),
             UiEvent::Panel(PanelEvent::Button(b)) => actions.push(b),
-            UiEvent::Panel(PanelEvent::AudioView(v)) => {
-                self.settings.audio_view = v;
-                self.save_settings();
-            }
+            UiEvent::Panel(PanelEvent::AudioView(v)) => self.change(ctx, &Change::AudioView(v)),
             UiEvent::Panel(PanelEvent::Fold(t)) => {
                 self.dbg.set_fold(&t, None);
                 self.refresh();
@@ -1719,6 +1802,7 @@ impl Gui {
             UiEvent::LoadSnapshotFrom(p) => self.send(Command::LoadSnapshot(p)),
             UiEvent::ReplayFrom(p) => self.send(Command::StartReplay(p)),
             UiEvent::Storage(ev) => self.storage_event(ev),
+            UiEvent::Settings(ev) => self.settings_event(ctx, ev, actions, quit),
             UiEvent::Dropped(files) => {
                 // a snapshot loads; an input script replays; anything else goes to the
                 // storage while its tab is shown
@@ -1946,6 +2030,10 @@ impl Gui {
                     // the emulator process ended: start it again (attach again), then the
                     // bootloader's restart on the new one
                     msg = emu.restart(&self.link, &self.shared);
+                    if emu.spawned() && !emu.ended() {
+                        // the new process read the settings
+                        self.desk.settings_taken();
+                    }
                     // the new emulator knows nothing of the debugger's view
                     self.dbg.names_asked = false;
                     if self.dbg.open {
@@ -1971,7 +2059,7 @@ impl Gui {
                 msg
             }
             PanelButton::ShotDisplay => {
-                let dir = capture::pictures_dir(self.args.capture_dir.as_deref());
+                let dir = self.folder(Folder::Screenshots);
                 match &self.last_frame {
                     Some(f) => saved(
                         &mut self.last_saved,
@@ -1983,7 +2071,7 @@ impl Gui {
             PanelButton::ShotWindow => {
                 // the renderer reads the window's pixels after this frame; the callback saves
                 // them (device pixels) and says so
-                let dir = capture::pictures_dir(self.args.capture_dir.as_deref());
+                let dir = self.folder(Folder::Screenshots);
                 let tx = self.shots.0.clone();
                 let c = ctx.clone();
                 ctx.request_screenshot(move |img| {
@@ -2014,7 +2102,7 @@ impl Gui {
                 "video: stopping".into()
             }
             PanelButton::Video => {
-                let dir = capture::movies_dir(self.args.capture_dir.as_deref());
+                let dir = self.folder(Folder::Videos);
                 let stamp = capture::stamp(std::time::SystemTime::now());
                 let base =
                     capture::free_path(&dir, "emu-xy-video", &stamp, "mp4").with_extension("");
@@ -2039,70 +2127,6 @@ impl Gui {
                     String::new()
                 }
             }
-            PanelButton::FetchWaffleBoot => {
-                self.downloader.start(cli::fetch::LATEST_URL);
-                "waffle-boot: downloading the latest release".into()
-            }
-            PanelButton::PickBootloader | PanelButton::PickFlash => {
-                use frontend::setup::BootChoice;
-                let flash = a == PanelButton::PickFlash;
-                let picked = if flash {
-                    rfd::FileDialog::new()
-                        .set_title("A unit's SPI flash image (1 MiB)")
-                        .add_filter("flash image", &["bin"])
-                        .pick_file()
-                } else {
-                    rfd::FileDialog::new()
-                        .set_title("A bootloader (LDR stream)")
-                        .add_filter("LDR stream", &["ldr"])
-                        .pick_file()
-                };
-                match picked {
-                    Some(p) if flash => {
-                        self.setup.flash_file = Some(p.clone());
-                        self.set_choice(BootChoice::Flash(p))
-                    }
-                    Some(p) => {
-                        self.setup.bootloader_file = Some(p.clone());
-                        self.set_choice(BootChoice::Bootloader(p))
-                    }
-                    None => String::new(),
-                }
-            }
-            PanelButton::ImportFirmware => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)")
-                    .pick_folder();
-                match (picked, self.setup_dir.clone()) {
-                    (Some(p), Some(dir)) => match frontend::setup::firmware_root(&p) {
-                        Ok(_) => {
-                            self.importer.start(p, dir);
-                            "firmware: importing".into()
-                        }
-                        Err(e) => format!("firmware: {e}"),
-                    },
-                    (Some(_), None) => format!("firmware: {}", board::boot::NO_CONFIG_DIR),
-                    (None, _) => String::new(),
-                }
-            }
-            PanelButton::BootWaffleBoot => self.set_choice(frontend::setup::BootChoice::WaffleBoot),
-            PanelButton::BootFirmware => self.set_choice(frontend::setup::BootChoice::Firmware),
-            PanelButton::BootFile => match self.setup.bootloader_file.clone() {
-                Some(p) => self.set_choice(frontend::setup::BootChoice::Bootloader(p)),
-                None => String::new(),
-            },
-            PanelButton::BootFlash => match self.setup.flash_file.clone() {
-                Some(p) => self.set_choice(frontend::setup::BootChoice::Flash(p)),
-                None => String::new(),
-            },
-            PanelButton::ApplySettings => self.apply_settings(),
-            PanelButton::OpenFolder => match self.setup_dir.as_deref() {
-                Some(d) => match settings::open_folder(d) {
-                    Ok(()) => format!("opened {}", d.display()),
-                    Err(e) => format!("open folder: {e}"),
-                },
-                None => board::boot::NO_CONFIG_DIR.to_string(),
-            },
             PanelButton::ResetKeys => {
                 self.editor.reset(&mut self.mapper.map);
                 // the file goes, so a later built-in map applies
@@ -2120,8 +2144,10 @@ impl Gui {
         self.refresh();
     }
 
-    /// A finished download or import: say so; a download the emulator stopped for starts it
-    /// again (Apply). The first stop for want of waffle-boot opens the Settings tab.
+    /// A finished download or import: say so. The unit starts by itself only when "Download and
+    /// start" asked for the download, or when it had stopped for want of waffle-boot (its first
+    /// such stop opens the Settings tab). While the Settings page is on screen, the disk is
+    /// looked at twice a second.
     fn poll_download(&mut self) {
         let missing = self
             .boot_source
@@ -2132,44 +2158,44 @@ impl Gui {
             (self.settings_on, self.storage_on, self.geo.panel) = (true, false, true);
             self.editor.set_on(false);
             (self.dbg.open, self.dbg.focused) = (false, false);
+            let _ = self.desk.prefs.set(&Change::Category(Category::Setup));
         }
         let mut msg = None;
         if let Some(r) = self.importer.take() {
             msg = Some(match r {
                 Err(e) => format!("firmware: {e}"),
                 Ok(p) => {
-                    self.setup.firmware = Some(p.clone());
                     let mut ok = format!("firmware: imported to {}", p.display());
                     if let Some(w) = frontend::setup::firmware_warning(&p) {
                         ok = format!("{ok}; {w}");
                     }
-                    self.save_setup(&ok)
+                    said(self.desk.imported(p), &ok)
                 }
             });
         }
         if let Some(r) = self.downloader.take() {
             msg = Some(match r {
-                Err(e) => format!("waffle-boot: {e}"),
-                Ok(f) if missing && self.setup.boot == frontend::setup::BootChoice::WaffleBoot => {
-                    format!("{}; {}", f.describe(), self.apply_settings())
+                Err(e) => {
+                    self.desk.start_after_download(false);
+                    format!("waffle-boot: {e}")
                 }
-                Ok(f) => format!("{}; Apply and restart boots it", f.describe()),
+                Ok(f) => {
+                    let start = self.desk.downloaded(waffle_boot_version())
+                        || (missing && self.desk.chosen() == Source::WaffleBoot);
+                    if start {
+                        format!("{}; {}", f.describe(), self.apply_settings())
+                    } else {
+                        f.describe()
+                    }
+                }
             });
         }
-        // a first run whose setup has just become complete starts the emulator on it: the
-        // window only showed the test pattern, so there is nothing to lose
-        if self.first_run()
-            && !self.auto_applied
-            && self.setup.missing().is_none()
-            && !self.downloader.busy()
-            && !matches!(self.importer.state(), frontend::setup::Import::Busy(..))
-        {
-            self.auto_applied = true;
-            let m = self.apply_settings();
-            msg = Some(match msg {
-                Some(before) => format!("{before}; {m}"),
-                None => m,
-            });
+        if self.on_settings() {
+            if self.desk_at.elapsed() >= Duration::from_millis(500) {
+                self.desk_at = Instant::now();
+                self.desk.refresh(waffle_boot_version());
+            }
+            self.look_at_midi_ports();
         }
         if let Some(m) = msg {
             eprintln!("emu-xy-gui: {m}");
@@ -2177,105 +2203,209 @@ impl Gui {
         }
     }
 
-    /// Whether the window shows the test pattern because the Settings tab's setup is not
-    /// complete (no `--board`, `--fake` or `--attach`, and nothing applied yet): the first-run
-    /// card is shown, and the setup applies by itself once complete.
-    fn first_run(&self) -> bool {
-        self.board_given.is_none()
-            && !self.args.fake
-            && self.args.attach.is_none()
-            && self.boot_source.is_none()
+    /// The computer's MIDI inputs, looked at each time the Audio and MIDI page is opened (on a
+    /// thread: CoreMIDI may take its time), unless the command line said to leave MIDI alone.
+    fn look_at_midi_ports(&mut self) {
+        let shown = self.desk.prefs.now().category == Category::Audio;
+        let no_midi = self.args.no_midi && self.desk.prefs.given(Key::MidiIn);
+        if !shown || no_midi {
+            self.ports_asked = false;
+            return;
+        }
+        if std::mem::replace(&mut self.ports_asked, true) {
+            return;
+        }
+        let ports = self.midi_ports.clone();
+        let _ = std::thread::Builder::new()
+            .name("emu-xy midi ports".into())
+            .spawn(move || {
+                let mut ins = midi_io::port_names().map(|p| p.0).unwrap_or_default();
+                ins.retain(|n| !n.contains(midi_io::USB_PORT));
+                if let Ok(mut p) = ports.lock() {
+                    *p = Some(ins);
+                }
+            });
     }
 
-    /// The Settings tab's view.
-    fn settings_view(&self) -> frontend::bootsrc::SettingsView {
-        use frontend::setup;
-        let fw = self.setup.firmware.as_deref();
-        let disp = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let short = |p: &Path| settings::short_path(p, home.as_deref());
-        let board_mode = self.board_given.is_some();
-        let missing = if board_mode {
-            // the board file names the firmware: only the bootloader choice applies
-            match self.setup.boot_source() {
-                Some(BootSource::WaffleBoot) if board::boot::installed().is_none() => {
-                    Some("download waffle-boot, or choose another bootloader".to_string())
-                }
-                Some(BootSource::Bootloader(p) | BootSource::Flash(p)) if !p.is_file() => {
-                    Some(format!("{} is not there; choose it again", p.display()))
-                }
-                None => Some("choose a bootloader".to_string()),
-                _ => None,
-            }
-        } else {
-            self.setup.missing()
-        };
-        frontend::bootsrc::SettingsView {
-            board: disp(&self.board_given),
-            firmware: fw.map(|p| {
-                let v = setup::firmware_version(p).unwrap_or_else(|| "imported".into());
-                format!("{v}, {}", p.display())
-            }),
-            choice: self.setup.boot.clone(),
-            firmware_bootloader: fw.is_some_and(|p| setup::firmware_bootloader(p).is_file()),
-            bootloader_file: disp(&self.setup.bootloader_file),
-            flash_file: disp(&self.setup.flash_file),
-            running: match &self.boot_source {
-                Some(s) => s.describe(),
-                None => "nothing yet (the test pattern)".into(),
+    /// Where a folder of the Settings tab is.
+    fn folder(&self, f: Folder) -> PathBuf {
+        let p = self.desk.prefs.now();
+        match f {
+            Folder::Screenshots => capture::pictures_dir(p.screenshots_dir.as_deref()),
+            Folder::Videos => capture::movies_dir(p.videos_dir.as_deref()),
+            Folder::Saves => self
+                .args
+                .snapshot
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            Folder::Own => self.desk.dir().map(Path::to_path_buf).unwrap_or_default(),
+        }
+    }
+
+    /// What the Settings page shows.
+    fn settings_view(&self) -> SettingsView {
+        let st = &self.snap.status;
+        let own = self.args.config.as_deref().or(self.user_map.as_deref());
+        SettingsView {
+            download: self.downloader.state(),
+            import: self.importer.state(),
+            stopped: st.stopped.clone(),
+            real_time: match st.stopped {
+                Some(_) => self.desk.prefs.now().real_time,
+                None => st.throttled,
             },
-            missing,
-            can_apply: self
-                .emu
-                .as_ref()
-                .is_some_and(|e| e.spawned() || matches!(e, Emu::Thread(_))),
-            folder: self.setup_dir.as_deref().map(short),
-            pictures: short(&capture::pictures_dir(self.args.capture_dir.as_deref())),
-            movies: short(&capture::movies_dir(self.args.capture_dir.as_deref())),
+            legend: self.help_on,
+            key_map: match own {
+                Some(p) if self.mapper.map != KeyMap::default_map() => {
+                    format!("Your own, {}", p.display())
+                }
+                _ => "The built-in map".into(),
+            },
+            key_map_given: self.args.config.is_some(),
+            midi_ports: self.midi_ports.lock().map(|p| p.clone()).unwrap_or(None),
+            midi_open: match (&self.midi_open, &self.midi) {
+                (None, Some(m)) => Some(m.ins.iter().map(|(n, _)| n.clone()).collect()),
+                _ => None,
+            },
+            screenshots: self.folder(Folder::Screenshots),
+            videos: self.folder(Folder::Videos),
+            saves: self.folder(Folder::Saves),
+            home: std::env::var_os("HOME").map(PathBuf::from),
             cli: std::env::current_exe()
                 .ok()
-                .and_then(|e| settings::cli_beside(&e))
-                .map(|p| p.display().to_string()),
-            ..Default::default()
-        }
-        .with_download(&self.downloader)
-        .with_import(&self.importer)
-    }
-
-    /// A Settings tab choice of bootloader, saved; it applies at Apply.
-    fn set_choice(&mut self, c: frontend::setup::BootChoice) -> String {
-        self.setup.boot = c;
-        self.save_setup("settings: chosen; Apply and restart boots it")
-    }
-
-    /// Write `setup.txt`; `ok` or why it was not saved.
-    fn save_setup(&mut self, ok: &str) -> String {
-        match self.setup_dir.as_deref().map(|d| self.setup.save(d)) {
-            Some(Ok(())) => ok.to_string(),
-            Some(Err(e)) => format!("settings: not saved: {e}"),
-            None => format!("settings: {}", board::boot::NO_CONFIG_DIR),
+                .and_then(|e| settings::cli_beside(&e)),
+            ..SettingsView::new(self.desk.clone())
         }
     }
 
-    /// Apply: start the emulator again on the Settings tab's choices. Without `--board`, on the
-    /// board file written from them; with `--board`, on that file with the chosen bootloader in
-    /// place of its boot source.
-    fn apply_settings(&mut self) -> String {
-        let src = match self.setup.boot_source() {
-            Some(s) => s,
-            None => return "settings: choose a bootloader".into(),
+    /// What the Settings page asked for (the file dialogs run here).
+    fn settings_event(
+        &mut self,
+        ctx: &egui::Context,
+        ev: SettingsEvent,
+        actions: &mut Vec<PanelButton>,
+        quit: &mut bool,
+    ) {
+        let msg = match ev {
+            SettingsEvent::Set(c) => {
+                self.change(ctx, &c);
+                String::new()
+            }
+            SettingsEvent::Pick(s) => match self.desk.pick(s) {
+                (Pick::Chosen, r) => said(r, ""),
+                (Pick::AskFile, _) => self.choose_file(s),
+            },
+            SettingsEvent::ChooseFile(s) => self.choose_file(s),
+            SettingsEvent::Download | SettingsEvent::DownloadAndStart => {
+                self.desk
+                    .start_after_download(ev == SettingsEvent::DownloadAndStart);
+                self.downloader.start(cli::fetch::LATEST_URL);
+                "waffle-boot: asking for the latest release".into()
+            }
+            SettingsEvent::ImportFirmware => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)")
+                    .pick_folder();
+                match (picked, self.desk.dir()) {
+                    (Some(p), Some(dir)) => {
+                        self.importer.start(p, dir.to_path_buf());
+                        "firmware: importing".into()
+                    }
+                    (Some(_), None) => format!("firmware: {}", board::boot::NO_CONFIG_DIR),
+                    (None, _) => String::new(),
+                }
+            }
+            SettingsEvent::Undo => said(self.desk.undo(), "settings: as they were"),
+            SettingsEvent::Restart => self.apply_settings(),
+            SettingsEvent::OpenFolder(f) => {
+                let d = self.folder(f);
+                match settings::open_folder(&d) {
+                    Ok(()) => format!("opened {}", d.display()),
+                    Err(e) => format!("open folder: {e}"),
+                }
+            }
+            SettingsEvent::ChooseFolder(f) => {
+                let picked = rfd::FileDialog::new()
+                    .set_title(if f == Folder::Videos {
+                        "Where videos go"
+                    } else {
+                        "Where screenshots go"
+                    })
+                    .set_directory(self.folder(f))
+                    .pick_folder();
+                match (picked, f) {
+                    (Some(p), Folder::Screenshots) => {
+                        self.change(ctx, &Change::Screenshots(Some(p)))
+                    }
+                    (Some(p), Folder::Videos) => self.change(ctx, &Change::Videos(Some(p))),
+                    _ => {}
+                }
+                String::new()
+            }
+            SettingsEvent::EditKeys => {
+                if !self.editor.on {
+                    actions.push(PanelButton::EditKeys);
+                }
+                String::new()
+            }
+            SettingsEvent::Legend => {
+                self.hotkey(ctx, Some(Hotkey::ToggleHelp), false, actions, quit);
+                String::new()
+            }
         };
-        if self.emu.is_none() {
-            return String::new();
+        if !msg.is_empty() {
+            eprintln!("emu-xy-gui: {msg}");
+            self.note = Some((msg, Instant::now()));
         }
+        ctx.request_repaint();
+    }
+
+    /// The file dialog for a bootloader file or a flash dump; the file is then what the unit
+    /// starts with.
+    fn choose_file(&mut self, s: Source) -> String {
+        let d = rfd::FileDialog::new();
+        let picked = match s {
+            Source::FlashDump => d
+                .set_title("A unit's SPI flash image (1 MiB)")
+                .add_filter("flash image", &["bin"]),
+            _ => d
+                .set_title("A bootloader (LDR stream)")
+                .add_filter("LDR stream", &["ldr"]),
+        }
+        .pick_file();
+        match picked {
+            Some(p) => said(self.desk.chose_file(s, p), ""),
+            None => String::new(),
+        }
+    }
+
+    /// Start the emulator (again) on what the Settings page says: on the board file written
+    /// from the setup, or with `--board` on that file with the chosen boot source in place of
+    /// its own.
+    fn apply_settings(&mut self) -> String {
+        let on_setup = self.desk.on_setup();
+        let given = match &self.desk.mode {
+            Mode::Board(b) => Some(b.clone()),
+            _ => None,
+        };
+        if on_setup || given.is_some() {
+            if let Some(n) = self.desk.needs() {
+                return format!("settings: first {n}");
+            }
+        }
+        // the test pattern again has no boot source
+        let src = self
+            .desk
+            .setup()
+            .boot_source()
+            .filter(|_| on_setup || given.is_some());
         // without --board, the board file written from the choices
-        let board = if self.board_given.is_some() {
-            None
-        } else {
-            let Some(dir) = self.setup_dir.clone() else {
+        let board = if on_setup {
+            let Some(dir) = self.desk.dir() else {
                 return format!("settings: {}", board::boot::NO_CONFIG_DIR);
             };
-            match self.setup.write_board(&dir) {
+            match self.desk.setup().write_board(dir) {
                 Ok(board) => {
                     // the volume waits for this board's fast-start mark, not the test
                     // pattern's (0), so the boot that writes the fast-start file is untouched
@@ -2288,51 +2418,65 @@ impl Gui {
                 }
                 Err(e) => return format!("settings: {e}"),
             }
+        } else {
+            None
         };
+        let before = (self.args.no_audio, self.args.audio_lead_ms);
+        self.args.use_settings(self.desk.prefs.now());
         let (msg, started) = match self.emu.as_mut() {
-            Some(Emu::Thread(_)) => match self.restart_thread(&src, board) {
-                Ok(m) => (m, true),
-                Err(e) => (format!("settings: {e}"), false),
-            },
+            Some(Emu::Thread(_)) => {
+                let audio = before != (self.args.no_audio, self.args.audio_lead_ms);
+                match self.restart_thread(src.as_ref(), board.or(given), audio) {
+                    Ok(m) => (m, true),
+                    Err(e) => (format!("settings: {e}"), false),
+                }
+            }
             // a process this window started, or a listening one (unix only)
             #[cfg(unix)]
             Some(emu) => {
-                let m = match &board {
-                    Some(b) => emu.respawn(&self.link, &self.shared, None, Some(b)),
-                    None => emu.respawn(&self.link, &self.shared, Some(&src), None),
-                };
+                let src = src.as_ref().filter(|_| given.is_some());
+                let m = emu.respawn(&self.link, &self.shared, src, board.as_deref());
                 (m, emu.spawned())
             }
             None => return String::new(),
         };
         self.dbg.names_asked = false;
         if started {
-            eprintln!("emu-xy-gui: boot source: {}", src.describe());
-            self.boot_source = Some(src);
+            if let Some(s) = &src {
+                eprintln!("emu-xy-gui: boot source: {}", s.describe());
+            }
+            self.boot_source = src;
+            self.desk.started();
+            // pacing as it is in the window, whatever the emulator's own arguments say
+            self.send(Command::SetThrottled(self.desk.prefs.now().real_time));
+            self.open_midi();
         }
         msg
     }
 
     /// Apply for an emulator on a thread of this process (`--single-process`, and always on
-    /// Windows): stop the thread, then start a new one on `board` (the Settings tab's board
-    /// file) or on the `--board` file with `src` as its boot source, as a started-again
-    /// emulator process would. The window keeps its audio device; the commands go to the new
-    /// thread's channel.
+    /// Windows): stop the thread, then start a new one on `path` (the Settings tab's board file,
+    /// or the `--board` file with `src` as its boot source; `None`: the test pattern), as a
+    /// started-again emulator process would. The window keeps its audio device unless `audio`
+    /// (the sound or its delay changed); the commands go to the new thread's channel.
     fn restart_thread(
         &mut self,
-        src: &BootSource,
-        board: Option<PathBuf>,
+        src: Option<&BootSource>,
+        path: Option<PathBuf>,
+        audio: bool,
     ) -> Result<String, String> {
-        let path = board
-            .or_else(|| self.board_given.clone())
-            .ok_or("no board file to run")?;
-        let boot = self.board_given.is_some().then(|| src.clone());
-        let file = reload_board_file(
-            &path,
-            boot.as_ref(),
-            self.args.usb_midi,
-            self.args.usb_audio,
-        )?;
+        let boot = src
+            .filter(|_| matches!(self.desk.mode, Mode::Board(_)))
+            .cloned();
+        let file = match &path {
+            Some(p) => Some(reload_board_file(
+                p,
+                boot.as_ref(),
+                self.args.usb_midi,
+                self.args.usb_audio,
+            )?),
+            None => None,
+        };
         let Some(Emu::Thread(h)) = self.emu.take() else {
             return Err("the emulator is not a thread of this window".into());
         };
@@ -2355,12 +2499,17 @@ impl Gui {
             *p = Published::default();
             p.status.message = "restarting the emulator".into();
         }
-        self.args.board = Some(path);
+        self.args.board = path;
         self.args.boot = boot;
+        if audio {
+            // the old device first: one stream at a time
+            self.audio = None;
+            self.audio = open_audio(&self.args);
+        }
         let sink = audio_sink(self.audio.as_ref());
         let h = spawn_emulation(
             &self.args,
-            Some(&file),
+            file.as_ref(),
             None,
             self.t0,
             sink,
@@ -2493,6 +2642,9 @@ impl Gui {
         if self.midi_open.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(Ok(m)) = self.midi_open.take().map(|h| h.join()) {
                 self.midi = Some(m);
+            }
+            if std::mem::take(&mut self.midi_again) {
+                self.open_midi();
             }
         }
         if let Some(midi) = self.midi.as_mut() {
@@ -3192,6 +3344,13 @@ impl Emu {
                 if let Some(b) = board {
                     p.set_board(b);
                 }
+                // it ends as at the window's quit, so that it saves what it saves then; one
+                // that does not is killed by the restart
+                link.send(Command::Quit);
+                let t0 = Instant::now();
+                while !p.ended() && t0.elapsed() < QUIT_WAIT {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 match p.restart(link, shared) {
                     Ok(()) => format!("emulator process {} started", p.id()),
                     Err(e) => format!("restart: {e}"),
@@ -3299,12 +3458,22 @@ impl Emu {
     }
 }
 
-/// The MIDI the command line asks for.
+/// The MIDI the settings and the command line ask for.
 struct MidiWant {
-    no_midi: bool,
-    midi_in: Option<String>,
+    midi_in: MidiIn,
     midi_out: Option<String>,
     usb_midi: bool,
+}
+
+impl MidiWant {
+    fn new(args: &Args, s: &Settings) -> MidiWant {
+        MidiWant {
+            midi_in: s.midi_in.clone(),
+            midi_out: args.midi_out.clone(),
+            // the test pattern has no USB
+            usb_midi: args.usb_midi && args.board.is_some(),
+        }
+    }
 }
 
 /// The open MIDI connections (dropping them closes them).
@@ -3315,14 +3484,35 @@ struct Midi {
     usb: Option<midi_io::UsbPorts>,
 }
 
-/// Open the MIDI inputs (each message to `midi_tx`), the output and, with `--usb-midi`, the
+/// [`open_midi`] on a thread of its own.
+fn spawn_midi(
+    want: MidiWant,
+    have: Midi,
+    midi_tx: Sender<Vec<u8>>,
+    tx: CommandLink,
+) -> Result<JoinHandle<Midi>, String> {
+    std::thread::Builder::new()
+        .name("emu-xy midi".into())
+        .spawn(move || open_midi(&want, have, &midi_tx, tx))
+        .map_err(|e| format!("MIDI thread: {e}"))
+}
+
+/// Open the MIDI inputs (each message to `midi_tx`), the output and, with `usb_midi`, the
 /// guest's USB MIDI function as virtual ports: what apps send to the destination goes to the
 /// guest's bulk OUT endpoint (through `tx`); what the guest sends comes out of the source.
-fn open_midi(want: &MidiWant, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Midi {
-    let ins = if want.no_midi {
+/// `have`: what is open now; its inputs are closed, its output and USB ports kept if wanted.
+fn open_midi(want: &MidiWant, have: Midi, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Midi {
+    let Midi { ins, out, usb } = have;
+    drop(ins);
+    let filter = match &want.midi_in {
+        MidiIn::Named(n) => Some(n.as_str()),
+        _ => None,
+    };
+    let off = want.midi_in == MidiIn::Off;
+    let ins = if off {
         Vec::new()
     } else {
-        midi_io::open_inputs(want.midi_in.as_deref(), midi_tx).unwrap_or_else(|e| {
+        midi_io::open_inputs(filter, midi_tx).unwrap_or_else(|e| {
             eprintln!("emu-xy-gui: MIDI in: {e}");
             Vec::new()
         })
@@ -3330,8 +3520,9 @@ fn open_midi(want: &MidiWant, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Mid
     for (n, _) in &ins {
         eprintln!("emu-xy-gui: MIDI in {n}");
     }
-    let out = match (&want.midi_out, want.no_midi) {
-        (Some(f), false) => match midi_io::open_output(f) {
+    let out = match (&want.midi_out, out) {
+        (Some(_), Some(c)) if !off => Some(c),
+        (Some(f), _) if !off => match midi_io::open_output(f) {
             Ok(Some((n, c))) => {
                 eprintln!("emu-xy-gui: MIDI out {n}");
                 Some(c)
@@ -3347,8 +3538,8 @@ fn open_midi(want: &MidiWant, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Mid
         },
         _ => None,
     };
-    let usb = if want.usb_midi {
-        match midi_io::open_usb_ports(move |m| {
+    let usb = match usb.filter(|_| want.usb_midi) {
+        None if want.usb_midi => match midi_io::open_usb_ports(move |m| {
             tx.send(Command::UsbMidi(m.to_vec()));
         }) {
             Ok(p) => {
@@ -3359,9 +3550,8 @@ fn open_midi(want: &MidiWant, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Mid
                 eprintln!("emu-xy-gui: {e}");
                 None
             }
-        }
-    } else {
-        None
+        },
+        kept => kept,
     };
     Midi { ins, out, usb }
 }
@@ -3409,6 +3599,25 @@ fn saved(last: &mut Option<String>, r: std::io::Result<PathBuf>) -> String {
         }
         Err(e) => format!("screenshot: {e}"),
     }
+}
+
+/// The view's switches of the settings `s`.
+fn view_opts(s: &Settings) -> ViewOpts {
+    ViewOpts {
+        orientation: s.orientation,
+        swap_rb: s.swap_rb,
+        invert: s.invert,
+    }
+}
+
+/// The downloaded waffle-boot's version, if there is one.
+fn waffle_boot_version() -> Option<String> {
+    board::boot::installed().map(|i| i.version().to_string())
+}
+
+/// `ok`, or why the Settings tab could not save.
+fn said(r: Result<(), String>, ok: &str) -> String {
+    r.map_or_else(|e| e, |()| ok.to_string())
 }
 
 /// Save the key map to the key editor's file (`keymap::user_map_path`); the panel's message.

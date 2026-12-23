@@ -8,10 +8,17 @@
 //! `cargo run --release -p frontend --example ui_shot -- OUT.png [WIDTH HEIGHT] [--help]
 //! [--no-panel] [--raw] [--ui-scale N] [--density D] [--display-zoom Z] [--busy]
 //! [--board BOARD.toml [--ms GUEST_MS]] [--debugger [--fold NAME,..] [--rewind]] [--keys]
-//! [--recording] [--spectrum] [--menu-bar] [--storage [--changed]] [--crop X,Y,W,H]`
+//! [--recording] [--spectrum] [--menu-bar] [--storage [--changed]] [--settings STATE]
+//! [--crop X,Y,W,H]`
 //!
 //! `--storage` shows the Storage tab on a made-up listing; `--changed` as after a change,
 //! with the unit stopped until it is refreshed.
+//!
+//! `--settings STATE` shows the Settings tab on a made-up setup: a category (`setup`,
+//! `display`, `audio`, `keys`, `folders`, `advanced`), or its Setup page at the first run
+//! (`first-run`), with the firmware imported (`firmware`), downloading waffle-boot
+//! (`downloading`), with changes waiting (`waiting`), with one that needs a file first
+//! (`needs`), or given a board file and options on the command line (`command-line`).
 //!
 //! `--busy` replaces the monitors with a synthetic two-core panel (made-up names), so the
 //! panel's every section shows without images.
@@ -174,7 +181,8 @@ fn busy(mon: &mut Monitor) {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 7] = [
+const VALUED: [&str; 8] = [
+    "--settings",
     "--fold",
     "--ui-scale",
     "--board",
@@ -433,10 +441,13 @@ fn main() {
     let help_text = ui::help_lines(&map);
     let storage_on = args.iter().any(|a| a == "--storage");
     let mut storage = storage_on.then(|| made_up_storage(args.iter().any(|a| a == "--changed")));
+    let settings = arg(&args, "--settings").map(|s| made_up_settings(s));
     let tab = if debugging {
         Tab::Debugger
     } else if storage_on {
         Tab::Storage
+    } else if settings.is_some() {
+        Tab::Settings
     } else if keys_on {
         Tab::Keys
     } else {
@@ -511,7 +522,7 @@ fn main() {
                     monitors: &monitors,
                     debugger: &debugger,
                     keys: &key_sections,
-                    settings: &[],
+                    settings: settings.as_ref(),
                     storage: storage.as_mut(),
                     note: note.as_ref().map(|(n, c)| (n.as_str(), *c)),
                     prompt: "master >",
@@ -528,7 +539,6 @@ fn main() {
                     },
                     debugger_to_top: false,
                     startup_elapsed: std::time::Duration::ZERO,
-                    welcome: None,
                     live: gui::panel::Live {
                         meter: Some(&meter),
                         audio_view,
@@ -641,5 +651,79 @@ fn made_up_storage(changed: bool) -> gui::storage::StorageView {
     });
     v.open.insert((Volume::Fat, "kits".into()));
     v.selected.insert((Volume::Fat, "kits/kick-one.wav".into()));
+    v
+}
+
+/// A made-up Settings page for `--settings` in `state`, its files in a temporary folder.
+fn made_up_settings(state: &str) -> gui::settings::SettingsView {
+    use frontend::bootsrc::{Desk, Download, Mode, Source};
+    use frontend::settings::{Category, Change, Prefs, Settings};
+    use frontend::setup::{self, Setup};
+    let dir = std::env::temp_dir().join(format!("ui_shot-settings-{}", std::process::id()));
+    let fw = dir.join("firmware/1.2.1");
+    std::fs::create_dir_all(fw.join("blackfin/bin")).expect("a folder");
+    std::fs::create_dir_all(fw.join("blackfin/content")).expect("a folder");
+    std::fs::write(fw.join("firmware.version"), "1.2.1").expect("a file");
+    std::fs::write(setup::os_ldr(&fw), "").expect("a file");
+    if state != "needs" {
+        std::fs::write(setup::firmware_bootloader(&fw), "").expect("a file");
+    }
+    let first = ["first-run", "firmware", "downloading"].contains(&state);
+    let category = Category::ALL.into_iter().find(|c| c.name() == state);
+    let settings = Settings {
+        category: category.unwrap_or_default(),
+        ..Settings::default()
+    };
+    let line = state == "command-line";
+    let given = if line {
+        vec![Change::Sound(false), Change::AudioDelay(120)]
+    } else {
+        Vec::new()
+    };
+    let setup = Setup {
+        firmware: (state != "first-run").then(|| fw.clone()),
+        ..Setup::default()
+    };
+    let source = board::boot::BootSource::WaffleBoot;
+    let mut desk = Desk::new(
+        if line {
+            Mode::Board("/boards/os-content.toml".into())
+        } else {
+            Mode::Setup
+        },
+        Some(dir.clone()),
+        setup,
+        Prefs::new(settings, given, None),
+        (!first).then_some(&source),
+        (!first).then(|| "0.9.59".to_string()),
+    );
+    let mut download = Download::Idle;
+    match state {
+        "waiting" => {
+            desk.pick(Source::Firmware).1.expect("saved");
+            desk.prefs.set(&Change::AudioDelay(120)).expect("set");
+        }
+        "needs" => desk.pick(Source::Firmware).1.expect("saved"),
+        "downloading" => {
+            desk.start_after_download(true);
+            download = Download::Busy("downloading: 41 of 96 KB (42 %)".into());
+        }
+        "setup" => {
+            let f = dir.join("dumps of my unit/2026-12-01/opxy_flash.bin");
+            std::fs::create_dir_all(f.parent().expect("a folder")).expect("a folder");
+            std::fs::write(&f, "").expect("a file");
+            desk.chose_file(Source::FlashDump, f).expect("saved");
+            desk.pick(Source::WaffleBoot).1.expect("saved");
+        }
+        _ => {}
+    }
+    let v = gui::settings::SettingsView {
+        download,
+        midi_open: Some(vec!["Keystation 49".into()]),
+        saves: dir.join("saves"),
+        cli: Some("/Applications/emu-xy.app/Contents/MacOS/emu-xy".into()),
+        ..gui::settings::SettingsView::new(desk)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
     v
 }

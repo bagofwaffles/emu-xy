@@ -9,6 +9,7 @@ pub mod menu;
 #[cfg(target_os = "macos")]
 pub mod native_menu;
 pub mod panel;
+pub mod settings;
 pub mod soft;
 pub mod startup;
 pub mod storage;
