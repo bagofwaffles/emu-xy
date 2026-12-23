@@ -313,6 +313,7 @@ impl Mmu {
 
     /// Whether [`Mmu::check_data`] would pass the access, without its side effects (the memo,
     /// the fault registers).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn data_allowed(&self, addr: u32, write: bool, supervisor: bool) -> bool {
         if self.restricted(addr) {
             return false;
