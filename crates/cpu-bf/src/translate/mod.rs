@@ -1065,6 +1065,20 @@ impl Translator {
         }
     }
 
+    /// Tests only: the pinned tier, from an empty cache, compiles every instruction but a
+    /// block's ending transfer as a call-out, to compare what an instruction costs either way.
+    /// Nothing on a host without the tier.
+    #[doc(hidden)]
+    pub fn set_pin_callouts(&mut self, on: bool) {
+        self.flush();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(p) = self.pin.as_mut() {
+            p.callouts_only = on;
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = on;
+    }
+
     /// The pinned tier's static count of the block at `pc`.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn pin_counts(&self, pc: u32) -> Option<([[usize; 8]; 2], bool)> {

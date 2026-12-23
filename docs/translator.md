@@ -317,7 +317,10 @@ cycles through each instruction and the exit costs of the last one, taken or not
 SYSCFG.BPEN off and on. Every tier charges that price: compiled code (Cranelift and the pinned
 tier), tier-0 blocks, budget-tail singles and the dispatcher's single steps. So which tier ran a
 block, the tier thresholds and the code cache do not change the cycles a run takes
-(`tests/timed_translator.rs`). BPEN changes often in the OS (a change leaves the chain, as any
+(`tests/timed_translator.rs`), with one known exception: tier 0 leaves a block after every MMR
+access and prices the rest as a block of its own, where compiled code goes on in the block when
+nothing asks for the dispatcher (`mmr_status`), so a stall across the access (a CSYNC right after
+the MMR store, H-SYNC-STORE's 7 cycles) is charged by compiled code only. BPEN changes often in the OS (a change leaves the chain, as any
 SYSCFG write does); the dispatcher passes it in `Ctx::bp` and a block whose two exit prices
 differ selects between them.
 
@@ -357,7 +360,12 @@ sixteenths of a cycle (`timed::TICK`; the budget's bits between the instructions
 the dispatcher carries the remainder, `charge_ticks`). About eight host instructions an access
 on a hit. An access through the interpreter (a helper, tier 0, a call-out) pays the same through
 the same table (`TimingModel::estimate`), an uncached page its region's read latency, an MMR its
-own rules. A block outside L1 instruction memory carries `EST-FETCH` 256ths of a cycle an
+own rules. Pinned code charges an access as its probe passes, before the instruction does anything;
+when a later access of the same instruction misses the map (or `ASTAT = [SP++]` finds a word NZCV
+cannot hold), the call-out runs the whole instruction, and is told how many accesses are charged
+already, so that the interpreter makes those at no cost (`emit::E::exit_priced`, `PI_PRICED`). An
+instruction so costs the same compiled, handed over and always called out
+(`tests/callout_cost.rs`). A block outside L1 instruction memory carries `EST-FETCH` 256ths of a cycle an
 instruction at its entry (`Timeline::entry_ticks`). Cranelift's CYCLES leaves the estimates out
 between the dispatcher's entries (the pinned tier, the default on Apple silicon, does not); the
 firmware reads CYCLES, so its scheduling, and the cycles a run takes, can differ on that tier.

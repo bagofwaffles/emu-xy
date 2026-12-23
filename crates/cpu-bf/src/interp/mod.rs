@@ -170,6 +170,10 @@ pub struct Interp {
     pub(crate) timed_extra: u64,
     /// The estimates priced since (sixteenths of a cycle; `translate::timed`).
     pub(crate) timed_ticks: u64,
+    /// The next accesses the timed translator's pinned code priced before it handed their
+    /// instruction to the interpreter (`pin::PI_PRICED`): [`Interp::price_access`] charges
+    /// nothing for them.
+    pub(crate) timed_priced: u32,
     /// The static cost of the instruction in progress not yet in `progress` (the translator's
     /// helpers run with `progress` before the instruction): the model prices accesses at the
     /// end of the instruction's issue, as `TimingModel::post` does.
@@ -293,6 +297,7 @@ impl Interp {
             timed_base: 0,
             timed_extra: 0,
             timed_ticks: 0,
+            timed_priced: 0,
             timed_own: 0,
             last_cost: 0,
             step_ctl: None,
@@ -790,6 +795,10 @@ impl Interp {
     /// `timed_extra` for the translator to charge.
     pub(crate) fn price_access(&mut self, pc: u32, addr: u32, width: u8, write: bool) {
         if self.flat {
+            return;
+        }
+        if self.timed_priced != 0 {
+            self.timed_priced -= 1;
             return;
         }
         if let Some(t) = self.timing.as_deref_mut() {

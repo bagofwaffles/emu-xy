@@ -19,7 +19,7 @@ use std::mem::offset_of;
 use cpu_api::Regs;
 
 use super::asm::{Asm, Cond, Ext, Label, Mem, Sh, R, SP, ZR};
-use super::{BlockIn, Frame, Stubs, PI_MISS};
+use super::{BlockIn, Frame, Stubs, PI_MISS, PI_PRICED};
 use crate::translate::ctx::{Ctx, Decoded, EXIT_BUDGET, EXIT_EVENT, EXIT_OK, EXIT_STOP};
 use crate::translate::map;
 use crate::translate::plan::{
@@ -357,10 +357,11 @@ struct E<'a> {
     links: Vec<(Label, u32, Label)>,
     entry: Label,
     body: Label,
-    /// Exit-before stubs by (instruction, spec).
-    exits: Vec<Option<Label>>,
+    /// Exit-before stubs by (instruction, spec): the stub, and its place with x1 (the
+    /// call-out's instruction argument) set.
+    exits: Vec<Option<(Label, Label)>>,
     /// The same for the specialised loop of each unit.
-    exits_spec: [Vec<Option<Label>>; 2],
+    exits_spec: [Vec<Option<(Label, Label)>>; 2],
     /// Whether the current instruction's sequence left host C as the guest's.
     fail: bool,
     /// The instruction whose emission failed (it becomes a call-out).
@@ -431,7 +432,8 @@ fn emit_inner(b: &BlockIn, form: Form, base: u64, stubs: Stubs) -> Option<Out> {
                 Plan::Raise { .. } => i + 1 != n || d.par.is_some(),
                 _ => false,
             };
-            d.slow || odd || sys || flags_of(&p).is_none()
+            let test = stubs.callouts_only && !end_emits(&p);
+            d.slow || odd || sys || test || flags_of(&p).is_none()
         })
         .collect();
     loop {
@@ -778,6 +780,10 @@ impl E<'_> {
     /// dynamic target is odd (nothing of it done yet): the whole instruction through the
     /// call-out, then on after it.
     fn exit_before(&mut self, i: usize) -> Label {
+        self.exit_stub(i).0
+    }
+
+    fn exit_stub(&mut self, i: usize) -> (Label, Label) {
         let spec = self.spec;
         let slot = match spec {
             Some(u) => &self.exits_spec[u][i],
@@ -789,14 +795,33 @@ impl E<'_> {
         let l = self.a.label();
         let was = self.a.cold(true);
         self.a.bind(l);
-        self.callout_seq(i, true);
+        let set = self.callout_seq(i, true);
         let after = self.after;
         self.a.b(after);
         self.a.cold(was);
         match spec {
-            Some(u) => self.exits_spec[u][i] = Some(l),
-            None => self.exits[i] = Some(l),
+            Some(u) => self.exits_spec[u][i] = Some((l, set)),
+            None => self.exits[i] = Some((l, set)),
         }
+        (l, set)
+    }
+
+    /// [`Self::exit_before`] once the first `priced` accesses of instruction `i` have passed their
+    /// probes. The timed translator's probe charges the access as it passes, and the
+    /// call-out runs the instruction from its start: the interpreter is told to charge nothing
+    /// for those ([`PI_PRICED`]). A stub of its own at each call, on to [`Self::exit_before`]'s.
+    fn exit_priced(&mut self, i: usize, priced: u64) -> Label {
+        if priced == 0 || self.b.charge.is_none() {
+            return self.exit_before(i);
+        }
+        let (_, set) = self.exit_stub(i);
+        let l = self.a.label();
+        let was = self.a.cold(true);
+        self.a.bind(l);
+        self.a
+            .mov_imm_x(1, i as u64 | PI_MISS | priced << PI_PRICED);
+        self.a.b(set);
+        self.a.cold(was);
         l
     }
 
@@ -954,14 +979,17 @@ impl E<'_> {
     /// it: the pinned state to `Regs`, the instruction on the interpreter, the state back;
     /// when it asks to leave, a cold stub leaves through the memory-state thunk with the
     /// budget before or after the instruction. Clobbers the scratch registers.
-    fn callout_seq(&mut self, i: usize, miss: bool) {
+    /// Returns its place with x1, the instruction argument, set (for [`Self::exit_priced`]).
+    fn callout_seq(&mut self, i: usize, miss: bool) -> Label {
         let old = self.a.set_tag(cat::CONTROL);
+        let arg = i as u64 | if miss { PI_MISS } else { 0 };
+        self.a.mov_imm_x(1, arg);
+        let set = self.a.label();
+        self.a.bind(set);
         self.store_lc_if_spec();
         let before = self.refund(i, true);
         self.bud_add(before);
         self.a.mov_imm_x(0, u64::from(self.b.id));
-        let arg = i as u64 | if miss { PI_MISS } else { 0 };
-        self.a.mov_imm_x(1, arg);
         self.a.mov_imm_x(T0, self.stubs.p_insn);
         self.a.bl_abs(self.stubs.callout);
         self.bud_add(-before);
@@ -997,6 +1025,7 @@ impl E<'_> {
             self.a.bind(cont);
         }
         self.a.set_tag(old);
+        set
     }
 
     /// Set VS in x8.
@@ -1967,18 +1996,13 @@ impl E<'_> {
         // A miss: a lone plain access through the helpers themselves (`lean_miss`), anything
         // else through the call-out.
         let lean = ops.is_empty() && dags.is_empty() && mems.len() == 1 && slots.len() == 1;
-        let ex = if mems.is_empty() {
-            None
-        } else if lean {
-            match self.lean_miss(&mems[0]) {
-                Some(l) => Some(l),
-                None => Some(self.exit_before(i)),
-            }
-        } else {
-            Some(self.exit_before(i))
-        };
-        for m in mems.clone() {
-            self.probe(m.areg, m.width, !m.load, ex.expect("set"));
+        for (k, m) in mems.iter().enumerate() {
+            let lean = if lean { self.lean_miss(m) } else { None };
+            let ex = match lean {
+                Some(l) => l,
+                None => self.exit_priced(i, k as u64),
+            };
+            self.probe(m.areg, m.width, !m.load, ex);
         }
         // Parts and their register sets.
         let mut parts: Vec<(Part, u64, u64)> = Vec::new();
@@ -2536,6 +2560,7 @@ impl E<'_> {
         self.a.mem_uxtw(Mem::LdrW, v, ARENA, sp);
         match r {
             SysReg::Astat => {
+                let ex = self.exit_priced(self.i, 1);
                 for (a, b) in [(12u32, 2u32), (24, 3)] {
                     self.a.ubfx(false, T0, v, a, 1);
                     self.a.ubfx(false, T1, v, b, 1);
@@ -2588,7 +2613,6 @@ impl E<'_> {
         if n == 0 {
             return None;
         }
-        let ex = self.exit_before(self.i);
         let sp = self.sp();
         let lo = self.alloc()?;
         let hi = self.alloc()?;
@@ -2597,9 +2621,11 @@ impl E<'_> {
             // order: the highest address first.
             for k in 0..n {
                 self.a.sub_imm(false, hi, sp, 4 * (k + 1));
+                let ex = self.exit_priced(self.i, u64::from(k));
                 self.probe(hi, 4, true, ex);
             }
         } else {
+            let ex = self.exit_before(self.i);
             self.a.sub_imm(false, lo, sp, 4 * n);
             self.a.sub_imm(false, hi, sp, 4);
             self.probe(lo, 4, true, ex);
@@ -2623,7 +2649,6 @@ impl E<'_> {
         if n == 0 {
             return None;
         }
-        let ex = self.exit_before(self.i);
         let sp = self.sp();
         let hi = self.alloc()?;
         if self.b.charge.is_some() {
@@ -2631,9 +2656,11 @@ impl E<'_> {
             // order: up from SP.
             for k in 0..n {
                 self.a.add_imm(false, hi, sp, 4 * k);
+                let ex = self.exit_priced(self.i, u64::from(k));
                 self.probe(hi, 4, false, ex);
             }
         } else {
+            let ex = self.exit_before(self.i);
             self.a.add_imm(false, hi, sp, 4 * (n - 1));
             self.probe(sp, 4, false, ex);
             self.probe(hi, 4, false, ex);
@@ -2666,6 +2693,7 @@ impl E<'_> {
         self.a.sub_imm(false, a1, sp, 4);
         self.a.sub_imm(false, a2, sp, 8);
         self.probe(a1, 4, true, ex);
+        let ex = self.exit_priced(self.i, 1);
         self.probe(a2, 4, true, ex);
         self.a
             .mem_imm(Mem::LdrW, T1, REGS, off(offset_of!(Regs, rets)));
@@ -2683,6 +2711,7 @@ impl E<'_> {
         let a2 = self.alloc()?;
         self.a.add_imm(false, a2, fp, 4);
         self.probe(fp, 4, false, ex);
+        let ex = self.exit_priced(self.i, 1);
         self.probe(a2, 4, false, ex);
         let nfp = self.alloc()?;
         self.a.mem_uxtw(Mem::LdrW, nfp, ARENA, fp);

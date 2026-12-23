@@ -71,6 +71,9 @@ pub const PL_AFTER: u64 = 1 << 8;
 /// The `idx` argument of [`p_insn`]: the call-out is a map miss of a compiled instruction
 /// (diagnostics).
 pub const PI_MISS: u64 = 1 << 32;
+/// The shift of the `idx` argument's count of the instruction's first accesses that pinned
+/// code has priced already (`emit::E::exit_priced`): the interpreter makes them at no cost.
+pub const PI_PRICED: u32 = 33;
 
 /// The host stack frame the trampoline builds (byte offsets from the host SP).
 pub struct Frame;
@@ -170,6 +173,9 @@ pub struct PinTier {
     /// The timing harness's mode (`Translator::bench_self_link`): the block starting here
     /// has every static successor linked to itself (benchmarks only; never set in a run).
     pub self_link: Option<u32>,
+    /// Tests only (`Translator::set_pin_callouts`): every instruction but a block's ending
+    /// transfer is compiled as a call-out.
+    pub callouts_only: bool,
     /// `EMU_XY_PIN_HIST`: call-outs by kind (diagnostics), printed when the tier is dropped.
     pub hist: Option<HashMap<String, u64>>,
     /// `EMU_XY_PIN_PRECISE=eager` (measuring the layout): each block's precise form
@@ -201,6 +207,8 @@ pub struct Stubs {
     /// function that reads and writes none of the pinned state ([`p_entry`], [`p_mem`]). It keeps
     /// the caller-saved pinned registers, NZCV and x30 on the host stack around the call.
     pub leaf: u64,
+    /// [`PinTier::callouts_only`].
+    pub callouts_only: bool,
 }
 
 impl PinTier {
@@ -244,6 +252,7 @@ impl PinTier {
             sites_to: HashMap::new(),
             stats: PinStats::default(),
             self_link: None,
+            callouts_only: false,
             hist: std::env::var_os("EMU_XY_PIN_HIST").map(|_| HashMap::new()),
             precise_eager: std::env::var("EMU_XY_PIN_PRECISE").is_ok_and(|v| v == "eager"),
         })
@@ -261,6 +270,7 @@ impl PinTier {
             p_mem: p_mem as *const () as u64,
             p_sys: p_sys as *const () as u64,
             leaf: self.leaf,
+            callouts_only: self.callouts_only,
         }
     }
 
@@ -471,13 +481,14 @@ impl PinTier {
     /// Drop everything (a translator flush): the code, the table, the links.
     pub fn reset(&mut self) {
         let stats = self.stats;
-        let self_link = self.self_link;
+        let (self_link, callouts_only) = (self.self_link, self.callouts_only);
         let hist = self.hist.take();
         if let Some(t) = PinTier::new() {
             *self = t;
         }
         self.stats = stats;
         self.self_link = self_link;
+        self.callouts_only = callouts_only;
         self.hist = hist;
     }
 
@@ -919,6 +930,7 @@ pub unsafe extern "C" fn p_insn(ctx: *mut Ctx, block: u64, idx: u64) -> u64 {
     };
     tr.interp.progress = progress;
     let miss = idx & PI_MISS != 0;
+    tr.interp.timed_priced = (idx >> PI_PRICED) as u32;
     let idx = (idx & 0xffff_ffff) as usize;
     let b = tr.blocks[block as usize]
         .as_ref()
@@ -984,6 +996,8 @@ pub unsafe extern "C" fn p_insn(ctx: *mut Ctx, block: u64, idx: u64) -> u64 {
         Some(st) => st,
         None => exec(ctx, tr, bus, block as usize, idx, plan, native, pc),
     };
+    // An exception may have come before the last of them.
+    tr.interp.timed_priced = 0;
     decide(
         ctx,
         tr,
