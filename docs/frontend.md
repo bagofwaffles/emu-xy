@@ -83,7 +83,7 @@ category last looked at, and on Setup while nothing is set up.
   no file, or its file is gone, asks for one). Each row says what it has or needs.
   [board.md](board.md), "Boot source", has what each boots.
 - **Restart now** writes `board.toml` in the per-user folder from the choices, ends the emulator
-  process as a quit does (waiting up to 10 s) and starts a new one on it. With the emulator on a
+  process as a quit does (waiting up to 30 s) and starts a new one on it. With the emulator on a
   thread of the window's process (`--single-process`, and always on Windows) it stops that thread
   and starts a new one, with the window's audio device unless the sound or its delay changed
   (`Gui::restart_thread`); `--scenario` is not applied again then. A window attached to a
@@ -147,7 +147,7 @@ display), `--swap-rb`,
 `--audio-lead-ms N` (the audio cushion, under "Speed" below; default 80), `--no-midi`, `--window-shot-after S` ("Screenshots and video"),
 `--midi-in NAME`, `--midi-out NAME`, `--list-ports`, `--unthrottled`, `--snapshot PATH`,
 `--record PATH`, `--usb-midi`, `--usb-audio`, `--boot-from-reset`, `--no-fast-start` (both
-under "Fast start" below), `--single-process`, `--quit-after S`, `--listen SOCKET` and `--attach SOCKET` (under "Two
+under "Fast start" below), `--no-save-storage` ("Storage"), `--single-process`, `--quit-after S`, `--listen SOCKET` and `--attach SOCKET` (under "Two
 processes" below), `--break CORE:ADDR` (under "The debugger" below), `--gdb PORT` (under "GDB in
 the window" below), `--watch-images` (under "Reload and reboot" below), `--rewind`,
 `--rewind-every-ms N`, `--rewind-keep N`, `--rewind-mb N` (under "Rewind" below), `--history N`
@@ -197,7 +197,8 @@ other platforms that is the only way.
 - **Ending:** closing the window sends Quit and waits for the emulator process, which saves the
   code cache as the thread did (during `--precompile`'s pass it cancels the pass and ends at
   once: "Start-up status" below). A window that dies closes the socket, which the emulator takes
-  as Quit (it exits within about a second, saving). An emulator process that has not ended 10 s
+  as Quit (it exits within about a second, saving). Both save what the unit saved first ("Storage", "The
+  unit's own writes"). An emulator process that has not ended 30 s
   after the quit (`remote::QUIT_WAIT`) is killed, and the log says so: one blocked in the system,
   for example opening an image while macOS waits for an answer to a folder-access prompt, never
   reads the Quit. (With `--single-process`, and on Windows, an emulation thread stuck that way
@@ -220,8 +221,8 @@ reached (`quit at guest T s`), for scripted runs and A/Bs of the two arrangement
   panel's Run section says `STOPPED: the emulator process ended` and, under it in amber,
   `Ctrl+Shift+R starts the emulator again`. Ctrl+Shift+R starts a new emulator process from
   the window's executable with the window's own arguments (`remote::Spawned::restart`), so a
-  fast start applies exactly as at the first start; the old process is killed if anything of
-  it is left, and reaped. Every sender of commands (the window's loop, the MIDI thread's USB
+  fast start applies exactly as at the first start; an old process still running (the Settings
+  tab's Apply) is told to quit, so that it saves, and killed if it does not. Every sender of commands (the window's loop, the MIDI thread's USB
   ports) goes through one `runner::CommandLink`, which the restart points at the new process's
   channel. What the old process held is gone with it: the guest state, a recording it was
   writing (Ctrl+R starts a new one), the inputs it had queued. Ctrl+Shift+R while the emulator
@@ -294,6 +295,14 @@ guest time.
 - **Options:** `--boot-from-reset` ignores the file, boots from reset and writes it again at the
   mark; `--no-fast-start` neither reads nor writes it. `--scenario` turns it off: the run is not
   a pristine boot.
+- **After the unit saved something** the storage file is another card, and with it the snapshot
+  another file, which does not exist yet. So an emulator that wrote the storage file ("Storage")
+  and has no snapshot for it starts, as it ends, a process nobody waits for: `emu-xy-gui
+  --prepare-start --board BOARD.toml` (internal) boots the board on the new storage from reset
+  without a window, writes the fast-start file at the mark, as a first window would, and ends (5
+  to 10 s of one core on an idle machine). The next window then restores it. One that is opened
+  sooner boots from reset itself: it takes the note `board-HASH.preparing` beside the storage file
+  away, at which the process ends. Not after a kill or a signal, nor with `--no-fast-start`.
 - The first window pays for the save: about 0.4 s at the mark, during which the window does not
   advance and the audio has one gap (the audio cushion, under "Speed", covers 80 ms of it).
 - A recording started with `--record` on a fast-started window begins at the mark's guest time,
@@ -1461,8 +1470,9 @@ browser"), so it works whatever firmware runs and never asks the OS.
   `name 2.ext`. The files are written off the emulation thread; the line under the list says when
   they are. Dragging files out of the window is not supported.
 - **Delete** always asks, naming what goes and how many files are in it.
-- **Reset to factory** (in More, on "System files", and in the File menu) always asks and deletes
-  the storage file: the card is the one the board file builds again.
+- **Reset to factory** (in More, on "System files", and in the File menu) always asks and sets
+  the storage file aside (as `board-HASH.previous.emmc`, below): the card is the one the board file
+  builds again.
 - **The listing** is asked for every 2 s while the tab is shown, and sent back only when
   something changed (a scan of the yaffs2 tags and the FAT directories: a few ms on the
   emulation thread, read-only).
@@ -1479,7 +1489,7 @@ gives the keyboard back (`gui::storage::keys`).
 don't. The running OS has its volumes mounted and
 caches their directories and FAT; writing beside it could be lost or corrupt the volume. So at
 the first change the emulator takes a copy of the card as it stands (with everything the OS has
-written), edits the copy, writes the copy's user area to the storage file and stops the machine
+written but its log), edits the copy, writes the copy's user area to the storage file and stops the machine
 (`Status::stopped`; the status bar says STOPPED). Later changes edit the same copy, and the tab
 lists it, under a bar: "2 changes saved. The unit is stopped until you restart it.", with
 **Restart unit**. What is asked for at once (`StorageCommand::Edit`) is one change, done whole or,
@@ -1490,7 +1500,8 @@ not yet written out when the first change stopped it is lost, as at a power cut.
 the tab shows nothing until the restart, and further changes wait for it. The
 first boot on a changed card is a boot from reset (the fast-start file is keyed on the card's
 hash), which writes a new fast-start file at the mark; later starts restore it. Snapshots taken
-on the card before the change are refused after it (another image hash).
+with `emu-xy run --snapshot-at` on the card before the change are refused after it (another image
+hash); the window's own (Ctrl+S) bring their card along ("Recording, replay, snapshots").
 
 **The storage file** keeps the change across runs of the window: a card container holding only
 the user area, `storage/board-HASH.emmc` in the per-user directory beside `keymap.txt`
@@ -1499,14 +1510,64 @@ that is set), one per board file (HASH of its path; `board-HASH.txt` beside it n
 file). When it exists the window's emulator sets `[os] user_area` to it, so the board takes the
 yaffs2 and FAT volumes from it and the boot partitions (the OS) from the board file's `os` or
 `emmc` as always: a new `os.ldr` boots on the stored volumes, as a firmware update keeps a
-unit's storage. Until something is added there is no file and the board file is used as it is:
-the guest sees exactly the card it saw before. The file holds the card as it stood at the
-last add or delete, the OS's own writes up to then included; the OS's writes after it are kept
-only until the window quits. A board file that names `[os] user_area` itself keeps
+unit's storage. Until something is added or the unit saves something there is no file and the
+board file is used as it is: the guest sees exactly the card it saw before. A board file that names `[os] user_area` itself keeps
 its storage there (and `emu-xy run` reads that key too, [cli.md](cli.md)); one that starts from a
 snapshot (`[os] restore`) keeps none and refuses edits. A changed factory content directory does
 not reach a stored card: Reset to factory picks it up. The source content directory and the
 images are never written.
+
+### The unit's own writes
+
+What the unit itself saves (projects, presets, tunings, its settings, the workspace it saves by
+itself about a second after an edit) goes to the storage file too, without being asked
+(`crate::saves`, `images::changes`).
+
+- **What counts as saved.** The OS writes to the card all the time: about once a second it
+  appends to its log (`/yaffs2/logs`, some 2.5 MB a minute, never pruned), and each boot writes a
+  few files. So the card is compared with what the next start comes up with anyway (the card at
+  the fast-start mark, or as it was last saved), file by file, by contents, without
+  `/yaffs2/logs` and `/yaffs2/tmp`. When nothing differs nothing is written: the storage file
+  stays the same bytes, and the fast-start file made for it stays good. What is stored is the
+  storage file's card with the samples volume as it stands and the changed files of the yaffs2
+  volume; the log is not stored, so the file does not grow with it.
+- **When.** While the unit runs: once what differs has stayed the same for 3 s (or has kept
+  changing for 30 s), at most once a minute. And, whatever the minute, when the machine goes:
+  Ctrl+Q or closing the window, a restart, a reload, the Settings tab's restart, Ctrl+Shift+Q on
+  a `--listen` emulator. There the guest first runs on for up to 0.3 s of its time, until the
+  card has been quiet for 50 ms (not when paused or stopped). The status bar says
+  `storage: saved projects/user/a.xy (300 ms)`. A thread of its own compares and writes; the
+  emulation thread hands it the sectors written once a second and waits for it only when the
+  machine goes.
+- **What is saved is what a power cut would leave** at that moment on the real unit: what the OS
+  still holds in its memory (an edit in the last second or so before the quit, a project never
+  saved) is not on the card.
+- **Killed.** SIGINT and SIGTERM save too, what the thread has (at most a second old). After
+  SIGKILL or a crash the last save made while running stands: up to about a minute is lost. A
+  window that dies ends its emulator as a quit does. A window that detaches from a `--listen`
+  emulator leaves it running and saving.
+- **The file is written beside the old one and takes its place when it is whole and on the disk.**
+  On an error (a full disk, a folder that cannot be written) the old file stays, the status bar
+  says `storage: NOT SAVED: ...`, and it is tried again a minute later and at the quit; at the
+  quit itself the message is in the log only.
+- **Copies kept beside it.** `board-HASH.previous.emmc` is the storage as it was before the last
+  run that changed it, or before the last import, deletion or reset; also what another window on
+  the same board file wrote meanwhile (the last to save wins, and says so). To go back, quit the
+  emulator and rename the copy to `board-HASH.emmc`. Where the file system has hard links a copy
+  takes no space until the storage changes.
+- **Snapshots and rewind.** Loading a snapshot (Ctrl+L) or rewinding puts an older card under the
+  guest. First, what was not saved yet is saved. The older card itself is not: the storage file
+  stays as it is until the unit saves something after the load; then the storage as it stood
+  goes to `board-HASH.before-snapshot.emmc` (the ones before it to `-2` and `-3`) and the status bar
+  says so.
+- **Not saved:** a run with `--scenario` or with `--record PATH` (scripted: Ctrl+R in the window
+  changes nothing), and from a replay (Ctrl+P) on until the next restart, so that replayed input
+  never changes the storage; a board with `[os] restore`; a board file that names its own `[os]
+  user_area`, which only the Storage tab's edits write, as before; `--fake`; and with
+  `--no-save-storage`, where the tab's edits are kept and the unit's writes last as long as the
+  emulator. `emu-xy run` writes no storage file.
+- Only the user area is kept: what the bootloader writes to the boot partitions (a firmware
+  update) lasts until the restart, since the OS always comes from the board file.
 
 ## Restart and the bootloader
 
@@ -1632,13 +1693,20 @@ File > Save snapshot as… and the other dialogs write where the user picks.
   (`OsPlatform::apply_scenario`, `crates/frontend/tests/os_platform.rs`.)
 - **Replay** (Ctrl+P) queues the recording's inputs on the running board. On a fresh board the
   times are kept; if the first input is in the past, all are shifted so that it lands now.
-  It is only meaningful from the state the recording started in.
+  It is only meaningful from the state the recording started in. From here to the next restart
+  what the unit writes is not kept ("Storage").
 - **Snapshots** (Ctrl+S / Ctrl+L) are the machine's own (`bus::Machine::snapshot`: timeline,
   cores, buses, devices, input queues). A restore into the same board reproduces the same
   guest time and panel (`crates/frontend/tests/os_platform.rs`). The board's progress marks
   (the function-entry log of `emu-xy run`'s report, which the window does not keep) are not in
   it, and a snapshot is only valid
-  for the board file it was taken with.
+  for the board file it was taken with. The machine holds only the card's sectors written since
+  the start, so the file ends with the card they lie on (`board::os_snap::CardBase`: how the
+  storage file's card differed from the factory card, and both hashes), and it loads on any later
+  storage of the same factory content; on another it is refused and the guest runs on as it was.
+  One written before this (2026-12-23) does not say its card: it loads while there is no storage
+  file, or none newer than it. The first Ctrl+S of a run on a storage file builds the factory card
+  to compare with (some 0.5 s more).
 
 ## Known limits
 

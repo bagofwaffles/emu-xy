@@ -518,7 +518,8 @@ both tiers). `[os] restore = "FILE"` starts a board from a snapshot instead of r
 `--restore` sets it ([cli.md](cli.md)). Restore goes into a freshly built board of the same board
 file and images: the snapshot carries no images and no device configuration. `[os] restore`
 also takes a bare machine snapshot (the window's Ctrl+S, `OsBoard::restore_machine`, told
-apart by its first bytes in `OsBoard::restore_any`): the machine is restored, and the board
+apart by its first bytes in `OsBoard::restore_any`; the card it was taken on, which it ends with,
+must be the board's or have the same factory card, `os_snap::CardBase`): the machine is restored, and the board
 state of item 2 below starts as on a fresh board ([cli.md](cli.md) says what is checked and what
 cannot be). The window's
 fast start ([frontend.md](frontend.md)) is such a snapshot, taken at `[os] fast_start_ms` and restored

@@ -224,6 +224,17 @@ drop it on an error.
   right. `fsck_msdos -n` on an extracted volume after adds and deletes, and after the renames and
   moves, was also run by hand.
 
+### Keeping a run's changes (`changes`)
+
+`images::changes` compares two states of one card by their files: `diff` names what was added,
+removed or changed on a volume, given the sectors that may differ (only files that lie on one, or
+whose place, size or kind changed, are read; a time alone is no difference) and the paths to leave
+out; `keep` builds the card to store: the FAT volume sector by sector, the yaffs2 volume's changes
+written into the old volume as `card::add` and `card::delete` write, then compared with the live
+card again. `copy_all` is the card as it stands, for what `keep` cannot write (a changed link, no
+room). `Skipped` tells from the tags of newly written chunks that all of them belong to left-out
+paths. The window saves the unit's own writes with it ([frontend.md](frontend.md), "Storage").
+
 ## What is verified, and how
 
 Run `OPXY_IMAGES=/path/to/images cargo test -p images -- --nocapture`. Each test prints `PASS` or

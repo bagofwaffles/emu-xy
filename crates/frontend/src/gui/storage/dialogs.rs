@@ -105,8 +105,9 @@ pub(super) fn show(ui: &Ui, v: &mut StorageView) {
                 text(
                     ui,
                     "Both places go back to how the unit came: every project, sample, preset and \
-                     setting saved on it since, and every file added to it here, is deleted. This \
-                     can't be undone.",
+                     setting saved on it since, and every file added to it here, is gone from it. \
+                     One copy of the storage as it is now stays beside the storage file, until a \
+                     later change replaces it.",
                 );
                 grey(
                     ui,
