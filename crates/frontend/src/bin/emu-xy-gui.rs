@@ -30,9 +30,11 @@ use frontend::debugger::{self, DebuggerUi, Edit};
 use frontend::face::{self, FaceState, Target};
 use frontend::fake::FakePlatform;
 use frontend::fast_start::{self, FastStart};
+use frontend::gui::dialog;
 use frontend::gui::face_view::{self, FaceView};
 use frontend::gui::menu;
 use frontend::gui::panel::{self, PanelEvent};
+use frontend::gui::script::Script;
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
 use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
 use frontend::gui::window::{self, Tab, UiEvent};
@@ -109,6 +111,9 @@ here wins for this run and is not remembered.
                          log's last line says the guest time reached
   --window-shot-after S  save a screenshot of the window (as Ctrl+Shift+G) S seconds after it
                          opens (scripted checks; --capture-dir says where)
+  --ui-script FILE       drive the window from a script: clicks, keys, text, file dialogs, window
+                         shots, checks (docs/frontend.md, \"Scripted runs\"); the window closes at
+                         its end, with a non-zero exit code if a line failed
   --single-process       run the emulator on a thread of the window's process (default: in a
                          process of its own, which the window starts and talks to over a socket;
                          the audio device is then the emulator's)
@@ -204,6 +209,8 @@ struct Args {
     quit_after: Option<Duration>,
     /// `--window-shot-after S`: a window shot (as Ctrl+Shift+G) S seconds after it opens.
     window_shot_after: Option<Duration>,
+    /// `--ui-script FILE`: what drives the window (`frontend::gui::script`).
+    ui_script: Option<PathBuf>,
     /// `--single-process`: the emulator on a thread of the window's process.
     single_process: bool,
     /// `--break CORE:ADDR`: breakpoints set before the first slice.
@@ -273,6 +280,7 @@ fn parse_args() -> Result<Args, String> {
         scenario: None,
         quit_after: None,
         window_shot_after: None,
+        ui_script: None,
         single_process: false,
         breaks: Vec::new(),
         listen: None,
@@ -406,6 +414,7 @@ fn parse_args() -> Result<Args, String> {
                 }
                 a.quit_after = Some(Duration::from_secs_f64(v));
             }
+            "--ui-script" => a.ui_script = Some(PathBuf::from(val("--ui-script")?)),
             "--window-shot-after" => {
                 let v: f64 = val("--window-shot-after")?
                     .parse()
@@ -711,6 +720,8 @@ fn run(t0: Instant) -> Result<(), String> {
         return Ok(());
     }
     let mapper = Mapper::new(map);
+    // read here, so that a bad script fails before the window opens
+    let script = args.ui_script.as_deref().map(Script::load).transpose()?;
     let note = (!bad_settings.is_empty()).then(|| {
         let m = format!("settings.txt: {}", bad_settings.join("; "));
         eprintln!("emu-xy-gui: {m}");
@@ -851,6 +862,7 @@ fn run(t0: Instant) -> Result<(), String> {
     if desk.first_run() && desk.prefs.now().category != Category::Setup {
         let _ = desk.prefs.set(&Change::Category(Category::Setup));
     }
+    let outcome = script.as_ref().map(Script::outcome);
     let gui = Gui {
         args,
         t0,
@@ -932,13 +944,19 @@ fn run(t0: Instant) -> Result<(), String> {
         quitting: false,
         shots: channel(),
         shot_taken: false,
+        script,
         press_in_column: false,
         stop_waker: stop_waker.clone(),
     };
     // the menu bar and the status bar take some of the window's height
     let (w0, h0) = (w0, h0 + CHROME_H * geo.ui);
     eprintln!("emu-xy-gui: window {w0} x {h0} points");
-    run_window(gui, keys, (w0, h0), shared, [stop_waker, meter_shown])
+    run_window(gui, keys, (w0, h0), shared, [stop_waker, meter_shown])?;
+    match outcome.map(|o| o.lock().ok().and_then(|mut o| o.take())) {
+        None => Ok(()),
+        Some(Some(r)) => r,
+        Some(None) => Err("--ui-script: the window closed before the script's end".into()),
+    }
 }
 
 /// The menu bar's and the status bar's height, points at UI scale 1.
@@ -957,12 +975,20 @@ fn run_window(
     // macOS: the menu bar is ours (`frontend::gui::native_menu`), not winit's default one
     #[cfg(target_os = "macos")]
     winit::platform::macos::EventLoopBuilderExtMacOS::with_default_menu(&mut builder, false);
+    let scripted = gui.script.is_some();
+    // a scripted window leaves the keyboard with the program that has it
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::EventLoopBuilderExtMacOS::with_activate_ignoring_other_apps(
+        &mut builder,
+        !scripted,
+    );
     let event_loop = builder.build().map_err(|e| format!("window: {e}"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("emu-xy")
             .with_inner_size([size.0 as f32, size.1 as f32])
             .with_min_inner_size([320.0, 240.0])
+            .with_active(!scripted)
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Glow,
         ..eframe::NativeOptions::default()
@@ -977,8 +1003,9 @@ fn run_window(
             frontend::gui::install_fonts(&cc.egui_ctx);
             frontend::gui::style(&cc.egui_ctx, scale);
             spawn_waker(cc.egui_ctx.clone(), shared, stop_waker, meter_shown);
+            // a script finds its menus in the window
             #[cfg(target_os = "macos")]
-            {
+            if !scripted {
                 let tree = gui.menu_tree();
                 match frontend::gui::native_menu::NativeMenu::new(&tree, cc.egui_ctx.clone()) {
                     Ok(m) => gui.native_menu = Some(m),
@@ -992,12 +1019,16 @@ fn run_window(
     let mut host = RawKeys {
         app,
         keys,
+        scripted,
         mods: winit::keyboard::ModifiersState::empty(),
     };
     event_loop
         .run_app(&mut host)
         .map_err(|e| format!("window: {e}"))
 }
+
+/// A window shot's file, or why there is none.
+type Shot = std::io::Result<PathBuf>;
 
 /// The raw key events, as the window takes them from winit before eframe sees them.
 type Keys = Arc<Mutex<VecDeque<KeyIn>>>;
@@ -1014,6 +1045,8 @@ enum KeyIn {
 struct RawKeys<'a> {
     app: eframe::EframeWinitApplication<'a>,
     keys: Keys,
+    /// The keys come from a script: the computer's are left out.
+    scripted: bool,
     mods: winit::keyboard::ModifiersState,
 }
 
@@ -1030,6 +1063,7 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
     ) {
         use winit::event::{ElementState, WindowEvent};
         match &event {
+            _ if self.scripted => {}
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event: k, .. } => {
                 if let Some(name) = frontend::hostkeys::name_of(k.physical_key) {
@@ -1203,9 +1237,11 @@ struct Gui {
     keys: Keys,
     quitting: bool,
     /// A window shot's outcome, from the renderer's callback.
-    shots: (Sender<String>, Receiver<String>),
+    shots: (Sender<Shot>, Receiver<Shot>),
     /// `--window-shot-after`: taken once.
     shot_taken: bool,
+    /// `--ui-script`: the window's input, in place of the computer's.
+    script: Option<Script>,
     /// The press of the left button began over the column (not the panel, a menu, a window).
     press_in_column: bool,
     /// The waker thread (a repaint when the emulator publishes) stops when this is set.
@@ -1350,7 +1386,13 @@ impl eframe::App for Gui {
         self.mouse(&ctx, drawn.column, &lay, &mut inputs);
         for i in inputs {
             self.face_in.note(&i);
+            if let (Some(s), Input::Key { down: true, .. }) = (&mut self.script, &i) {
+                s.note_press();
+            }
             self.send(Command::Input(i));
+        }
+        if self.script.as_ref().is_some_and(Script::wants_shot) {
+            actions.push(PanelButton::ShotWindow);
         }
         for a in actions {
             self.action(&ctx, a);
@@ -1387,6 +1429,12 @@ impl eframe::App for Gui {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(s) = &mut self.script {
+            let keys = s.feed(ctx, raw);
+            if let Ok(mut q) = self.keys.lock() {
+                q.extend(keys.into_iter().map(KeyIn::Key));
+            }
+        }
         // The keys are the window's own (from winit, `RawKeys`). egui gets them only while the
         // debugger's command line has the keyboard, for its text, and then not those the
         // window handles itself (Enter, Escape, Tab, Up, Down) nor any with Ctrl (the
@@ -1562,8 +1610,16 @@ impl Gui {
                 actions.push(PanelButton::ShotWindow);
             }
         }
-        while let Ok(m) = self.shots.1.try_recv() {
-            self.note = Some((m, Instant::now()));
+        while let Ok(r) = self.shots.1.try_recv() {
+            let r = r.map_err(|e| format!("screenshot: {e}"));
+            // a script's shots do not change what the window shows
+            match &mut self.script {
+                Some(s) => s.shot_done(r.map(|_| ())),
+                None => {
+                    let m = r.map_or_else(|e| e, |p| format!("saved {}", p.display()));
+                    self.note = Some((m, Instant::now()));
+                }
+            }
         }
         self.keyboard(ctx, inputs, actions, &mut quit);
         while let Ok(m) = self.midi_rx.try_recv() {
@@ -2129,6 +2185,7 @@ impl Gui {
                 // the renderer reads the window's pixels after this frame; the callback saves
                 // them (device pixels) and says so
                 let dir = self.folder(Folder::Screenshots);
+                let name = self.script.as_mut().and_then(Script::take_shot);
                 let tx = self.shots.0.clone();
                 let c = ctx.clone();
                 ctx.request_screenshot(move |img| {
@@ -2141,14 +2198,14 @@ impl Gui {
                         })
                         .collect();
                     let (w, h) = (img.size[0] as u32, img.size[1] as u32);
-                    let m = match capture::save_png(&dir, "emu-xy-window", w, h, &px) {
-                        Ok(p) => {
-                            eprintln!("emu-xy-gui: window shot {}", p.display());
-                            format!("saved {}", p.display())
-                        }
-                        Err(e) => format!("screenshot: {e}"),
+                    let r = match name {
+                        Some(n) => capture::save_png_as(&dir.join(n + ".png"), w, h, &px),
+                        None => capture::save_png(&dir, "emu-xy-window", w, h, &px),
                     };
-                    let _ = tx.send(m);
+                    if let Ok(p) = &r {
+                        eprintln!("emu-xy-gui: window shot {}", p.display());
+                    }
+                    let _ = tx.send(r);
                     c.request_repaint();
                 });
                 ctx.request_repaint();
@@ -2358,9 +2415,10 @@ impl Gui {
                 "waffle-boot: asking for the latest release".into()
             }
             SettingsEvent::ImportFirmware => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)")
-                    .pick_folder();
+                let picked = dialog::pick_folder(
+                    rfd::FileDialog::new()
+                        .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)"),
+                );
                 match (picked, self.desk.dir()) {
                     (Some(p), Some(dir)) => {
                         self.importer.start(p, dir.to_path_buf());
@@ -2380,14 +2438,15 @@ impl Gui {
                 }
             }
             SettingsEvent::ChooseFolder(f) => {
-                let picked = rfd::FileDialog::new()
-                    .set_title(if f == Folder::Videos {
-                        "Where videos go"
-                    } else {
-                        "Where screenshots go"
-                    })
-                    .set_directory(self.folder(f))
-                    .pick_folder();
+                let picked = dialog::pick_folder(
+                    rfd::FileDialog::new()
+                        .set_title(if f == Folder::Videos {
+                            "Where videos go"
+                        } else {
+                            "Where screenshots go"
+                        })
+                        .set_directory(self.folder(f)),
+                );
                 match (picked, f) {
                     (Some(p), Folder::Screenshots) => {
                         self.change(ctx, &Change::Screenshots(Some(p)))
@@ -2419,16 +2478,15 @@ impl Gui {
     /// starts with.
     fn choose_file(&mut self, s: Source) -> String {
         let d = rfd::FileDialog::new();
-        let picked = match s {
+        let d = match s {
             Source::FlashDump => d
                 .set_title("A unit's SPI flash image (1 MiB)")
                 .add_filter("flash image", &["bin"]),
             _ => d
                 .set_title("A bootloader (LDR stream)")
                 .add_filter("LDR stream", &["ldr"]),
-        }
-        .pick_file();
-        match picked {
+        };
+        match dialog::pick_file(d) {
             Some(p) => said(self.desk.chose_file(s, p), ""),
             None => String::new(),
         }
@@ -2598,26 +2656,25 @@ impl Gui {
             }
             StorageEvent::Look => {}
             StorageEvent::PickFiles => {
-                if let Some(v) = rfd::FileDialog::new()
-                    .set_title(format!("Add files to {}", self.storage.here_name()))
-                    .pick_files()
-                {
+                if let Some(v) = dialog::pick_files(
+                    rfd::FileDialog::new()
+                        .set_title(format!("Add files to {}", self.storage.here_name())),
+                ) {
                     self.storage.ask_add(v);
                 }
             }
             StorageEvent::PickFolder => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_title(format!("Add a folder to {}", self.storage.here_name()))
-                    .pick_folder()
-                {
+                if let Some(p) = dialog::pick_folder(
+                    rfd::FileDialog::new()
+                        .set_title(format!("Add a folder to {}", self.storage.here_name())),
+                ) {
                     self.storage.ask_add(vec![p]);
                 }
             }
             StorageEvent::PickDestination(items) => {
-                if let Some(dest) = rfd::FileDialog::new()
-                    .set_title("Save the selected files to this folder")
-                    .pick_folder()
-                {
+                if let Some(dest) = dialog::pick_folder(
+                    rfd::FileDialog::new().set_title("Save the selected files to this folder"),
+                ) {
                     self.send(Command::Storage(StorageCommand::Export { items, dest }));
                 }
             }

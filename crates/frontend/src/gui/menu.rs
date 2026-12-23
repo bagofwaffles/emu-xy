@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use super::dialog;
 use super::panel::PanelEvent;
 use super::storage::StorageEvent;
 use super::window::{Switches, Tab, UiEvent};
@@ -443,22 +444,19 @@ pub fn events(a: Action, zoom: DisplayZoom) -> Vec<UiEvent> {
             UiEvent::Storage(StorageEvent::AskReset),
         ],
         Action::SaveSnapshotAs => pick(
-            rfd::FileDialog::new()
-                .add_filter("snapshot", &["snap"])
-                .set_file_name("emu-xy.snap")
-                .save_file(),
+            dialog::save_file(
+                rfd::FileDialog::new()
+                    .add_filter("snapshot", &["snap"])
+                    .set_file_name("emu-xy.snap"),
+            ),
             UiEvent::SaveSnapshotAs,
         ),
         Action::LoadSnapshotFrom => pick(
-            rfd::FileDialog::new()
-                .add_filter("snapshot", &["snap"])
-                .pick_file(),
+            dialog::pick_file(rfd::FileDialog::new().add_filter("snapshot", &["snap"])),
             UiEvent::LoadSnapshotFrom,
         ),
         Action::ReplayFrom => pick(
-            rfd::FileDialog::new()
-                .add_filter("input script", &["rec", "txt"])
-                .pick_file(),
+            dialog::pick_file(rfd::FileDialog::new().add_filter("input script", &["rec", "txt"])),
             UiEvent::ReplayFrom,
         ),
     }

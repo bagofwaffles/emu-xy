@@ -118,13 +118,24 @@ pub fn scale_up(w: u32, h: u32, px: &[u32], n: u32) -> Vec<u32> {
 
 /// Write `w` × `h` pixels as a PNG at a free `dir/PREFIX-STAMP.png`, creating `dir`; the path.
 pub fn save_png(dir: &Path, prefix: &str, w: u32, h: u32, px: &[u32]) -> io::Result<PathBuf> {
+    save_png_as(
+        &free_path(dir, prefix, &stamp(SystemTime::now()), "png"),
+        w,
+        h,
+        px,
+    )
+}
+
+/// The same at `path`, in place of a file already there.
+pub fn save_png_as(path: &Path, w: u32, h: u32, px: &[u32]) -> io::Result<PathBuf> {
     if px.len() != (w as usize) * (h as usize) || w == 0 || h == 0 {
         return Err(io::Error::other("no picture yet"));
     }
-    std::fs::create_dir_all(dir)?;
-    let path = free_path(dir, prefix, &stamp(SystemTime::now()), "png");
-    std::fs::write(&path, crate::png::encode_deflated(w, h, px))?;
-    Ok(path)
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, crate::png::encode_deflated(w, h, px))?;
+    Ok(path.to_path_buf())
 }
 
 /// The display's screenshot: the frame in `opts`'s view at [`SHOT_SCALE`].

@@ -4,11 +4,13 @@
 //! of egui's output ([`soft`]) that renders the window to a PNG without a GPU (the `ui_shot`
 //! example and the tests); [`window`], the chrome around them (menus, status bar, tabs).
 
+pub mod dialog;
 pub mod face_view;
 pub mod menu;
 #[cfg(target_os = "macos")]
 pub mod native_menu;
 pub mod panel;
+pub mod script;
 pub mod settings;
 pub mod soft;
 pub mod startup;

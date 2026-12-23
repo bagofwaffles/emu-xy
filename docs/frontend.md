@@ -151,7 +151,8 @@ under "Fast start" below), `--no-save-storage` ("Storage"), `--single-process`, 
 processes" below), `--break CORE:ADDR` (under "The debugger" below), `--gdb PORT` (under "GDB in
 the window" below), `--watch-images` (under "Reload and reboot" below), `--rewind`,
 `--rewind-every-ms N`, `--rewind-keep N`, `--rewind-mb N` (under "Rewind" below), `--history N`
-(under "History" below), `--scenario FILE` (under "Recording, replay, snapshots" below), and
+(under "History" below), `--scenario FILE` (under "Recording, replay, snapshots" below),
+`--ui-script FILE` ("Scripted runs" below), and
 for the fake only `--fake-speed R`.
 
 The MIDI ports (and `--usb-midi`'s virtual ports) open on their own thread after the emulation
@@ -1561,7 +1562,7 @@ itself about a second after an edit) goes to the storage file too, without being
   goes to `board-HASH.before-snapshot.emmc` (the ones before it to `-2` and `-3`) and the status bar
   says so.
 - **Not saved:** a run with `--scenario` or with `--record PATH` (scripted: Ctrl+R in the window
-  changes nothing), and from a replay (Ctrl+P) on until the next restart, so that replayed input
+  changes nothing; a `--ui-script` window is an ordinary one and does save), and from a replay (Ctrl+P) on until the next restart, so that replayed input
   never changes the storage; a board with `[os] restore`; a board file that names its own `[os]
   user_area`, which only the Storage tab's edits write, as before; `--fake`; and with
   `--no-save-storage`, where the tab's edits are kept and the unit's writes last as long as the
@@ -1636,6 +1637,71 @@ the machine snapshot and Ctrl+R the input recording; neither is this.)
   PNG at 2x; a recording without `ffmpeg`: frame count and audio length for 500 ms; with
   `ffmpeg` on `PATH`, a second's recording is an `.mp4` with a 960 × 444 H.264 stream and an
   audio stream, checked with `ffprobe`), `wire::tests` (the commands and status round trip).
+
+## Scripted runs
+
+`--ui-script FILE` drives the window from a script (`crates/frontend/src/gui/script.rs`), to check
+it live without anyone at the mouse, and without any permission of the system's: the input is
+made inside the program and reaches this window only.
+
+```
+# a comment
+wait-text "OS BOARD" 60
+click "Storage"
+dialog "files/kick 1.wav"
+click "Add files"
+click "Continue"
+wait-text "kick 1.wav" 20
+click "New folder"
+key Cmd+A
+type "drums"
+key Enter
+drag "kick 1.wav" to "drums"
+wait-no-text "kick 1.wav" 20
+expect-presses 0
+shot after-the-drag
+quit
+```
+
+| Line | What it does |
+| --- | --- |
+| `wait S` | S seconds |
+| `wait-text "T" [S]`, `wait-no-text "T" [S]` | until some text in the window holds T (or none does), 10 s if not said |
+| `expect-text "T"`, `expect-no-text "T"` | the same, now |
+| `expect-presses N` | the unit got N key presses since the last such line (or the start) |
+| `click W`, `double-click W`, `right-click W`, `hover W` | the pointer on W |
+| `drag W to W` | press on the first, move, let go on the second |
+| `scroll W DY` | the wheel over W, DY points (above 0: towards the top) |
+| `key [Ctrl+][Shift+][Alt+][Cmd+]NAME` | a key, by its name in the key map files ("Keys") |
+| `type "T"` | text, a key at a time |
+| `dialog PATH...`, `dialog cancel` | what the next file dialog answers; it is not opened. Paths are relative to the script's folder |
+| `shot NAME` | a window shot, `NAME.png` in the screenshots folder (`--capture-dir`) |
+| `list` | print every text in the window with its place, to write scripts by |
+| `quit` | close the window, as the end of the file does |
+
+- **W** is `"TEXT"`, `"TEXT" #N` (the Nth, from the top) or `X Y` in points from the window's top
+  left. A text is looked for as a whole label, then as one that ends in "…", then as part of one;
+  where several fit, one that can be clicked goes first, and if that does not settle it the line
+  fails and says so. It is waited for, up to 10 s, until it is in the window, enabled and still.
+  The texts are those of the accessibility tree egui makes of each frame; the system's
+  accessibility service is not involved. The face's keys have none: click them by `X Y`.
+- **The way in is the real one.** Pointer, keys and text are egui's raw events; keys go into the
+  window's own key queue as well, as real ones do, so what decides between the unit, the Storage
+  tab, the Settings page and the debugger is what is tested. While the script runs, the
+  computer's own mouse, keyboard and dropped files do nothing in the window, and its clipboard
+  is not touched.
+- **Failing.** A line that fails (a text not there in time, a check that does not hold, a file
+  dialog no `dialog` line answers, a window not drawn for a minute) prints
+  `--ui-script FILE: line N: ...`, closes the window and exits with status 1. A script with a
+  line that cannot be read does not open the window at all.
+- **An ordinary window otherwise**, in two processes or with `--single-process`: it keeps its
+  settings and saves the unit's storage as any other ("The unit's own writes"). To leave your own
+  alone, set `EMU_XY_CONFIG_DIR` to another folder. It opens without coming to the front, and on
+  macOS its menus are in the window rather than in the menu bar, where a script can reach them.
+- Not covered: what the system does before the window gets an input (keyboard layouts, input
+  methods, the file dialogs, a drop from another program, the macOS menu bar).
+- Tests: `gui::script::tests` (the lines, the key names, a script's keys against the Storage
+  tab's routing, failing lines, picking by text), `gui::dialog::tests`.
 
 ## LEDs
 
