@@ -3101,14 +3101,21 @@ pub fn with_user_area(card: &mut EmmcImage, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The card the board file describes before its `[os] user_area`, if it names one: the one
+/// `emmc` holds or the one built from `os` and `content`.
+pub fn factory_card(file: &BoardFile) -> Result<EmmcImage, String> {
+    let os = file.os.as_ref().ok_or("the board file has no [os]")?;
+    match (&os.emmc, &os.os) {
+        (Some(p), _) => EmmcImage::open(p).map_err(|e| format!("{}: {e}", p.display())),
+        (None, Some(p)) => build_emmc(p, os.content.as_deref()),
+        (None, None) => Err("[os] needs `emmc` or `os`".into()),
+    }
+}
+
 fn load_images(file: &BoardFile) -> Result<(Vec<u8>, EmmcImage), String> {
     let os = file.os.as_ref().ok_or("the board file has no [os]")?;
     let flash = file.boot().flash()?;
-    let mut card = match (&os.emmc, &os.os) {
-        (Some(p), _) => EmmcImage::open(p).map_err(|e| format!("{}: {e}", p.display()))?,
-        (None, Some(p)) => build_emmc(p, os.content.as_deref())?,
-        (None, None) => return Err("[os] needs `emmc` or `os`".into()),
-    };
+    let mut card = factory_card(file)?;
     if let Some(p) = os.user_area.as_ref().filter(|p| p.is_file()) {
         with_user_area(&mut card, p)?;
     }

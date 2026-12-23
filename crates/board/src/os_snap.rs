@@ -556,6 +556,11 @@ impl OsBoard {
         }
         if bytes.starts_with(MACHINE_MAGIC) {
             let now = self.restore_machine(&mut s)?;
+            // the window's own names the card its changes lie on
+            if s.starts_with(CARD_MAGIC) {
+                let c = CardBase::read(&mut s)?;
+                self.rebase_card(&c, None).map_err(bad)?;
+            }
             if !s.is_empty() {
                 return Err(bad(format!(
                     "machine snapshot: {} bytes left after the machine",
@@ -609,6 +614,178 @@ impl OsBoard {
     /// [`config_hash`] and [`image_hash`].
     pub fn snapshot_ident(&self) -> (u64, u64) {
         self.ident
+    }
+}
+
+/// The magic of a [`CardBase`], which follows the machine in a snapshot the window writes.
+pub const CARD_MAGIC: &[u8; 8] = b"OPXYCARD";
+
+/// Which card a machine snapshot's card changes lie on. The machine holds only the sectors
+/// written since the card was loaded, and the window's card is loaded from the storage file,
+/// which changes as the unit's own writes are saved (`docs/frontend.md`, "Storage"): put on
+/// another card the same sectors would make a volume that never was, under an OS whose caches
+/// know the right one. So the window's snapshots end with this: the loaded card's user area as
+/// its difference to the factory card's (the one the board file describes without a storage
+/// file), and the hashes of both. [`OsBoard::rebase_card`] puts it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardBase {
+    /// The user area's hash of the card loaded, and of the factory card.
+    base: u64,
+    factory: u64,
+    /// The pages that differ, by byte offset, as the loaded card has them (`None`: all zeros).
+    pages: Vec<(u64, Option<Box<[u8]>>)>,
+}
+
+/// A hash of `card`'s user area: its pages that hold anything, with their places.
+fn user_area_hash(card: &EmmcImage) -> u64 {
+    let step = |h: u64, w: u64| (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    let user = card.partition(images::emmc::Partition::User);
+    user.nonzero_pages().fold(FNV0, |h, (off, page)| {
+        let (words, _) = page.as_chunks::<8>();
+        words
+            .iter()
+            .fold(step(h, off), |h, w| step(h, u64::from_le_bytes(*w)))
+    })
+}
+
+/// The pages in which `to`'s user area differs from `from`'s, as `to` has them.
+fn page_diff(from: &EmmcImage, to: &EmmcImage) -> Vec<(u64, Option<Box<[u8]>>)> {
+    let user = images::emmc::Partition::User;
+    let (a, b) = (from.partition(user), to.partition(user));
+    let mut out: std::collections::BTreeMap<u64, Option<Box<[u8]>>> = Default::default();
+    let mut there = vec![0u8; images::sparse::PAGE];
+    for (off, page) in b.nonzero_pages() {
+        a.read(off, &mut there);
+        if there != page[..] {
+            out.insert(off, Some(page[..].into()));
+        }
+    }
+    for (off, _) in a.nonzero_pages() {
+        b.read(off, &mut there);
+        if there.iter().all(|&x| x == 0) {
+            out.insert(off, None);
+        }
+    }
+    out.into_iter().collect()
+}
+
+impl CardBase {
+    /// For a machine whose card was loaded as `base`, on a board whose factory card is
+    /// `factory` (the same one without a storage file).
+    pub fn new(base: &EmmcImage, factory: &EmmcImage) -> CardBase {
+        CardBase {
+            base: user_area_hash(base),
+            factory: user_area_hash(factory),
+            pages: page_diff(factory, base),
+        }
+    }
+
+    /// Write it after a machine snapshot.
+    pub fn write(&self, w: &mut dyn Write) -> std::io::Result<()> {
+        w.write_all(CARD_MAGIC)?;
+        w.put_u64(self.base)?;
+        w.put_u64(self.factory)?;
+        w.put_u64(self.pages.len() as u64)?;
+        for (off, p) in &self.pages {
+            w.put_u64(*off)?;
+            w.put_u8(u8::from(p.is_some()))?;
+            if let Some(p) = p {
+                w.write_all(p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read what [`CardBase::write`] wrote.
+    pub fn read(r: &mut dyn Read) -> std::io::Result<CardBase> {
+        let mut m = [0u8; 8];
+        r.read_exact(&mut m)?;
+        if &m != CARD_MAGIC {
+            return Err(bad("snapshot: not a card's record"));
+        }
+        let (base, factory, n) = (r.get_u64()?, r.get_u64()?, r.get_u64()?);
+        let end = images::emmc::USER_SECTORS * images::emmc::SECTOR as u64;
+        let mut pages = Vec::new();
+        for _ in 0..n {
+            let off = r.get_u64()?;
+            if off >= end || !off.is_multiple_of(images::sparse::PAGE as u64) {
+                return Err(bad("snapshot: a card page past the card's end"));
+            }
+            let page = if r.get_u8()? != 0 {
+                let mut p = vec![0u8; images::sparse::PAGE].into_boxed_slice();
+                r.read_exact(&mut p)?;
+                Some(p)
+            } else {
+                None
+            };
+            pages.push((off, page));
+        }
+        Ok(CardBase {
+            base,
+            factory,
+            pages,
+        })
+    }
+
+    /// What the card it is for has otherwise than `here`, by (partition, LBA): empty when it is
+    /// `here`. The rest of that card comes from `here` when that is the factory card, else from
+    /// `factory`; an error when neither is the one it was taken on.
+    fn changes_on(
+        &self,
+        here: &EmmcImage,
+        factory: Option<&EmmcImage>,
+    ) -> Result<std::collections::BTreeMap<(u8, u64), Vec<u8>>, String> {
+        use images::emmc::{Partition, SECTOR};
+        let hash = user_area_hash(here);
+        if hash == self.base {
+            return Ok(Default::default());
+        }
+        let from = if hash == self.factory {
+            here
+        } else {
+            factory
+                .filter(|f| user_area_hash(f) == self.factory)
+                .ok_or("it was taken on another card (other factory content)")?
+        };
+        let mut area = from.partition(Partition::User).clone();
+        for (off, p) in &self.pages {
+            match p {
+                Some(p) => area.write(*off, p),
+                None => area.write(*off, &[0; images::sparse::PAGE]),
+            }
+        }
+        let mut then = EmmcImage::new(here.geometry);
+        then.set_partition(Partition::User, area);
+        if user_area_hash(&then) != self.base {
+            return Err("its card does not come out as it was".into());
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for (off, p) in page_diff(here, &then) {
+            let page = p.unwrap_or_else(|| vec![0; images::sparse::PAGE].into());
+            for (i, s) in page.chunks(SECTOR).enumerate() {
+                let lba = off / SECTOR as u64 + i as u64;
+                out.insert((Partition::User as u8, lba), s.to_vec());
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl OsBoard {
+    /// After a restore of a machine whose card changes lie on `c`: the card as it was then,
+    /// whatever storage file this board was built with ([`CardBase`]); `factory` is the card
+    /// the board file describes without one, for a board that has one. On an error the board
+    /// must not be run.
+    pub fn rebase_card(&mut self, c: &CardBase, factory: Option<&EmmcImage>) -> Result<(), String> {
+        let here = self.card.borrow().base();
+        let mut changes = c.changes_on(&here, factory)?;
+        if !changes.is_empty() {
+            let mut card = self.card.borrow_mut();
+            // the snapshot's own changes lie on top
+            changes.extend(card.changes());
+            card.set_changes(changes);
+        }
+        Ok(())
     }
 }
 
@@ -1363,6 +1540,51 @@ impl OsBoard {
 mod tests {
     use super::*;
     use devices::script::Input;
+
+    /// A snapshot's card comes back whole on the card it was taken on, on the factory card and
+    /// on a later storage file; not on a card of other content.
+    #[test]
+    fn a_snapshots_card_comes_back_on_another_storage_file() {
+        use images::emmc::{Geometry, Partition, SECTOR};
+        let card = |w: &[(u64, u8)]| {
+            let mut c = EmmcImage::new(Geometry::opxy(1));
+            for &(l, b) in w {
+                c.write(Partition::User, l, &[b; SECTOR]);
+            }
+            c
+        };
+        let factory = card(&[(0, 1), (8, 2), (800, 3)]);
+        let then = card(&[(0, 1), (8, 7), (9, 7), (4000, 4)]);
+        let later = card(&[(0, 9), (8, 2), (800, 3), (5000, 5)]);
+        let c = CardBase::new(&then, &factory);
+        let mut bytes = Vec::new();
+        c.write(&mut bytes).unwrap();
+        assert_eq!(CardBase::read(&mut bytes.as_slice()).unwrap(), c);
+        assert!(CardBase::read(&mut &bytes[..bytes.len() - 1]).is_err());
+
+        let on = |here: &EmmcImage, factory: Option<&EmmcImage>| {
+            let changes = c.changes_on(here, factory)?;
+            let mut got = here.clone();
+            for ((p, l), s) in &changes {
+                assert_eq!(*p, Partition::User as u8);
+                got.write(Partition::User, *l, s);
+            }
+            assert_eq!(user_area_hash(&got), user_area_hash(&then));
+            for l in [0, 8, 9, 800, 4000, 5000] {
+                let at = |c: &EmmcImage| c.read_sectors(Partition::User, l, 1);
+                assert_eq!(at(&got), at(&then), "{l}");
+            }
+            Ok::<_, String>(changes.len())
+        };
+        assert_eq!(on(&then, None), Ok(0), "its own card: nothing to do");
+        assert!(on(&factory, None).unwrap() > 0);
+        assert!(on(&later, Some(&factory)).unwrap() > 0);
+        assert!(on(&later, None).is_err());
+        assert!(on(&later, Some(&then)).is_err(), "not that factory card");
+        // on a board without a storage file the record is two hashes
+        let plain = CardBase::new(&factory, &factory);
+        assert_eq!(plain.pages, vec![]);
+    }
 
     #[test]
     fn a_recording_round_trips_through_its_text_in_send_order() {
