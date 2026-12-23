@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
-//! `emu-xy`: the headless runner: `run`, `replay`, `precompile` and `cost` (`docs/cli.md`).
+//! `emu-xy`: the headless runner: `run`, `replay`, `precompile`, `memory-report` and `cost`
+//! (`docs/cli.md`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cli::cost;
+use cli::memory::{self, ReportArgs};
 use cli::precompile::{self, PrecompileArgs};
 use cli::run::{self as runner, RunArgs};
 
@@ -16,6 +18,9 @@ const USAGE: &str = "usage:
   emu-xy replay BOARD.toml EVENTS [--out DIR] [--core interp|translator]
   emu-xy precompile BOARD.toml [--until-ms N] [--threads N] [--if-missing] [--for-report]
                     [--prune] [--flash FILE | --bootloader FILE|waffle-boot]
+  emu-xy memory-report BOARD.toml [--restore FILE] [--scenario FILE] [--from-ms N] [--ms N]
+                       [--warm-up-ms N] [--elf FILE] [--assume WHAT=l1|l2|ddr]... [--top N]
+                       [--tsv FILE] [--flash FILE | --bootloader FILE|waffle-boot]
   emu-xy fetch-waffle-boot [--url URL] [--dir DIR]
   emu-xy cost rules [--markdown] [--overrides FILE]
   emu-xy cost flat FILE [--base ADDR] [--entry ADDR] [--sp ADDR] [--max-insns N] [COMMON]
@@ -62,7 +67,17 @@ precompile (docs/cli.md, Pre-translation): fill the code cache of an [os] board 
   --threads    compile threads (default: all the host has)
   --if-missing do nothing when the cache already holds this build's files
   --for-report key the blocks for runs with --out (the report's hooks) instead of plain runs
-  --prune      then delete the cache files (<role>-<version>.ccache) of other builds";
+  --prune      then delete the cache files (<role>-<version>.ccache) of other builds
+memory-report (docs/cli.md, Memory report): which functions and variables wait most for memory, and
+  what to move between L1, L2 and DDR2; needs a build with the timing features
+  --from-ms    guest time the window starts at (default right after the warm-up)
+  --ms         the window's length in guest milliseconds (default 100)
+  --warm-up-ms run this long before it on the timing model, to fill the caches (default 10)
+  --elf        the firmware's ELF file (default the last of [names] elf)
+  --assume     run the window again with this function, variable or 0xSTART-0xEND priced as if it
+               were in L1, L2 or DDR2, and compare
+  --top        lines per list (default 15)
+  --tsv        also write everything counted to FILE, tab-separated";
 
 /// `run` and `replay`.
 fn run_board(replay: bool, args: &[String]) -> Result<String, String> {
@@ -141,6 +156,37 @@ fn run_precompile(args: &[String]) -> Result<String, String> {
     Ok(precompile::execute(&a)?.unwrap_or_default())
 }
 
+/// `memory-report`.
+fn run_memory(args: &[String]) -> Result<String, String> {
+    let mut it = args.iter();
+    let mut a = ReportArgs::default();
+    let mut positional = Vec::new();
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--restore" => a.restore = Some(PathBuf::from(val()?)),
+            "--scenario" => a.scenario = Some(PathBuf::from(val()?)),
+            "--from-ms" => a.from_ms = Some(num(&val()?)?),
+            "--ms" => a.ms = num(&val()?)?,
+            "--warm-up-ms" => a.warm_up_ms = num(&val()?)?,
+            "--elf" => a.elf = Some(PathBuf::from(val()?)),
+            "--assume" => a.assume.push(val()?),
+            "--top" => a.top = num(&val()?)? as usize,
+            "--tsv" => a.tsv = Some(PathBuf::from(val()?)),
+            o @ ("--flash" | "--bootloader") => {
+                a.boot = Some(boot_option(a.boot.is_some(), o, val()?)?)
+            }
+            s if !s.starts_with("--") => positional.push(PathBuf::from(s)),
+            s => return Err(format!("unknown option {s}\n{USAGE}")),
+        }
+    }
+    if positional.len() != 1 {
+        return Err(USAGE.into());
+    }
+    a.board = positional[0].clone();
+    memory::execute(&a)
+}
+
 /// `fetch-waffle-boot` (also `--fetch-waffle-boot`).
 fn run_fetch(args: &[String]) -> Result<String, String> {
     let mut it = args.iter();
@@ -198,6 +244,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("run") => return run_board(false, &args[1..]),
         Some("replay") => return run_board(true, &args[1..]),
         Some("precompile") => return run_precompile(&args[1..]),
+        Some("memory-report") => return run_memory(&args[1..]),
         Some("fetch-waffle-boot" | "--fetch-waffle-boot") => return run_fetch(&args[1..]),
         Some("--version" | "-V") => return Ok(format!("{}\n", host::version_line("emu-xy"))),
         _ => return Err(USAGE.into()),

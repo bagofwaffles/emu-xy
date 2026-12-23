@@ -10,9 +10,12 @@ emu-xy run    BOARD.toml [--scenario FILE] [--out DIR] [--core interp|translator
 emu-xy replay BOARD.toml EVENTS            [--out DIR] [--core interp|translator]
 emu-xy precompile BOARD.toml [--until-ms N] [--threads N] [--if-missing] [--for-report] [--prune]
                              [--flash FILE | --bootloader FILE|waffle-boot]
+emu-xy memory-report BOARD.toml [--restore FILE] [--scenario FILE] [--from-ms N] [--ms N]
+                       [--warm-up-ms N] [--elf FILE] [--assume WHAT=l1|l2|ddr]... [--top N]
+                       [--tsv FILE] [--flash FILE | --bootloader FILE|waffle-boot]
 ```
 
-(`precompile`: "Pre-translation" below.)
+(`precompile`: "Pre-translation" below; `memory-report`: "Memory report" below.)
 
 ```
 emu-xy fetch-waffle-boot [--url URL] [--dir DIR]       (also: emu-xy --fetch-waffle-boot)
@@ -572,6 +575,97 @@ Both are images of guest state, not traces: a run that starts from them is a new
 snapshot header's image hash changes, so a snapshot of the earlier run does not restore onto
 them). Both are derived from your images: keep them outside the repository, like the code
 cache.
+
+## Memory report
+
+`emu-xy memory-report` tells a firmware's developer which functions and variables lose the most time
+waiting for memory, and what to move between L1, L2 and DDR2 to win it back. It takes an `[os]`
+board and the firmware's ELF file (`--elf`, or the last file of `[names] elf`), runs a short window
+of a real run on the timing model with its caches ([timing_model.md](timing_model.md), "Who waits
+for which memory") and prints a report.
+
+It needs a build that models the caches; the released programs do not (they keep the default
+features), and say so instead of printing numbers:
+
+```
+cargo build --release -p cli --features timing-fetch,timing-data,timing-dma
+```
+
+**Choosing the window.** The timing model is slow (a window takes about seventy times its guest time),
+so the way there runs on the translator, whatever `[cpu] tier` says: from reset, or from a board
+snapshot of any tier (`--restore`). The last `--warm-up-ms` before the window (default 10) already
+run on the model, to fill the caches, and are not counted. `--from-ms` is the guest time the window
+starts at (default: right after the warm-up), `--ms` its length (default 100). `--scenario` is an
+input script; events a restored snapshot already had are skipped, as in `run`. For example, from a
+snapshot of a build made while it played:
+
+```
+emu-xy run board.toml --scenario play.txt --snapshot-at 20000 --snapshot-out play.bin
+emu-xy memory-report board.toml --restore play.bin --scenario play.txt
+```
+
+A snapshot holds the program it was taken with: take a new one for every build.
+
+**What is counted.** The cycles a core stood still for memory, charged to the function that waited
+and to the function or variable whose bytes it waited for. A cache miss does not stop a core here:
+it goes on until it needs the value, so a miss nobody waited for costs nothing, however long it
+took. The charges add up to the timing model's own total for the window; the command refuses to
+report when they do not. Heap, stack and everything else without a name have lines of their own.
+
+The report has, per core, how busy it was, its waits by reason, what was waited for and who waited;
+then what L1 and L2 hold and what is free; then numbered suggestions:
+
+```
+Moves that fit in what is free, most cycles per byte first:
+   1. _mix_table to L1 data (from DDR2, 512 B): saves about master 81 200 (0.31 %)
+      162 400 cycles per KB; it starts as zeros: check that its new section is cleared. Try: --assume _mix_table=l1
+
+Swaps: something hardly used in this window must leave first. ...
+   2. _render_block to L1 code (from DDR2, 2048 B): saves about slave 402 118 (1.29 %)
+      in the place of _self_test (2100 B), not used in this window
+```
+
+- **Moves** that fit in what is free, and **swaps** that need something hardly used to leave first
+  (it is used less than once per word in the window, and would cost less than half of what the move
+  saves from DDR2). A suggestion must win a thousandth of a core's busy time.
+- **Things that push each other out of the cache** although it has room for both.
+- **Data read in wide steps**, of whose cache lines most bytes are never used.
+- What **would pay but is held back**, and why: a DMA moved data in it during the run (L1 may be out
+  of that DMA's reach, and the scratch memory always is), a function whose own bytes are read as data
+  (constants among its code, which a load cannot reach in L1 code memory), or it is too large.
+
+What is **free** comes from the run and the ELF file: outside the part set up as cache (each core's
+cache control registers), in no section, and not touched by a core or a DMA since the warm-up began.
+The report cannot see a reservation that only the linker script, a bootloader or another workload
+knows. Where both cores ran the program, a byte counts as free only when it is free on both.
+
+**What an estimate means.** The saving of a move is what that thing's own waits would have been
+shorter by, each one computed again as it happened with only its own accesses priced elsewhere.
+Moves interact, so estimates do not add up: a wait taken away can uncover the next, and what leaves
+the cache leaves room for others, which often makes the real saving larger than the estimate.
+`--assume WHAT=l1`, `=l2` or `=ddr` (any number of them; `WHAT` is a name from the report or
+`0xSTART-0xEND`) runs the window a second time with that thing priced as if it were there, and puts
+both runs side by side first:
+
+```
+  core        busy before     busy after          saved   of busy       estimate     instructions
+  master       25 100 000     24 990 000        110 000    0.44 %         98 000              -20
+```
+
+Nothing is moved, so the program's other addresses stay as they are. In a real build they do not:
+everything behind the moved thing shifts, and with it which lines share a cache set. That alone can
+change a core's load by more than a small suggestion wins, in either direction. Judge a build over
+several moves together, and against a build that differs only in its layout.
+
+Without an ELF file (`[names] functions` or nothing), sizes and sections are unknown: the report is
+the ranking alone. `--top` is the number of lines per list (default 15). `--tsv FILE` also writes
+everything counted, tab-separated, one record per line named by its first field, with the fields
+listed at the top of the file. The same command prints the same report every time. Boards with
+`[report] only` are refused.
+
+The report's last part lists the costs that applied and that nobody has measured on a unit. Not
+covered: DMA into L1 holding up a core, allocations by who made them (the heap is one line), and
+programs that wait in a loop rather than with IDLE, which are always busy.
 
 ## Limiting the report
 
