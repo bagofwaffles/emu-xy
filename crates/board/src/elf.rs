@@ -113,6 +113,8 @@ pub struct Section {
     pub code: bool,
     /// The file holds its bytes; else it only takes the memory (`.bss`).
     pub loaded: bool,
+    /// Where they are in the file.
+    pub offset: u32,
 }
 
 /// The sections of an ELF file that take memory, sorted by address; empty ones are left out.
@@ -131,6 +133,7 @@ pub fn sections(b: &[u8]) -> Result<Vec<Section>, String> {
             size: h[5],
             code: h[2] & SHF_EXECINSTR != 0,
             loaded: h[1] != SHT_NOBITS,
+            offset: h[4],
         })
         .collect();
     v.sort_by(|a, b| (a.addr, a.size, &a.name).cmp(&(b.addr, b.size, &b.name)));

@@ -1712,6 +1712,10 @@ mod waits_recorded {
         assert_eq!(w.total(), w.model_total(m.stats()));
         assert_eq!(w.counts.objects[&3].missed(), 0);
         assert_eq!(w.insns(m.stats()), 1);
-        assert_eq!(w.touched(), [(BASE, 0xff), (TABLE, 0xff)], "since the start");
+        assert_eq!(
+            w.touched(),
+            [(BASE, 0xff), (TABLE, 0xff)],
+            "since the start"
+        );
     }
 }

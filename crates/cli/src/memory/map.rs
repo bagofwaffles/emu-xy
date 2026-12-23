@@ -85,6 +85,8 @@ pub struct Map {
     pub sections: Vec<Section>,
     /// Made from an ELF file: sizes and sections are known, so moves can be suggested.
     pub sized: bool,
+    /// The code the file holds, by address, to know the program in memory by.
+    pub code: Vec<(u32, Vec<u8>)>,
 }
 
 /// The chip's memories by name, for what no section holds.
@@ -152,6 +154,22 @@ pub fn gaps(start: u32, end: u32, spans: impl Iterator<Item = (u32, u32)>) -> Ve
 }
 
 impl Map {
+    /// Whether the memory `read` returns holds this file's code: most of its words, as a program
+    /// may patch itself. Another build of the same source has moved most of them.
+    pub fn is_in(&self, read: impl Fn(u32, usize) -> Option<Vec<u8>>) -> bool {
+        let (mut same, mut all) = (0, 0);
+        for (addr, code) in &self.code {
+            let Some(got) = read(*addr, code.len()) else {
+                continue;
+            };
+            let (code, got) = (code.as_chunks::<4>().0, got.as_chunks::<4>().0);
+            all += code.len();
+            let words = code.iter().zip(got);
+            same += words.filter(|(a, b)| a == b).count();
+        }
+        same * 4 >= all * 3
+    }
+
     /// The map of an ELF file's sections and symbols.
     pub fn from_elf(sections: Vec<Section>, syms: &[Sym]) -> Map {
         let mut m = Map {
@@ -396,6 +414,7 @@ pub(crate) mod tests {
             size,
             code,
             loaded: code,
+            offset: 0,
         }
     }
 
@@ -449,6 +468,22 @@ pub(crate) mod tests {
         assert_eq!(m.find("0x10-0x20"), Ok((0x10, 0x20)));
         assert!(m.find("tab").unwrap_err().contains("_tab@0x80001100"));
         assert!(m.find("nothing").is_err());
+    }
+
+    #[test]
+    fn another_build_in_memory_is_noticed() {
+        let code: Vec<u8> = (0..4000u32).flat_map(|k| (k / 4).to_le_bytes()).collect();
+        let m = Map {
+            code: vec![(0x100, code.clone())],
+            ..Map::default()
+        };
+        assert!(m.is_in(|a, n| (a == 0x100).then(|| code[..n].to_vec())));
+        let mut patched = code.clone();
+        patched[100..200].fill(0xee);
+        assert!(m.is_in(|_, _| Some(patched.clone())));
+        let mut moved = vec![0; 64];
+        moved.extend_from_slice(&code[..code.len() - 64]);
+        assert!(!m.is_in(|_, _| Some(moved.clone())));
     }
 
     #[test]

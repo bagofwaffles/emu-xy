@@ -385,6 +385,8 @@ is not in a snapshot and survives a restore.
   arriving as from L1 or as from L2. What something in L1 or L2 would cost in DDR2 comes from a second
   set of tags that sees only such accesses, so it leaves out their pressure on the real cache.
 
+- **Calls** and jumps to fixed addresses in other code are counted, as moved code pays for longer ones.
+
 `TimingModel::assume(Assume)` prices address ranges as if they were elsewhere: before pricing, an
 address in one of them is replaced by a stand-in inside the other memory, with the cacheability the
 program gave that memory. The program itself reads and writes where it always did.

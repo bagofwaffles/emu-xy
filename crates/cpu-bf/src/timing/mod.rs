@@ -1049,6 +1049,11 @@ impl TimingModel {
         if let Some(w) = self.waits.as_deref_mut() {
             w.flush_wait(pc, flush);
             w.ran(pc, 1, cost);
+            if let (Flow::Call(t) | Flow::Jump(t), Outcome::Taken(to)) = (insn.flow(), outcome) {
+                if !matches!(t, Target::Reg(_) | Target::PcPlusReg(_)) {
+                    w.called(pc, to);
+                }
+            }
         }
         self.cur.active = false;
         #[cfg(feature = "timing-fetch")]

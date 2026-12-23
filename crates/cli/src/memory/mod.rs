@@ -145,9 +145,16 @@ pub fn execute(a: &ReportArgs) -> Result<String, String> {
     let users: Vec<CoreRun> = plain
         .cores
         .iter()
-        .filter(|c| c.ran(&map))
+        .filter(|c| !c.other_program && c.ran(&map))
         .cloned()
         .collect();
+    if map.sized && users.is_empty() {
+        return Err(
+            "memory-report: neither core ran the program in the ELF file, so its names would be \
+             wrong. Is the file from the build that runs, and the snapshot of that build?"
+                .into(),
+        );
+    }
     let pools = analyse::pools(&map, &users);
     let advice = analyse::advise(&map, &users, &pools);
     let report = print::Report {
@@ -188,7 +195,17 @@ fn read_elf(p: &Path) -> Result<Map, String> {
     let bad = |e| format!("{}: {e}", p.display());
     let sections = board::elf::sections(&bytes).map_err(bad)?;
     let syms = board::elf::parse(&bytes).map_err(bad)?;
-    Ok(Map::from_elf(sections, &syms))
+    let code = sections
+        .iter()
+        .filter(|s| s.code && s.loaded)
+        .filter_map(|s| {
+            let at = s.offset as usize;
+            Some((s.addr, bytes.get(at..at + s.size as usize)?.to_vec()))
+        })
+        .collect();
+    let mut map = Map::from_elf(sections, &syms);
+    map.code = code;
+    Ok(map)
 }
 
 /// The functions the board file's tables name, for a report without an ELF file.
@@ -355,14 +372,19 @@ fn window(
             let i = interp(cpu)?;
             let (l2_cached, _) = waits::cacheable(i.mmu(), l2);
             let cache = CacheSetup::of(i.mmu());
-            collect(
+            let other = !map.is_in(|a, n| bus.memory(a, n).map(<[u8]>::to_vec));
+            let run = collect(
                 name,
                 i.timing()?,
                 window,
                 cache,
                 l2_cached,
                 bus.dma_ranges(),
-            )
+            )?;
+            Some(CoreRun {
+                other_program: other,
+                ..run
+            })
         });
         cores.push(run.ok_or("memory-report: the recorder was lost")?);
     }
@@ -419,6 +441,7 @@ pub fn collect(
         .collect();
     Some(CoreRun {
         name,
+        other_program: false,
         window,
         busy: w.cycles(s),
         insns: w.insns(s),
@@ -430,6 +453,7 @@ pub fn collect(
         cache,
         l2_cached,
         l2_read: t.config().value(RuleId::MemL2),
+        far_call: analyse::far_call(t.config(), w.rule(s, RuleId::BpJump).1 > 0),
         rules,
     })
 }

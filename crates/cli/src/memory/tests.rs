@@ -239,6 +239,45 @@ fn unused_code_makes_room_in_a_full_l1() {
 }
 
 #[test]
+fn long_calls_are_taken_off_what_moved_code_saves() {
+    // `_far` calls `_again` once a pass: from L1 that call loads the address first.
+    let calls = |r: &mut Run, n: u32| {
+        for _ in 0..4 {
+            r.code(TEXT, 0x200);
+            for _ in 0..n {
+                let call = ins(&[0xff, 0xe3, 0xfb, 0xff]);
+                let (pc, regs) = (TEXT + 0x100, Regs::reset(TEXT));
+                r.t.pre(pc, &call, &regs, &r.mmu);
+                r.t.post(pc, &call, Outcome::Taken(TEXT + 0x2000), &regs, &r.mmu);
+            }
+            r.code(TEXT + 0x1000, 0x1000);
+            r.code(TEXT + 0x3000, 0x1000);
+        }
+    };
+    let far = |n| {
+        let mut r = Run::new(map(0x400, 0));
+        calls(&mut r, n);
+        let (runs, _, a) = r.advice();
+        let id = r.id("_far");
+        let cost = runs[0].far_call * u64::from(n) * 4;
+        // Two loads of half an address and what they hold up, at the least.
+        assert!(runs[0].far_call >= 2);
+        let gross = runs[0].object(id).saved_in_l1;
+        (a, id, cost, gross)
+    };
+    let (a, id, cost, gross) = far(1);
+    let m = a.moves.iter().find(|m| m.id == id).unwrap();
+    assert_eq!((m.gain(), m.calls[0]), (gross - cost, cost));
+    let (a, id, cost, gross) = far(2000);
+    assert!(cost > gross);
+    assert!(a.moves.iter().all(|m| m.id != id));
+    assert!(a
+        .held
+        .iter()
+        .any(|(m, why)| m.id == id && why.contains("calls")));
+}
+
+#[test]
 fn what_a_dma_moves_is_held_back() {
     let mut r = Run::new(map(0x400, 0));
     walk_table(&mut r);

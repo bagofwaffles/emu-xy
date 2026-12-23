@@ -191,6 +191,9 @@ pub struct Counts {
     /// many, and what they made the core wait.
     pub evictions: Map<(u32, u32), PairStat>,
     pub sites: Map<u32, SiteStat>,
+    /// `(from, to)`: calls and jumps to a fixed address in other code. Such an instruction
+    /// reaches 16 MB, so it does not get from one memory to another.
+    pub direct_calls: Map<(u32, u32), u64>,
     /// Cycles of interrupt entries, which belong to no code.
     pub entries: u64,
     /// Cycles neither an instruction nor a rule stands for (the boot ROM's copy loops, an
@@ -491,6 +494,14 @@ impl Recorder {
         let o = self.counts.objects.entry(id).or_default();
         o.insns += insns;
         o.cycles += cycles;
+    }
+
+    /// The code at `pc` called or jumped to `to`, an address in the instruction.
+    pub(crate) fn called(&mut self, pc: u32, to: u32) {
+        let (a, b) = (self.id_of(pc), self.id_of(to));
+        if a != b {
+            *self.counts.direct_calls.entry((a, b)).or_default() += 1;
+        }
     }
 
     fn charge(&mut self, pc: u32, id: u32, taken_by: Option<u32>, c: Charge) {

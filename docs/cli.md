@@ -604,7 +604,8 @@ emu-xy run board.toml --scenario play.txt --snapshot-at 20000 --snapshot-out pla
 emu-xy memory-report board.toml --restore play.bin --scenario play.txt
 ```
 
-A snapshot holds the program it was taken with: take a new one for every build.
+A snapshot holds the program it was taken with: take a new one for every build. An ELF file of another
+build is noticed (its code is compared with the guest's memory) and refused.
 
 **What is counted.** The cycles a core stood still for memory, charged to the function that waited
 and to the function or variable whose bytes it waited for. A cache miss does not stop a core here:
@@ -632,7 +633,12 @@ Swaps: something hardly used in this window must leave first. ...
 - **Data read in wide steps**, of whose cache lines most bytes are never used.
 - What **would pay but is held back**, and why: a DMA moved data in it during the run (L1 may be out
   of that DMA's reach, and the scratch memory always is), a function whose own bytes are read as data
-  (constants among its code, which a load cannot reach in L1 code memory), or it is too large.
+  (constants among its code, which a load cannot reach in L1 code memory), too little is left
+  once its calls are longer, or it is too large.
+
+A call to a fixed address reaches 16 MB, so not from L1 to DDR2 or back. The calls and jumps counted
+between moved code and code elsewhere are priced as calls through a register whose address is loaded
+first, and taken off the code's estimate. Code built with long calls already has none to lose.
 
 What is **free** comes from the run and the ELF file: outside the part set up as cache (each core's
 cache control registers), in no section, and not touched by a core or a DMA since the warm-up began.
@@ -652,10 +658,12 @@ both runs side by side first:
   master       25 100 000     24 990 000        110 000    0.44 %         98 000              -20
 ```
 
-Nothing is moved, so the program's other addresses stay as they are. In a real build they do not:
-everything behind the moved thing shifts, and with it which lines share a cache set. That alone can
-change a core's load by more than a small suggestion wins, in either direction. Judge a build over
-several moves together, and against a build that differs only in its layout.
+Nothing is moved and no call is made longer (the comparison says what that would add), so the
+program's other addresses stay as they are. In a real build they do not: everything behind the moved
+thing shifts, and with it which lines share a cache set. That alone can change a core's load by more
+than a small suggestion wins, in either direction. Judge a build over several moves together, and
+against a build that differs only in its layout. A hot loop that a new layout broke shows up in that
+build's own report, as things that push each other out of the instruction cache.
 
 Without an ELF file (`[names] functions` or nothing), sizes and sections are unknown: the report is
 the ranking alone. `--top` is the number of lines per list (default 15). `--tsv FILE` also writes

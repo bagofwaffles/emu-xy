@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use cpu_bf::timing::waits::{Miss, Wait};
 
 use super::analyse::{why_missed, Advice, CoreRun, Move, Pool};
-use super::map::{Kind, Map, Mem};
+use super::map::{Kind, Map, Mem, Thing};
 use super::{Assumed, Window};
 
 /// What the text and the table are made of.
@@ -216,6 +216,12 @@ fn core(s: &mut String, r: &Report, run: &CoreRun) {
         group(run.waited),
         percent(run.waited, run.busy),
     );
+    if run.other_program {
+        let _ = writeln!(
+            s,
+            "  This core holds another program than the ELF file: the names below are not its own."
+        );
+    }
     let mut why: Vec<_> = Wait::ALL.map(|w| (w, run.waited_by(w))).to_vec();
     why.retain(|x| x.1 > 0);
     why.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0));
@@ -393,16 +399,16 @@ fn notes(r: &Report, m: &Move) -> Vec<String> {
         .is_some_and(|s| s.loaded);
     match t.kind {
         Kind::Code => {
-            v.push(format!(
-                "calls between {} and DDR2 need the long form",
-                if m.to == Mem::L2 { "L2" } else { "L1" }
-            ));
+            v.push(if m.calls.iter().any(|&c| c > 0) {
+                format!(
+                    "longer calls already taken off: {}",
+                    per_core(r.users, &m.calls)
+                )
+            } else {
+                "calls to and from it need the long form".to_string()
+            });
             if m.to == Mem::L2 {
-                v.push(
-                    "a jump to code not yet in the cache is not measured for L2 and counts as free \
-                     here, so this is the most it can save"
-                        .into(),
-                );
+                v.push("the most it can save, see the end".into());
             }
         }
         _ if loaded => {
@@ -460,8 +466,10 @@ fn suggestions(s: &mut String, r: &Report) {
         "\n== Suggestions ==\nEach estimate is the thing's own waits in this window that would be \
          gone, in cycles and as a\nshare of the core's busy cycles. Moves interact: a wait taken \
          away can uncover another one behind\nit, and what leaves the cache leaves room for \
-         others, so the savings do not simply add up. The\noptions after \"Try\" price a move \
-         without making it: add them to the same command."
+         others, so the savings do not simply add up.\nA short call does \
+         not reach from L1 or L2 to DDR2 or back: what longer calls cost is\ntaken off the code that \
+         needs them. The options after \"Try\" price a move\nwithout making it: add \
+         them to the same command."
     );
     if a.moves.is_empty()
         && a.swaps.is_empty()
@@ -596,6 +604,13 @@ fn suggestions(s: &mut String, r: &Report) {
                 m.to.name(),
                 per_core(runs, &m.saves)
             );
+            if m.calls.iter().any(|&c| c > 0) {
+                let _ = writeln!(
+                    s,
+                    "        long calls would cost {}",
+                    per_core(runs, &m.calls)
+                );
+            }
         }
         more(s, a.held.len(), r.top);
     }
@@ -646,6 +661,15 @@ fn trust(s: &mut String, r: &Report) {
             );
         }
     }
+    let l2_code =
+        |m: &Move| m.to == Mem::L2 && r.map.thing(m.id).is_some_and(|t| t.kind == Kind::Code);
+    if r.advice.moves.iter().chain(&r.advice.swaps).any(l2_code) {
+        let _ = writeln!(
+            s,
+            "  Code in L2: a jump to code that is not in the cache yet was never measured there and \
+             costs nothing\n  here, so what code moved to L2 saves is the most it can."
+        );
+    }
     let _ = writeln!(
         s,
         "  A DMA slows DDR2 down here by its average traffic, not transfer by transfer, and its \
@@ -667,8 +691,8 @@ pub fn tsv(r: &Report) -> String {
          cost_in_ddr\tcycles_run\n\
          # pair\tcore\twho\twhat\twaited\tmisses\n\
          # memory\tname\tsize\tcache\tunnamed\tfree\n\
-         # move\tkind (free|swap|held)\tname\tto\tbytes\tmaster_saves\tslave_saves\tout\tout_cost\t\
-         why_held\n\
+         # move\tkind (free|swap|held)\tname\tto\tbytes\tsaves (all cores)\tof that per core\t\
+         long_calls_cost\tout\tout_cost\twhy_held\n\
          # clash\ta\tb\tcache\tmisses\tcycles\n\
          # order\tcore\tname\tpc\tstep\tlines\twords\twaited\tsaves\n\
          # rule\tcore\tkey\tstatus\ttimes\n",
@@ -749,15 +773,18 @@ pub fn tsv(r: &Report) -> String {
         let out: Vec<&str> = m.out.iter().map(|o| r.map.name(o.0)).collect();
         let _ = writeln!(
             s,
-            "move\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{why}",
+            "move\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{why}",
             r.map.name(m.id),
             m.to.name(),
             m.bytes,
+            m.gain(),
             m.saves
                 .iter()
-                .map(u64::to_string)
+                .zip(r.users)
+                .map(|(c, u)| format!("{}={c}", u.name))
                 .collect::<Vec<_>>()
-                .join("\t"),
+                .join(","),
+            m.calls.iter().sum::<u64>(),
             if out.is_empty() {
                 "-".into()
             } else {
@@ -891,6 +918,30 @@ pub fn comparison(c: &Comparison) -> String {
          exactly the same work.\n  A program that waits in a loop instead of IDLE is always busy, \
          and shows no saving here."
     );
+    // What a build would add: neither run made a call longer.
+    let calls: Vec<u64> = c
+        .plain
+        .cores
+        .iter()
+        .map(|run| {
+            let moved = |x: &&Assumed, t: &Thing| {
+                t.kind == Kind::Code && t.addr >= x.start && t.addr + t.size <= x.end
+            };
+            let far = |(id, t): (usize, &Thing)| {
+                let x = c.assumed.iter().find(|x| moved(x, t))?;
+                Some(run.far_calls(c.map, id as u32, x.to) * run.far_call)
+            };
+            c.map.things.iter().enumerate().filter_map(far).sum()
+        })
+        .collect();
+    if calls.iter().any(|&c| c > 0) {
+        let _ = writeln!(
+            s,
+            "  Not in either run: in a build, calls between the moved code and code elsewhere need \
+             the long\n  form, at most about {} more.",
+            per_core(&c.plain.cores, &calls)
+        );
+    }
     // Do they fit?
     for mem in [Mem::L1Code, Mem::L1Data, Mem::L2] {
         let bytes: u32 = c

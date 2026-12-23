@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bus::memmap;
+use cpu_bf::decode::{decode, Insn};
 use cpu_bf::timing::waits::{CacheSetup, Counts, Miss, ObjectStat, Wait};
+use cpu_bf::timing::{timeline, TimingConfig};
 
 use super::map::{gaps, Kind, Map, Mem};
 
@@ -12,6 +14,8 @@ use super::map::{gaps, Kind, Map, Mem};
 #[derive(Clone, Debug)]
 pub struct CoreRun {
     pub name: &'static str,
+    /// The program in its memory is not the ELF file's, so the names are not its own.
+    pub other_program: bool,
     /// Cycles of the core's clock in the window.
     pub window: u64,
     /// Cycles it ran (the rest it was idle).
@@ -30,6 +34,9 @@ pub struct CoreRun {
     /// it is not.
     pub l2_cached: bool,
     pub l2_read: u64,
+    /// What a call through a register, its address loaded just before, costs more than a call to
+    /// a fixed address ([`far_call`]).
+    pub far_call: u64,
     /// The memory rules that applied: key, status, times, cycles.
     pub rules: Vec<RuleUse>,
 }
@@ -41,6 +48,19 @@ pub struct RuleUse {
     pub status: &'static str,
     pub measured: bool,
     pub times: u64,
+}
+
+/// The cycles that `P1.L = lo; P1.H = hi; CALL (P1);` takes more than `CALL target;`, by the
+/// model's rules.
+pub fn far_call(cfg: &TimingConfig, predicted: bool) -> u64 {
+    let cost = |code: &[&[u8]]| {
+        let insns: Vec<Insn> = code.iter().filter_map(|b| decode(b).ok()).collect();
+        let refs: Vec<&Insn> = insns.iter().collect();
+        let t = timeline(cfg, &refs);
+        t.cum.last().copied().unwrap_or(0) + t.exit_taken[usize::from(predicted)]
+    };
+    let far = cost(&[&[0x09, 0xe1, 0, 0], &[0x49, 0xe1, 0, 0], &[0x61, 0]]);
+    far.saturating_sub(cost(&[&[0xff, 0xe3, 0xfb, 0xff]]))
 }
 
 impl CoreRun {
@@ -61,6 +81,21 @@ impl CoreRun {
         } else {
             o.saved_in_l1.saturating_sub(o.reads * self.l2_read)
         }
+    }
+
+    /// Calls and jumps between `id` and other code that `id` in memory `to` puts out of their
+    /// reach.
+    pub fn far_calls(&self, map: &Map, id: u32, to: Mem) -> u64 {
+        self.counts
+            .direct_calls
+            .iter()
+            .filter(|((a, b), _)| *a == id || *b == id)
+            .filter(|((a, b), _)| {
+                let other = if *a == id { *b } else { *a };
+                map.thing(other).is_none_or(|t| t.mem != to)
+            })
+            .map(|(_, n)| n)
+            .sum()
     }
 
     /// Whether the core ran the map's program: some of its cycles are in functions it names.
@@ -172,8 +207,10 @@ pub struct Move {
     pub id: u32,
     pub to: Mem,
     pub bytes: u32,
-    /// Cycles saved in the window, per core.
+    /// Cycles saved in the window, per core, with `calls` taken off.
     pub saves: Vec<u64>,
+    /// Cycles its calls to and from other memories would take more, per core.
+    pub calls: Vec<u64>,
     /// What has to leave that memory first, each with its cost in cycles per core.
     pub out: Vec<(u32, Vec<u64>)>,
     /// A DMA moved data in it during the run.
@@ -297,6 +334,15 @@ pub fn advise(map: &Map, runs: &[CoreRun], pools: &[Pool]) -> Advice {
     // What waits, with what each memory would save.
     let mut left: Vec<Pool> = pools.to_vec();
     let mut wanted: Vec<Move> = Vec::new();
+    let far = |id: u32, to: Mem| -> Vec<u64> {
+        runs.iter()
+            .map(|r| r.far_calls(map, id, to) * r.far_call)
+            .collect()
+    };
+    let less = |saves: &[u64], calls: &[u64]| -> Vec<u64> {
+        let v = saves.iter().zip(calls);
+        v.map(|(s, c)| s.saturating_sub(*c)).collect()
+    };
     for id in ids(runs) {
         let Some(t) = map.thing(id) else { continue };
         if t.kind == Kind::Unnamed || !matches!(t.mem, Mem::Ddr | Mem::L2) {
@@ -308,15 +354,34 @@ pub fn advise(map: &Map, runs: &[CoreRun], pools: &[Pool]) -> Advice {
         } else {
             Mem::L1Data
         };
-        let saves: Vec<u64> = stats.iter().map(|o| o.saved_in_l1).collect();
+        let mut saves: Vec<u64> = stats.iter().map(|o| o.saved_in_l1).collect();
         if !worth(&saves) {
             continue;
         }
+        let calls = far(id, to);
+        if !worth(&less(&saves, &calls)) {
+            let m = Move {
+                id,
+                to,
+                bytes: round(t.size),
+                saves,
+                calls,
+                out: Vec::new(),
+                dma: false,
+            };
+            a.held.push((
+                m,
+                "too little is left of it once its calls to and from other memories are longer",
+            ));
+            continue;
+        }
+        saves = less(&saves, &calls);
         let m = Move {
             id,
             to,
             bytes: round(t.size),
             saves,
+            calls,
             out: Vec::new(),
             dma: runs.iter().any(|r| r.has_dma(t.addr, t.addr + t.size)),
         };
@@ -357,9 +422,11 @@ pub fn advise(map: &Map, runs: &[CoreRun], pools: &[Pool]) -> Advice {
             .iter()
             .map(|r| r.saved_in_l2(&r.object(m.id)))
             .collect();
+        let calls = far(m.id, Mem::L2);
         let m2 = Move {
             to: Mem::L2,
-            saves,
+            saves: less(&saves, &calls),
+            calls,
             ..m.clone()
         };
         if t.mem == Mem::Ddr && worth(&m2.saves) {
