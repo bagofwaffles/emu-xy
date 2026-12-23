@@ -256,6 +256,8 @@ pub struct CardStore {
     log: Vec<EmmcEvent>,
     /// FLUSH_CACHE switches so far (the last one's 1-based number).
     flushes: u32,
+    /// Changes to `overlay` so far, for the host ([`CardStore::revision`]).
+    revision: u64,
 }
 
 /// One CMD6 SWITCH as the card took it (`emmc.log`, `docs/devices/rsi.md`).
@@ -374,6 +376,7 @@ impl CardStore {
             cache: BTreeMap::new(),
             log: Vec::new(),
             flushes: 0,
+            revision: 0,
         }))
     }
 
@@ -409,10 +412,12 @@ impl CardStore {
             v[..s.len()].copy_from_slice(s);
             self.overlay.insert((p as u8, lba + i as u64), v);
         }
+        self.revision += 1;
     }
 
     /// Erase sectors `[from, to]` to zero.
     pub fn erase(&mut self, p: Partition, from: u64, to: u64) {
+        self.revision += 1;
         for l in from..=to {
             self.overlay.insert((p as u8, l), vec![0u8; SECTOR]);
         }
@@ -444,6 +449,7 @@ impl CardStore {
         let n = self.cache.len();
         let cache = std::mem::take(&mut self.cache);
         self.overlay.extend(cache);
+        self.revision += u64::from(n > 0);
         n
     }
 
@@ -506,6 +512,14 @@ impl CardStore {
     /// Put back what [`CardStore::changes`] returned.
     pub fn set_changes(&mut self, changes: BTreeMap<(u8, u64), Vec<u8>>) {
         self.overlay = changes;
+        self.revision += 1;
+    }
+
+    /// Counts every change to the non-volatile contents (a write, an erase, a committed
+    /// flush, a restore), so a host can tell cheaply that the card changed and when it was
+    /// last quiet. Host-side only: not in a snapshot, no guest sees it.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The card as it stands: the image as loaded with every write and erase applied, in
@@ -558,6 +572,7 @@ impl CardStore {
 
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
         let n = r.get_u64()?;
+        self.revision += 1;
         self.overlay.clear();
         // a snapshot without a cache part restores an empty cache (the power-on state)
         self.cache.clear();
