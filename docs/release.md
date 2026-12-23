@@ -236,10 +236,10 @@ versions before 26, Intel Macs (not a target).
 What a new user meets, and what the window does about it ([frontend.md](frontend.md),
 "Settings"):
 
-- **No firmware.** The window opens on the test pattern with the Settings tab open and a
-  **Set up emu-xy** card over the face: the firmware is the user's own, the folder to import
-  (with its layout) and the bootloader to get, each step marked done as it is. Once both are
-  done the emulator starts by itself. A wrong, partial or unreadable folder gets a message
+- **No firmware.** The window opens on the test pattern with the Settings tab open on Setup, whose
+  page starts with two steps: get the firmware (the user's own; the folder to choose, with its
+  layout) and start the unit, with waffle-boot suggested. The unit starts when the second step's
+  button is pressed, or once the download it asked for is done. A wrong, partial or unreadable folder gets a message
   that says what is wrong and what to pick.
 - **Images on an external disk.** Observed: an app opened with `open` (its own privacy
   identity, not the shell's), with a board file whose images are on another volume, stayed on
@@ -259,9 +259,9 @@ What a new user meets, and what the window does about it ([frontend.md](frontend
   build: restored in 0.7 s, the first frame 2.2 s after the start, at 10 s of guest time).
 - **Saves.** Ctrl+S and Ctrl+R wrote `emu-xy.snap` and `emu-xy.rec` into the working directory,
   `/` from Finder. They now go to `saves/` in the per-user folder.
-- **Where things are.** The Settings tab's Files section names the per-user folder (with an
-  Open folder button), the screenshot and video folders, and the path of the command-line
-  runner inside the bundle, which is not on `PATH`.
+- **Where things are.** The Settings tab's Folders page names the per-user folder, the saves and the
+  screenshot and video folders, each with an Open button; its Advanced page has the path of the
+  command-line runner inside the bundle, which is not on `PATH`.
 - A downloaded copy still has to be allowed once ([Opening a downloaded copy](#opening-a-downloaded-copy));
   the README in the zip says how, but a new user may not read it first.
 

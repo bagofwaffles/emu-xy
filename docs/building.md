@@ -44,7 +44,7 @@ Screenshots go to `%USERPROFILE%\Pictures\emu-xy` and videos to `%USERPROFILE%\V
 
 - **One process.** The window runs the emulator on a thread of its own process, as
   `--single-process` does on macOS: the two-process mode talks over a Unix socket. So
-  `--listen` and `--attach` are refused. The Settings tab's Apply stops the emulation thread and
+  `--listen` and `--attach` are refused. The Settings tab's Restart now stops the emulation thread and
   starts a new one on the new settings (as `--single-process` does on macOS); a crashed
   emulation thread still needs the window started again.
 - **No pinned tier.** The translator's hand-emitted AArch64 tier ([translator.md](translator.md),
