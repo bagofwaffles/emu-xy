@@ -229,6 +229,24 @@ fn the_users_own_place_comes_first_and_folders_open() {
     assert!(has(&h, "Today 12:30"));
     assert!(!has(&h, "loop.wav") && !has(&h, "Back to"));
     assert!(has(&h, "They go into Your files."));
+    // two clicks on the way back up are one too many for it: they open nothing there
+    open(&mut h, "samples");
+    open(&mut h, "Back to Your files");
+    assert_eq!(h.state().v.here().1, "");
+    // both of a double click in one slow frame
+    let at_samples = at(&h, "samples").rect().center();
+    h.run_steps(40);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at_samples,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let both = [true, false, true, false].map(button);
+    h.input_mut().events.extend(both);
+    h.run_steps(3);
+    assert_eq!(h.state().v.here().1, "samples");
+    click(&mut h, "Back to Your files");
     // one click selects, two open
     click(&mut h, "samples");
     assert_eq!(h.state().v.picked(), ["samples"]);

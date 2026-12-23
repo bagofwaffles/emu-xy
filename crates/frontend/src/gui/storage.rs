@@ -217,6 +217,8 @@ pub struct StorageView {
     place: Option<Volume>,
     dir: String,
     selected: BTreeSet<String>,
+    /// The row clicked last in this folder: a double click opens one when both were on it.
+    clicked: Option<String>,
     /// Where a Shift-click's range starts, and the entry the arrow keys move from.
     anchor: Option<String>,
     lead: Option<String>,
@@ -560,6 +562,7 @@ impl StorageView {
         (self.place, self.dir) = (Some(e.0), e.1);
         self.selected.clear();
         (self.anchor, self.lead, self.naming) = (None, None, None);
+        self.clicked = None;
         self.search.clear();
         let from = left
             .strip_prefix(&self.dir)

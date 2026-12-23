@@ -678,6 +678,7 @@ fn row(
         }
         egui::DragAndDrop::set_payload(ui.ctx(), Dragged(v.selection()));
     }
+    let mut twice = false;
     if r.clicked() {
         let m = ui.input(|i| i.modifiers);
         let paths: Vec<String> = match v.tree() {
@@ -685,8 +686,24 @@ fn row(
             None => return,
         };
         v.click(&path, m, &paths);
+        // the first of the two may have been on what was here before ("Back to ..."); on a slow
+        // frame both come at once
+        let ups = ui.input(|i| {
+            let up = |e: &&egui::Event| {
+                matches!(
+                    e,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            };
+            i.events.iter().filter(up).count()
+        });
+        twice = v.clicked.replace(path.clone()).as_ref() == Some(&path) || ups > 1;
     }
-    if r.double_clicked() && kind == Kind::Dir && !ui.input(|i| i.modifiers.any()) {
+    if r.double_clicked() && twice && kind == Kind::Dir && !ui.input(|i| i.modifiers.any()) {
         v.go(entry);
         return;
     }
