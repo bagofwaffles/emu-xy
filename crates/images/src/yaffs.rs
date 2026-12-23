@@ -787,6 +787,17 @@ impl ScannedVolume {
         let max_seq = found.first().map_or(0, |f| f.0);
         let max_obj = found.iter().map(|f| f.2.object()).max().unwrap_or(0);
         objects.retain(|_, o| o.parent != OBJ_UNLINKED && o.parent != OBJ_DELETED);
+        // a file written since its last header (the OS had it open) reaches to the end of its
+        // newest data chunks, as the OS's own scan finds it
+        let place = |c: usize| (block_seq[c / CHUNKS_PER_BLOCK], c);
+        for (&(id, chunk), &(c, n)) in &datas {
+            if let Some(o) = objects.get_mut(&id) {
+                if o.otype == TYPE_FILE && chunk > 0 && place(c) > place(o.header_chunk) {
+                    let end = u64::from(chunk - 1) * DATA_BYTES as u64 + u64::from(n);
+                    o.size = o.size.max(end);
+                }
+            }
+        }
         let mut v = ScannedVolume {
             objects,
             chunks,
@@ -908,6 +919,8 @@ pub struct Appender {
     attrs: Attrs,
     /// Blocks this appender filled (at least one chunk).
     pub blocks_used: usize,
+    /// The chunks written since [`Editor`] last took them: the physical chunk and its tags.
+    written: Vec<(usize, Tags)>,
 }
 
 impl Appender {
@@ -934,6 +947,7 @@ impl Appender {
             next_id: (scan.max_obj + 1).max(OBJ_FIRST_USER),
             attrs,
             blocks_used: 0,
+            written: Vec::new(),
         }
     }
 
@@ -982,10 +996,9 @@ impl Appender {
             ..tags
         };
         chunk[DATA_BYTES..].copy_from_slice(&t.encode());
-        io.write(
-            ((b * CHUNKS_PER_BLOCK + self.page) * CHUNK_BYTES) as u64,
-            &chunk,
-        );
+        let c = b * CHUNKS_PER_BLOCK + self.page;
+        io.write((c * CHUNK_BYTES) as u64, &chunk);
+        self.written.push((c, t));
         self.page += 1;
         Ok(())
     }
@@ -1092,6 +1105,162 @@ impl Appender {
             ..self.attrs
         };
         self.header(io, o.id, OBJ_DELETED, b"deleted", &v, a, EXTRA_SHRINK)
+    }
+
+    /// Renames object `o` to `name` in directory object `parent` (the same one, or another: a
+    /// move): one new header for the same object id, newer than the one it has, which is how
+    /// yaffs2 records a rename (the maintainers' image builder writes one too, byte-exact in
+    /// `tests/oracles.rs`). The header is the object's own with the parent and the name changed,
+    /// so its data chunks, mode, owner, times, link target and size stay what they are, and a
+    /// directory's children, which name it by id, move with it. One chunk is written: before
+    /// it the object has its old name, after it the new one.
+    pub fn rename(
+        &mut self,
+        io: &mut dyn VolumeIo,
+        o: &ScannedObject,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<(), YaffsError> {
+        check_name(name)?;
+        let mut h = vec![0u8; DATA_BYTES];
+        io.read((o.header_chunk * CHUNK_BYTES) as u64, &mut h);
+        put_u32(&mut h, oh::PARENT, parent);
+        let n = &mut h[oh::NAME..oh::NAME + oh::NAME_LEN];
+        n.fill(0);
+        n[..name.len()].copy_from_slice(name);
+        // it shadows nothing and shrinks nothing, whatever its last header did
+        put_u32(&mut h, oh::SHADOWS_OBJ, 0);
+        put_u32(&mut h, oh::INBAND_SHADOWED, 0);
+        put_u32(&mut h, oh::IS_SHRINK, 0);
+        put_u32(&mut h, oh::INBAND_IS_SHRINK, u32::MAX);
+        let n_bytes = match o.otype {
+            TYPE_FILE => {
+                put_u32(&mut h, oh::FILE_SIZE_LOW, o.size as u32);
+                put_u32(&mut h, oh::FILE_SIZE_HIGH, (o.size >> 32) as u32);
+                o.size as u32
+            }
+            TYPE_HARDLINK => o.equiv as u32,
+            _ => 0,
+        };
+        self.put(io, &h, Tags::header(0, o.id, o.otype, parent, n_bytes))
+    }
+}
+
+/// A volume being edited: its scan, kept up to date with what an [`Appender`] writes, so a run
+/// of changes needs one scan and fills one block after another rather than a block each.
+#[derive(Clone, Debug)]
+pub struct Editor {
+    pub vol: ScannedVolume,
+    app: Appender,
+}
+
+impl Editor {
+    /// Opens the volume of `blocks` blocks in `io` ([`Appender::new`] erases its checkpoint).
+    pub fn open(blocks: usize, io: &mut dyn VolumeIo, attrs: Attrs) -> Editor {
+        let vol = ScannedVolume::scan_meta(blocks, |o, b| io.read(o, b));
+        let app = Appender::new(&vol, io, attrs);
+        Editor { vol, app }
+    }
+
+    /// Bytes of file data that still fit ([`Appender::room`]).
+    pub fn room(&self) -> u64 {
+        self.app.room()
+    }
+
+    /// The object `name` in directory object `parent`.
+    pub fn child(&self, parent: u32, name: &[u8]) -> Option<&ScannedObject> {
+        self.vol.children(parent).find(|o| o.name == name)
+    }
+
+    /// The scan with the chunks just written; the last of them is `id`'s header.
+    fn note(&mut self, id: u32) {
+        for (c, t) in std::mem::take(&mut self.app.written) {
+            if !t.is_header() {
+                self.vol
+                    .data_chunks
+                    .insert((t.obj_id, t.chunk_id), (c, t.n_bytes));
+            } else if let Some(o) = self.vol.objects.get_mut(&id) {
+                o.header_chunk = c;
+            }
+        }
+    }
+
+    fn made(&mut self, id: u32, otype: u32, parent: u32, name: &[u8], size: u64, mtime: u32) {
+        self.vol.objects.insert(
+            id,
+            ScannedObject {
+                id,
+                otype,
+                parent,
+                name: name.to_vec(),
+                size,
+                equiv: -1,
+                alias: Vec::new(),
+                header_chunk: 0,
+                mtime,
+                data: Vec::new(),
+            },
+        );
+        self.note(id);
+    }
+
+    /// [`Appender::mkdir`].
+    pub fn mkdir(
+        &mut self,
+        io: &mut dyn VolumeIo,
+        parent: u32,
+        name: &[u8],
+        mtime: u32,
+    ) -> Result<u32, YaffsError> {
+        let id = self.app.mkdir(io, parent, name, mtime)?;
+        self.made(id, TYPE_DIRECTORY, parent, name, 0, mtime);
+        Ok(id)
+    }
+
+    /// [`Appender::file`].
+    pub fn file(
+        &mut self,
+        io: &mut dyn VolumeIo,
+        parent: u32,
+        name: &[u8],
+        data: &[u8],
+        mtime: u32,
+    ) -> Result<u32, YaffsError> {
+        let id = self.app.file(io, parent, name, data, mtime)?;
+        self.made(id, TYPE_FILE, parent, name, data.len() as u64, mtime);
+        Ok(id)
+    }
+
+    /// [`Appender::rename`] of object `id`.
+    pub fn rename(
+        &mut self,
+        io: &mut dyn VolumeIo,
+        id: u32,
+        parent: u32,
+        name: &[u8],
+    ) -> Result<(), YaffsError> {
+        let o = self.vol.objects[&id].clone();
+        self.app.rename(io, &o, parent, name)?;
+        if let Some(o) = self.vol.objects.get_mut(&id) {
+            o.parent = parent;
+            o.name = name.to_vec();
+        }
+        self.note(id);
+        Ok(())
+    }
+
+    /// [`Appender::delete`] of object `id`, a directory's children first.
+    pub fn delete(&mut self, io: &mut dyn VolumeIo, id: u32) -> Result<(), YaffsError> {
+        let kids: Vec<u32> = self.vol.children(id).map(|o| o.id).collect();
+        for k in kids {
+            self.delete(io, k)?;
+        }
+        if let Some(o) = self.vol.objects.get(&id).cloned() {
+            self.app.delete(io, &o)?;
+            self.vol.objects.remove(&id);
+            self.app.written.clear();
+        }
+        Ok(())
     }
 }
 
@@ -1284,6 +1453,95 @@ mod tests {
         let tg = Tags::decode(&tags);
         assert_eq!(tg.chunk_id & EXTRA_PARENT_MASK, OBJ_DELETED);
         assert_ne!(tg.chunk_id & EXTRA_SHRINK, 0);
+    }
+
+    /// A rename and a move are one header each: the object keeps its id, bytes, mode, owner and
+    /// times, a directory's children go with it, and the editor's own view agrees with a scan.
+    #[test]
+    fn a_rename_is_a_new_header_for_the_same_object() {
+        let blocks = RESERVED_BLOCKS + APPEND_SPARE_BLOCKS + 4;
+        let at = Attrs {
+            uid: 3,
+            gid: 4,
+            atime: 10,
+            mtime: 20,
+            ctime: 30,
+        };
+        let mut v = VolumeBuilder::new(blocks, at);
+        let d = v.mkdir(OBJ_ROOT, b"d").unwrap();
+        let big: Vec<u8> = (0..DATA_BYTES * 2 + 5).map(|i| i as u8).collect();
+        let f = v.file(d, b"old", &big).unwrap();
+        let ln = v.symlink(d, b"ln", b"d/old").unwrap();
+        let hard = v.hardlink(OBJ_ROOT, b"hard", f).unwrap();
+        let mut img = v.finish();
+        let header = |img: &Sparse, id: u32| {
+            let s = ScannedVolume::scan_sparse(img, 0, blocks);
+            let mut b = vec![0u8; CHUNK_BYTES];
+            img.read((s.objects[&id].header_chunk * CHUNK_BYTES) as u64, &mut b);
+            b
+        };
+        let before = header(&img, f);
+        let mut io = (&mut img, 0u64);
+        let mut e = Editor::open(blocks, &mut io, Attrs::at(99));
+        let sub = e.mkdir(&mut io, OBJ_ROOT, b"sub", 1).unwrap();
+        e.rename(&mut io, f, d, b"new name").unwrap();
+        e.rename(&mut io, ln, OBJ_ROOT, b"ln2").unwrap();
+        e.rename(&mut io, hard, sub, b"hard").unwrap();
+        e.rename(&mut io, d, sub, b"d2").unwrap();
+        assert!(e.rename(&mut io, d, sub, b"a/b").is_err());
+        assert_eq!(e.app.blocks_used, 1, "one block for all of them");
+        let s = ScannedVolume::scan_sparse(&img, 0, blocks);
+        let tree = s.tree();
+        assert_eq!(tree.len(), 5, "{:?}", tree.keys());
+        assert_eq!(tree["sub/d2/new name"], Entry::File(big));
+        assert_eq!(tree["ln2"], Entry::Symlink(b"d/old".to_vec()));
+        assert_eq!(tree["sub/hard"], Entry::Hardlink(f));
+        // the header is the old one but for the name and the block's sequence number
+        let after = header(&img, f);
+        let diff: Vec<usize> = (0..CHUNK_BYTES)
+            .filter(|&i| before[i] != after[i])
+            .collect();
+        assert!(
+            diff.iter()
+                .all(|&i| (oh::NAME..oh::NAME + oh::NAME_LEN).contains(&i)
+                    || (DATA_BYTES..DATA_BYTES + 4).contains(&i)),
+            "{diff:?}"
+        );
+        for o in s.objects.values() {
+            let k = &e.vol.objects[&o.id];
+            assert_eq!(
+                (k.parent, &k.name, k.size, k.header_chunk),
+                (o.parent, &o.name, o.size, o.header_chunk)
+            );
+        }
+        // deleted from the editor's view and from the next scan
+        let mut io = (&mut img, 0u64);
+        e.delete(&mut io, sub).unwrap();
+        assert!(e.child(OBJ_ROOT, b"sub").is_none());
+        let s = ScannedVolume::scan_sparse(&img, 0, blocks);
+        assert_eq!(s.tree().into_keys().collect::<Vec<_>>(), ["ln2"]);
+    }
+
+    /// Data written after a file's last header (a file the OS had open) counts, and a rename
+    /// keeps it.
+    #[test]
+    fn a_file_reaches_to_its_newest_data() {
+        let blocks = RESERVED_BLOCKS + APPEND_SPARE_BLOCKS + 4;
+        let mut v = VolumeBuilder::new(blocks, Attrs::at(5));
+        let f = v.file(OBJ_ROOT, b"log", b"one").unwrap();
+        let mut img = v.finish();
+        let mut io = (&mut img, 0u64);
+        let mut e = Editor::open(blocks, &mut io, Attrs::at(5));
+        e.app
+            .put(&mut io, b"one, two", Tags::data(0, f, 1, 8))
+            .unwrap();
+        let s = ScannedVolume::scan_sparse(&img, 0, blocks);
+        assert_eq!(s.tree()["log"], Entry::File(b"one, two".to_vec()));
+        let mut io = (&mut img, 0u64);
+        let mut e = Editor::open(blocks, &mut io, Attrs::at(5));
+        e.rename(&mut io, f, OBJ_ROOT, b"log2").unwrap();
+        let s = ScannedVolume::scan_sparse(&img, 0, blocks);
+        assert_eq!(s.tree()["log2"], Entry::File(b"one, two".to_vec()));
     }
 
     #[test]

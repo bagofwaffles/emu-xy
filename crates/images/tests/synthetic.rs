@@ -473,3 +473,311 @@ fn an_append_erases_a_checkpoint_and_uses_new_sequence_numbers() {
     assert!(s1.max_obj > s0.max_obj);
     assert_eq!(s1.tree()["n"], Entry::File(b"1".to_vec()));
 }
+
+/// The FAT volume's structure, checked end to end: both FAT copies equal, every directory's `.`
+/// and `..` naming it and its parent, every file's chain as long as its size, every cluster in
+/// use in exactly one chain (none lost, none shared), no name twice in a folder, and the
+/// FSInfo's free count right.
+fn check_fat(img: &EmmcImage) {
+    use images::fat::{same_name, DirEntry, FatEditor, SectorIo, DIRENT};
+    struct Io<'a>(&'a EmmcImage, u64);
+    impl SectorIo for Io<'_> {
+        fn read(&self, s: u64, buf: &mut [u8]) {
+            for (i, b) in buf.chunks_mut(images::emmc::SECTOR).enumerate() {
+                self.0.read_fat_sector(self.1 + s + i as u64, b);
+            }
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {
+            unreachable!()
+        }
+    }
+    let io = Io(img, img.fat_volume().unwrap().unwrap().0);
+    let ed = FatEditor::open(&io).unwrap();
+    let l = &ed.layout;
+    let n = l.fat_sectors as usize * images::emmc::SECTOR;
+    let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+    io.read(u64::from(l.fat_start()), &mut a);
+    io.read(u64::from(l.fat_start() + l.fat_sectors), &mut b);
+    assert!(a == b, "the two FATs differ");
+    let mut used = std::collections::BTreeSet::new();
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u16_at = |b: &[u8], o: usize| u32::from(b[o]) | u32::from(b[o + 1]) << 8;
+    let mut todo = vec![(ed.root(), ed.root(), String::new())];
+    while let Some((dir, up, path)) = todo.pop() {
+        if dir != ed.root() {
+            let mut c = vec![0u8; 512];
+            io.read(u64::from(l.cluster_sector(dir)), &mut c);
+            let first = |k: usize| u16_at(&c, k * DIRENT + 20) << 16 | u16_at(&c, k * DIRENT + 26);
+            assert_eq!(&c[..2], b". ", "{path}");
+            assert_eq!(&c[DIRENT..DIRENT + 3], b".. ", "{path}");
+            assert_eq!(first(0), dir, "{path}: .");
+            let want = if up == ed.root() { 0 } else { up };
+            assert_eq!(first(1), want, "{path}: ..");
+        }
+        let mut chain = |c: u32, what: &str| {
+            let v = ed.chain(c).unwrap();
+            for &k in &v {
+                assert!(used.insert(k), "{what}: cluster {k} is in two chains");
+            }
+            v.len()
+        };
+        chain(dir, &path);
+        let entries = ed.entries(&io, dir).unwrap();
+        for (i, e) in entries.iter().enumerate() {
+            let p = format!("{path}/{}", e.name);
+            let twice = |x: &DirEntry| same_name(&x.name, &e.name) || x.sfn == e.sfn;
+            assert!(!entries[..i].iter().any(twice), "{p}: twice");
+            if e.is_dir() {
+                todo.push((e.first, dir, p));
+            } else {
+                let k = if e.first == 0 { 0 } else { chain(e.first, &p) };
+                assert_eq!(k, (e.size as usize).div_ceil(l.cluster_bytes()), "{p}");
+            }
+        }
+    }
+    let in_use = (2..l.cluster_count() + 2).filter(|&c| ed.get(c) != 0);
+    assert!(in_use.eq(used.iter().copied()), "clusters lost");
+    let mut fi = vec![0u8; 512];
+    io.read(u64::from(l.fsinfo_sector), &mut fi);
+    assert_eq!(u32_at(&fi, 488), ed.free_clusters(), "FSInfo's free count");
+}
+
+/// Every entry of a volume: path, kind, size, time; and each file's bytes.
+type Snapshot = BTreeMap<String, (card::Kind, i64, Option<Vec<u8>>)>;
+
+fn snapshot(img: &EmmcImage, v: card::Volume) -> Snapshot {
+    let l = card::list(img, v).unwrap();
+    (0..l.nodes.len())
+        .map(|i| {
+            let (p, n) = (l.path(i), &l.nodes[i]);
+            let data = (n.kind == card::Kind::File).then(|| {
+                match &card::read_items(img, v, std::slice::from_ref(&p)).unwrap()[0].body {
+                    card::Body::File(d) => d.clone(),
+                    b => panic!("{p}: {b:?}"),
+                }
+            });
+            (p, (n.kind, n.mtime, data))
+        })
+        .collect()
+}
+
+/// `s` with everything at or under `from` at `to` instead.
+fn moved(s: &Snapshot, from: &str, to: &str) -> Snapshot {
+    s.iter()
+        .map(|(p, e)| {
+            let q = match p.strip_prefix(from) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{to}{rest}"),
+                _ => p.clone(),
+            };
+            (q, e.clone())
+        })
+        .collect()
+}
+
+/// Renames and moves on both volumes, each checked by listing and reading the card again: the
+/// same entries, bytes and dates under the new paths, no space taken on FAT, and the volume's
+/// structure sound.
+#[test]
+fn renames_and_moves_keep_bytes_and_dates_on_both_volumes() {
+    let dir = scratch("renames_and_moves_keep_bytes_and_dates_on_both_volumes");
+    let (mut img, _) = built_card(&dir);
+    for v in card::Volume::ALL {
+        let items = vec![folder(
+            "kit",
+            vec![
+                file("Kick Long.wav", pattern(70_000, 1)),
+                file("empty", Vec::new()),
+                folder("deep", vec![file("x.txt", b"hello".to_vec())]),
+            ],
+        )];
+        card::add(&mut img, v, "", &items, 1_796_000_000).unwrap();
+        let long = format!("{}.wav", "n".repeat(251));
+        let steps = [
+            // a new name, a long one, one in other letters, and back to a short one
+            ("kit/Kick Long.wav", "kit/snare.wav".to_string()),
+            ("kit/snare.wav", format!("kit/{long}")),
+            (&format!("kit/{long}"), "kit/Größe – ☃.wav".into()),
+            ("kit/Größe – ☃.wav", "kit/SNARE.WAV".into()),
+            // the case alone
+            ("kit/SNARE.WAV", "kit/Snare.wav".into()),
+            // a move, a move with a new name, a folder renamed, moved down and to the top
+            ("kit/Snare.wav", "Snare.wav".into()),
+            ("Snare.wav", "kit/deep/s.wav".into()),
+            ("kit", "Kit 2".into()),
+            ("Kit 2/deep", "deep".into()),
+            ("Kit 2", "deep/inner".into()),
+            ("deep", "Deep".into()),
+        ]
+        .map(|(a, b): (&str, String)| (a.to_string(), b));
+        for (from, to) in steps {
+            let before = snapshot(&img, v);
+            let free = card::list(&img, v).unwrap().free;
+            let mut e = card::Editor::new(&mut img, 0);
+            e.rename(v, &from, &to).unwrap();
+            e.finish();
+            assert_eq!(
+                snapshot(&img, v),
+                moved(&before, &from, &to),
+                "{from} -> {to}"
+            );
+            if v == card::Volume::Fat {
+                assert_eq!(card::list(&img, v).unwrap().free, free);
+                check_fat(&img);
+            }
+        }
+        let after = snapshot(&img, v);
+        assert_eq!(after["Deep/s.wav"].2.as_ref().unwrap(), &pattern(70_000, 1));
+        assert_eq!(after["Deep/s.wav"].1, 1_796_120_430, "its own date");
+
+        // refused, and the card as it was
+        let whole = img.clone();
+        for (from, to) in [
+            ("Deep", "Deep/inner/Deep"),
+            ("Deep", "Deep/Deep"),
+            ("Deep/s.wav", "Deep/x.txt"),
+            ("Deep/s.wav", "nowhere/s.wav"),
+            ("Deep/s.wav", "Deep/x.txt/s.wav"),
+            ("Deep/s.wav", ""),
+            ("nothing", "something"),
+        ] {
+            let mut e = card::Editor::new(&mut img, 0);
+            assert!(e.rename(v, from, to).is_err(), "{from} -> {to}");
+            e.finish();
+        }
+        assert_eq!(snapshot(&img, v), snapshot(&whole, v));
+    }
+    // kept for a check by hand: `opxy-mkemmc extract` then `fsck_msdos -n`
+    img.write_to(&dir.join("edited.emmc")).unwrap();
+}
+
+#[test]
+fn a_move_onto_a_folder_merges_and_onto_a_file_replaces() {
+    let dir = scratch("a_move_onto_a_folder_merges_and_onto_a_file_replaces");
+    let (mut img, _) = built_card(&dir);
+    for v in card::Volume::ALL {
+        let kit = |a: &[u8], extra: &str| {
+            folder(
+                "kit",
+                vec![file("a.wav", a.to_vec()), file(extra, b"x".to_vec())],
+            )
+        };
+        card::add(&mut img, v, "one", &[kit(b"new", "only one")], 0).unwrap();
+        card::add(&mut img, v, "two", &[kit(b"old", "only two")], 0).unwrap();
+        let mut e = card::Editor::new(&mut img, 0);
+        assert!(e.rename(v, "one/kit", "two/kit").is_err(), "taken");
+        assert_eq!(e.rename_over(v, "one/kit", "two/kit").unwrap(), 1);
+        assert!(e.rename_over(v, "two/kit", "two/kit/a.wav").is_err());
+        assert!(e.rename_over(v, "two/kit/a.wav", "one").is_err());
+        assert_eq!(e.rename_over(v, "two", "two").unwrap(), 0);
+        e.finish();
+        let s = snapshot(&img, v);
+        assert!(!s.contains_key("one/kit"));
+        assert_eq!(s["two/kit/a.wav"].2.as_deref(), Some(&b"new"[..]));
+        assert!(s.contains_key("two/kit/only one") && s.contains_key("two/kit/only two"));
+        if v == card::Volume::Fat {
+            check_fat(&img);
+        }
+    }
+}
+
+/// A run of changes on one editor, each seeing the ones before it, across both volumes; and a
+/// duplicate is the original's bytes and date under another name.
+#[test]
+fn one_editor_makes_folders_copies_moves_and_deletes() {
+    let dir = scratch("one_editor_makes_folders_copies_moves_and_deletes");
+    let (mut img, _) = built_card(&dir);
+    let (y, f) = (card::Volume::Yaffs, card::Volume::Fat);
+    let used = |img: &EmmcImage| card::list(img, y).unwrap().used;
+    let used0 = used(&img);
+    let mut e = card::Editor::new(&mut img, 1_796_000_000);
+    for (v, top) in [(f, ""), (y, "content/")] {
+        let p = |s: &str| format!("{top}{s}");
+        e.mkdir(v, &p("New")).unwrap();
+        assert!(e.mkdir(v, &p("New")).is_err(), "taken");
+        assert!(e.mkdir(v, &p("no/such")).is_err());
+        let mut it = e.read(v, &p("sub")).unwrap();
+        it.name = "sub 2".into();
+        e.put(v, &p("New"), &it).unwrap();
+        e.rename(v, &p("New/sub 2/deeper"), &p("New/up")).unwrap();
+        e.delete(v, &p("sub")).unwrap();
+        assert_eq!(e.kind(v, &p("sub")).unwrap(), None);
+    }
+    // from one volume to the other
+    let it = e.read(y, "content/New/up").unwrap();
+    e.put(f, "from the unit", &it).unwrap();
+    for i in 0..300 {
+        e.mkdir(y, &format!("d{i}")).unwrap();
+        e.rename(y, &format!("d{i}"), &format!("e{i}")).unwrap();
+    }
+    e.finish();
+    let blocks = (used(&img) - used0) / yaffs::BLOCK_BYTES as u64;
+    assert!(blocks <= 6, "{blocks} blocks for 600 headers and a copy");
+    check_fat(&img);
+    let s = snapshot(&img, f);
+    let wav = &s["New/sub 2/big sample.wav"];
+    assert_eq!(wav.1, 315_532_800, "the original's date");
+    assert_eq!(wav.2.as_ref().unwrap().len(), 100_000);
+    assert!(s.contains_key("from the unit/up/data.json"));
+    assert!(!s.keys().any(|p| p == "sub" || p.starts_with("sub/")));
+    let s = snapshot(&img, y);
+    assert!(s.contains_key("content/New/up/data.json") && s.contains_key("e299"));
+    assert!(!s.contains_key("content/sub") && !s.contains_key("d0"));
+}
+
+#[test]
+fn names_follow_each_volumes_rules() {
+    use card::{name_problem, same_entry, Volume::*};
+    for v in card::Volume::ALL {
+        for ok in ["a", "kick.wav", ".hidden", "Größe ☃", "a b", " a"] {
+            assert_eq!(name_problem(v, ok), None, "{ok}");
+        }
+        for bad in ["", ".", "..", "a/b", "a\nb", &"n".repeat(256)] {
+            assert!(name_problem(v, bad).is_some(), "{bad}");
+        }
+    }
+    for only_fat in [
+        "a?", "a:b", "a*", "\"a\"", "<", ">", "|", "a\\b", "a.", "a ",
+    ] {
+        assert!(name_problem(Fat, only_fat).is_some(), "{only_fat}");
+        assert_eq!(name_problem(Yaffs, only_fat), None, "{only_fat}");
+    }
+    // FAT counts UTF-16 units, yaffs2 bytes
+    let umlauts = "ü".repeat(200);
+    assert_eq!(name_problem(Fat, &umlauts), None);
+    assert!(name_problem(Yaffs, &umlauts).unwrap().contains("145"));
+    assert!(same_entry(Fat, "Kick.WAV", "kick.wav"));
+    assert!(!same_entry(Yaffs, "Kick.WAV", "kick.wav"));
+
+    // host names FAT cannot hold are changed, and two that become one stay two
+    let dir = scratch("names_follow_each_volumes_rules");
+    let (mut img, _) = built_card(&dir);
+    let items = [
+        file("what?.wav", b"1".to_vec()),
+        file("what*.wav", b"2".to_vec()),
+    ];
+    let s = card::add(&mut img, Fat, "", &items, 0).unwrap();
+    assert_eq!((s.renamed, s.replaced), (2, 0));
+    let t = snapshot(&img, Fat);
+    assert_eq!(t["what_.wav"].2.as_deref(), Some(&b"1"[..]));
+    assert_eq!(t["what_ 2.wav"].2.as_deref(), Some(&b"2"[..]));
+}
+
+/// FatFs keeps an all lower-case 8.3 name without LFN entries, as a bit per part in the short
+/// entry; it is read as it was written.
+#[test]
+fn a_lower_case_short_name_reads_as_written() {
+    use images::fat::{dirent, name83, parse_dir, ATTR_DIR};
+    let mut d = Vec::new();
+    for (n, bits) in [
+        ("KICK.WAV", 0x18),
+        ("KICK2.WAV", 0x10),
+        ("SAMPLES", 0x08),
+        ("PLAIN.TXT", 0),
+    ] {
+        let mut e = dirent(&name83(n), ATTR_DIR, 5, 0, 0);
+        e[12] = bits;
+        d.extend_from_slice(&e);
+    }
+    let names: Vec<String> = parse_dir(&d).into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["kick.wav", "KICK2.wav", "samples", "PLAIN.TXT"]);
+}

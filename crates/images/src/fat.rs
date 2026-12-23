@@ -472,6 +472,41 @@ pub fn lfn_entries(name: &str, sfn: &[u8; 11]) -> Vec<[u8; DIRENT]> {
         .collect()
 }
 
+/// The 8.3 name of short entry `e` as text, a part in lower case when the entry says so
+/// (byte 12, bits 3 and 4: how FatFs and Windows store `kick.wav` without LFN entries).
+fn short_text(e: &[u8]) -> String {
+    let part = |b: &[u8], lower: bool| {
+        let t = String::from_utf8_lossy(b).trim_end().to_string();
+        if lower {
+            t.to_ascii_lowercase()
+        } else {
+            t
+        }
+    };
+    let base = part(&e[..8], e[12] & 0x08 != 0);
+    let ext = part(&e[8..11], e[12] & 0x10 != 0);
+    if ext.is_empty() {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+/// Characters a long name may not hold (with the control characters).
+pub const NAME_BAD: &str = "\"*/:<>?\\|";
+
+/// Whether the volume can hold `name` as FatFs reads it back: 1 to 255 UTF-16 units, none of
+/// [`NAME_BAD`] nor control characters, not `.` or `..`, no space or dot at the end (FatFs
+/// drops those, so the file could not be opened).
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.encode_utf16().count() <= 255
+        && !name
+            .chars()
+            .any(|c| c < ' ' || c == '\x7f' || NAME_BAD.contains(c))
+        && !name.ends_with([' ', '.'])
+}
+
 /// Writes a FAT volume into a sparse store, at sector `base` (the hidden sectors before it).
 #[derive(Clone, Debug)]
 pub struct FatWriter {
@@ -983,13 +1018,7 @@ impl<F: Fn(u64, &mut [u8])> FatReader<F> {
                     .collect();
                 String::from_utf16_lossy(&units)
             } else {
-                let base = String::from_utf8_lossy(&sfn[..8]).trim_end().to_string();
-                let ext = String::from_utf8_lossy(&sfn[8..]).trim_end().to_string();
-                if ext.is_empty() {
-                    base
-                } else {
-                    format!("{base}.{ext}")
-                }
+                short_text(e)
             };
             lfn.clear();
             if name == "." || name == ".." {
@@ -1102,13 +1131,7 @@ pub fn parse_dir(dir: &[u8]) -> Vec<DirEntry> {
                 .collect();
             String::from_utf16_lossy(&units)
         } else {
-            let base = String::from_utf8_lossy(&sfn[..8]).trim_end().to_string();
-            let ext = String::from_utf8_lossy(&sfn[8..]).trim_end().to_string();
-            if ext.is_empty() {
-                base
-            } else {
-                format!("{base}.{ext}")
-            }
+            short_text(e)
         };
         let first_slot = if long { lfn_start } else { i };
         lfn.clear();
@@ -1320,22 +1343,29 @@ impl FatEditor {
             .find(|e| same_name(&e.name, name)))
     }
 
-    /// Adds the entry for `name` to the directory at `dir`: its LFN entries (unless an
-    /// upper-case 8.3 name) and short entry in the first run of free slots, the directory
-    /// grown by a zeroed cluster when there is none.
-    #[allow(clippy::too_many_arguments)]
+    /// Adds the entry for `name` to the directory at `dir`, `ent` its short entry but for the
+    /// name: its LFN entries (unless an upper-case 8.3 name) and short entry in the first run of
+    /// free slots, the directory grown by a zeroed cluster when there is none. `gone`: an entry
+    /// of the same directory that goes in the same write (a rename). An error leaves the
+    /// directory as it was.
     fn insert(
         &mut self,
         io: &mut dyn SectorIo,
         dir: u32,
         name: &str,
-        attr: u8,
-        first: u32,
-        size: u32,
-        time: u32,
+        ent: [u8; DIRENT],
+        gone: Option<&DirEntry>,
     ) -> Result<(), FatError> {
+        if !valid_name(name) {
+            return Err(FatError::Name(name.into()));
+        }
         let mut chain = self.chain(dir)?;
         let mut bytes = self.read_clusters(io, &chain);
+        if let Some(g) = gone {
+            for k in g.first_slot..=g.slot {
+                bytes[k * DIRENT] = 0xe5;
+            }
+        }
         let used: Vec<[u8; 11]> = bytes
             .chunks(DIRENT)
             .take_while(|e| e[0] != 0)
@@ -1348,7 +1378,11 @@ impl FatEditor {
         } else {
             Vec::new()
         };
-        ents.push(dirent(&sfn, attr, first, size, time));
+        let mut short = ent;
+        short[..11].copy_from_slice(&sfn);
+        // the case bits were the old name's
+        short[12] = 0;
+        ents.push(short);
         let need = ents.len();
         let at = loop {
             let slots = bytes.len() / DIRENT;
@@ -1412,7 +1446,8 @@ impl FatEditor {
         };
         buf[DIRENT..2 * DIRENT].copy_from_slice(&dirent(b"..         ", ATTR_DIR, up, 0, time));
         self.write_clusters(io, &[c], &buf);
-        if let Err(e) = self.insert(io, parent, name, ATTR_DIR, c, 0, time) {
+        let ent = dirent(&[b' '; 11], ATTR_DIR, c, 0, time);
+        if let Err(e) = self.insert(io, parent, name, ent, None) {
             self.set(c, 0);
             return Err(e);
         }
@@ -1442,7 +1477,83 @@ impl FatEditor {
         let chain = self.alloc(data.len().div_ceil(self.layout.cluster_bytes()))?;
         self.write_clusters(io, &chain, data);
         let first = chain.first().copied().unwrap_or(0);
-        self.insert(io, parent, name, ATTR_ARCHIVE, first, size, time)
+        let ent = dirent(&[b' '; 11], ATTR_ARCHIVE, first, size, time);
+        self.insert(io, parent, name, ent, None)
+    }
+
+    /// Renames entry `e` of the directory at `parent` to `name` in the directory at `to` (the
+    /// same one, or another: a move), as FatFs's `f_rename` does: new directory entries with
+    /// the old short entry's attributes, times, first cluster and size, the old entries marked
+    /// free, and for a directory that moved its `..` pointed at the new parent. The clusters stay
+    /// where they are. The name must be free in `to` (but for `e` itself: a change of case).
+    ///
+    /// Within one directory both changes are in one write of it. Between two, the new entry is
+    /// written before the old one goes, so nothing is ever without a name.
+    pub fn rename(
+        &mut self,
+        io: &mut dyn SectorIo,
+        parent: u32,
+        e: &DirEntry,
+        to: u32,
+        name: &str,
+    ) -> Result<(), FatError> {
+        if let Some(there) = self.find(io, to, name)? {
+            if !(parent == to && there.slot == e.slot) {
+                return Err(FatError::Name(format!("{name}: already there")));
+            }
+        }
+        if e.is_dir() && to != parent {
+            // up from the target: `e` must not be on the way
+            let mut at = to;
+            for _ in 0..64 {
+                if at == e.first {
+                    return Err(FatError::Name(format!("{}: into itself", e.name)));
+                }
+                if at == self.root() {
+                    break;
+                }
+                at = self.parent_of(io, at)?;
+            }
+        }
+        let chain = self.chain(parent)?;
+        let bytes = self.read_clusters(io, &chain);
+        let mut ent = [0u8; DIRENT];
+        ent.copy_from_slice(&bytes[e.slot * DIRENT..(e.slot + 1) * DIRENT]);
+        if parent == to {
+            return self.insert(io, to, name, ent, Some(e));
+        }
+        self.insert(io, to, name, ent, None)?;
+        if e.is_dir() {
+            let c = self.chain(e.first)?;
+            let mut b = self.read_clusters(io, &c[..1]);
+            let up = if to == self.root() { 0 } else { to };
+            put_u16(&mut b, DIRENT + 20, (up >> 16) as u16);
+            put_u16(&mut b, DIRENT + 26, up as u16);
+            self.write_clusters(io, &c[..1], &b);
+        }
+        self.unlink(io, parent, e)
+    }
+
+    /// The first cluster of the directory above the one at `dir`: its `..`.
+    fn parent_of(&self, io: &dyn SectorIo, dir: u32) -> Result<u32, FatError> {
+        let mut b = [0u8; SECTOR];
+        io.read(self.layout.cluster_sector(dir) as u64, &mut b);
+        if &b[DIRENT..DIRENT + 11] != b"..         " {
+            return Err(FatError::Format(format!("directory {dir} has no ..")));
+        }
+        let up = u32::from(u16_at(&b, DIRENT + 20)) << 16 | u32::from(u16_at(&b, DIRENT + 26));
+        Ok(if up == 0 { self.root() } else { up })
+    }
+
+    /// Marks entry `e` of the directory at `parent` free, its clusters left alone.
+    fn unlink(&self, io: &mut dyn SectorIo, parent: u32, e: &DirEntry) -> Result<(), FatError> {
+        let chain = self.chain(parent)?;
+        let mut bytes = self.read_clusters(io, &chain);
+        for k in e.first_slot..=e.slot {
+            bytes[k * DIRENT] = 0xe5;
+        }
+        self.write_clusters(io, &chain, &bytes);
+        Ok(())
     }
 
     /// Removes entry `e` of the directory at `parent`, a directory with everything in it.
@@ -1460,13 +1571,7 @@ impl FatEditor {
         if e.first != 0 {
             self.free_chain(e.first)?;
         }
-        let chain = self.chain(parent)?;
-        let mut bytes = self.read_clusters(io, &chain);
-        for k in e.first_slot..=e.slot {
-            bytes[k * DIRENT] = 0xe5;
-        }
-        self.write_clusters(io, &chain, &bytes);
-        Ok(())
+        self.unlink(io, parent, e)
     }
 
     /// Writes the changed FAT sectors to every FAT copy and the FSInfo's free count and last

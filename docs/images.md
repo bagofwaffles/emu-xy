@@ -172,12 +172,14 @@ factory content gives a 136 MB container.
 
 ## The storage browser (`card`)
 
-`images::card` lists, reads, adds to and deletes from both volumes of a card in place, through
-the user area's sectors (`card::CardRead`, `card::CardIo`; `EmmcImage` implements both, the
-window's live card the first). The window's Storage tab is built on it (`docs/frontend.md`
-"Storage").
+`images::card` lists, reads and changes both volumes of a card in place, through the user area's
+sectors (`card::CardRead`, `card::CardIo`; `EmmcImage` implements both, the window's live card
+the first). `card::Editor` makes a run of changes with each volume opened once: new folders,
+files and folders put in, renames, moves and deletions. The window's Storage tab is built on it
+(`docs/frontend.md` "Storage"). An error leaves the card half changed, so callers edit a copy and
+drop it on an error.
 
-- **yaffs2:** listed from a scan of every block's tags and the object headers
+- **yaffs2** (`/yaffs2`): listed from a scan of every block's tags and the object headers
   (`ScannedVolume::scan_meta`, no file data). Written by `yaffs::Appender` as yaffs writes after a
   mount: chunks go into empty blocks (first chunk's sequence number 0), each block numbered one
   above the highest sequence number in use, objects get ids above every id any chunk names, and a
@@ -187,19 +189,40 @@ window's live card the first). The window's Storage tab is built on it (`docs/fr
   chunks; nothing already written is changed. A checkpoint (blocks whose chunks carry sequence
   number `0x21`) is erased first: it describes the volume without the new blocks, and a mount
   that found one would trust it instead of scanning. The appender keeps `RESERVED_BLOCKS` + 32
-  blocks empty.
-- **FAT:** `fat::FatEditor` on the FAT32 volume found as FatFs finds it: entries with LFN entries
-  and a generated short name as `FatWriter` writes them, in the first run of free slots (the
-  directory grows by a zeroed cluster when there is none), clusters first fit from the FSInfo's
-  last allocated cluster; deletion marks the entries `0xE5` and frees the chains. The changed FAT
-  sectors go to both FATs and the FSInfo's free count and hint are rewritten. Times are the
-  host file's modification time, packed in UTC.
+  blocks empty. A file with data chunks newer than its header (the OS had it open) is as long as
+  they reach, as the OS's scan finds it.
+- **A rename or a move on yaffs2** is one new header for the same object id: the object's own
+  header with the parent and the name changed, in a newer chunk. The next scan takes the newest
+  header, so the object has its new place; its data chunks, times, mode and owner are untouched,
+  and a folder's contents, which name it by id, go with it. The form is the one the maintainers'
+  yaffs2 builder writes for its renamed file, which the oracle test reproduces byte for byte. One
+  chunk is written, so there is no state between the old name and the new.
+- **FAT** (`/fat32`): `fat::FatEditor` on the FAT32 volume found as FatFs finds it: entries with
+  LFN entries and a generated short name as `FatWriter` writes them, in the first run of free
+  slots (the directory grows by a zeroed cluster when there is none), clusters first fit from the
+  FSInfo's last allocated cluster; deletion marks the entries `0xE5` and frees the chains. The
+  changed FAT sectors go to both FATs and the FSInfo's free count and hint are rewritten. Times
+  are the host file's modification time, packed in UTC. A short entry's lower-case bits (byte 12,
+  how FatFs stores `kick.wav` without LFN entries) are read.
+- **A rename or a move on FAT** writes new directory entries carrying the old short entry's
+  attributes, times, first cluster and size, and marks the old ones free; the clusters stay where
+  they are. In one folder both are one write of the directory; between two, the new entry is
+  written before the old one goes. A folder that moves has its `..` pointed at its new parent. A
+  change of case alone is a rename.
+- **Names** (`card::name_problem`): FAT takes 1 to 255 UTF-16 units without `"*/:<>?\|`, control
+  characters or a space or full stop at the end, and compares without case; yaffs2 takes 1 to 255
+  bytes without `/` or control characters. A host file whose name FAT cannot hold is added with
+  `_` in place of what it cannot.
 - **Tests** (`tests/synthetic.rs`): both volumes of a card `opxy-mkemmc` builds from a small tree
   list as the host tree; files and folders added read back through the existing readers
   (`scan_yaffs().tree()`, `FatReader::tree`) as the old tree plus exactly the additions, with
   replacement and a folder grown past one cluster; saved items are the card's bytes; deletions
   take entries and clusters back; an append erases a checkpoint and uses the next sequence
-  number. `fsck_msdos -n` on an extracted volume after adds and deletes was also run by hand.
+  number. Renames and moves (long, non-ASCII and case-only names, files and folders, up and down
+  the tree) leave the same bytes and dates under the new paths, and the FAT volume passes a check
+  of its structure after each: both FATs equal, no cluster lost or shared, every `.` and `..`
+  right. `fsck_msdos -n` on an extracted volume after adds and deletes, and after the renames and
+  moves, was also run by hand.
 
 ## What is verified, and how
 

@@ -1,9 +1,9 @@
 //! The card's two volumes as files and folders: listing them, reading files out, adding files
-//! and folders, deleting, read and written on the card's user-area sectors directly, whatever
-//! firmware is running (`docs/images.md`, "The storage browser").
+//! and folders, renaming, moving and deleting them, on the card's user-area sectors directly,
+//! whatever firmware is running (`docs/images.md`, "The storage browser").
 //!
 //! - **yaffs2** (`/yaffs2`, user sectors from 0): listed from a scan of the chunks' tags and
-//!   headers ([`ScannedVolume::scan_meta`]); written with an [`Appender`]: new chunks in empty
+//!   headers ([`ScannedVolume::scan_meta`]); written with a [`yaffs::Editor`]: new chunks in empty
 //!   blocks with sequence numbers above every one in use, as yaffs writes after a mount, so the
 //!   OS's next mount finds them by its scan.
 //! - **FAT** (the samples volume, FatFs sectors mapped as `fat_diskio.cpp` maps them,
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::emmc::{self, EmmcImage, Partition, SECTOR};
 use crate::fat::{self, FatEditor, SectorIo};
-use crate::yaffs::{self, Appender, Attrs, ScannedVolume, VolumeIo};
+use crate::yaffs::{self, Attrs, ScannedVolume, VolumeIo};
 
 /// The card's user area, read by sector (`lba` and `buf` in whole sectors).
 pub trait CardRead {
@@ -508,6 +508,14 @@ impl Item {
         }
     }
 
+    /// The space its files take in whole units of `unit` bytes.
+    fn space(&self, unit: u64) -> u64 {
+        match &self.body {
+            Body::File(d) => (d.len() as u64).div_ceil(unit) * unit,
+            Body::Dir(k) => k.iter().map(|i| i.space(unit)).sum(),
+        }
+    }
+
     /// Files in it, all levels (a file is one).
     pub fn files(&self) -> usize {
         match &self.body {
@@ -520,7 +528,8 @@ impl Item {
     /// `name 2.ext`, `name 3.ext`, ... (nothing on the host is overwritten); the path written.
     /// Folders are written whole into the new folder.
     pub fn write_to(&self, dir: &Path) -> Result<PathBuf, CardError> {
-        let target = free_name(dir, &self.name);
+        let taken = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok();
+        let target = dir.join(free_name(&self.name, taken));
         self.write_at(&target)?;
         Ok(target)
     }
@@ -540,20 +549,46 @@ impl Item {
     }
 }
 
-/// `dir/name` when nothing is there, else the first free `dir/stem N.ext` from 2.
-fn free_name(dir: &Path, name: &str) -> PathBuf {
-    let p = dir.join(name);
-    if std::fs::symlink_metadata(&p).is_err() {
-        return p;
-    }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
+/// Object `id` with everything in it (`None` for a link; links in a folder are left out).
+fn yaffs_item(s: &ScannedVolume, id: u32, read: &dyn Fn(u64, &mut [u8])) -> Option<Item> {
+    let o = &s.objects[&id];
+    let name = String::from_utf8_lossy(&o.name).into_owned();
+    let body = match o.otype {
+        yaffs::TYPE_FILE => Body::File(s.read_data(id, read)),
+        yaffs::TYPE_DIRECTORY => {
+            let mut kids: Vec<&yaffs::ScannedObject> = s.children(id).collect();
+            kids.sort_by(|a, b| a.name.cmp(&b.name));
+            Body::Dir(
+                kids.iter()
+                    .filter_map(|k| yaffs_item(s, k.id, read))
+                    .collect(),
+            )
+        }
+        _ => return None,
     };
-    (2..)
-        .map(|n| dir.join(format!("{stem} {n}{ext}")))
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .expect("a free name")
+    Some(Item {
+        name,
+        mtime: i64::from(o.mtime),
+        body,
+    })
+}
+
+/// FAT entry `e` with everything in it.
+fn fat_item(ed: &FatEditor, io: &dyn SectorIo, e: &fat::DirEntry) -> Result<Item, CardError> {
+    let body = if e.is_dir() {
+        let mut kids = Vec::new();
+        for k in ed.entries(io, e.first)? {
+            kids.push(fat_item(ed, io, &k)?);
+        }
+        Body::Dir(kids)
+    } else {
+        Body::File(ed.read_file(io, e)?)
+    };
+    Ok(Item {
+        name: e.name.clone(),
+        mtime: fat_to_unix(e.mtime),
+        body,
+    })
 }
 
 /// Reads the entries at `paths` of volume `v` off `card`, folders with everything in them.
@@ -571,31 +606,13 @@ pub fn read_items(
                 .keys()
                 .filter_map(|&id| s.path(id).map(|p| (p, id)))
                 .collect();
-            fn item(s: &ScannedVolume, id: u32, read: &dyn Fn(u64, &mut [u8])) -> Option<Item> {
-                let o = &s.objects[&id];
-                let name = String::from_utf8_lossy(&o.name).into_owned();
-                let body = match o.otype {
-                    yaffs::TYPE_FILE => Body::File(s.read_data(id, read)),
-                    yaffs::TYPE_DIRECTORY => {
-                        let mut kids: Vec<&yaffs::ScannedObject> = s.children(id).collect();
-                        kids.sort_by(|a, b| a.name.cmp(&b.name));
-                        Body::Dir(kids.iter().filter_map(|k| item(s, k.id, read)).collect())
-                    }
-                    _ => return None,
-                };
-                Some(Item {
-                    name,
-                    mtime: i64::from(o.mtime),
-                    body,
-                })
-            }
             paths
                 .iter()
                 .map(|p| {
                     let id = by_path
                         .get(&components(p).join("/"))
                         .ok_or_else(|| CardError(format!("{p}: not on the yaffs2 volume")))?;
-                    item(&s, *id, &read).ok_or_else(|| CardError(format!("{p}: a link")))
+                    yaffs_item(&s, *id, &read).ok_or_else(|| CardError(format!("{p}: a link")))
                 })
                 .collect()
         }
@@ -603,31 +620,11 @@ pub fn read_items(
             let base = fat_base(card)?;
             let io = FatRead { card, base };
             let ed = FatEditor::open(&io)?;
-            fn item(
-                ed: &FatEditor,
-                io: &dyn SectorIo,
-                e: &fat::DirEntry,
-            ) -> Result<Item, CardError> {
-                let body = if e.is_dir() {
-                    let mut kids = Vec::new();
-                    for k in ed.entries(io, e.first)? {
-                        kids.push(item(ed, io, &k)?);
-                    }
-                    Body::Dir(kids)
-                } else {
-                    Body::File(ed.read_file(io, e)?)
-                };
-                Ok(Item {
-                    name: e.name.clone(),
-                    mtime: fat_to_unix(e.mtime),
-                    body,
-                })
-            }
             paths
                 .iter()
                 .map(|p| {
                     let (_, e) = fat_lookup(&ed, &io, p)?;
-                    item(&ed, &io, &e)
+                    fat_item(&ed, &io, &e)
                 })
                 .collect()
         }
@@ -666,13 +663,603 @@ pub struct Summary {
     pub bytes: u64,
     /// Entries of the same name that were replaced (added) or removed (deleted).
     pub replaced: usize,
+    /// Entries added under another name, theirs being one the volume cannot hold.
+    pub renamed: usize,
+}
+
+impl Summary {
+    /// This and `o`.
+    pub fn add(&mut self, o: Summary) {
+        self.files += o.files;
+        self.dirs += o.dirs;
+        self.bytes += o.bytes;
+        self.replaced += o.replaced;
+        self.renamed += o.renamed;
+    }
+}
+
+/// Why volume `v` cannot hold an entry called `name`, in words for the person typing it
+/// (`None`: it can). FAT: [`fat::valid_name`]; yaffs2: up to 255 bytes, any but `/` and NUL.
+/// Whether another entry has the name already is [`same_entry`]'s question.
+pub fn name_problem(v: Volume, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("Type a name.".into());
+    }
+    if name == "." || name == ".." {
+        return Some(format!("\u{201c}{name}\u{201d} can't be used as a name."));
+    }
+    let bad = match v {
+        Volume::Fat => name
+            .chars()
+            .find(|&c| c < ' ' || c == '\x7f' || fat::NAME_BAD.contains(c)),
+        Volume::Yaffs => name.chars().find(|&c| c < ' ' || c == '\x7f' || c == '/'),
+    };
+    match bad {
+        Some(c) if c.is_control() => {
+            return Some("A name can't contain control characters.".into())
+        }
+        Some(c) => return Some(format!("A name here can't contain {c}")),
+        None => {}
+    }
+    let (n, max) = match v {
+        Volume::Fat => (name.encode_utf16().count(), 255),
+        Volume::Yaffs => (name.len(), yaffs::NAME_MAX),
+    };
+    if n > max {
+        return Some(format!("The name is {} too long.", n - max));
+    }
+    if v == Volume::Fat && name.ends_with([' ', '.']) {
+        return Some("A name here can't end with a space or a full stop.".into());
+    }
+    None
+}
+
+/// Whether `a` and `b` name the same entry of a folder of `v`: FAT compares without case.
+pub fn same_entry(v: Volume, a: &str, b: &str) -> bool {
+    match v {
+        Volume::Yaffs => a == b,
+        Volume::Fat => fat::same_name(a, b),
+    }
+}
+
+/// `name` when `taken` says it is free, else the first free of `stem 2.ext`, `stem 3.ext`, ...
+pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| format!("{stem} {n}{ext}"))
+        .find(|n| !taken(n))
+        .expect("a free name")
+}
+
+/// `name` with what volume `v` cannot hold replaced by `_` (a host file may be called
+/// `what?.wav`; FatFs could not open that).
+fn fitting_name(v: Volume, name: &str) -> String {
+    if name_problem(v, name).is_none() {
+        return name.to_string();
+    }
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            let ok = match v {
+                Volume::Fat => c >= ' ' && c != '\x7f' && !fat::NAME_BAD.contains(c),
+                Volume::Yaffs => c != '\0' && c != '/',
+            };
+            if ok {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if v == Volume::Fat {
+        let keep = out.trim_end_matches([' ', '.']).len();
+        out.truncate(keep);
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// A folder's path and an entry's name in it, from the entry's path.
+pub fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// An entry as an [`Editor`] finds it: on the yaffs2 volume its object; on FAT the directory
+/// holding it (first cluster) and its entry.
+#[derive(Clone, Debug)]
+enum Found {
+    Yaffs(u32, Kind),
+    Fat(u32, fat::DirEntry),
+}
+
+impl Found {
+    fn kind(&self) -> Kind {
+        match self {
+            Found::Yaffs(_, k) => *k,
+            Found::Fat(_, e) if e.is_dir() => Kind::Dir,
+            Found::Fat(..) => Kind::File,
+        }
+    }
+}
+
+fn kind_of(o: &yaffs::ScannedObject) -> Kind {
+    match o.otype {
+        yaffs::TYPE_DIRECTORY => Kind::Dir,
+        yaffs::TYPE_FILE => Kind::File,
+        _ => Kind::Link,
+    }
+}
+
+/// A run of changes to a card's volumes, each volume opened once at its first change (one
+/// scan of the yaffs2 volume, one read of the FAT), written out by [`Editor::finish`].
+///
+/// Paths are from the volume's root (`a/b/c`). Nothing is promised about the card after an
+/// error, nor before `finish`: edit a copy.
+pub struct Editor<'a> {
+    card: &'a mut dyn CardIo,
+    /// Seconds since 1970, for what has no time of its own.
+    now: i64,
+    yaffs: Option<yaffs::Editor>,
+    fat: Option<(u64, FatEditor)>,
+}
+
+impl<'a> Editor<'a> {
+    pub fn new(card: &'a mut dyn CardIo, now: i64) -> Editor<'a> {
+        Editor {
+            card,
+            now,
+            yaffs: None,
+            fat: None,
+        }
+    }
+
+    fn yaffs(&mut self) -> (&mut yaffs::Editor, YaffsOn<'_>) {
+        let mut io = YaffsOn(&mut *self.card);
+        let t = self.now.clamp(0, u32::MAX as i64) as u32;
+        let e = self.yaffs.get_or_insert_with(|| {
+            yaffs::Editor::open(yaffs::VOLUME_BLOCKS, &mut io, Attrs::at(t))
+        });
+        (e, io)
+    }
+
+    fn fat(&mut self) -> Result<(&mut FatEditor, FatOn<'_>), CardError> {
+        if self.fat.is_none() {
+            let base = fat_base(self.card)?;
+            let ed = FatEditor::open(&FatRead {
+                card: self.card,
+                base,
+            })?;
+            self.fat = Some((base, ed));
+        }
+        let (base, ed) = self.fat.as_mut().expect("opened");
+        let io = FatOn {
+            card: &mut *self.card,
+            base: *base,
+        };
+        Ok((ed, io))
+    }
+
+    /// The entry at `path`, if there is one.
+    fn find(&mut self, v: Volume, path: &str) -> Result<Option<Found>, CardError> {
+        let parts = components(path);
+        let Some((last, dirs)) = parts.split_last() else {
+            return Err(CardError(
+                "that is the whole volume, not a file in it".into(),
+            ));
+        };
+        match v {
+            Volume::Yaffs => {
+                let (e, _) = self.yaffs();
+                let mut at = yaffs::OBJ_ROOT;
+                for d in dirs {
+                    match e.child(at, d.as_bytes()) {
+                        Some(o) if o.otype == yaffs::TYPE_DIRECTORY => at = o.id,
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(e.child(at, last.as_bytes())
+                    .map(|o| Found::Yaffs(o.id, kind_of(o))))
+            }
+            Volume::Fat => {
+                let (ed, io) = self.fat()?;
+                let mut at = ed.root();
+                for d in dirs {
+                    match ed.find(&io, at, d)? {
+                        Some(e) if e.is_dir() => at = e.first,
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(ed.find(&io, at, last)?.map(|e| Found::Fat(at, e)))
+            }
+        }
+    }
+
+    fn need(&mut self, v: Volume, path: &str) -> Result<Found, CardError> {
+        let f = self
+            .find(v, path)?
+            .ok_or_else(|| CardError(format!("{path}: no longer there")))?;
+        // the volume's own directories (lost+found and the like)
+        if matches!(f, Found::Yaffs(id, _) if id <= yaffs::OBJ_DELETED) {
+            return Err(CardError(format!("{path}: part of the file system itself")));
+        }
+        Ok(f)
+    }
+
+    /// What is at `path`.
+    pub fn kind(&mut self, v: Volume, path: &str) -> Result<Option<Kind>, CardError> {
+        Ok(self.find(v, path)?.map(|f| f.kind()))
+    }
+
+    /// The names in the folder `id` ([`Editor::folder`]).
+    fn names(&mut self, v: Volume, id: u32) -> Result<Vec<String>, CardError> {
+        Ok(match v {
+            Volume::Yaffs => {
+                let (e, _) = self.yaffs();
+                e.vol
+                    .children(id)
+                    .map(|o| String::from_utf8_lossy(&o.name).into_owned())
+                    .collect()
+            }
+            Volume::Fat => {
+                let (ed, io) = self.fat()?;
+                ed.entries(&io, id)?.into_iter().map(|e| e.name).collect()
+            }
+        })
+    }
+
+    /// The folder at `path` (yaffs2: its object id; FAT: its first cluster). Missing folders
+    /// on the way are made when `made` counts them, else an error.
+    fn folder(
+        &mut self,
+        v: Volume,
+        path: &str,
+        mut made: Option<&mut Summary>,
+    ) -> Result<u32, CardError> {
+        let now = self.now;
+        let mut at = match v {
+            Volume::Yaffs => yaffs::OBJ_ROOT,
+            Volume::Fat => self.fat()?.0.root(),
+        };
+        for c in components(path) {
+            let next = match v {
+                Volume::Yaffs => {
+                    let (e, _) = self.yaffs();
+                    e.child(at, c.as_bytes()).map(|o| (o.id, kind_of(o)))
+                }
+                Volume::Fat => {
+                    let (ed, io) = self.fat()?;
+                    ed.find(&io, at, c)?.map(|e| {
+                        let k = if e.is_dir() { Kind::Dir } else { Kind::File };
+                        (e.first, k)
+                    })
+                }
+            };
+            at = match (next, made.as_deref_mut()) {
+                (Some((id, Kind::Dir)), _) => id,
+                (Some(_), _) => return Err(CardError(format!("{path}: {c} is not a folder"))),
+                (None, None) => return Err(CardError(format!("{path}: no folder {c}"))),
+                (None, Some(sum)) => {
+                    sum.dirs += 1;
+                    self.new_folder(v, at, c, now)?
+                }
+            };
+        }
+        Ok(at)
+    }
+
+    fn new_folder(&mut self, v: Volume, at: u32, name: &str, t: i64) -> Result<u32, CardError> {
+        Ok(match v {
+            Volume::Yaffs => {
+                let (e, mut io) = self.yaffs();
+                let t = t.clamp(0, u32::MAX as i64) as u32;
+                e.mkdir(&mut io, at, name.as_bytes(), t)?
+            }
+            Volume::Fat => {
+                let (ed, mut io) = self.fat()?;
+                ed.mkdir(&mut io, at, name, unix_to_fat(t))?
+            }
+        })
+    }
+
+    /// Refuses `items` when volume `v` has no room for their bytes (in whole clusters or
+    /// chunks).
+    fn check_room(&mut self, v: Volume, items: &[Item]) -> Result<(), CardError> {
+        let (room, unit) = match v {
+            Volume::Yaffs => (self.yaffs().0.room(), yaffs::DATA_BYTES as u64),
+            Volume::Fat => {
+                let ed = self.fat()?.0;
+                let cb = ed.layout.cluster_bytes() as u64;
+                (u64::from(ed.free_clusters()) * cb, cb)
+            }
+        };
+        let need: u64 = items.iter().map(|it| it.space(unit)).sum();
+        if need > room {
+            let mb = |n: u64| format!("{:.1} MB", n as f64 / 1e6);
+            return Err(CardError(format!(
+                "not enough space: {} needed, {} free",
+                mb(need),
+                mb(room)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Makes the folder `path`; the folder it goes in must be there and the name free.
+    pub fn mkdir(&mut self, v: Volume, path: &str) -> Result<(), CardError> {
+        let (dir, name) = split_path(path);
+        self.check_new(v, path, name)?;
+        let at = self.folder(v, dir, None)?;
+        let now = self.now;
+        self.new_folder(v, at, name, now)?;
+        Ok(())
+    }
+
+    /// Refuses a `name` the volume cannot hold and a `path` that is taken.
+    fn check_new(&mut self, v: Volume, path: &str, name: &str) -> Result<(), CardError> {
+        if let Some(why) = name_problem(v, name) {
+            return Err(CardError(format!("{name}: {why}")));
+        }
+        if self.find(v, path)?.is_some() {
+            return Err(CardError(format!("{path}: already there")));
+        }
+        Ok(())
+    }
+
+    /// Puts `it` into folder `dir` (made if missing), under its name. A file replaces a file of
+    /// the same name; a folder merges into a folder of the same name; a file over a folder or a
+    /// folder over a file is refused. A name the volume cannot hold is changed to one it can
+    /// ([`Summary::renamed`]).
+    pub fn put(&mut self, v: Volume, dir: &str, it: &Item) -> Result<Summary, CardError> {
+        let mut sum = Summary::default();
+        self.check_room(v, std::slice::from_ref(it))?;
+        let at = self.folder(v, dir, Some(&mut sum))?;
+        self.put_at(v, at, it, &mut sum)?;
+        Ok(sum)
+    }
+
+    fn put_at(
+        &mut self,
+        v: Volume,
+        at: u32,
+        it: &Item,
+        sum: &mut Summary,
+    ) -> Result<(), CardError> {
+        let mut name = fitting_name(v, &it.name);
+        let changed = name != it.name;
+        let there = |ed: &mut Self, name: &str| -> Result<Option<(u32, Kind)>, CardError> {
+            Ok(match v {
+                Volume::Yaffs => {
+                    let (e, _) = ed.yaffs();
+                    e.child(at, name.as_bytes()).map(|o| (o.id, kind_of(o)))
+                }
+                Volume::Fat => {
+                    let (e, io) = ed.fat()?;
+                    e.find(&io, at, name)?.map(|e| {
+                        let k = if e.is_dir() { Kind::Dir } else { Kind::File };
+                        (e.first, k)
+                    })
+                }
+            })
+        };
+        let mut old = there(self, &name)?;
+        if changed {
+            sum.renamed += 1;
+            // two host names may become one: neither replaces the other
+            if old.is_some() {
+                let names = self.names(v, at)?;
+                name = free_name(&name, |n| names.iter().any(|x| same_entry(v, x, n)));
+                old = None;
+            }
+        }
+        match (&it.body, old) {
+            (Body::File(_), Some((_, Kind::Dir))) => {
+                Err(CardError(format!("{name}: a folder is there")))
+            }
+            (Body::Dir(_), Some((_, k))) if k != Kind::Dir => {
+                Err(CardError(format!("{name}: a file is there")))
+            }
+            (Body::File(d), old) => {
+                match v {
+                    Volume::Yaffs => {
+                        let (e, mut io) = self.yaffs();
+                        if let Some((id, _)) = old {
+                            e.delete(&mut io, id)?;
+                        }
+                        let t = it.mtime.clamp(0, u32::MAX as i64) as u32;
+                        e.file(&mut io, at, name.as_bytes(), d, t)?;
+                    }
+                    Volume::Fat => {
+                        let (e, mut io) = self.fat()?;
+                        e.add_file(&mut io, at, &name, d, unix_to_fat(it.mtime))?;
+                    }
+                }
+                sum.replaced += usize::from(old.is_some());
+                sum.files += 1;
+                sum.bytes += d.len() as u64;
+                Ok(())
+            }
+            (Body::Dir(kids), old) => {
+                let id = match old {
+                    Some((id, _)) => id,
+                    None => {
+                        sum.dirs += 1;
+                        self.new_folder(v, at, &name, it.mtime)?
+                    }
+                };
+                for k in kids {
+                    self.put_at(v, id, k, sum)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The entry at `path` with everything in it.
+    pub fn read(&mut self, v: Volume, path: &str) -> Result<Item, CardError> {
+        match self.find(v, path)? {
+            None => Err(CardError(format!("{path}: no longer there"))),
+            Some(Found::Yaffs(id, _)) => {
+                let (e, io) = self.yaffs();
+                yaffs_item(&e.vol, id, &|o, b| io.read(o, b))
+                    .ok_or_else(|| CardError(format!("{path}: a link")))
+            }
+            Some(Found::Fat(_, entry)) => {
+                let (ed, io) = self.fat()?;
+                fat_item(ed, &io, &entry)
+            }
+        }
+    }
+
+    /// Renames or moves the entry at `from` to the path `to` of the same volume, in place:
+    /// one new object header on yaffs2 ([`yaffs::Appender::rename`]), new directory entries on FAT
+    /// ([`FatEditor::rename`]); no file data is read or written, and dates and attributes stay.
+    /// `to` must be free (a change of case on FAT is a rename like any other) and its folder
+    /// there; a folder cannot go into itself.
+    pub fn rename(&mut self, v: Volume, from: &str, to: &str) -> Result<(), CardError> {
+        let (from, to) = (components(from).join("/"), components(to).join("/"));
+        if from == to {
+            return Ok(());
+        }
+        let f = self.need(v, &from)?;
+        let (dir, name) = split_path(&to);
+        if let Some(why) = name_problem(v, name) {
+            return Err(CardError(format!("{name}: {why}")));
+        }
+        if inside(v, &from, dir) {
+            return Err(CardError(format!("{from}: a folder can't go into itself")));
+        }
+        let there = self.find(v, &to)?;
+        let itself = match (&f, &there) {
+            (_, None) => true,
+            (Found::Yaffs(a, _), Some(Found::Yaffs(b, _))) => a == b,
+            (Found::Fat(a, x), Some(Found::Fat(b, y))) => a == b && x.slot == y.slot,
+            _ => false,
+        };
+        if !itself {
+            return Err(CardError(format!("{to}: already there")));
+        }
+        let at = self.folder(v, dir, None)?;
+        match f {
+            Found::Yaffs(id, _) => {
+                let (e, mut io) = self.yaffs();
+                e.rename(&mut io, id, at, name.as_bytes())?;
+            }
+            Found::Fat(parent, entry) => {
+                let (e, mut io) = self.fat()?;
+                e.rename(&mut io, parent, &entry, at, name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the entry at `from` onto what is at `to`: a file replaces a file, a folder's
+    /// contents go into a folder one by one (the rest of that folder stays); a file and a
+    /// folder never replace each other. With nothing at `to` it is [`Editor::rename`]. Returns
+    /// how many files were replaced.
+    pub fn rename_over(&mut self, v: Volume, from: &str, to: &str) -> Result<usize, CardError> {
+        let (from, to) = (components(from).join("/"), components(to).join("/"));
+        let f = self.need(v, &from)?.kind();
+        let there = match self.kind(v, &to)? {
+            // the same entry, perhaps in another case
+            Some(_) if same_entry(v, &from, &to) => None,
+            k => k,
+        };
+        match (f, there) {
+            (_, None) => self.rename(v, &from, &to).map(|()| 0),
+            (Kind::Dir, Some(Kind::Dir)) => {
+                if inside(v, &from, &to) {
+                    return Err(CardError(format!("{from}: a folder can't go into itself")));
+                }
+                let mut n = 0;
+                let id = self.folder(v, &from, None)?;
+                for name in self.names(v, id)? {
+                    n += self.rename_over(v, &join(&from, &name), &join(&to, &name))?;
+                }
+                self.delete(v, &from)?;
+                Ok(n)
+            }
+            (a, Some(b)) if (a == Kind::Dir) != (b == Kind::Dir) => Err(CardError(format!(
+                "{to}: a {} is there",
+                if b == Kind::Dir { "folder" } else { "file" }
+            ))),
+            _ => {
+                self.delete(v, &to)?;
+                self.rename(v, &from, &to)?;
+                Ok(1)
+            }
+        }
+    }
+
+    /// Deletes the entry at `path`, a folder with everything in it.
+    pub fn delete(&mut self, v: Volume, path: &str) -> Result<Summary, CardError> {
+        let mut sum = Summary {
+            replaced: 1,
+            ..Summary::default()
+        };
+        match self.need(v, path)? {
+            Found::Yaffs(id, _) => {
+                let (e, mut io) = self.yaffs();
+                fn count(s: &ScannedVolume, id: u32, sum: &mut Summary) {
+                    let o = &s.objects[&id];
+                    if o.otype == yaffs::TYPE_DIRECTORY {
+                        sum.dirs += 1;
+                        for k in s.children(id) {
+                            count(s, k.id, sum);
+                        }
+                    } else {
+                        sum.files += 1;
+                        sum.bytes += o.size;
+                    }
+                }
+                count(&e.vol, id, &mut sum);
+                e.delete(&mut io, id)?;
+            }
+            Found::Fat(dir, entry) => {
+                if entry.is_dir() {
+                    sum.dirs += 1;
+                } else {
+                    sum.files += 1;
+                    sum.bytes += u64::from(entry.size);
+                }
+                let (ed, mut io) = self.fat()?;
+                ed.remove(&mut io, dir, &entry)?;
+            }
+        }
+        Ok(sum)
+    }
+
+    fn flush(&mut self) {
+        if let Some((base, ed)) = &mut self.fat {
+            ed.flush(&mut FatOn {
+                card: &mut *self.card,
+                base: *base,
+            });
+        }
+    }
+
+    /// Writes out what is held back (the FAT, both copies, and its FSInfo).
+    pub fn finish(mut self) {
+        self.flush();
+    }
+}
+
+/// Whether `path` is `folder` or in it.
+fn inside(v: Volume, folder: &str, path: &str) -> bool {
+    let (f, p) = (components(folder), components(path));
+    p.len() >= f.len() && f.iter().zip(&p).all(|(a, b)| same_entry(v, a, b))
 }
 
 /// Adds `items` into folder `dir` (`a/b`, `''` for the root; missing folders are made) of
 /// volume `v` on `card`, stamped `now` (seconds since 1970) where an item has no time of its
-/// own. A file replaces a file of the same name; a folder merges into a folder of the same
-/// name; a file over a folder or a folder over a file is refused. Nothing is promised about
-/// `card` after an error: edit a copy.
+/// own, as [`Editor::put`] does. Nothing is promised about `card` after an error: edit a copy.
 pub fn add(
     card: &mut dyn CardIo,
     v: Volume,
@@ -681,148 +1268,13 @@ pub fn add(
     now: i64,
 ) -> Result<Summary, CardError> {
     let mut sum = Summary::default();
-    match v {
-        Volume::Yaffs => {
-            let s = yaffs_scan(card);
-            let mut io = YaffsOn(card);
-            let t = now.clamp(0, u32::MAX as i64) as u32;
-            let mut app = Appender::new(&s, &mut io, Attrs::at(t));
-            let need: u64 = items.iter().map(Item::bytes).sum();
-            if need > app.room() {
-                return Err(CardError(format!(
-                    "the yaffs2 volume has room for {} more bytes, not {need}",
-                    app.room()
-                )));
-            }
-            // (parent, name) -> (id, is a directory), from the scan and as objects are made
-            let mut names: BTreeMap<(u32, Vec<u8>), (u32, bool)> = s
-                .objects
-                .values()
-                .map(|o| {
-                    (
-                        (o.parent, o.name.clone()),
-                        (o.id, o.otype == yaffs::TYPE_DIRECTORY),
-                    )
-                })
-                .collect();
-            let mut at = yaffs::OBJ_ROOT;
-            for c in components(dir) {
-                at = match names.get(&(at, c.as_bytes().to_vec())) {
-                    Some(&(id, true)) => id,
-                    Some(_) => return Err(CardError(format!("{dir}: {c} is a file"))),
-                    None => {
-                        let id = app.mkdir(&mut io, at, c.as_bytes(), t)?;
-                        names.insert((at, c.as_bytes().to_vec()), (id, true));
-                        sum.dirs += 1;
-                        id
-                    }
-                };
-            }
-            struct Ctx<'a, 'b> {
-                app: &'a mut Appender,
-                io: &'a mut YaffsOn<'b>,
-                s: &'a ScannedVolume,
-                names: &'a mut BTreeMap<(u32, Vec<u8>), (u32, bool)>,
-                sum: &'a mut Summary,
-            }
-            fn put(c: &mut Ctx, parent: u32, it: &Item) -> Result<(), CardError> {
-                let key = (parent, it.name.as_bytes().to_vec());
-                let t = it.mtime.clamp(0, u32::MAX as i64) as u32;
-                match (&it.body, c.names.get(&key).copied()) {
-                    (Body::File(d), existing) => {
-                        if let Some((id, is_dir)) = existing {
-                            if is_dir {
-                                return Err(CardError(format!("{}: a folder is there", it.name)));
-                            }
-                            if let Some(o) = c.s.objects.get(&id) {
-                                c.app.delete(c.io, o)?;
-                                c.sum.replaced += 1;
-                            }
-                        }
-                        let id = c.app.file(c.io, parent, it.name.as_bytes(), d, t)?;
-                        c.names.insert(key, (id, false));
-                        c.sum.files += 1;
-                        c.sum.bytes += d.len() as u64;
-                    }
-                    (Body::Dir(kids), existing) => {
-                        let id = match existing {
-                            Some((id, true)) => id,
-                            Some(_) => {
-                                return Err(CardError(format!("{}: a file is there", it.name)))
-                            }
-                            None => {
-                                let id = c.app.mkdir(c.io, parent, it.name.as_bytes(), t)?;
-                                c.names.insert(key, (id, true));
-                                c.sum.dirs += 1;
-                                id
-                            }
-                        };
-                        for k in kids {
-                            put(c, id, k)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            let mut c = Ctx {
-                app: &mut app,
-                io: &mut io,
-                s: &s,
-                names: &mut names,
-                sum: &mut sum,
-            };
-            for it in items {
-                put(&mut c, at, it)?;
-            }
-        }
-        Volume::Fat => {
-            let base = fat_base(card)?;
-            let mut io = FatOn { card, base };
-            let mut ed = FatEditor::open(&io)?;
-            let ft = unix_to_fat(now);
-            let mut at = ed.root();
-            for c in components(dir) {
-                let existed = ed.find(&io, at, c)?.is_some();
-                at = ed.mkdir(&mut io, at, c, ft)?;
-                if !existed {
-                    sum.dirs += 1;
-                }
-            }
-            fn put(
-                ed: &mut FatEditor,
-                io: &mut dyn SectorIo,
-                parent: u32,
-                it: &Item,
-                sum: &mut Summary,
-            ) -> Result<(), CardError> {
-                let t = unix_to_fat(it.mtime);
-                match &it.body {
-                    Body::File(d) => {
-                        if ed.find(io, parent, &it.name)?.is_some() {
-                            sum.replaced += 1;
-                        }
-                        ed.add_file(io, parent, &it.name, d, t)?;
-                        sum.files += 1;
-                        sum.bytes += d.len() as u64;
-                    }
-                    Body::Dir(kids) => {
-                        if ed.find(io, parent, &it.name)?.is_none() {
-                            sum.dirs += 1;
-                        }
-                        let c = ed.mkdir(io, parent, &it.name, t)?;
-                        for k in kids {
-                            put(ed, io, c, k, sum)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            for it in items {
-                put(&mut ed, &mut io, at, it, &mut sum)?;
-            }
-            ed.flush(&mut io);
-        }
+    let mut e = Editor::new(card, now);
+    e.check_room(v, items)?;
+    e.folder(v, dir, Some(&mut sum))?;
+    for it in items {
+        sum.add(e.put(v, dir, it)?);
     }
+    e.finish();
     Ok(sum)
 }
 
@@ -835,64 +1287,11 @@ pub fn delete(
     now: i64,
 ) -> Result<Summary, CardError> {
     let mut sum = Summary::default();
-    match v {
-        Volume::Yaffs => {
-            let s = yaffs_scan(card);
-            let mut io = YaffsOn(card);
-            let t = now.clamp(0, u32::MAX as i64) as u32;
-            let mut app = Appender::new(&s, &mut io, Attrs::at(t));
-            let by_path: BTreeMap<String, u32> = s
-                .objects
-                .keys()
-                .filter_map(|&id| s.path(id).map(|p| (p, id)))
-                .collect();
-            fn gone(
-                s: &ScannedVolume,
-                id: u32,
-                app: &mut Appender,
-                io: &mut YaffsOn,
-                sum: &mut Summary,
-            ) -> Result<(), CardError> {
-                let kids: Vec<u32> = s.children(id).map(|o| o.id).collect();
-                for k in kids {
-                    gone(s, k, app, io, sum)?;
-                }
-                let o = &s.objects[&id];
-                app.delete(io, o)?;
-                if o.otype == yaffs::TYPE_DIRECTORY {
-                    sum.dirs += 1;
-                } else {
-                    sum.files += 1;
-                    sum.bytes += o.size;
-                }
-                sum.replaced += 1;
-                Ok(())
-            }
-            for p in paths {
-                let id = *by_path
-                    .get(&components(p).join("/"))
-                    .ok_or_else(|| CardError(format!("{p}: not on the yaffs2 volume")))?;
-                gone(&s, id, &mut app, &mut io, &mut sum)?;
-            }
-        }
-        Volume::Fat => {
-            let base = fat_base(card)?;
-            let mut io = FatOn { card, base };
-            let mut ed = FatEditor::open(&io)?;
-            for p in paths {
-                let (dir, e) = fat_lookup(&ed, &io, p)?;
-                if e.is_dir() {
-                    sum.dirs += 1;
-                } else {
-                    sum.files += 1;
-                    sum.bytes += u64::from(e.size);
-                }
-                ed.remove(&mut io, dir, &e)?;
-                sum.replaced += 1;
-            }
-            ed.flush(&mut io);
-        }
+    let mut e = Editor::new(card, now);
+    for p in paths {
+        sum.add(e.delete(v, p)?);
     }
+    e.finish();
     Ok(sum)
 }
 
