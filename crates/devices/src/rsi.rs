@@ -118,9 +118,10 @@ use cpu_api::snap::{SnapRead, SnapWrite};
 use cpu_api::Width;
 use images::emmc::{EmmcImage, Partition, SECTOR};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The block's base.
 pub const MSI0_BASE: u32 = 0x2007_6000;
@@ -246,7 +247,8 @@ impl CardState {
 /// The card's contents: the image as loaded plus everything written since, sector by sector,
 /// so a snapshot carries only the changes. Shared with the board and tests.
 pub struct CardStore {
-    base: EmmcImage,
+    /// Shared so that a host thread can read it beside the machine ([`CardStore::base`]).
+    base: Arc<EmmcImage>,
     overlay: BTreeMap<(u8, u64), Vec<u8>>,
     /// Writes and erases held in the card's volatile cache since the last successful flush
     /// (`RsiConfig::cache` with CACHE_CTRL on): read back, not yet in `overlay`.
@@ -258,6 +260,27 @@ pub struct CardStore {
     flushes: u32,
     /// Changes to `overlay` so far, for the host ([`CardStore::revision`]).
     revision: u64,
+    /// With [`CardStore::track_changes`]: what changed since [`CardStore::take_changed`].
+    track: Option<Changed>,
+}
+
+/// What [`CardStore::take_changed`] is to hand over.
+#[derive(Default)]
+struct Changed {
+    /// The contents were replaced (a restore): everything.
+    all: bool,
+    keys: BTreeSet<(u8, u64)>,
+}
+
+/// The sectors that changed since the last look ([`CardStore::take_changed`]), as they stand
+/// now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardDelta {
+    /// `sectors` is every sector written or erased since the image was loaded, not only the
+    /// ones since the last look (the first look, or a restore in between).
+    pub whole: bool,
+    /// (partition, LBA) and its 512 bytes.
+    pub sectors: Vec<((u8, u64), Vec<u8>)>,
 }
 
 /// One CMD6 SWITCH as the card took it (`emmc.log`, `docs/devices/rsi.md`).
@@ -371,18 +394,63 @@ impl CardStore {
     /// Over `image`.
     pub fn new(image: EmmcImage) -> CardHandle {
         Rc::new(RefCell::new(CardStore {
-            base: image,
+            base: Arc::new(image),
             overlay: BTreeMap::new(),
             cache: BTreeMap::new(),
             log: Vec::new(),
             flushes: 0,
             revision: 0,
+            track: None,
         }))
     }
 
     /// The image as loaded.
     pub fn image(&self) -> &EmmcImage {
         &self.base
+    }
+
+    /// The image as loaded, shared (a host thread that keeps the card's changes reads it).
+    pub fn base(&self) -> Arc<EmmcImage> {
+        self.base.clone()
+    }
+
+    /// The contents changed: `keys` of the overlay, or all of it (`None`).
+    fn changed(&mut self, keys: Option<(u8, std::ops::RangeInclusive<u64>)>) {
+        self.revision += 1;
+        if let Some(t) = &mut self.track {
+            match keys {
+                Some((p, r)) => t.keys.extend(r.map(|l| (p, l))),
+                None => (t.all, t.keys) = (true, BTreeSet::new()),
+            }
+        }
+    }
+
+    /// Keep note of the sectors that change, for [`CardStore::take_changed`] (off by default:
+    /// nothing is kept). Host-side only: not in a snapshot, no guest sees it.
+    pub fn track_changes(&mut self) {
+        self.track = Some(Changed {
+            all: true,
+            keys: BTreeSet::new(),
+        });
+    }
+
+    /// The sectors that changed since the last call (the first: all changes since the image was
+    /// loaded); nothing without [`CardStore::track_changes`].
+    pub fn take_changed(&mut self) -> CardDelta {
+        let Some(t) = self.track.as_mut().map(std::mem::take) else {
+            return CardDelta::default();
+        };
+        CardDelta {
+            whole: t.all,
+            sectors: if t.all {
+                self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect()
+            } else {
+                t.keys
+                    .iter()
+                    .filter_map(|k| Some((*k, self.overlay.get(k)?.clone())))
+                    .collect()
+            },
+        }
     }
 
     /// Sectors of `p`.
@@ -412,12 +480,15 @@ impl CardStore {
             v[..s.len()].copy_from_slice(s);
             self.overlay.insert((p as u8, lba + i as u64), v);
         }
-        self.revision += 1;
+        if !data.is_empty() {
+            let last = lba + data.len().div_ceil(SECTOR) as u64 - 1;
+            self.changed(Some((p as u8, lba..=last)));
+        }
     }
 
     /// Erase sectors `[from, to]` to zero.
     pub fn erase(&mut self, p: Partition, from: u64, to: u64) {
-        self.revision += 1;
+        self.changed(Some((p as u8, from..=to)));
         for l in from..=to {
             self.overlay.insert((p as u8, l), vec![0u8; SECTOR]);
         }
@@ -448,8 +519,10 @@ impl CardStore {
     pub fn commit(&mut self) -> usize {
         let n = self.cache.len();
         let cache = std::mem::take(&mut self.cache);
+        for &(p, l) in cache.keys() {
+            self.changed(Some((p, l..=l)));
+        }
         self.overlay.extend(cache);
-        self.revision += u64::from(n > 0);
         n
     }
 
@@ -512,7 +585,7 @@ impl CardStore {
     /// Put back what [`CardStore::changes`] returned.
     pub fn set_changes(&mut self, changes: BTreeMap<(u8, u64), Vec<u8>>) {
         self.overlay = changes;
-        self.revision += 1;
+        self.changed(None);
     }
 
     /// Counts every change to the non-volatile contents (a write, an erase, a committed
@@ -526,7 +599,7 @@ impl CardStore {
     /// every partition (`emu-xy run --out`'s card image, `docs/cli.md` "Outputs"). Writes still
     /// in the volatile cache are not in it: it is what a power-off now would leave.
     pub fn contents(&self) -> EmmcImage {
-        let mut img = self.base.clone();
+        let mut img = (*self.base).clone();
         for (&(p, l), v) in &self.overlay {
             if let Some(p) = Partition::from_index(u32::from(p)) {
                 img.write(p, l, v);
@@ -572,7 +645,7 @@ impl CardStore {
 
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
         let n = r.get_u64()?;
-        self.revision += 1;
+        self.changed(None);
         self.overlay.clear();
         // a snapshot without a cache part restores an empty cache (the power-on state)
         self.cache.clear();
@@ -2168,6 +2241,56 @@ mod tests {
 
     /// A write of two sectors through the IDMAC, the card busy afterwards (CMD13 polled
     /// until READY_FOR_DATA), an erase of the group, and the partition switch.
+    /// A host that applies each hand-over to its own copy has the card, whatever happened to it.
+    #[test]
+    fn take_changed_hands_over_every_change_once() {
+        let card = CardStore::new(EmmcImage::new(Geometry::opxy(1)));
+        let user = |l: u64| (Partition::User as u8, l);
+        assert_eq!(card.borrow_mut().take_changed(), CardDelta::default());
+        card.borrow_mut().write(Partition::User, 5, &[1; SECTOR]);
+        assert_eq!(
+            card.borrow_mut().take_changed(),
+            CardDelta::default(),
+            "not asked to track"
+        );
+        card.borrow_mut().track_changes();
+        let d = card.borrow_mut().take_changed();
+        assert!(d.whole, "the first is everything so far");
+        assert_eq!(d.sectors, vec![(user(5), vec![1; SECTOR])]);
+        assert_eq!(card.borrow_mut().take_changed(), CardDelta::default());
+
+        let r = card.borrow().revision();
+        card.borrow_mut()
+            .write(Partition::User, 6, &[2; 2 * SECTOR]);
+        card.borrow_mut().write(Partition::User, 6, &[3; SECTOR]);
+        card.borrow_mut().erase(Partition::User, 5, 5);
+        card.borrow_mut()
+            .cache_write(Partition::User, 9, &[4; SECTOR]);
+        assert_ne!(card.borrow().revision(), r);
+        let d = card.borrow_mut().take_changed();
+        assert!(!d.whole);
+        assert_eq!(
+            d.sectors,
+            vec![
+                (user(5), vec![0; SECTOR]),
+                (user(6), vec![3; SECTOR]),
+                (user(7), vec![2; SECTOR])
+            ],
+            "as they stand now, without the volatile cache"
+        );
+        card.borrow_mut().commit();
+        let d = card.borrow_mut().take_changed();
+        assert_eq!(d.sectors, vec![(user(9), vec![4; SECTOR])]);
+
+        // the contents replaced: everything, not what was noted before it
+        let before = BTreeMap::from([(user(1), vec![7; SECTOR])]);
+        card.borrow_mut().erase(Partition::User, 2, 2);
+        card.borrow_mut().set_changes(before);
+        let d = card.borrow_mut().take_changed();
+        assert!(d.whole);
+        assert_eq!(d.sectors, vec![(user(1), vec![7; SECTOR])]);
+    }
+
     #[test]
     fn write_busy_erase_and_partition_switch() {
         let (mut b, log, card) = setup(RsiConfig {
