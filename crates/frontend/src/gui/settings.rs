@@ -44,8 +44,8 @@ pub struct SettingsView {
     pub real_time: bool,
     /// The key legend on the unit (Ctrl+H).
     pub legend: bool,
-    /// The key map in use, and whether `--config` named it.
-    pub key_map: String,
+    /// The key map's file (`None`: the built-in map), and whether `--config` named it.
+    pub key_map: Option<PathBuf>,
     pub key_map_given: bool,
     /// The computer's MIDI inputs (`None`: not looked at yet), and those open (`None`: being
     /// opened).
@@ -72,7 +72,7 @@ impl SettingsView {
             stopped: None,
             real_time: true,
             legend: false,
-            key_map: "The built-in map".into(),
+            key_map: None,
             key_map_given: false,
             midi_ports: None,
             midi_open: None,
@@ -315,6 +315,9 @@ fn on_off(ui: &mut Ui, name: &str, now: bool, on: bool) -> Option<bool> {
     choice(ui, name, &[(false, "Off"), (true, "On")], &now, on)
 }
 
+/// The bar's row, which has no line over it.
+const BAR: &str = "bar";
+
 /// A radio button in front of a row.
 struct Radio {
     on: bool,
@@ -335,9 +338,16 @@ fn row(
     let s = Metric::of(ui).s;
     let (pad, gap) = (4.0 * s, 12.0 * s);
     let room = ui.available_rect_before_wrap();
-    let w = room.width().min(ROW_MAX_W * s);
+    let most = if id == BAR {
+        f32::INFINITY
+    } else {
+        ROW_MAX_W * s
+    };
+    let w = room.width().min(most);
     let left = room.left();
-    ui.painter().hline(left..=left + w, room.top(), hair());
+    if id != BAR {
+        ui.painter().hline(left..=left + w, room.top(), hair());
+    }
     let top = room.top() + pad;
     // the control's width is its own, as the last pass measured it
     let key = ui.scope_id().with(("control", id));
@@ -584,6 +594,8 @@ fn setup(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
             }),
             |ui| {
                 let c = if r.enabled { pal::WHITE } else { pal::GREY };
+                // as tall as its text, which the radio's circle is level with
+                ui.spacing_mut().interact_size.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::Label::new(RichText::new(r.source.title()).color(rgb(c)))
@@ -648,7 +660,12 @@ fn step(ui: &mut Ui, n: u8, s: &Step) -> bool {
                 p.line_segment([at(-3.0, 0.0), at(-1.0, 2.5)], w);
                 p.line_segment([at(-1.0, 2.5), at(3.5, -2.5)], w);
             } else {
-                p.circle_filled(c, 7.5 * k, selected(ui));
+                let fill = if s.button.1 {
+                    selected(ui)
+                } else {
+                    rgb(pal::RULE)
+                };
+                p.circle_filled(c, 7.5 * k, fill);
                 p.text(
                     c,
                     egui::Align2::CENTER_CENTER,
@@ -964,12 +981,15 @@ fn key_page(ui: &mut Ui, v: &SettingsView, keys: &Shortcuts, out: &mut Vec<Setti
         "Key map",
         None,
         |ui| {
-            let line = if v.key_map_given {
-                format!("{}. Set on the command line for this run", v.key_map)
-            } else {
-                v.key_map.clone()
+            let line = match (&v.key_map, v.key_map_given) {
+                (None, _) => "The built-in map",
+                (Some(_), false) => "Your own",
+                (Some(_), true) => "Your own. Set on the command line for this run",
             };
             words(ui, "Key map", &Line::ok(line));
+            if let Some(p) = &v.key_map {
+                path_line(ui, p, v.home.as_deref(), true);
+            }
         },
         |ui| {
             if button(ui, "Edit…", "Edit the key map…", true) {
@@ -994,7 +1014,9 @@ fn key_page(ui: &mut Ui, v: &SettingsView, keys: &Shortcuts, out: &mut Vec<Setti
     let s = Metric::of(ui).s;
     ui.add_space(8.0 * s);
     heading(ui, "Shortcuts");
-    let n = ((ui.available_width() / (250.0 * s)).floor() as usize).clamp(1, 3);
+    ui.set_max_width(ui.available_width().min(ROW_MAX_W * s));
+    ui.spacing_mut().item_spacing.x = 24.0 * s;
+    let n = ((ui.available_width() / (230.0 * s)).floor() as usize).clamp(1, 3);
     // each menu's list into the shortest column so far
     let mut columns: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut lens = vec![0; n];
@@ -1177,7 +1199,7 @@ fn bar(ui: &mut Ui, b: &Bar, out: &mut Vec<SettingsEvent>) {
     let keyboard = has_keyboard(ui.ctx());
     row(
         &mut u,
-        "bar",
+        BAR,
         None,
         |ui| {
             let c = match (b.line.bad, b.waiting) {
@@ -1207,4 +1229,529 @@ fn bar(ui: &mut Ui, b: &Bar, out: &mut Vec<SettingsEvent>) {
         },
     );
     ui.advance_cursor_after_rect(u.min_rect().with_min_y(all.top()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootsrc::Pick;
+    use crate::gui::menu;
+    use crate::settings::{Prefs, Settings};
+    use crate::setup::{self, Setup};
+    use crate::ui::Hotkey;
+    use eframe::egui::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::Harness;
+
+    struct State {
+        v: SettingsView,
+        width: f32,
+        events: Vec<SettingsEvent>,
+        /// The page had the keyboard after the last pass.
+        keyboard: bool,
+        used: f32,
+    }
+
+    /// The page as the window has it: a change is made at once, and the next frame shows it.
+    fn harness(v: SettingsView, width: f32, height: f32) -> Harness<'static, State> {
+        Harness::builder()
+            .with_size(egui::vec2(width + 40.0, height + 40.0))
+            .with_context_setup(|ctx| {
+                ctx.set_fonts(crate::gui::fonts());
+                crate::gui::style(ctx, 1);
+            })
+            .build_ui_state(
+                move |ui, s: &mut State| {
+                    let keys: Shortcuts = vec![(
+                        "View",
+                        vec![("Next display under the face".into(), "Ctrl+Z")],
+                    )];
+                    let mut ev = Vec::new();
+                    let r = ui.available_rect_before_wrap();
+                    let r = egui::Rect::from_min_size(r.min, egui::vec2(s.width, height));
+                    let mut u = ui.new_child(UiBuilder::new().max_rect(r));
+                    show(&mut u, &s.v, &keys, &mut ev);
+                    s.used = u.min_rect().width();
+                    s.keyboard = has_keyboard(ui.ctx());
+                    for e in ev {
+                        match &e {
+                            SettingsEvent::Set(c) => {
+                                s.v.desk.prefs.set(c).unwrap();
+                                s.v.real_time = s.v.desk.prefs.now().real_time;
+                            }
+                            SettingsEvent::Pick(x) => {
+                                let _ = s.v.desk.pick(*x);
+                            }
+                            SettingsEvent::Undo => s.v.desk.undo().unwrap(),
+                            SettingsEvent::Restart => s.v.desk.started(),
+                            SettingsEvent::Legend => s.v.legend = !s.v.legend,
+                            _ => {}
+                        }
+                        s.events.push(e);
+                    }
+                },
+                State {
+                    v,
+                    width,
+                    events: Vec::new(),
+                    keyboard: false,
+                    used: 0.0,
+                },
+            )
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("emu-xy-page-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A page over a firmware with its own bootloader and a downloaded waffle-boot; `runs`:
+    /// the unit runs with waffle-boot, else nothing was started.
+    fn view(name: &str, runs: bool, given: Vec<Change>) -> SettingsView {
+        let dir = tmp(name);
+        let fw = dir.join("firmware/1.2.1");
+        std::fs::create_dir_all(fw.join("blackfin/bin")).unwrap();
+        std::fs::create_dir_all(fw.join("blackfin/content")).unwrap();
+        std::fs::write(fw.join("firmware.version"), "1.2.1").unwrap();
+        std::fs::write(setup::os_ldr(&fw), "").unwrap();
+        std::fs::write(setup::firmware_bootloader(&fw), "").unwrap();
+        let setup = Setup {
+            firmware: Some(fw),
+            ..Setup::default()
+        };
+        let path = dir.join("settings.txt");
+        let prefs = Prefs::new(Settings::default(), given, Some(path));
+        let source = board::boot::BootSource::WaffleBoot;
+        let desk = Desk::new(
+            Mode::Setup,
+            Some(dir),
+            setup,
+            prefs,
+            runs.then_some(&source),
+            Some("0.9.59".into()),
+        );
+        SettingsView {
+            virtual_midi: true,
+            midi_ports: Some(vec!["Keystation 49".into()]),
+            midi_open: Some(vec!["Keystation 49".into()]),
+            cli: Some("/a/long/way/down/to/the/folder/of/the/program/emu-xy".into()),
+            ..SettingsView::new(desk)
+        }
+    }
+
+    fn go(h: &mut Harness<State>, c: Category) {
+        h.get_by_label(&format!("Settings: {}", c.title())).click();
+        h.run();
+        assert_eq!(h.state().v.desk.prefs.now().category, c);
+    }
+
+    /// Whether the button (or the radio button) named `label` is the one lit.
+    fn selected_of(h: &Harness<State>, label: &str) -> bool {
+        let role = |n: &egui_kittest::Node| {
+            matches!(n.accesskit_node().role(), Role::Button | Role::RadioButton)
+        };
+        let n = h.get_all_by_label(label).find(role).expect(label);
+        let t = n.accesskit_node().toggled();
+        t == Some(egui::accesskit::Toggled::True)
+    }
+
+    fn click_source(h: &mut Harness<State>, s: Source) {
+        h.get_by_role_and_label(Role::RadioButton, s.title())
+            .click();
+        h.run();
+    }
+
+    /// Every category, waiting and first run, from a very narrow panel to a wide one: nothing
+    /// is drawn past the width, and no control over another.
+    #[test]
+    fn every_category_fits_every_width() {
+        for runs in [true, false] {
+            for width in [300.0f32, 380.0, 520.0, 700.0, 1184.0] {
+                let mut v = view(&format!("fit-{runs}-{width}"), runs, Vec::new());
+                let far = v.desk.dir().unwrap().join("a/long/way/down/opxy_flash.bin");
+                v.desk.chose_file(Source::FlashDump, far).unwrap();
+                v.desk.prefs.set(&Change::AudioDelay(120)).unwrap();
+                let mut h = harness(v, width, 420.0);
+                h.run();
+                for c in Category::ALL {
+                    go(&mut h, c);
+                    let used = h.state().used;
+                    assert!(used <= width + 0.5, "{c:?} at {width}: {used} points");
+                    let mut seen: Vec<(String, egui::Rect)> = Vec::new();
+                    let nodes: Vec<_> = h.root().children_recursive().collect();
+                    for n in nodes {
+                        let role = n.accesskit_node().role();
+                        if !matches!(role, Role::Button | Role::RadioButton | Role::ComboBox) {
+                            continue;
+                        }
+                        let l = n.accesskit_node().label().unwrap_or_default();
+                        let r = n.rect();
+                        assert!(
+                            r.left() >= 0.0 && r.right() <= 8.0 + width + 1.0,
+                            "{c:?} at {width}: {l} at {r:?}"
+                        );
+                        for (other, o) in &seen {
+                            let i = r.intersect(*o);
+                            assert!(
+                                i.width() < 1.0 || i.height() < 1.0,
+                                "{c:?} at {width}: {l} is over {other}"
+                            );
+                        }
+                        seen.push((l, r));
+                    }
+                    assert!(seen.len() > 6, "{c:?}: {seen:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_is_picked_undone_and_started() {
+        let mut h = harness(view("pick", true, Vec::new()), 800.0, 420.0);
+        h.run();
+        h.get_by_label("Running firmware 1.2.1 with waffle-boot 0.9.59");
+        assert!(h.query_by_label("Restart now").is_none());
+        assert!(h.query_by_label("Undo").is_none());
+        click_source(&mut h, Source::Firmware);
+        assert!(selected_of(&h, "Firmware's own bootloader"));
+        h.get_by_label("Change waiting: start with the firmware's own bootloader");
+        h.get_by_label("Undo").click();
+        h.run();
+        assert!(selected_of(&h, "waffle-boot"));
+        assert!(h.query_by_label("Restart now").is_none());
+        // one without a file asks for it, and nothing changes
+        click_source(&mut h, Source::BootloaderFile);
+        assert!(selected_of(&h, "waffle-boot"));
+        assert_eq!(
+            h.state_mut().v.desk.pick(Source::BootloaderFile).0,
+            Pick::AskFile
+        );
+        h.get_by_label("Choose a flash dump…").click();
+        h.run();
+        click_source(&mut h, Source::Firmware);
+        h.get_by_label("Restart now").click();
+        h.run();
+        h.get_by_label("Running firmware 1.2.1 with the firmware's own bootloader");
+        assert_eq!(
+            h.state().events,
+            vec![
+                SettingsEvent::Pick(Source::Firmware),
+                SettingsEvent::Undo,
+                SettingsEvent::Pick(Source::BootloaderFile),
+                SettingsEvent::ChooseFile(Source::FlashDump),
+                SettingsEvent::Pick(Source::Firmware),
+                SettingsEvent::Restart,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_run_has_two_steps() {
+        let mut v = view("first", false, Vec::new());
+        v.desk.refresh(None);
+        let mut h = harness(v, 800.0, 420.0);
+        h.run();
+        h.get_by_label("Get the firmware");
+        h.get_by_label("Start the unit");
+        h.get_by_label("Nothing runs yet: the unit above shows a test pattern");
+        h.get_by_label("Download and start").click();
+        h.run();
+        // with waffle-boot there, it is only to be started
+        h.state_mut().v.desk.refresh(Some("0.9.59".into()));
+        h.run();
+        h.get_by_label("Start").click();
+        h.run();
+        assert_eq!(
+            h.state().events,
+            vec![SettingsEvent::DownloadAndStart, SettingsEvent::Restart]
+        );
+        // started: the steps are gone
+        assert!(h.query_by_label("Get the firmware").is_none());
+        h.get_by_label("Running firmware 1.2.1 with waffle-boot 0.9.59");
+    }
+
+    /// Each value of each setting, clicked: it is the one lit, and it is in the file.
+    #[test]
+    fn every_value_can_be_clicked_and_is_saved() {
+        let v = view("values", true, Vec::new());
+        let file = v.desk.dir().unwrap().join("settings.txt");
+        let mut h = harness(v, 800.0, 420.0);
+        h.run();
+        for (c, name, values) in [
+            (
+                Category::Display,
+                "Large display under the unit",
+                vec!["1x", "1.5x", "2x", "Off"],
+            ),
+            (
+                Category::Display,
+                "Its direction",
+                vec!["Raw panel", "As drawn"],
+            ),
+            (
+                Category::Display,
+                "Audio view",
+                vec!["Spectrum", "Waveform"],
+            ),
+            (
+                Category::Display,
+                "Text size of this panel",
+                vec!["2x", "3x", "4x", "1x"],
+            ),
+            (Category::Display, "Swap red and blue", vec!["On", "Off"]),
+            (Category::Display, "Invert colours", vec!["On", "Off"]),
+            (Category::Audio, "Sound", vec!["Off", "On"]),
+            (Category::Audio, "USB MIDI port", vec!["On", "Off"]),
+            (
+                Category::Advanced,
+                "Run at real-time speed",
+                vec!["Off", "On"],
+            ),
+            (Category::Advanced, "Fast start", vec!["Off", "On"]),
+        ] {
+            if h.state().v.desk.prefs.now().category != c {
+                go(&mut h, c);
+            }
+            for x in values {
+                let label = format!("{name}: {x}");
+                h.get_by_label(&label).click();
+                h.run();
+                assert!(selected_of(&h, &label), "{label}");
+                let (saved, bad) = Settings::load(Some(&file));
+                assert_eq!((&saved, bad.len()), (h.state().v.desk.prefs.now(), 0));
+            }
+        }
+    }
+
+    #[test]
+    fn the_midi_input_is_chosen_from_the_ports() {
+        let mut h = harness(view("midi", true, Vec::new()), 800.0, 420.0);
+        h.run();
+        go(&mut h, Category::Audio);
+        h.get_by_label("Plays the unit: Keystation 49");
+        h.get_by_label("MIDI input: All inputs").click();
+        h.run();
+        h.get_by_label("Keystation 49").click();
+        h.run();
+        let want = MidiIn::Named("Keystation 49".into());
+        assert_eq!(h.state().v.desk.prefs.now().midi_in, want);
+        // it acts at once: nothing waits
+        assert!(h.query_by_label("Restart now").is_none());
+        h.get_by_label("MIDI input: Keystation 49");
+    }
+
+    /// Tab gives the page the keyboard at the category shown; text goes into the field and
+    /// counts when it is left; Escape gives the keys back.
+    #[test]
+    fn the_page_is_worked_from_the_keyboard() {
+        let mut h = harness(view("keys", true, Vec::new()), 800.0, 420.0);
+        h.run();
+        assert!(!h.state().keyboard);
+        go(&mut h, Category::Audio);
+        assert!(!h.state().keyboard, "a click leaves the keys with the unit");
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.state().keyboard);
+        assert!(h.get_by_label("Settings: Audio and MIDI").is_focused());
+        // down the page to the field
+        let mut n = 0;
+        while !h.get_by_role(Role::SpinButton).is_focused() {
+            h.key_press(egui::Key::Tab);
+            h.run();
+            n += 1;
+            assert!(n < 12, "the delay's field is not reached");
+        }
+        assert_eq!(n, 6, "three categories, Sound's two values, the field");
+        h.event(egui::Event::Text("120".into()));
+        h.run();
+        assert_eq!(h.state().v.desk.prefs.now().audio_delay_ms, 80, "typing");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().v.desk.prefs.now().audio_delay_ms, 120);
+        h.get_by_label("Change waiting: audio delay 120 ms");
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.state().keyboard);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().keyboard);
+        // Space and Enter press what has the focus
+        h.key_press(egui::Key::Tab);
+        h.run();
+        h.key_press(egui::Key::Tab);
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(h.state().v.desk.prefs.now().category, Category::Keys);
+    }
+
+    #[test]
+    fn which_keys_the_page_takes() {
+        // (the page has the keyboard, Tab, with Ctrl)
+        assert!(!takes_key(false, false, false), "the unit's");
+        assert!(takes_key(false, true, false), "Tab gives the page the keys");
+        assert!(takes_key(true, false, false));
+        assert!(!takes_key(true, false, true), "hotkeys work anywhere");
+        assert!(!takes_key(true, true, true));
+    }
+
+    #[test]
+    fn what_the_command_line_set_is_said_and_not_saved() {
+        let given = vec![
+            Change::Sound(false),
+            Change::FastStart(false),
+            Change::SwapRb(true),
+        ];
+        let v = view("given", true, given);
+        let file = v.desk.dir().unwrap().join("settings.txt");
+        let mut h = harness(v, 800.0, 420.0);
+        h.run();
+        go(&mut h, Category::Audio);
+        h.get_by_label_contains("output. Set on the command line for this run");
+        assert!(selected_of(&h, "Sound: Off"));
+        let on = h.get_by_label("Sound: On");
+        assert!(on.accesskit_node().is_disabled());
+        go(&mut h, Category::Advanced);
+        assert!(h
+            .get_by_label("Fast start: On")
+            .accesskit_node()
+            .is_disabled());
+        // what acts at once can still be changed, and is then the user's
+        go(&mut h, Category::Display);
+        h.get_by_label("Swap red and blue: Off").click();
+        h.run();
+        assert!(selected_of(&h, "Swap red and blue: Off"));
+        assert!(h.query_by_label_contains("command line").is_none());
+        let (saved, _) = Settings::load(Some(&file));
+        assert!(saved.sound && saved.fast_start);
+    }
+
+    /// A hotkey, its menu item and the page say and change the same thing.
+    #[test]
+    fn the_menus_the_hotkeys_and_the_page_agree() {
+        use crate::gui::window::{Switches, Tab};
+        let mut h = harness(view("agree", true, Vec::new()), 800.0, 420.0);
+        h.run();
+        let checked = |v: &SettingsView, id: &str| {
+            let p = v.desk.prefs.now();
+            let status = crate::runner::Status {
+                throttled: v.real_time,
+                ..Default::default()
+            };
+            let t = menu::tree(&menu::State {
+                status: &status,
+                tab: Tab::Settings,
+                panel: true,
+                switches: Switches {
+                    zoom: p.zoom(),
+                    orientation: p.orientation,
+                    swap_rb: p.swap_rb,
+                    invert: p.invert,
+                    ..Switches::default()
+                },
+                audio_view: p.audio_view,
+            });
+            let i = t.iter().flat_map(|m| m.items()).find(|i| i.id == id);
+            let i = i.unwrap_or_else(|| panic!("no item {id}"));
+            (i.action, i.checked)
+        };
+        for (c, hk, id, on, off) in [
+            (
+                Category::Display,
+                Hotkey::SwapRb,
+                "view.swap",
+                "Swap red and blue: On",
+                "Swap red and blue: Off",
+            ),
+            (
+                Category::Display,
+                Hotkey::Invert,
+                "view.invert",
+                "Invert colours: On",
+                "Invert colours: Off",
+            ),
+            (
+                Category::Display,
+                Hotkey::CycleOrientation,
+                "view.raw",
+                "Its direction: Raw panel",
+                "Its direction: As drawn",
+            ),
+            (
+                Category::Advanced,
+                Hotkey::ToggleThrottle,
+                "emu.pacing",
+                "Run at real-time speed: On",
+                "Run at real-time speed: Off",
+            ),
+        ] {
+            if h.state().v.desk.prefs.now().category != c {
+                go(&mut h, c);
+            }
+            let (action, was) = checked(&h.state().v, id);
+            assert_eq!(action, menu::Action::Hotkey(hk, false), "{id}");
+            assert_eq!(Some(selected_of(&h, on)), was, "{id}");
+            // the hotkey (and the menu item, which is the same action)
+            let s = h.state_mut();
+            let c = hk.change(s.v.desk.prefs.now(), s.v.real_time).unwrap();
+            s.v.desk.prefs.set(&c).unwrap();
+            s.v.real_time = s.v.desk.prefs.now().real_time;
+            h.run();
+            let now = checked(&h.state().v, id).1;
+            assert_ne!(now, was, "{id}");
+            assert_eq!(Some(selected_of(&h, on)), now, "{id}");
+            // and back from the page
+            let back = if now == Some(true) { off } else { on };
+            h.get_by_label(back).click();
+            h.run();
+            assert_eq!(checked(&h.state().v, id).1, was, "{id}");
+        }
+        // the display's size, a cycle in the hotkey and four items in the menu
+        go(&mut h, Category::Display);
+        let sizes = [
+            ("view.zoom0", "Off"),
+            ("view.zoom1", "1x"),
+            ("view.zoom15", "1.5x"),
+            ("view.zoom2", "2x"),
+        ];
+        for _ in 0..sizes.len() {
+            let s = h.state_mut();
+            let c = Hotkey::CycleZoom.change(s.v.desk.prefs.now(), true);
+            s.v.desk.prefs.set(&c.unwrap()).unwrap();
+            h.run();
+            let mut lit = 0;
+            for (id, x) in sizes {
+                let page = selected_of(&h, &format!("Large display under the unit: {x}"));
+                assert_eq!(checked(&h.state().v, id).1, Some(page), "{id}");
+                lit += usize::from(page);
+            }
+            assert_eq!(lit, 1);
+        }
+        assert_eq!(h.state().v.desk.prefs.now().zoom(), DisplayZoom::Off);
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        let mut h = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_fonts(crate::gui::fonts());
+                crate::gui::style(ctx, 1);
+            })
+            .build_ui(|ui| {
+                let font = values(11.0);
+                let p = "/one/two folders/three/four/five/opxy_flash.bin";
+                assert_eq!(short_start(ui, p, &font, 1000.0), p);
+                let t = short_start(ui, p, &font, 170.0);
+                assert!(
+                    t.starts_with("…/") && t.ends_with("/opxy_flash.bin") && t.len() < p.len(),
+                    "{t}"
+                );
+                let t = short_start(ui, p, &font, 50.0);
+                assert!(t.starts_with('…') && t.ends_with(".bin"), "{t}");
+                assert_eq!(short_start(ui, p, &font, 1.0), "…");
+            });
+        h.run();
+    }
 }

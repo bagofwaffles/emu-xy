@@ -248,6 +248,8 @@ pub struct StartWith {
 struct Facts {
     version: Option<String>,
     os: bool,
+    /// What the firmware lacks that the unit can start without.
+    warning: Option<String>,
     own_bootloader: bool,
     waffle_boot: Option<String>,
     bootloader_file: bool,
@@ -336,6 +338,11 @@ impl Desk {
         let fw = self.saved.firmware.as_deref();
         let there = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| p.is_file());
         self.facts = Facts {
+            warning: self
+                .saved
+                .firmware
+                .as_deref()
+                .and_then(setup::firmware_warning),
             version: fw.and_then(setup::firmware_version),
             os: fw.is_some_and(|f| setup::os_ldr(f).is_file()),
             own_bootloader: fw.is_some_and(|f| setup::firmware_bootloader(f).is_file()),
@@ -464,7 +471,7 @@ impl Desk {
         let f = &self.facts;
         let file = |p: &Option<PathBuf>, there: bool, what: &str| match p {
             None => Some(format!("choose the {what}")),
-            Some(p) if !there => Some(format!("{} is not there: choose the {what} again", name(p))),
+            Some(p) if !there => Some(format!("choose the {what} again: {} is not there", name(p))),
             Some(_) => None,
         };
         match source {
@@ -477,7 +484,7 @@ impl Desk {
                 Some("choose the firmware folder".into())
             }
             Source::Firmware if !f.own_bootloader => {
-                Some("this firmware has no bootloader.ldr: choose another source".into())
+                Some("choose another source: this firmware has no bootloader.ldr".into())
             }
             Source::Firmware => None,
             Source::BootloaderFile => {
@@ -493,9 +500,7 @@ impl Desk {
             match self.firmware() {
                 None => return Some("choose the firmware folder".into()),
                 Some((_, false)) => {
-                    return Some(
-                        "the imported firmware has lost its os.ldr: import it again".into(),
-                    )
+                    return Some("import the firmware again: its os.ldr is gone".into())
                 }
                 Some(_) => {}
             }
@@ -673,7 +678,7 @@ impl Desk {
                     setup::FIRMWARE_LAYOUT
                 )),
                 (Some(_), false) => Line::bad("Its os.ldr is gone: import it again"),
-                (Some(f), true) => match setup::firmware_warning(f) {
+                (Some(_), true) => match &self.facts.warning {
                     Some(w) => Line::bad(format!("Copied into emu-xy's folder; {w}")),
                     None => Line::ok("Copied into emu-xy's folder"),
                 },

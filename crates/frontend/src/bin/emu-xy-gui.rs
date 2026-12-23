@@ -823,7 +823,7 @@ fn run(t0: Instant) -> Result<(), String> {
     let stop_waker = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let meter_shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let boot_source = board.as_ref().map(BoardFile::boot);
-    let desk = Desk::new(
+    let mut desk = Desk::new(
         mode,
         setup_dir,
         setup,
@@ -831,6 +831,9 @@ fn run(t0: Instant) -> Result<(), String> {
         boot_source.as_ref(),
         waffle_boot_version(),
     );
+    if desk.first_run() && desk.prefs.now().category != Category::Setup {
+        let _ = desk.prefs.set(&Change::Category(Category::Setup));
+    }
     let gui = Gui {
         args,
         t0,
@@ -841,6 +844,7 @@ fn run(t0: Instant) -> Result<(), String> {
         downloader: Default::default(),
         desk,
         desk_at: Instant::now(),
+        page_keys: false,
         importer: Default::default(),
         settings_on: open_settings,
         stop_shown: false,
@@ -1087,6 +1091,9 @@ struct Gui {
     /// firmware import, whether the tab is shown.
     desk: Desk,
     desk_at: Instant,
+    /// The Settings page had the keyboard when this pass's keys came (Escape has given it up by
+    /// the time the window looks at its own).
+    page_keys: bool,
     importer: frontend::setup::Importer,
     settings_on: bool,
     /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
@@ -1370,6 +1377,7 @@ impl eframe::App for Gui {
         let line = self.dbg.focused;
         let settings = self.on_settings();
         let on_page = settings && page::has_keyboard(ctx);
+        self.page_keys = on_page;
         raw.events.retain(|e| match e {
             egui::Event::Key { key, modifiers, .. } if settings => {
                 page::takes_key(on_page, *key == egui::Key::Tab, modifiers.ctrl)
@@ -1552,7 +1560,7 @@ impl Gui {
         let was_focused = self.dbg.focused;
         let was_editing = self.editor.on;
         let settings = self.on_settings();
-        let on_page = settings && page::has_keyboard(ctx);
+        let on_page = settings && self.page_keys;
         let mut to_page = false;
         let raw: Vec<KeyIn> = self
             .keys
@@ -1655,6 +1663,11 @@ impl Gui {
         quit: &mut bool,
     ) {
         let status = self.snap.status.clone();
+        // the settings' hotkeys and menu items
+        if let Some(c) = hk.and_then(|h| h.change(self.desk.prefs.now(), status.throttled)) {
+            self.change(ctx, &c);
+            return;
+        }
         match hk {
             Some(Hotkey::SaveSnapshot) => {
                 self.send(Command::SaveSnapshot(self.args.snapshot.clone()))
@@ -1668,24 +1681,11 @@ impl Gui {
             }
             Some(Hotkey::Replay) => self.send(Command::StartReplay(self.record_path.clone())),
             Some(Hotkey::TogglePause) => self.send(Command::TogglePause),
-            Some(Hotkey::ToggleThrottle) => self.change(ctx, &Change::RealTime(!status.throttled)),
-            Some(Hotkey::CycleOrientation) => {
-                let o = match self.opts.orientation {
-                    Orientation::Landscape => Orientation::Panel,
-                    Orientation::Panel => Orientation::Landscape,
-                };
-                self.change(ctx, &Change::Direction(o));
-            }
-            Some(Hotkey::CycleZoom) => {
-                self.change(ctx, &Change::DisplayUnder(self.geo.zoom.next()));
-            }
             Some(Hotkey::TogglePanel) => {
                 // the window keeps its size: the face takes the panel's room, or gives it back
                 self.geo.panel = !self.geo.panel;
                 self.refresh();
             }
-            Some(Hotkey::SwapRb) => self.change(ctx, &Change::SwapRb(!self.opts.swap_rb)),
-            Some(Hotkey::Invert) => self.change(ctx, &Change::Invert(!self.opts.invert)),
             Some(Hotkey::ToggleHelp) => self.help_on = !self.help_on,
             Some(Hotkey::Screenshot) if shift => actions.push(PanelButton::ShotWindow),
             Some(Hotkey::Screenshot) => actions.push(PanelButton::ShotDisplay),
@@ -1730,7 +1730,15 @@ impl Gui {
                 core: self.dbg.core,
                 count: 1,
             })),
-            None => {}
+            // settings: changed above
+            Some(
+                Hotkey::ToggleThrottle
+                | Hotkey::CycleOrientation
+                | Hotkey::CycleZoom
+                | Hotkey::SwapRb
+                | Hotkey::Invert,
+            )
+            | None => {}
         }
         ctx.request_repaint();
     }
@@ -2025,6 +2033,7 @@ impl Gui {
             PanelButton::Restart | PanelButton::RestartBootloader => {
                 let bootloader = a == PanelButton::RestartBootloader;
                 let mut msg = String::new();
+                let mut again = false;
                 let Some(emu) = self.emu.as_mut() else { return };
                 if emu.ended() {
                     // the emulator process ended: start it again (attach again), then the
@@ -2033,6 +2042,7 @@ impl Gui {
                     if emu.spawned() && !emu.ended() {
                         // the new process read the settings
                         self.desk.settings_taken();
+                        again = true;
                     }
                     // the new emulator knows nothing of the debugger's view
                     self.dbg.names_asked = false;
@@ -2054,6 +2064,9 @@ impl Gui {
                     } else {
                         format!("{msg}; {m}")
                     };
+                }
+                if again {
+                    self.emulator_started();
                 }
                 eprintln!("emu-xy-gui: {msg}");
                 msg
@@ -2256,12 +2269,9 @@ impl Gui {
                 None => st.throttled,
             },
             legend: self.help_on,
-            key_map: match own {
-                Some(p) if self.mapper.map != KeyMap::default_map() => {
-                    format!("Your own, {}", p.display())
-                }
-                _ => "The built-in map".into(),
-            },
+            key_map: own
+                .filter(|_| self.mapper.map != KeyMap::default_map())
+                .map(Path::to_path_buf),
             key_map_given: self.args.config.is_some(),
             midi_ports: self.midi_ports.lock().map(|p| p.clone()).unwrap_or(None),
             midi_open: match (&self.midi_open, &self.midi) {
@@ -2426,7 +2436,7 @@ impl Gui {
         let (msg, started) = match self.emu.as_mut() {
             Some(Emu::Thread(_)) => {
                 let audio = before != (self.args.no_audio, self.args.audio_lead_ms);
-                match self.restart_thread(src.as_ref(), board.or(given), audio) {
+                match self.restart_thread(src.as_ref(), board.clone().or(given), audio) {
                     Ok(m) => (m, true),
                     Err(e) => (format!("settings: {e}"), false),
                 }
@@ -2435,8 +2445,10 @@ impl Gui {
             #[cfg(unix)]
             Some(emu) => {
                 let src = src.as_ref().filter(|_| given.is_some());
-                let m = emu.respawn(&self.link, &self.shared, src, board.as_deref());
-                (m, emu.spawned())
+                match emu.respawn(&self.link, &self.shared, src, board.as_deref()) {
+                    Ok(m) => (m, true),
+                    Err(e) => (e, false),
+                }
             }
             None => return String::new(),
         };
@@ -2447,11 +2459,20 @@ impl Gui {
             }
             self.boot_source = src;
             self.desk.started();
-            // pacing as it is in the window, whatever the emulator's own arguments say
-            self.send(Command::SetThrottled(self.desk.prefs.now().real_time));
-            self.open_midi();
+            if board.is_some() {
+                self.args.board = board;
+            }
+            self.emulator_started();
         }
         msg
+    }
+
+    /// A new emulator runs: it takes the window's pacing, whatever its own arguments say, and
+    /// the MIDI ports are opened as the settings are now.
+    fn emulator_started(&mut self) {
+        self.args.use_settings(self.desk.prefs.now());
+        self.send(Command::SetThrottled(self.desk.prefs.now().real_time));
+        self.open_midi();
     }
 
     /// Apply for an emulator on a thread of this process (`--single-process`, and always on
@@ -3325,8 +3346,8 @@ impl Emu {
     }
 
     /// Start the emulator process again, now, with `src` in place of its boot source and
-    /// `board` in place of its board file if given (the Settings tab's Apply); the outcome for
-    /// the panel's message. (An emulator thread of this process is started again by
+    /// `board` in place of its board file if given (the Settings tab's Restart now); the outcome
+    /// for the panel's message. (An emulator thread of this process is started again by
     /// `Gui::restart_thread`.)
     #[cfg(unix)]
     fn respawn(
@@ -3335,7 +3356,7 @@ impl Emu {
         shared: &Arc<Mutex<Published>>,
         src: Option<&BootSource>,
         board: Option<&Path>,
-    ) -> String {
+    ) -> Result<String, String> {
         match self {
             Emu::Process(p) => {
                 if let Some(s) = src {
@@ -3351,13 +3372,14 @@ impl Emu {
                 while !p.ended() && t0.elapsed() < QUIT_WAIT {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                match p.restart(link, shared) {
-                    Ok(()) => format!("emulator process {} started", p.id()),
-                    Err(e) => format!("restart: {e}"),
-                }
+                p.restart(link, shared)
+                    .map(|()| format!("emulator process {} started", p.id()))
+                    .map_err(|e| format!("restart: {e}"))
             }
-            Emu::Thread(_) => "the emulator runs in this process: Apply starts it again".into(),
-            Emu::Attached(_) => "the emulator is the --listen one's: start it again there".into(),
+            Emu::Thread(_) => Err("the emulator runs in this process".into()),
+            Emu::Attached(_) => {
+                Err("the emulator is the --listen one's: start it again there".into())
+            }
         }
     }
 

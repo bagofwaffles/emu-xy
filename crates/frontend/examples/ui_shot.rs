@@ -721,6 +721,9 @@ fn made_up_settings(state: &str) -> gui::settings::SettingsView {
         download,
         midi_open: Some(vec!["Keystation 49".into()]),
         saves: dir.join("saves"),
+        home: Some(dir.clone()),
+        screenshots: dir.join("Pictures/emu-xy"),
+        videos: dir.join("Movies/emu-xy"),
         cli: Some("/Applications/emu-xy.app/Contents/MacOS/emu-xy".into()),
         ..gui::settings::SettingsView::new(desk)
     };

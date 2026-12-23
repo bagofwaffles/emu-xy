@@ -556,6 +556,25 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{program} {}: {e}", dir.display()))
 }
 
+impl crate::ui::Hotkey {
+    /// The setting this hotkey (and the menu item that does the same) changes, `s` being the
+    /// settings now and `real_time` the emulator's pacing; `None`: it is not a setting's.
+    pub fn change(self, s: &Settings, real_time: bool) -> Option<Change> {
+        use crate::ui::Hotkey;
+        Some(match self {
+            Hotkey::ToggleThrottle => Change::RealTime(!real_time),
+            Hotkey::CycleOrientation => Change::Direction(match s.orientation {
+                Orientation::Landscape => Orientation::Panel,
+                Orientation::Panel => Orientation::Landscape,
+            }),
+            Hotkey::CycleZoom => Change::DisplayUnder(s.zoom().next()),
+            Hotkey::SwapRb => Change::SwapRb(!s.swap_rb),
+            Hotkey::Invert => Change::Invert(!s.invert),
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
