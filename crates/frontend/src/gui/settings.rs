@@ -489,8 +489,7 @@ pub fn short_start(ui: &Ui, p: &str, font: &egui::FontId, w: f32) -> String {
             return t;
         }
     }
-    let mut chars = p.char_indices();
-    while let Some((i, c)) = chars.next() {
+    for (i, c) in p.char_indices() {
         let t = format!("…{}", &p[i + c.len_utf8()..]);
         if fits(&t) {
             return t;
