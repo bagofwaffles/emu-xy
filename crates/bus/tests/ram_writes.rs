@@ -348,3 +348,20 @@ fn write_plain_run_is_the_writes_it_stands_for() {
     assert!(!b.read_plain_run(DMA, &mut buf), "an MMR");
     assert!(b.read_plain_run(STORE, &mut buf) && buf == [0; 4]);
 }
+
+/// The memory devices moved data in, noted only when asked for: not the core's own stores.
+#[test]
+fn dma_ranges_hold_what_devices_moved_and_nothing_else() {
+    let (mut m, _) = machine(false);
+    m.run_quantum();
+    assert!(m.bus(CoreId(0)).dma_ranges().is_empty(), "off by default");
+    let (mut m, _) = machine(false);
+    m.bus_mut(CoreId(0)).record_dma(true);
+    m.run_quantum();
+    assert_eq!(
+        m.bus(CoreId(0)).dma_ranges(),
+        [(NOW, NOW + 4), (LATER, LATER + 2)]
+    );
+    m.bus_mut(CoreId(0)).record_dma(true);
+    assert!(m.bus(CoreId(0)).dma_ranges().is_empty(), "from nothing");
+}

@@ -302,6 +302,46 @@ impl Memories {
     }
 }
 
+/// The address ranges devices moved data in ([`SystemBus::record_dma`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DmaRanges {
+    /// `(start, end)`, in the order they came until [`DmaRanges::merge`] sorts them.
+    ranges: Vec<(u32, u32)>,
+    /// Sort and join at this many.
+    limit: usize,
+}
+
+impl DmaRanges {
+    pub(crate) fn note(&mut self, addr: u32, len: usize) {
+        let end = addr.saturating_add(len as u32);
+        if len == 0 {
+            return;
+        }
+        if let Some(l) = self.ranges.last_mut() {
+            if (l.0..=l.1).contains(&addr) {
+                l.1 = l.1.max(end);
+                return;
+            }
+        }
+        if self.ranges.len() >= self.limit.max(4096) {
+            self.merge();
+            self.limit = 2 * self.ranges.len();
+        }
+        self.ranges.push((addr, end));
+    }
+
+    fn merge(&mut self) {
+        self.ranges.sort_unstable();
+        self.ranges.dedup_by(|b, a| {
+            let joins = b.0 <= a.1;
+            if joins {
+                a.1 = a.1.max(b.1);
+            }
+            joins
+        });
+    }
+}
+
 /// State a device callback may touch, split from the device list so that a device can be
 /// borrowed while its context is live.
 pub(crate) struct Shared {
@@ -322,6 +362,9 @@ pub(crate) struct Shared {
     /// ([`SystemBus::take_ddr_dma_bytes`]): what the core's timing model needs for DDR
     /// contention (`DMA-SYSTEM`). An observation, not state: not in a snapshot.
     pub(crate) ddr_dma_bytes: std::cell::Cell<u64>,
+    /// The memory devices read or wrote, when asked for ([`SystemBus::record_dma`]). An
+    /// observation, not state.
+    pub(crate) dma_ranges: std::cell::RefCell<Option<Box<DmaRanges>>>,
     /// DDR traffic of paced DMA streams, `(start ns, end ns, bytes)`
     /// ([`DeviceCtx::ddr_stream`](crate::DeviceCtx::ddr_stream)): the core's timing model takes
     /// their rate while they run ([`SystemBus::ddr_stream_rate`]). In a snapshot while any
@@ -468,6 +511,7 @@ impl SystemBus {
                 line_buf: String::new(),
                 touched: std::cell::Cell::new(0),
                 ddr_dma_bytes: std::cell::Cell::new(0),
+                dma_ranges: std::cell::RefCell::new(None),
                 ddr_streams: std::cell::RefCell::new(Vec::new()),
                 mem: Memories::new(map),
                 dcache: None,
@@ -759,6 +803,23 @@ impl SystemBus {
     /// The DDR bytes devices moved since the last call (see `Shared::ddr_dma_bytes`).
     pub fn take_ddr_dma_bytes(&mut self) -> u64 {
         self.shared.ddr_dma_bytes.replace(0)
+    }
+
+    /// Start (from nothing) or stop noting the memory devices read and write by DMA.
+    pub fn record_dma(&mut self, on: bool) {
+        *self.shared.dma_ranges.borrow_mut() = on.then(Box::default);
+    }
+
+    /// The address ranges `(start, end)` devices moved data in since [`SystemBus::record_dma`],
+    /// sorted and joined where they touch.
+    pub fn dma_ranges(&self) -> Vec<(u32, u32)> {
+        match self.shared.dma_ranges.borrow_mut().as_deref_mut() {
+            None => Vec::new(),
+            Some(d) => {
+                d.merge();
+                d.ranges.clone()
+            }
+        }
     }
 
     /// The DDR traffic of the paced DMA streams running at `now_ns`, bytes a microsecond
@@ -2231,6 +2292,24 @@ mod tests {
             b.read(0x4000_0000, Width::B4),
             Err(BusFault::Unmapped { addr: 0x4000_0000 })
         );
+    }
+
+    #[test]
+    fn dma_ranges_join_where_they_touch() {
+        let mut d = DmaRanges::default();
+        d.note(0x100, 0);
+        // a run of words, a second run between two of the first, and many far apart
+        for k in 0..64 {
+            d.note(0x100 + 4 * k, 4);
+            d.note(0x1000 + 8 * k, 8);
+        }
+        for k in 0..10_000 {
+            d.note(0x8000_0000 + (k * 7919 % 5000) * 64, 32);
+        }
+        d.merge();
+        assert_eq!(d.ranges[..2], [(0x100, 0x200), (0x1000, 0x1200)]);
+        assert_eq!(d.ranges.len(), 5002);
+        assert!(d.ranges.windows(2).all(|w| w[0].1 < w[1].0));
     }
 
     /// A device whose notification handler posts to another device: the nested post is

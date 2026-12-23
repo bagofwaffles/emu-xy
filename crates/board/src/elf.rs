@@ -10,8 +10,10 @@
 //! `STT_OBJECT` = 1, `STT_FUNC` = 2, `STB_LOCAL` = 0, `STB_GLOBAL` = 1, `STB_WEAK` = 2,
 //! `SHN_UNDEF` = 0). Only ELF32 little-endian files for the Blackfin (`EM_BLACKFIN` = 106, the
 //! number the System V ABI's machine table and GNU binutils give it) are read: what a Blackfin
-//! GNU toolchain links. Nothing else of the file is looked at: no program header, no section
-//! is loaded (the images are the board file's business).
+//! GNU toolchain links. [`sections`] lists the sections that take memory (`SHF_ALLOC` = 2,
+//! `SHF_EXECINSTR` = 4, `SHT_NOBITS` = 8) for `emu-xy memory-report`. Nothing else of the file
+//! is looked at: no program header, no section is loaded (the images are the board file's
+//! business).
 
 use crate::names::{Sym, SymKind};
 use std::path::Path;
@@ -20,6 +22,9 @@ use std::path::Path;
 pub const EM_BLACKFIN: u16 = 106;
 
 const SHT_SYMTAB: u32 = 2;
+const SHT_NOBITS: u32 = 8;
+const SHF_ALLOC: u32 = 2;
+const SHF_EXECINSTR: u32 = 4;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const STB_GLOBAL: u8 = 1;
@@ -55,12 +60,12 @@ fn bind_rank(bind: u8) -> u8 {
     }
 }
 
-/// The functions and data objects of an ELF file's `.symtab` (every symbol table section),
-/// sorted by address; at one address of one kind the global name wins over a weak one, a weak
-/// over a local, then the sized over the unsized, then the first in the table. Symbols without
-/// a name, undefined ones and those of another type (sections, files, plain labels) are left
-/// out.
-pub fn parse(b: &[u8]) -> Result<Vec<Sym>, String> {
+/// A section header's ten words: `sh_name`, `sh_type`, `sh_flags`, `sh_addr`, `sh_offset`,
+/// `sh_size`, `sh_link`, `sh_info`, `sh_addralign`, `sh_entsize`.
+type Header = [u32; 10];
+
+/// The section headers of a Blackfin ELF32 file, and the index of their names' string table.
+fn headers(b: &[u8]) -> Result<(Vec<Header>, usize), String> {
     let bad = |what: &str| format!("not a readable ELF file: {what}");
     if b.get(..4) != Some(b"\x7fELF") {
         return Err(bad("no ELF magic"));
@@ -78,27 +83,72 @@ pub fn parse(b: &[u8]) -> Result<Vec<Sym>, String> {
     let shoff = u32_at(b, 0x20).ok_or_else(|| bad("short header"))? as usize;
     let shentsize = u16_at(b, 0x2e).ok_or_else(|| bad("short header"))? as usize;
     let shnum = u16_at(b, 0x30).ok_or_else(|| bad("short header"))? as usize;
+    let names = u16_at(b, 0x32).ok_or_else(|| bad("short header"))? as usize;
     if shnum == 0 {
         return Err("no section headers (no .symtab)".into());
     }
     if shentsize < 40 {
         return Err(bad("section header entries under 40 bytes"));
     }
-    let section = |i: usize| -> Result<[u32; 10], String> {
-        let at = shoff + i * shentsize;
-        let mut f = [0u32; 10];
-        for (k, v) in f.iter_mut().enumerate() {
-            *v = u32_at(b, at + 4 * k).ok_or_else(|| bad("section header past the end"))?;
-        }
-        Ok(f)
-    };
+    let all = (0..shnum)
+        .map(|i| {
+            let at = shoff + i * shentsize;
+            let mut f = [0u32; 10];
+            for (k, v) in f.iter_mut().enumerate() {
+                *v = u32_at(b, at + 4 * k).ok_or_else(|| bad("section header past the end"))?;
+            }
+            Ok(f)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((all, names))
+}
+
+/// A section that takes memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub addr: u32,
+    pub size: u32,
+    /// It holds instructions.
+    pub code: bool,
+    /// The file holds its bytes; else it only takes the memory (`.bss`).
+    pub loaded: bool,
+}
+
+/// The sections of an ELF file that take memory, sorted by address; empty ones are left out.
+pub fn sections(b: &[u8]) -> Result<Vec<Section>, String> {
+    let (all, names) = headers(b)?;
+    let strings = all
+        .get(names)
+        .and_then(|h| b.get(h[4] as usize..(h[4] as usize).checked_add(h[5] as usize)?))
+        .unwrap_or_default();
+    let mut v: Vec<Section> = all
+        .iter()
+        .filter(|h| h[2] & SHF_ALLOC != 0 && h[5] > 0)
+        .map(|h| Section {
+            name: name_at(strings, h[0] as usize).unwrap_or_default(),
+            addr: h[3],
+            size: h[5],
+            code: h[2] & SHF_EXECINSTR != 0,
+            loaded: h[1] != SHT_NOBITS,
+        })
+        .collect();
+    v.sort_by(|a, b| (a.addr, a.size, &a.name).cmp(&(b.addr, b.size, &b.name)));
+    Ok(v)
+}
+
+/// The functions and data objects of an ELF file's `.symtab` (every symbol table section),
+/// sorted by address; at one address of one kind the global name wins over a weak one, a weak
+/// over a local, then the sized over the unsized, then the first in the table. Symbols without
+/// a name, undefined ones and those of another type (sections, files, plain labels) are left
+/// out.
+pub fn parse(b: &[u8]) -> Result<Vec<Sym>, String> {
+    let bad = |what: &str| format!("not a readable ELF file: {what}");
+    let (all_headers, _) = headers(b)?;
     // (address, kind, rank, sized, index) → the winner per (address, kind)
     let mut all: Vec<(u32, SymKind, u8, bool, usize, Sym)> = Vec::new();
     let mut tables = 0;
-    for i in 0..shnum {
-        let sh = section(i)?;
-        // sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info,
-        // sh_addralign, sh_entsize
+    for sh in &all_headers {
         if sh[1] != SHT_SYMTAB {
             continue;
         }
@@ -116,10 +166,9 @@ pub fn parse(b: &[u8]) -> Result<Vec<Sym>, String> {
         let syms = b
             .get(off..off.checked_add(size).ok_or_else(|| bad("symtab size"))?)
             .ok_or_else(|| bad("symtab past the end"))?;
-        if link >= shnum {
-            return Err(bad("symtab's string table index"));
-        }
-        let st = section(link)?;
+        let st = all_headers
+            .get(link)
+            .ok_or_else(|| bad("symtab's string table index"))?;
         let (soff, ssize) = (st[4] as usize, st[5] as usize);
         let strtab = b
             .get(soff..soff.checked_add(ssize).ok_or_else(|| bad("strtab size"))?)
@@ -294,6 +343,38 @@ mod tests {
                 (0xff80_0000, 4, SymKind::Data, "_counter"),
                 (0xffa0_0100, 0x40, SymKind::Func, "_main"),
                 (0xffa0_0140, 0x10, SymKind::Func, "_leaf"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sections_that_take_memory() {
+        // The test file's three sections take none; make one .bss and one code.
+        let mut f = build_for_test(&[("_main", 0x100, 4, FUNC_G, 1)]);
+        assert_eq!(sections(&f).unwrap(), []);
+        let shoff = u32_at(&f, 0x20).unwrap() as usize;
+        let mut set = |i: usize, k: usize, v: u32| {
+            f[shoff + 40 * i + 4 * k..][..4].copy_from_slice(&v.to_le_bytes());
+        };
+        for (i, ty, flags, addr, size) in [
+            (1, SHT_NOBITS, SHF_ALLOC, 0x9000, 0x20),
+            (2, 1, SHF_ALLOC | SHF_EXECINSTR, 0x8000, 0x40),
+        ] {
+            set(i, 1, ty);
+            set(i, 2, flags);
+            set(i, 3, addr);
+            set(i, 5, size);
+        }
+        let got = sections(&f).unwrap();
+        let got: Vec<_> = got
+            .iter()
+            .map(|s| (s.name.as_str(), s.addr, s.size, s.code, s.loaded))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (".strtab", 0x8000, 0x40, true, true),
+                (".symtab", 0x9000, 0x20, false, false),
             ]
         );
     }

@@ -237,6 +237,7 @@ impl DeviceCtx<'_> {
     /// holes; must not cross regions.
     pub fn ram_read(&self, addr: u32, buf: &mut [u8]) -> Result<(), BusFault> {
         self.count_ddr(addr, buf.len());
+        self.note_dma(addr, buf.len());
         if let Some(dc) = self.shared.dcache.as_deref() {
             let now = self.shared.now();
             return dc
@@ -301,10 +302,18 @@ impl DeviceCtx<'_> {
         }
     }
 
+    /// The memory a DMA moved data in, for a report that asked ([`crate::SystemBus::record_dma`]).
+    fn note_dma(&self, addr: u32, len: usize) {
+        if let Some(d) = self.shared.dma_ranges.borrow_mut().as_deref_mut() {
+            d.note(addr, len);
+        }
+    }
+
     /// Write bytes to a RAM region (a DMA destination). Same limits as `ram_read`.
     pub fn ram_write(&mut self, addr: u32, data: &[u8]) -> Result<(), BusFault> {
         self.shared.touch();
         self.count_ddr(addr, data.len());
+        self.note_dma(addr, data.len());
         if let Some(dc) = self.shared.dcache.as_deref() {
             let now = self.shared.now();
             let src = self.source();
