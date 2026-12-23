@@ -851,10 +851,10 @@ fn audio(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
     let p = v.desk.prefs.now();
     let prefs = &v.desk.prefs;
     heading(ui, "Audio");
-    let computer = if cfg!(target_os = "macos") {
-        "Plays through the Mac's output"
-    } else {
-        "Plays through this computer's output"
+    let computer = match (p.sound, cfg!(target_os = "macos")) {
+        (false, _) => "Nothing is played",
+        (_, true) => "Plays through the Mac's output",
+        _ => "Plays through this computer's output",
     };
     row(
         ui,
@@ -1609,7 +1609,7 @@ mod tests {
         let mut h = harness(v, 800.0, 420.0);
         h.run();
         go(&mut h, Category::Audio);
-        h.get_by_label_contains("output. Set on the command line for this run");
+        h.get_by_label("Nothing is played. Set on the command line for this run");
         assert!(selected_of(&h, "Sound: Off"));
         let on = h.get_by_label("Sound: On");
         assert!(on.accesskit_node().is_disabled());

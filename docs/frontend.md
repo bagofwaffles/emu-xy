@@ -34,41 +34,68 @@ it boots (`emu-xy-gui: boot source: ...`).
 
 ### Settings
 
-The side panel's **Settings** tab (`frontend::setup`, `ui::settings_sections`) holds what a new
-install needs, saved in `setup.txt` in the per-user folder (`board::boot::config_dir`):
+The side panel's **Settings** tab (`gui::settings` draws it, `bootsrc::Desk` is its state) has
+its categories at the left, one row a setting (its name, a line on what it is or does, its control)
+and a bar at the foot. In a narrow window the categories go across the top and a control that does
+not fit beside its text goes under it; a page longer than the panel scrolls. It opens on the
+category last looked at, and on Setup while nothing is set up.
 
-- **Firmware.** **Import firmware folder…** takes a firmware folder (one holding
+| Category | Rows | On the command line |
+| --- | --- | --- |
+| Setup | the firmware; what the unit starts with | `--board`, `--flash`, `--bootloader` |
+| Display | the large display under the unit and its direction; the audio view; the panel's text size; swap red and blue; invert | `--display-zoom`, `--orientation`, `--ui-scale`, `--swap-rb`, `--invert` |
+| Audio and MIDI | sound and its delay; the MIDI input; the USB MIDI port | `--no-audio`, `--audio-lead-ms`, `--no-midi`, `--midi-in`, `--usb-midi` |
+| Keys | the key map in use, with a button to the Keys tab; the key legend; the shortcuts (the menus' own list) | `--config` |
+| Folders | where screenshots and videos go; the saves; emu-xy's own folder | `--capture-dir`, `--snapshot` |
+| Advanced | real-time speed; fast start; where the command-line runner is | `--unthrottled`, `--no-fast-start`, `--boot-from-reset` |
+
+- **What acts when.** The bar says what is running. Most settings act at once. The firmware, what
+  the unit starts with, the sound, its delay, the USB MIDI port and fast start need the emulator
+  started again: the bar then says what waits, with **Undo** (back to what runs) and **Restart
+  now**. They are saved either way, so the next launch has them.
+- **The command line wins** for that run and is not saved: the row says "Set on the command line
+  for this run". A setting that needs a restart cannot be changed then; one that acts at once can,
+  and the change is saved.
+- **The menus and the hotkeys** change the same settings (`Gui::change`), so what Ctrl+T, Ctrl+Z,
+  Ctrl+O, Ctrl+B and Ctrl+I set is on the page, and there at the next launch.
+- **The keyboard** plays the unit while the page is up, until Tab moves it to the page: then Tab,
+  the arrows, Space and Enter work the page (the control with the focus is outlined), typed text
+  goes into the field, and nothing but the Ctrl hotkeys leaves the page (the bar says so). Escape,
+  or a click elsewhere, gives the keys back.
+- **Folders.** A path too long for its row loses its start, not its end; the whole path is shown
+  on hover, and **Copy path** copies it. **Open** opens the folder (Finder, Explorer or
+  `xdg-open`; `settings::open_folder`). The command-line runner `emu-xy` is named when it is
+  beside the window's program (inside the macOS app at `Contents/MacOS/emu-xy`, or in the Windows
+  release's folder; `settings::cli_beside`), since it is not on `PATH`.
+
+**Setup** is saved in `setup.txt` in the per-user folder (`frontend::setup`,
+`board::boot::config_dir`):
+
+- **Firmware.** **Import…** or **Replace…** takes a firmware folder (one holding
   `blackfin/bin/os.ldr` and `blackfin/content/`, as a firmware package unpacks; picking its
   `blackfin` folder works too) and copies `blackfin/bin/`, `blackfin/content/` and the version
-  files into `firmware/<version>/` on a helper thread, with its progress under the button. The
-  last import is the one run.
-- **Bootloader.** One of four, the chosen one lit: **waffle-boot** (the default; **Download
-  waffle-boot** / **Update waffle-boot** fetches the latest release, `cli::fetch`, only on the
-  click), **Firmware's** (the imported firmware's own `blackfin/bin/bootloader.ldr`), **Bootloader
-  file** and **Flash image** (the files **Choose bootloader…** and **Choose flash image…** last
-  picked). [board.md](board.md), "Boot source", has what each boots.
-- **Apply and restart** writes `board.toml` in the per-user folder from the choices and starts
-  the emulator process again on it; greyed, with what is missing, until the setup is complete,
-  and for a window attached to a `--listen` emulator. With the emulator on a thread of the
-  window's process (`--single-process`, and always on Windows) it stops that thread (waiting up
-  to 10 s) and starts a new one on the new board with the window's audio device
-  (`Gui::restart_thread`); `--scenario` is not applied again then.
-- **Files.** Where things are: emu-xy's per-user folder (its home part written `~`) with an
-  **Open folder** button (Finder, Explorer or `xdg-open`; `settings::open_folder`) and what it
-  holds (settings, the imported firmware, waffle-boot, the code cache and fast-start snapshot,
-  `saves/`), where screenshots and videos go, and, when the command-line runner `emu-xy` is
-  beside the window's program (inside the macOS app at `Contents/MacOS/emu-xy`, or in the
-  Windows release's folder; `settings::cli_beside`), its path, since it is not on `PATH`.
+  files into `firmware/<version>/` on a helper thread, with its progress in the row. The last
+  import is the one run.
+- **Start the unit with** one of four, the one that runs marked: **waffle-boot** (the default;
+  **Download** or **Check for update** fetches the latest release, `cli::fetch`, only on the
+  click), the **firmware's own bootloader** (the imported `blackfin/bin/bootloader.ldr`), a
+  **bootloader file** or a **flash dump from a unit** (**Choose…**; picking the row while it has
+  no file, or its file is gone, asks for one). Each row says what it has or needs.
+  [board.md](board.md), "Boot source", has what each boots.
+- **Restart now** writes `board.toml` in the per-user folder from the choices, ends the emulator
+  process as a quit does (waiting up to 10 s) and starts a new one on it. With the emulator on a
+  thread of the window's process (`--single-process`, and always on Windows) it stops that thread
+  and starts a new one, with the window's audio device unless the sound or its delay changed
+  (`Gui::restart_thread`); `--scenario` is not applied again then. A window attached to a
+  `--listen` emulator does not restart it.
 
-Without `--board` (or `--fake`) the window runs that `board.toml`, written again from
-`setup.txt` at each start. Until the setup is complete it runs the test pattern with the Settings
-tab open and a **Set up emu-xy** card over the face (`bootsrc::SettingsView::welcome`,
-`gui::startup::welcome`): that the firmware is the user's own and none is included, the two
-steps (import the firmware folder, with the layout it must have; a bootloader: download
-waffle-boot, or the firmware's own, or a flash dump), each shown done once it is, and a failed
-import or download's message. The moment both are done the window applies the setup by itself
-(no Apply needed; once per window), so a new user goes from the test pattern to the OS without
-another click.
+Without `--board` (or `--fake`) the window runs that `board.toml`, written again from `setup.txt`
+at each start. **The first run**: until the setup is complete the window runs the test pattern
+with the Settings tab open on Setup, whose page starts with two steps: get the firmware (**Choose
+folder…**; the firmware is the user's own, none is included), and start the unit (**Download and
+start** with waffle-boot, the one suggested, or **Start** when what is chosen below is there). The
+unit starts when that button is pressed; after **Download and start**, by itself once the download
+is done. A failed import or download says why in its step.
 
 The firmware folder picked may be the folder a package unpacks to, its `blackfin` or
 `blackfin/bin` folder, or a folder holding exactly one such folder (`setup::firmware_root`).
@@ -77,10 +104,10 @@ Anything else gets a message that says what is wrong and what to pick: not a fir
 folders in it (pick one), or one that cannot be read (`setup::unreadable`; for a permission
 error on macOS, where in System Settings to allow it, or to copy the folder into the home folder
 first). A firmware without `blackfin/content` is imported, and the message says the unit starts
-without its factory content. With `--board` the board file names the firmware, and Apply starts the emulator again
-on it with the chosen bootloader in place of its boot source (the firmware's bootloader is not
-offered then). An emulator that stops because waffle-boot is not downloaded opens the Settings
-tab; a download finished then applies at once. `--tab settings` opens the tab at the start. `[cpu] tier`
+without its factory content. With `--board` the board file names the firmware, and Restart now starts the emulator again
+on it with the chosen bootloader in place of its boot source, for that run (the firmware's own
+bootloader cannot be picked then). An emulator that stops because waffle-boot is not downloaded
+opens the Settings tab on Setup; the unit starts by itself when a download is finished then. `--tab settings` opens the tab at the start. `[cpu] tier`
 picks `timed` (the board the Settings tab writes, and `tools/run-gui.sh`'s: the translator with
 the timing model's cycles, so the panel's load is the unit's; [translator.md](translator.md),
 "Timed translation"), `translator` (one cycle an instruction) or `interp`.
@@ -113,7 +140,7 @@ Always build `--release`; a debug build runs roughly 30 times slower again.
 
 Options (`--help` lists them all): `--scale S` (the face's starting width, 500 × S points),
 `--ui-scale N` (the panel's), `--display-zoom Z` (the display under the face at 1, 1.5 or 2 ×
-its 480 × 222 points, default 2, or as last set; "The window"), `--density N` (device pixels per point, 1 to
+its 480 × 222 points, or `off`, the default, or as last set; "The window"), `--density N` (device pixels per point, 1 to
 3; "Pixel density"), `--no-panel`, `--orientation landscape|panel` (the panel's
 display), `--swap-rb`,
 `--invert`, `--config PATH` (key/MIDI map, below), `--dump-config`, `--no-audio`,
@@ -402,14 +429,33 @@ least.
 
 ### Settings
 
-The window remembers, in `settings.txt` beside the key editor's `keymap.txt` (the same
-directory: `$EMU_XY_CONFIG_DIR`, else `~/Library/Application Support/emu-xy` on macOS,
-`%APPDATA%\emu-xy` on Windows, `$XDG_CONFIG_HOME/emu-xy` or `~/.config/emu-xy` elsewhere;
-`crate::settings`), `name = value` lines: `audio_view = waveform` or `spectrum` (the Audio
-section's view, "The panel") and `display_under = off`, `1`, `1.5` or `2` (the display under
-the face, written when Ctrl+Z changes it; an older `display_zoom` line is not read, so a window
-starts with it off). A missing file or a line it cannot read leaves the default; a failed write
-is said in the status bar.
+The window remembers what its Settings tab, menus and hotkeys set (["Settings"](#settings)) in
+`settings.txt` beside the key editor's `keymap.txt` (the same directory: `$EMU_XY_CONFIG_DIR`,
+else `~/Library/Application Support/emu-xy` on macOS, `%APPDATA%\emu-xy` on Windows,
+`$XDG_CONFIG_HOME/emu-xy` or `~/.config/emu-xy` elsewhere; `crate::settings`), as `name = value`
+lines. Only what is not the default is written (and `audio_view`, always):
+
+| Name | Values (the default first) |
+| --- | --- |
+| `audio_view` | `waveform`, `spectrum` |
+| `display_under` | `off`, `1`, `1.5`, `2` |
+| `display_direction` | `landscape`, `panel` |
+| `swap_red_blue`, `invert_colours` | `off`, `on` |
+| `text_size` | `1` to `4` |
+| `sound` | `on`, `off` |
+| `audio_delay_ms` | `80`; 0 to 2000 |
+| `midi_in` | `all`, `off`, `"port:NAME"` |
+| `usb_midi` | `off`, `on` |
+| `screenshots_folder`, `videos_folder` | a quoted path; without the line, the usual folders ("Screenshots and video") |
+| `real_time`, `fast_start` | `on`, `off` |
+| `settings_page` | `setup`, `display`, `audio`, `keys`, `folders`, `advanced` |
+
+A missing file or line is the default. A name or a value the window does not know is the default
+too, said in the status bar and on stderr; the window opens all the same. An older `display_zoom`
+line is not read, so such a window starts with the display off. A failed write is said in the
+status bar. The emulator process a window starts reads the same file under the window's own
+options (`--window-settings`, internal), so a restart takes up what changed; one started with
+`--listen` goes by its command line alone.
 
 ### The look
 
