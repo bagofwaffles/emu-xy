@@ -247,6 +247,21 @@ fn the_users_own_place_comes_first_and_folders_open() {
     h.run_steps(3);
     assert_eq!(h.state().v.here().1, "samples");
     click(&mut h, "Back to Your files");
+    // straight after another click, as when going down two folders in one go
+    open(&mut h, "samples");
+    let kit = at(&h, "kit").rect().center();
+    for pressed in [true, false, true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: kit,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().v.here().1, "samples/kit");
+    click(&mut h, "Back to samples");
+    click(&mut h, "Back to Your files");
     // one click selects, two open
     click(&mut h, "samples");
     assert_eq!(h.state().v.picked(), ["samples"]);

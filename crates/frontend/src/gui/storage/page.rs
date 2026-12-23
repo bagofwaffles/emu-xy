@@ -703,7 +703,12 @@ fn row(
         });
         twice = v.clicked.replace(path.clone()).as_ref() == Some(&path) || ups > 1;
     }
-    if r.double_clicked() && twice && kind == Kind::Dir && !ui.input(|i| i.modifiers.any()) {
+    // egui calls it a triple click when a click elsewhere came just before the two
+    if (r.double_clicked() || r.triple_clicked())
+        && twice
+        && kind == Kind::Dir
+        && !ui.input(|i| i.modifiers.any())
+    {
         v.go(entry);
         return;
     }
