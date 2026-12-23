@@ -176,16 +176,12 @@ fn place(ui: &mut Ui, v: &mut StorageView, vol: Volume, w: f32, s: f32) {
     l.min.y += 3.0 * s;
     l.set_height(17.0 * s);
     line(ui, l, name, rgb(pal::WHITE));
-    ui.put(l.translate(vec2(0.0, 15.0 * s)), |ui: &mut Ui| {
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(free).small().color(rgb(pal::GREY)))
-                    .selectable(false)
-                    .truncate(),
-            )
-        })
-        .inner
-    });
+    text_in(
+        ui,
+        l.translate(vec2(0.0, 15.0 * s)),
+        Layout::left_to_right(Align::Center),
+        RichText::new(free).small().color(rgb(pal::GREY)),
+    );
     if r.clicked() {
         v.go((vol, String::new()));
     }
@@ -361,7 +357,9 @@ fn toolbar(ui: &mut Ui, v: &mut StorageView, rows: usize) {
             }
         }
         let more = ui.button("More");
-        egui::Popup::menu(&more).show(|ui| menu(ui, v, actions::MORE, None));
+        egui::Popup::menu(&more)
+            .id(egui::Id::unique("storage-more"))
+            .show(|ui| menu(ui, v, actions::MORE, None));
     });
 }
 
@@ -426,7 +424,7 @@ fn list(ui: &mut Ui, v: &mut StorageView, rows: &[usize], s: f32) {
     let searching = !v.search.trim().is_empty();
     let whole = ui.max_rect();
     // the empty part of the page: under the rows, which are drawn (and so clicked) over it
-    let bg = ui.interact(whole, ui.scope_id().with("empty"), Sense::click());
+    let bg = ui.interact(whole, egui::Id::unique("storage-empty"), Sense::click());
     bg.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Files"));
     if bg.clicked() {
         v.selected.clear();
@@ -626,7 +624,10 @@ fn row(
         Kind::Link => "Link".into(),
     };
     let date = date_text(n.mtime, v.now());
-    let folder = where_text(v.place(), card::split_path(&path).0);
+    let folder = match card::split_path(&path).0 {
+        "" => place_name(v.place()).to_string(),
+        d => d.replace('/', " › "),
+    };
     let sel = v.selected.contains(&path);
     let r = ui.interact(
         whole,
@@ -699,13 +700,13 @@ fn row(
 /// A row's text between two edges of it.
 fn figure(ui: &mut Ui, row: Rect, x: (f32, f32), layout: Layout, t: &str, col: Color32) {
     let r = Rect::from_min_max(pos2(x.0, row.top()), pos2(x.1, row.bottom()));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(layout), |ui| {
-        ui.add(
-            egui::Label::new(RichText::new(t).color(col))
-                .selectable(false)
-                .truncate(),
-        )
-    });
+    text_in(ui, r, layout, RichText::new(t).color(col));
+}
+
+/// A label at a place of its own, which moves nothing that is laid out after it.
+fn text_in(ui: &mut Ui, r: Rect, layout: Layout, t: RichText) {
+    ui.new_child(egui::UiBuilder::new().max_rect(r).layout(layout))
+        .add(egui::Label::new(t).selectable(false).truncate());
 }
 
 /// The field a name is typed in, and why it can't be used beside it.
@@ -865,6 +866,7 @@ fn nothing(ui: &mut Ui, v: &mut StorageView, rect: Rect, searching: bool, s: f32
 /// The line under the list: where adding goes, or the selection; and whose the keyboard is.
 fn footer(ui: &mut Ui, v: &StorageView, rows: &[usize], s: f32) {
     let Some(t) = v.tree() else { return };
+    let narrow = ui.available_width() < 560.0 * s;
     let told = v
         .told
         .as_ref()
@@ -887,6 +889,8 @@ fn footer(ui: &mut Ui, v: &StorageView, rows: &[usize], s: f32) {
             count(v.selected.len(), "item", "items"),
             size_text(bytes.sum())
         )
+    } else if narrow {
+        format!("Added files go into {}.", v.here_name())
     } else {
         format!(
             "Add files, or drop them here. They go into {}.",
@@ -895,13 +899,16 @@ fn footer(ui: &mut Ui, v: &StorageView, rows: &[usize], s: f32) {
     };
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if v.has_keys() {
-            ui.label(
-                RichText::new("Typing goes here, not to the unit").color(rgb(pal::GRAPH_LINE)),
-            )
-            .on_hover_text(
-                "The computer's keys work this list. Press Escape, or click outside it, and \
+            let t = if narrow {
+                "Typing goes here"
+            } else {
+                "Typing goes here, not to the unit"
+            };
+            ui.label(RichText::new(t).color(rgb(pal::GRAPH_LINE)))
+                .on_hover_text(
+                    "The computer's keys work this list. Press Escape, or click outside it, and \
                      they play the unit again.",
-            );
+                );
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if v.place() == Volume::Yaffs && told.is_none() {

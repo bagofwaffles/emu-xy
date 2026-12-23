@@ -723,12 +723,7 @@ fn searching_the_place() {
     let mut h = page();
     click(&mut h, "Search");
     type_text(&mut h, "K");
-    for l in [
-        "kit",
-        "kick.wav",
-        "Your files › samples › kit",
-        "2 found in Your files",
-    ] {
+    for l in ["kit", "kick.wav", "samples › kit", "2 found in Your files"] {
         assert!(has(&h, l), "{l}");
     }
     assert!(!has(&h, "readme.txt"));
@@ -852,6 +847,9 @@ fn the_tab_fits_the_width_it_is_given() {
         press(&mut h, Key::F2);
         type_text(&mut h, "a:b");
         assert!(h.state().used <= room + 0.5, "naming at {width}");
+        // the two places side by side or one under the other, not one on the other
+        let place = |l| h.get_all_by_label(l).next().unwrap().rect().shrink(0.5);
+        assert!(!place("Your files").intersects(place("System files")));
         // every button of the toolbar is inside it, whole
         for l in ["Add files…", "New folder", "Rename", "Delete…", "More"] {
             let r = h.get_by_label(l).rect();
@@ -890,7 +888,15 @@ fn pictures_of_the_states() {
         .collect();
     let mut all = YOURS.to_vec();
     all.extend(many.iter().map(String::as_str));
+    // only these, when named: `EMU_XY_SHOTS_ONLY=list,rename`
+    let only = std::env::var("EMU_XY_SHOTS_ONLY").ok();
     let shot = |name: &str, size: (f32, f32), changed: bool, steps: &dyn Fn(&mut Page)| {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.split(',').any(|x| x == name))
+        {
+            return;
+        }
         let mut h = sized(Some(listing_of(&all, changed)), size.0, size.1);
         steps(&mut h);
         // at two pixels a point, so with a new atlas, which the painter needs whole
