@@ -69,15 +69,32 @@ some time since the slave's reset, with its `INEN` set):
 | --- | --- | --- | --- |
 | PB4 | high (PINT0 bit 4, PINT1 bit 20) | set | high: measured, with the codec's power pin PA9 driven low |
 | PC14 | high (PINT1 bit 14, PINT2 bit 30; port C's `DATA`, also at the bootloader's held mode) | set | high: measured |
-| PA15 | low (PINT0 bit 31, PINT2 bit 15) | set | low while the slave drives PA11 (the amplifier's enable) low: measured; high otherwise: inferred |
+| PA15 | low (PINT0 bit 31, PINT2 bit 15) | set | low until the amplifier's registers have it driven: measured (below) |
 
 PA15's reading is the pin's, not a closed input's: waffle-boot's slave sets its `INEN` and no
-later step clears it. The same set-up drives PA11 low just before, so the unit was read with the
-amplifier disabled, and the set latch says the line had been high until about then. No
-unit reading exists with the amplifier enabled. That the line is high then is inferred from the
-firmware: the OS drives PA11 high before it sets the amplifier up, unmasks PA15's interrupt last,
-and serves it as a low level, so a line that stayed low would be served without end.
-`Gpio::add_held_low` is the wire from PA11 to PA15.
+later step clears it. The same set-up drives PA11, the amplifier's enable, low just before.
+
+PA15 was measured on a unit on 2026-12-24, its slave at the test OS's monitor, over TWI0 with only
+the amplifier at `0x38` addressed:
+
+| Step | PA15 | The amplifier's `0x2011` (its interrupt control) |
+| --- | --- | --- |
+| PA11 low | low | |
+| PA11 raised, nothing else, watched for 2 s | low | 1 |
+| `0x2011` written with 5 | high at once, and in three reads over 1.1 s | 5 |
+| PA11 low | high 0.1 s later, low some seconds later | |
+| PA11 raised | low | 1 |
+
+So the enable alone does not raise the line, the enable low resets the amplifier's registers, and
+the line is high only once `0x2011` has it driven. The slow fall is the line left undriven; the
+model's falls at once. The reading: bit 0 of `0x2011` enables the output, bit 2 has the amplifier
+drive it both ways instead of as an open drain, and the board has no working pull-up. That split
+is inferred from the values 1 and 5; 0 and 4 were not tried. The OS writes 5 last in its amplifier
+set-up, just before it unmasks PA15's interrupt.
+
+The model: `devices::twi::ClassD::wired` ([twi.md](twi.md), "The class-D amplifier"). The TWI hears
+PA11 as a pin listener (`Gpio::add_pin_listener`) and drives PA15 as an injected input, logged
+`class-d irq high|low`. An undriven PA11 is low, as every undriven pin without an input is.
 
 **Modelled:** `DATA` reads `(data & dir) | (input & !dir)`; `DIR` reads the direction; the
 set/clear/toggle writes update the model and the aliases read as above; every write is also

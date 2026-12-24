@@ -110,10 +110,10 @@ pub struct StrictSection {
     /// (`devices::sport::CodecPort::clocks_run`). Off: the frames run from reset.
     pub codec_clocks: bool,
     /// `irq_idle_high` (on by default): the slave's three audio interrupt inputs, active low,
-    /// idle high: PB4 (the codec's) and PC14 (the headphone DAC's) always, as a unit's slave read
-    /// them, PA15 (the class-D amplifier's) except while the slave drives the amplifier's enable,
-    /// PA11, low (`os::slave_inputs`, `os::AMP_IRQ_HELD_LOW`). Off: all three low, which the OS
-    /// takes as interrupts that never end.
+    /// idle as a unit's slave read them: PB4 (the codec's) and PC14 (the headphone DAC's) high
+    /// always (`os::slave_inputs`), PA15 (the class-D amplifier's) as the amplifier's registers and
+    /// its enable, PA11, have it, high once the OS has set it up (`devices::twi::ClassD::wired`).
+    /// Off: all three low, which the OS takes as interrupts that never end.
     pub irq_idle_high: bool,
     /// `emmc_ri_enabled`: the eMMC controller's IDMAC sets `IDSTS.TI`/`RI` only when `IDINTEN`
     /// enables them (`devices::rsi::RsiConfig::ri_enabled_only`). Off: whatever `IDINTEN` holds.

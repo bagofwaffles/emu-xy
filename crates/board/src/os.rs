@@ -803,9 +803,10 @@ pub const BFS_STEPS: &[&str] = &[
 
 /// The slave's input levels at power-on, ports A to C: PA2 low (the slave strap), PB15 high (the
 /// master's select released), PA4 and PB2 high while inputs (`slave.rs`). With `irq_idle_high`
-/// (the default) the audio interrupt inputs, active low, read high as well, none of their chips
-/// asserting: PB4 (the codec's) and PC14 (the headphone DAC's), which a unit's slave read high at
-/// the test OS's monitor, and PA15 (the class-D amplifier's) but for [`AMP_IRQ_HELD_LOW`].
+/// (the default) two of the audio interrupt inputs, active low, read high as well, their chips
+/// not asserting: PB4 (the codec's) and PC14 (the headphone DAC's), which a unit's slave read high
+/// at the test OS's monitor. The third, PA15 (the class-D amplifier's), is low until the amplifier
+/// drives it (`Twi::wire_class_d`).
 fn slave_inputs(strict: &crate::strict::StrictSection) -> [u32; 3] {
     let mut inputs = [
         crate::slave::SLAVE_PA4,
@@ -813,18 +814,11 @@ fn slave_inputs(strict: &crate::strict::StrictSection) -> [u32; 3] {
         0,
     ];
     if strict.irq_idle_high {
-        inputs[0] |= 1 << 15;
         inputs[1] |= 1 << 4;
         inputs[2] |= 1 << 14;
     }
     inputs
 }
-
-/// The class-D amplifier's interrupt with its enable off: (port, the output, the input it holds
-/// low): PA15 reads low while the slave drives PA11 low. A unit's slave read so at the test OS's
-/// monitor, where PA11 is driven low and PA15 is an enabled input (`docs/devices/gpio.md`, "The
-/// slave's audio interrupt lines"). That it reads high with the amplifier enabled is inferred.
-const AMP_IRQ_HELD_LOW: (u8, u32, u32) = (devices::gpio::PORT_A, 1 << 11, 1 << 15);
 
 /// `[os]`: the OS board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1932,7 +1926,7 @@ impl OsBoard {
         c.dma_sid = crate::slave::SLAVE_DMA_SID.iter().copied().collect();
         file.strict.devices(&mut c);
         c.status_defaults = false;
-        c.input_labels = vec!["bridge pb15".into()];
+        c.input_labels = vec!["bridge pb15".into(), "class-d irq".into()];
         let ex = Extras {
             // D7: SPI2's SPI_RDY output reaches the master through PA4 and the mirror
             spi2: Some(Box::new(
@@ -1957,13 +1951,17 @@ impl OsBoard {
                 (devices::twi::SID, d(ids::S_TWI)),
             ],
             gpio_listeners: vec![d(ids::MIRROR)],
-            // SPORT0's half A frame sync, PA12: the slave hands it to the SPORT through FER
-            gpio_pin_listeners: vec![(
-                devices::sport::SPT0_AFS_PIN.0,
-                1 << devices::sport::SPT0_AFS_PIN.1,
-                d(ids::S_SPORT0),
-            )],
-            gpio_held_low: Vec::from_iter(file.strict.irq_idle_high.then_some(AMP_IRQ_HELD_LOW)),
+            // SPORT0's half A frame sync, PA12: the slave hands it to the SPORT through FER; and
+            // the class-D amplifier's enable, PA11, to the TWI's model of the chip
+            gpio_pin_listeners: [(devices::sport::SPT0_AFS_PIN, ids::S_SPORT0)]
+                .into_iter()
+                .chain(
+                    file.strict
+                        .irq_idle_high
+                        .then_some((devices::twi::CLASS_D_ENABLE_PIN, ids::S_TWI)),
+                )
+                .map(|((port, pin), id)| (port, 1 << pin, d(id)))
+                .collect(),
             pint2: true,
             mdma0: Some(d(ids::MDMA)),
             ..Extras::default()
@@ -2047,7 +2045,10 @@ impl OsBoard {
             ids::S_SPORT0,
             "slave sport0",
         )?;
-        let twi = Twi::with_opxy_devices(d(ids::SEC), codec.clone());
+        let mut twi = Twi::with_opxy_devices(d(ids::SEC), codec.clone());
+        if file.strict.irq_idle_high {
+            twi.wire_class_d(d(ids::GPIO), sids.input_labels["class-d irq"]);
+        }
         check(
             sb.add_device(Box::new(twi)).map_err(|e| e.to_string())?,
             ids::S_TWI,
@@ -3182,10 +3183,11 @@ pub fn run_file_until(
 mod tests {
     use super::*;
 
-    /// `irq_idle_high`, on by default, raises the slave's three audio interrupt inputs, the
-    /// amplifier's PA15 among them, and nothing else; off, they read low as before.
+    /// `irq_idle_high`, on by default, raises two of the slave's audio interrupt inputs, the codec's
+    /// PB4 and the headphone DAC's PC14, and nothing else (the amplifier drives its PA15 itself);
+    /// off, they read low as before.
     #[test]
-    fn idle_high_raises_the_three_audio_interrupt_inputs() {
+    fn idle_high_raises_the_codecs_and_the_dacs_interrupt_inputs() {
         let on = crate::strict::StrictSection::default();
         assert!(on.irq_idle_high);
         let off = crate::strict::StrictSection {
@@ -3202,17 +3204,19 @@ mod tests {
             ]
         );
         let raised: Vec<u32> = (0..3).map(|p| b[p] & !a[p]).collect();
-        assert_eq!(raised, [1 << 15, 1 << 4, 1 << 14]);
+        assert_eq!(raised, [0, 1 << 4, 1 << 14]);
     }
 
     /// The slave board's lines as a unit's PINTs saw them with the pins set up as the test OS
     /// leaves them (PA11 driven low; PA15, PB4 and PC14 enabled inputs): PB4 and PC14 high, PA15
-    /// low, and high once PA11 is driven high as the OS does before it unmasks PA15's interrupt.
+    /// low, still low with PA11 driven high, high once the amplifier's 0x2011 is written with 5 as
+    /// the OS does before it unmasks PA15's interrupt, and low again with PA11.
     /// `irq_idle_high = false` and `hardware_true = false`: low throughout.
     #[test]
     fn the_boards_audio_interrupt_lines_idle_as_the_units() {
         use cpu_api::{Bus, Width};
-        use devices::gpio::{reg, DATA, DATA_SET, DIR_SET, INEN_SET, PORT_C};
+        use devices::gpio::{reg, DATA, DATA_CLR, DATA_SET, DIR_SET, INEN_SET, PORT_C};
+        use devices::twi;
         let lines = |text: &str| {
             let f = BoardFile::parse(text, Path::new("/")).unwrap();
             let mut b = OsBoard::new(
@@ -3240,12 +3244,46 @@ mod tests {
             let disabled = read(bus);
             bus.write(reg(PORT_A, DATA_SET), Width::B4, 1 << 11)
                 .unwrap();
-            (disabled, read(bus))
+            let enabled = read(bus);
+            // 0x2011 = 5 over TWI0, the third byte once the FIFO has room
+            let twi = |off| twi::TWI0_BASE + off;
+            for (a, v) in [
+                (twi::CTL, 8 | 0x80),
+                (twi::CLKDIV, 0x0d0c),
+                (twi::MSTRADDR, u64::from(twi::ADDR_CLASS_D)),
+                (twi::TXDATA8, 0x20),
+                (twi::TXDATA8, 0x11),
+                (
+                    twi::MSTRCTL,
+                    u64::from(3 << 6 | twi::FAST | twi::STOP | twi::MEN),
+                ),
+            ] {
+                bus.write(twi(a), Width::B2, v).unwrap();
+            }
+            // (no run: this transfer's events are fired by hand, the master's left out)
+            let mut third = Some(5);
+            while bus.read(twi(twi::MSTRSTAT), Width::B2).unwrap() & u64::from(twi::MPROG) != 0 {
+                let due = bus.timeline().peek_due().expect("a byte is due");
+                let ev = bus.timeline_mut().pop_due(due).unwrap();
+                if ev.core == SLAVE {
+                    bus.fire(ev.device, ev.token);
+                }
+                if bus.read(twi(twi::FIFOSTAT), Width::B2).unwrap() & 3 != 3 {
+                    if let Some(v) = third.take() {
+                        bus.write(twi(twi::TXDATA8), Width::B2, v).unwrap();
+                    }
+                }
+            }
+            let set_up = read(bus);
+            bus.write(reg(PORT_A, DATA_CLR), Width::B4, 1 << 11)
+                .unwrap();
+            [disabled, enabled, set_up, read(bus)]
         };
-        assert_eq!(lines("[os]\n"), ([0, 1, 1], [1, 1, 1]));
+        let low = [0, 1, 1];
+        assert_eq!(lines("[os]\n"), [low, low, [1, 1, 1], low]);
         for off in ["irq_idle_high", "hardware_true"] {
             let text = format!("[os]\n[strict]\n{off} = false\n");
-            assert_eq!(lines(&text), ([0; 3], [0; 3]), "{off}");
+            assert_eq!(lines(&text), [[0; 3]; 4], "{off}");
         }
     }
 

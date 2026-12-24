@@ -746,21 +746,23 @@ reference-compatible setting, which fetches no descriptor, 12 known. No model ch
 
 ## The slave's audio interrupt lines (2026-12-24)
 
-One more hardware-true key, from the slave's read pass of 2026-12-19 (no new unit run).
+One more hardware-true key, from the slave's read pass of 2026-12-19 and, for PA15, a unit run of
+2026-12-24.
 `irq_idle_high` had been there since before, off by default; it is on by default now and off
 under `hardware_true = false` ([board.md](../board.md), "Strict behaviours").
 
 | Behaviour | The unit | The reference boot emulator | Key | Default |
 | --- | --- | --- | --- | --- |
-| the slave's audio interrupt inputs, active low, at rest | PB4 (codec) and PC14 (headphone DAC) high; PA15 (class-D amplifier) low with the amplifier's enable, PA11, driven low, and latched high at some time before | every input low (no audio chips) | `irq_idle_high` | `true`: PB4 and PC14 high; PA15 low while the slave drives PA11 low, else high |
+| the slave's audio interrupt inputs, active low, at rest | PB4 (codec) and PC14 (headphone DAC) high; PA15 (class-D amplifier) low with the amplifier's enable, PA11, low, and still low with it raised; high at once when the amplifier's `0x2011` is written with 5; low again, some seconds late, with PA11, which resets the register to 1 | every input low (no audio chips) | `irq_idle_high` | `true`: PB4 and PC14 high; PA15 high while the amplifier's `0x2011` has bits 0 and 2 set and no status is pending, low otherwise; PA11 low resets the amplifier |
 
-PB4 and PC14 are measured. PA15 is measured with the amplifier disabled only; that it is high
-with the amplifier enabled is inferred from how the firmware uses it
-([gpio.md](gpio.md), "The slave's audio interrupt lines"). A slave read pass on a unit whose OS
-has enabled the amplifier would settle it.
+All three are measured ([gpio.md](gpio.md), "The slave's audio interrupt lines", has PA15's steps).
+Inferred: which of `0x2011`'s bits 0 and 2 does what (values 0 and 4 were not tried), and the
+software reset and the pending status in the model ([twi.md](twi.md), "The class-D amplifier"). The
+same run gave the amplifier's id, `0x42`, and the facts of TWI0 listed in [twi.md](twi.md).
 
 What the key changes (each chain with the key on against off, 20 s of guest time with a key press
-and PLAY):
+and PLAY; measured with PA15 high whenever PA11 was, and with the amplifier driving PA15 the
+factory chain runs the same, to the instruction, on both tiers):
 
 - **The factory chain, translator and timed tier:** the same main screen at 6, 9, 13 and 17 s
   and the same sounds, each sample for sample, moved in time: by 20 samples (the start-up sound)

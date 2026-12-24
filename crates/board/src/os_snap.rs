@@ -68,7 +68,7 @@ pub fn reference_config_hash(file: &BoardFile) -> u64 {
 pub fn former_config_hashes(file: &BoardFile) -> Vec<(u64, &'static str)> {
     let mut low = file.clone();
     low.strict.irq_idle_high = false;
-    vec![
+    let mut former = vec![
         (
             reference_config_hash(file),
             "it was taken under the reference boot emulator's readings, the default before the \
@@ -81,7 +81,15 @@ pub fn former_config_hashes(file: &BoardFile) -> Vec<(u64, &'static str)> {
              they idled high as on the unit; restore it with `[strict] irq_idle_high = false` in \
              the board file",
         ),
-    ]
+    ];
+    if file.strict.irq_idle_high {
+        former.push((
+            config_hash_before_class_d(file),
+            "it was taken with `[strict] irq_idle_high` when the class-D amplifier's interrupt line \
+             did not follow the amplifier's registers; no key gives that back, so take it again",
+        ));
+    }
+    former
 }
 
 /// FNV-1a, 64-bit.
@@ -96,6 +104,18 @@ pub const FNV0: u64 = bus::fnv::FNV0;
 /// policy, the ROM model's division option. Names, stall window, logging, `[io]` and
 /// `[os] restore` itself are left out (they change no guest state).
 pub fn config_hash(file: &BoardFile) -> u64 {
+    let h = config_hash_before_class_d(file);
+    // since 2026-12-24 `[strict] irq_idle_high` wires the class-D amplifier's enable and interrupt
+    // to its registers, which its snapshot follows; without the key a file hashes as before
+    if file.strict.irq_idle_high {
+        fnv64(h, b"class-d irq by its registers")
+    } else {
+        h
+    }
+}
+
+/// [`config_hash`] as it was before `[strict] irq_idle_high` wired the class-D amplifier.
+fn config_hash_before_class_d(file: &BoardFile) -> u64 {
     use devices::nordic::Behaviour;
     let os = file.os.clone().unwrap_or_default();
     let words = [
@@ -2169,6 +2189,16 @@ mod tests {
         let mut again = board(&low);
         again.restore(&mut snap.as_slice()).unwrap();
         assert_eq!(again.state_bytes(), old.state_bytes());
+        // one with the key on from before the class-D amplifier drove its interrupt line
+        let mut new = board(BASE);
+        new.run(200_000, u64::MAX, |_| false);
+        let mut snap = new.snapshot_bytes();
+        let f = BoardFile::parse(BASE, Path::new("/")).unwrap();
+        snap[12..20].copy_from_slice(&config_hash_before_class_d(&f).to_le_bytes());
+        let e = board(BASE).restore(&mut snap.as_slice()).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("another board configuration"), "{e}");
+        assert!(e.contains("take it again"), "{e}");
     }
 
     mod nordic {
