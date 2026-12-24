@@ -619,7 +619,8 @@ the factory flash with `os.ldr` and its content, and waffle-boot 0.9.66 with the
   A's `DATA` and PINT2's `PINSTATE` on the master match too, and the other PINT words and port
   B's `DATA` differ only in the pins the boards drive (the master's PB10 high, edges on PB4, PC2
   and PC4; the slave's PA1, PB4, PB15 and PC14 high, edges on PA8, PA15 and PB10), which emu-xy's
-  boards do not: 12 entries with the narrower bits hold for that run alone (`hardware-true`, six
+  boards did not then (since 2026-12-24 the slave's drives PB4 and PC14 high, below): 12
+  entries with the narrower bits hold for that run alone (`hardware-true`, six
   in each list), each beside its `reference-compatible` entry.
 
   The counts after the chain values above and `L1DM_SRAM_BASE_ADDR` (2026-12-20):
@@ -742,6 +743,57 @@ row as the manual predicts (the descriptors' `CFG` loaded, `DSCPTR_CUR` past the
 `ADDRSTART` and the words copied; the README's "MDMA0 memory to memory"). emu-xy's descriptor
 fetch under `mdma0_hardware` agrees on every row: 0 differences (tree `f3082d8`); the
 reference-compatible setting, which fetches no descriptor, 12 known. No model change came of it.
+
+## The slave's audio interrupt lines (2026-12-24)
+
+One more hardware-true key, from the slave's read pass of 2026-12-19 (no new unit run).
+`irq_idle_high` had been there since before, off by default; it is on by default now and off
+under `hardware_true = false` ([board.md](../board.md), "Strict behaviours").
+
+| Behaviour | The unit | The reference boot emulator | Key | Default |
+| --- | --- | --- | --- | --- |
+| the slave's audio interrupt inputs, active low, at rest | PB4 (codec) and PC14 (headphone DAC) high; PA15 (class-D amplifier) low with the amplifier's enable, PA11, driven low, and latched high at some time before | every input low (no audio chips) | `irq_idle_high` | `true`: PB4 and PC14 high; PA15 low while the slave drives PA11 low, else high |
+
+PB4 and PC14 are measured. PA15 is measured with the amplifier disabled only; that it is high
+with the amplifier enabled is inferred from how the firmware uses it
+([gpio.md](gpio.md), "The slave's audio interrupt lines"). A slave read pass on a unit whose OS
+has enabled the amplifier would settle it.
+
+What the key changes (each chain with the key on against off, 20 s of guest time with a key press
+and PLAY):
+
+- **The factory chain, translator and timed tier:** the same main screen at 6, 9, 13 and 17 s
+  and the same sounds, each sample for sample, moved in time: by 20 samples (the start-up sound)
+  and 44 (the rest) on the translator, 10 and 630 (14 ms) on the timed tier, because the OS
+  reaches its main screen up to 80 ms sooner. The OS's log on the card is the same text but for
+  its times and the codec's interrupt lines: 8,054 in the first 13 s with the key off, none with
+  it on (the log is then 10 KB, not 428 KB). On the timed tier the slave's PINT1 handler runs
+  1,750 times a second with the key off and never with it on, PINT2's 1,000 times a second and
+  twice in all, and the slave reads 145,102 bytes from the audio chips over TWI0, and 48.
+- **waffle-boot 0.9.66 with the factory OS, timed tier:** the same screens and the same 22 clicks
+  after PLAY, the first 13 sample for sample. The 14th comes one audio block (64 samples) later
+  than with the key off and the ones after it are on the old grid again, but no longer the same
+  samples (the same level; what a click sounds like in detail depends on the blocks before it).
+  The clicks land on whole blocks, 343 to 346 apart, so where one falls moves with the start
+  of the sequence against the block clock, and the key moves that by 780 samples. Shifting PLAY
+  by 1 to 14 ms with the key off did not bring such a click about.
+- **waffle-boot with its test OS:** nothing but the state hashes: it uses none of the three
+  interrupts.
+- **Host work** (`/usr/bin/time -l`, 30 s of guest time less 10 s, the median of three pairs): a
+  third fewer host instructions on the timed tier (idle 103.5 to 68.2 thousand million, playing
+  108.0 to 73.5) and 38 % fewer on the translator (84.9 to 52.1, 87.1 to 54.5). The slave's load
+  falls from 24 % to 12 % on the translator and from 51 % to 22 % on the timed tier, playing or
+  not; the master's stays.
+- **The reference replay** does not change: it runs reference-compatible and drives its own
+  inputs.
+- **The hardware sweep:** nothing new differs from the unit.
+
+| Pass | Rows | Differences, reference-compatible | Differences, hardware-true |
+| --- | --- | --- | --- |
+| slave read | 1,530 | 27 | 15 (16 before: port C's `DATA` matches) |
+| stage-bootloader, slave | 106 | 10 | 7 (8 before: port C's `DATA`) |
+
+The six PINT words of the slave read pass still differ, now without PB4's and PC14's bits.
 
 ## The check
 

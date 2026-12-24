@@ -30,7 +30,8 @@ write, after an input pin changes, and at the retire.
 **PINT2 (opt-in: `Pint::with_pint2`):** `0x20041200`, SEC source `0x16`, bits
 0–15 port A, bits 16–31 port C. `// observed:` the OS's pin service at `0x8c044adc` shifts a mask
 into the upper half only when the PINT and port pair (PINT0–A, PINT1–B, PINT2–C), so the display's
-TE (PA7) and the class-D amplifier's PA15 are PINT2 bits 7 and 15; the bootloader and the OS both
+TE (PA7) and the class-D amplifier's PA15 are PINT2 bits 7 and 15 (its idle level, and the codec's
+and the headphone DAC's: [gpio.md](gpio.md), "The slave's audio interrupt lines"); the bootloader and the OS both
 touch PINT2. `Pint::new` keeps two blocks, because the reference emulator's logs read
 `PINT2_LATCH` back as written (`ffffffff`), which a modelled PINT2 does not reproduce; a board
 running the OS uses `with_pint2`.

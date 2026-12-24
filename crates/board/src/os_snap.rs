@@ -62,6 +62,28 @@ pub fn reference_config_hash(file: &BoardFile) -> u64 {
     config_hash(&f)
 }
 
+/// What `file` hashed as under each earlier default of the hardware-true keys, with what a
+/// restore says of a snapshot that has that hash: how it was taken, and the key that gives the
+/// default back.
+pub fn former_config_hashes(file: &BoardFile) -> Vec<(u64, &'static str)> {
+    let mut low = file.clone();
+    low.strict.irq_idle_high = false;
+    vec![
+        (
+            reference_config_hash(file),
+            "it was taken under the reference boot emulator's readings, the default before the \
+             hardware-true behaviours became it; restore it with `[strict] hardware_true = \
+             false` in the board file",
+        ),
+        (
+            config_hash(&low),
+            "it was taken with the slave's audio interrupt lines idling low, the default before \
+             they idled high as on the unit; restore it with `[strict] irq_idle_high = false` in \
+             the board file",
+        ),
+    ]
+}
+
 /// FNV-1a, 64-bit.
 pub fn fnv64(h: u64, bytes: &[u8]) -> u64 {
     bus::fnv::fnv64(h, bytes)
@@ -425,19 +447,13 @@ impl OsBoard {
     /// images (the header's hashes must match). Returns the header.
     pub fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<Header> {
         let h = read_header(r)?;
-        if h.config != self.ident.0 && h.config == self.ident_reference {
-            return Err(bad(format!(
-                "snapshot taken with another board configuration ({:016x}, this board {:016x}): \
-                 it was taken under the reference boot emulator's readings, the default before \
-                 the hardware-true behaviours became it; restore it with `[strict] \
-                 hardware_true = false` in the board file",
-                h.config, self.ident.0
-            )));
-        }
         if h.config != self.ident.0 {
+            let former = self.ident_former.iter().find(|f| f.0 == h.config);
             return Err(bad(format!(
-                "snapshot taken with another board configuration ({:016x}, this board {:016x})",
-                h.config, self.ident.0
+                "snapshot taken with another board configuration ({:016x}, this board {:016x}){}",
+                h.config,
+                self.ident.0,
+                former.map_or(String::new(), |(_, how)| format!(": {how}"))
             )));
         }
         if h.images != self.ident.1 {
@@ -2140,6 +2156,19 @@ mod tests {
         let e = e.to_string();
         assert!(e.contains("another board configuration"), "{e}");
         assert!(!e.contains("hardware_true = false"), "{e}");
+        // the default from 2026-12-20 to 2026-12-24: every other hardware-true key on
+        let low = format!("{BASE}[strict]\nirq_idle_high = false\n");
+        let mut old = board(&low);
+        old.run(200_000, u64::MAX, |_| false);
+        let snap = old.snapshot_bytes();
+        let e = board(BASE).restore(&mut snap.as_slice()).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("another board configuration"), "{e}");
+        assert!(e.contains("`[strict] irq_idle_high = false`"), "{e}");
+        assert!(!e.contains("hardware_true"), "{e}");
+        let mut again = board(&low);
+        again.restore(&mut snap.as_slice()).unwrap();
+        assert_eq!(again.state_bytes(), old.state_bytes());
     }
 
     mod nordic {

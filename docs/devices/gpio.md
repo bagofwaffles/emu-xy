@@ -58,6 +58,27 @@ after an `INEN_SET` of 0x80; HRM: one register, 0x80).
   reference run reads `DATA_SET` or `DATA_CLR`, and neither firmware chain does: the key changes
   nothing in the replay or in either chain's outputs.
 
+**The slave's audio interrupt lines** (`[strict] irq_idle_high`, on by default since 2026-12-24;
+[board.md](../board.md)). Three inputs of the slave are interrupt lines, active low, that the OS
+serves by level: PB4 (the codec's), PC14 (the headphone DAC's) and PA15 (the class-D
+amplifier's). What a unit's slave showed of them at the test OS's monitor (the read pass of
+2026-12-19; its `MSK`, `EDGE` and `INV` read 0, so a `LATCH` bit says that the pin read high at
+some time since the slave's reset, with its `INEN` set):
+
+| Line | `PINSTATE` | `LATCH` | On the board model |
+| --- | --- | --- | --- |
+| PB4 | high (PINT0 bit 4, PINT1 bit 20) | set | high: measured, with the codec's power pin PA9 driven low |
+| PC14 | high (PINT1 bit 14, PINT2 bit 30; port C's `DATA`, also at the bootloader's held mode) | set | high: measured |
+| PA15 | low (PINT0 bit 31, PINT2 bit 15) | set | low while the slave drives PA11 (the amplifier's enable) low: measured; high otherwise: inferred |
+
+PA15's reading is the pin's, not a closed input's: waffle-boot's slave sets its `INEN` and no
+later step clears it. The same set-up drives PA11 low just before, so the unit was read with the
+amplifier disabled, and the set latch says the line had been high until about then. No
+unit reading exists with the amplifier enabled. That the line is high then is inferred from the
+firmware: the OS drives PA11 high before it sets the amplifier up, unmasks PA15's interrupt last,
+and serves it as a low level, so a line that stayed low would be served without end.
+`Gpio::add_held_low` is the wire from PA11 to PA15.
+
 **Modelled:** `DATA` reads `(data & dir) | (input & !dir)`; `DIR` reads the direction; the
 set/clear/toggle writes update the model and the aliases read as above; every write is also
 stored (so `INEN`, `MUX` read back). Inputs change only by injection: a scheduled event (`Gpio::input_token`)
@@ -76,7 +97,7 @@ of as a pin listener ([sport.md](sport.md)). Scenario inputs: port A `0x4`, port
 `DATA` and the PINT with `inen_hardware`), polarity (one stored register under its
 three addresses; it does not invert the input), `LOCK`, `TRIG_TGL`; the pins' electrical side.
 
-**Tests:** `gpio::tests`; the replay matches every `DATA` read (the slave boot stream polls PA6
+**Tests:** `gpio::tests`; `board::os`'s `the_boards_audio_interrupt_lines_idle_as_the_units`; the replay matches every `DATA` read (the slave boot stream polls PA6
 per byte) and the injected `bridge pa6` and `bridge attention` edges and their lines.
 
 ## Revision ID

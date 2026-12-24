@@ -1,8 +1,9 @@
 //! `[strict]`: behaviours of the silicon the emulator otherwise forgives, each behind its own key
 //! and off by default, so that a board file without the table runs, hashes and snapshots as it
 //! did before the table existed (`docs/board.md`, "Strict behaviours"). The hardware-true keys
-//! ([`HARDWARE_TRUE_KEYS`]) are the exception: on by default since 2026-12-20, each `= false`
-//! (or `hardware_true = false` for all) giving the reference boot emulator's reading.
+//! ([`HARDWARE_TRUE_KEYS`]) are the exception: on by default since 2026-12-20 (`irq_idle_high`
+//! since 2026-12-24), each `= false` (or `hardware_true = false` for all) giving the reference
+//! boot emulator's reading.
 
 use cpu_api::Cpu;
 
@@ -48,6 +49,7 @@ pub const HARDWARE_TRUE_KEYS: &[&str] = &[
     "sec_hardware",
     "mdma0_hardware",
     "rcu_hardware",
+    "irq_idle_high",
 ];
 
 /// The `[strict]` table as read. `hardware_true` is not a field: it is the default of each of
@@ -107,9 +109,11 @@ pub struct StrictSection {
     /// its system clock and AIF1's bit-clock and frame masters are set; a reset stops them
     /// (`devices::sport::CodecPort::clocks_run`). Off: the frames run from reset.
     pub codec_clocks: bool,
-    /// `irq_idle_high`: the slave's three audio interrupt inputs (PA15 from the class-D amplifier,
-    /// PB4 from the codec, PC14 from the headphone DAC) read high while none of their chips
-    /// asserts one. Off: low.
+    /// `irq_idle_high` (on by default): the slave's three audio interrupt inputs, active low,
+    /// idle high: PB4 (the codec's) and PC14 (the headphone DAC's) always, as a unit's slave read
+    /// them, PA15 (the class-D amplifier's) except while the slave drives the amplifier's enable,
+    /// PA11, low (`os::slave_inputs`, `os::AMP_IRQ_HELD_LOW`). Off: all three low, which the OS
+    /// takes as interrupts that never end.
     pub irq_idle_high: bool,
     /// `emmc_ri_enabled`: the eMMC controller's IDMAC sets `IDSTS.TI`/`RI` only when `IDINTEN`
     /// enables them (`devices::rsi::RsiConfig::ri_enabled_only`). Off: whatever `IDINTEN` holds.
@@ -173,7 +177,7 @@ impl Default for StrictSection {
             peer_crc: false,
             codec_boot_ns: None,
             codec_clocks: false,
-            irq_idle_high: false,
+            irq_idle_high: true,
             emmc_ri_enabled: false,
             emmc_stream: false,
             emmc_idmac_lag_ns: None,
@@ -250,7 +254,7 @@ impl StrictSection {
             peer_crc: flag("peer_crc")?,
             codec_boot_ns: ns("codec_boot_ns")?,
             codec_clocks: flag("codec_clocks")?,
-            irq_idle_high: flag("irq_idle_high")?,
+            irq_idle_high: hw("irq_idle_high")?,
             emmc_ri_enabled: flag("emmc_ri_enabled")?,
             emmc_stream: flag("emmc_stream")?,
             emmc_idmac_lag_ns: ns("emmc_idmac_lag_ns")?,
@@ -276,10 +280,10 @@ impl StrictSection {
     /// Fold the keys that are on into the board's config hash (`os_snap::config_hash`): a file
     /// with none on hashes as one from before the table existed. The hardware-true keys are
     /// hashed by their value as the others are (a tag when on), not as a difference from their
-    /// default: the default turned them on on 2026-12-20, so a file without the table now hashes
-    /// as one with `hardware_true = true` did before, and a snapshot taken under the old default
-    /// (every one off) is refused, restoring with `hardware_true = false`
-    /// ([`StrictSection::reference_compatible`], `os_snap`'s restore names it).
+    /// default: the default turned them on on 2026-12-20 (`irq_idle_high` on 2026-12-24), so a
+    /// file without the table now hashes as one with the keys written out did before, and a
+    /// snapshot taken under an earlier default is refused, restoring with the key that gives that
+    /// default back (`os_snap::former_config_hashes`, which the restore's message names).
     pub fn hash(&self, h: u64) -> u64 {
         let h = [
             (self.self_nest, &b"strict self_nest"[..]),
@@ -451,6 +455,7 @@ impl StrictSection {
             sec_hardware: false,
             mdma0_hardware: false,
             rcu_hardware: false,
+            irq_idle_high: false,
             ..*self
         }
     }
@@ -598,7 +603,6 @@ mod tests {
         for k in [
             "codec_boot_ns = 5000",
             "codec_clocks = true",
-            "irq_idle_high = true",
             "emmc_ri_enabled = true",
             "emmc_stream = true",
             "emmc_idmac_lag_ns = 500",

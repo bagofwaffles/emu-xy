@@ -1532,9 +1532,10 @@ What the unit itself saves (projects, presets, tunings, its settings, the worksp
 itself about a second after an edit) goes to the storage file too, without being asked
 (`crate::saves`, `images::changes`).
 
-- **What counts as saved.** The OS writes to the card all the time: about once a second it
-  appends to its log (`/yaffs2/logs`, some 2.5 MB a minute, never pruned), and each boot writes a
-  few files. So the card is compared with what the next start comes up with anyway (the card at
+- **What counts as saved.** The OS writes to the card by itself: it appends to its log
+  (`/yaffs2/logs`, never pruned; some 10 KB for a boot, but 2.5 MB a minute with `[strict]
+  irq_idle_high = false`, the default before 2026-12-24, when it logged the codec's interrupt
+  line without end), and each boot writes a few files. So the card is compared with what the next start comes up with anyway (the card at
   the fast-start mark, or as it was last saved), file by file, by contents, without
   `/yaffs2/logs` and `/yaffs2/tmp`. When nothing differs nothing is written: the storage file
   stays the same bytes, and the fast-start file made for it stays good. What is stored is the

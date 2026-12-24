@@ -156,11 +156,12 @@ eMMC card's response latency, read access time and busy time after a write), `em
 `cycles_offset` (the two cores' cycle counters start apart), `uart_baud` (UART transmit DMA at the line
 rate), `uart_gate` (UART DMA only with `CTL.EN` and the `IMSK` request bits), `peer_crc` (the PSoC and Nordic
 peers drop a frame with a wrong CRC-8), `codec_boot_ns` (the codec NAKs and reads unbooted for a time after
-its software reset), `codec_clocks` (the TDM clocks only with the codec's clock set-up), `irq_idle_high` (the
-slave's audio interrupt inputs idle high). Five keys where a unit and the reference boot
-emulator differ are on by default instead: `gp_timer_hardware`, `dma_stat_hardware`,
-`port_inen_hardware`, `port_data_set_clr_hardware`, `imask_hardware`; `hardware_true = false`
-turns all five off (the reference's readings). It applies to `[os]` boards;
+its software reset), `codec_clocks` (the TDM clocks only with the codec's clock set-up). Nine keys where a
+unit and the reference boot emulator differ are on by default instead: `gp_timer_hardware`,
+`dma_stat_hardware`, `port_inen_hardware`, `port_data_set_clr_hardware`, `imask_hardware`,
+`sec_hardware`, `mdma0_hardware`, `rcu_hardware` and `irq_idle_high` (the slave's audio
+interrupt inputs idle high); `hardware_true = false` turns all nine off (the reference's
+readings). It applies to `[os]` boards;
 the keys and what each models are in `docs/board.md` "Strict behaviours".
 
 The `[nordic]` table chooses what the Nordic peer on UART1 does with the info exchange and

@@ -803,8 +803,9 @@ pub const BFS_STEPS: &[&str] = &[
 
 /// The slave's input levels at power-on, ports A to C: PA2 low (the slave strap), PB15 high (the
 /// master's select released), PA4 and PB2 high while inputs (`slave.rs`). With `irq_idle_high`
-/// the audio interrupt inputs read high as well, none of their chips asserting: PA15 (the class-D
-/// amplifier's, active low), PB4 (the codec's) and PC14 (the headphone DAC's).
+/// (the default) the audio interrupt inputs, active low, read high as well, none of their chips
+/// asserting: PB4 (the codec's) and PC14 (the headphone DAC's), which a unit's slave read high at
+/// the test OS's monitor, and PA15 (the class-D amplifier's) but for [`AMP_IRQ_HELD_LOW`].
 fn slave_inputs(strict: &crate::strict::StrictSection) -> [u32; 3] {
     let mut inputs = [
         crate::slave::SLAVE_PA4,
@@ -818,6 +819,12 @@ fn slave_inputs(strict: &crate::strict::StrictSection) -> [u32; 3] {
     }
     inputs
 }
+
+/// The class-D amplifier's interrupt with its enable off: (port, the output, the input it holds
+/// low): PA15 reads low while the slave drives PA11 low. A unit's slave read so at the test OS's
+/// monitor, where PA11 is driven low and PA15 is an enabled input (`docs/devices/gpio.md`, "The
+/// slave's audio interrupt lines"). That it reads high with the amplifier enabled is inferred.
+const AMP_IRQ_HELD_LOW: (u8, u32, u32) = (devices::gpio::PORT_A, 1 << 11, 1 << 15);
 
 /// `[os]`: the OS board.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1544,10 +1551,9 @@ pub struct OsBoard {
     /// What the snapshot header checks: the configuration's and the images' hashes
     /// (`os_snap::config_hash`, `os_snap::image_hash`).
     pub(crate) ident: (u64, u64),
-    /// The configuration hash the same board file has with every hardware-true key off
-    /// (`os_snap::reference_config_hash`): a snapshot with it was taken under the reference
-    /// boot emulator's readings, the default before 2026-12-20, and the restore says so.
-    pub(crate) ident_reference: u64,
+    /// The configuration hashes the same board file had under earlier defaults, with what the
+    /// restore says of a snapshot that has one (`os_snap::former_config_hashes`).
+    pub(crate) ident_former: Vec<(u64, &'static str)>,
     /// Inputs sent through [`OsBoard::send`] so far (a replay from a snapshot skips them).
     pub(crate) sent: u64,
     /// The guest time of the machine snapshot the board was restored from, if it was
@@ -1702,9 +1708,9 @@ impl OsBoard {
             ),
             Some(_) => (0, 0),
         };
-        let ident_reference = match origin {
-            None => crate::os_snap::reference_config_hash(file),
-            Some(_) => 0,
+        let ident_former = match origin {
+            None => crate::os_snap::former_config_hashes(file),
+            Some(_) => Vec::new(),
         };
         let flash_file = flash.clone();
         let os = file.os.clone().unwrap_or_default();
@@ -1957,6 +1963,7 @@ impl OsBoard {
                 1 << devices::sport::SPT0_AFS_PIN.1,
                 d(ids::S_SPORT0),
             )],
+            gpio_held_low: Vec::from_iter(file.strict.irq_idle_high.then_some(AMP_IRQ_HELD_LOW)),
             pint2: true,
             mdma0: Some(d(ids::MDMA)),
             ..Extras::default()
@@ -2266,7 +2273,7 @@ impl OsBoard {
             window_log: None,
             audit_on: [false; 2],
             ident,
-            ident_reference,
+            ident_former,
             sent: 0,
             from_machine: None,
             card,
@@ -3175,14 +3182,15 @@ pub fn run_file_until(
 mod tests {
     use super::*;
 
-    /// `irq_idle_high` raises the slave's three audio interrupt inputs, the amplifier's PA15
-    /// among them, and nothing else; off, they read low as before.
+    /// `irq_idle_high`, on by default, raises the slave's three audio interrupt inputs, the
+    /// amplifier's PA15 among them, and nothing else; off, they read low as before.
     #[test]
     fn idle_high_raises_the_three_audio_interrupt_inputs() {
-        let off = crate::strict::StrictSection::default();
-        let on = crate::strict::StrictSection {
-            irq_idle_high: true,
-            ..off
+        let on = crate::strict::StrictSection::default();
+        assert!(on.irq_idle_high);
+        let off = crate::strict::StrictSection {
+            irq_idle_high: false,
+            ..on
         };
         let (a, b) = (slave_inputs(&off), slave_inputs(&on));
         assert_eq!(
@@ -3195,6 +3203,50 @@ mod tests {
         );
         let raised: Vec<u32> = (0..3).map(|p| b[p] & !a[p]).collect();
         assert_eq!(raised, [1 << 15, 1 << 4, 1 << 14]);
+    }
+
+    /// The slave board's lines as a unit's PINTs saw them with the pins set up as the test OS
+    /// leaves them (PA11 driven low; PA15, PB4 and PC14 enabled inputs): PB4 and PC14 high, PA15
+    /// low, and high once PA11 is driven high as the OS does before it unmasks PA15's interrupt.
+    /// `irq_idle_high = false` and `hardware_true = false`: low throughout.
+    #[test]
+    fn the_boards_audio_interrupt_lines_idle_as_the_units() {
+        use cpu_api::{Bus, Width};
+        use devices::gpio::{reg, DATA, DATA_SET, DIR_SET, INEN_SET, PORT_C};
+        let lines = |text: &str| {
+            let f = BoardFile::parse(text, Path::new("/")).unwrap();
+            let mut b = OsBoard::new(
+                &f,
+                Box::new(cpu_bf::interp::Interp::new()),
+                Box::new(cpu_bf::interp::Interp::new()),
+                crate::os_reset::tests::flash(&[0x00, 0x20]),
+                EmmcImage::new(images::emmc::Geometry::opxy(1)),
+                Observers::NONE,
+            )
+            .unwrap();
+            let bus = b.machine().bus_mut(SLAVE);
+            let read = |bus: &mut SystemBus| {
+                [(PORT_A, 15), (PORT_B, 4), (PORT_C, 14)]
+                    .map(|(p, bit)| bus.read(reg(p, DATA), Width::B4).unwrap() >> bit & 1)
+            };
+            for (a, v) in [
+                (reg(PORT_A, DIR_SET), 1 << 11),
+                (reg(PORT_A, INEN_SET), 1 << 15),
+                (reg(PORT_B, INEN_SET), 1 << 4),
+                (reg(PORT_C, INEN_SET), 1 << 14),
+            ] {
+                bus.write(a, Width::B4, v).unwrap();
+            }
+            let disabled = read(bus);
+            bus.write(reg(PORT_A, DATA_SET), Width::B4, 1 << 11)
+                .unwrap();
+            (disabled, read(bus))
+        };
+        assert_eq!(lines("[os]\n"), ([0, 1, 1], [1, 1, 1]));
+        for off in ["irq_idle_high", "hardware_true"] {
+            let text = format!("[os]\n[strict]\n{off} = false\n");
+            assert_eq!(lines(&text), ([0; 3], [0; 3]), "{off}");
+        }
     }
 
     /// The core's `nested` lines are counted per level, the first one's time and PC kept.

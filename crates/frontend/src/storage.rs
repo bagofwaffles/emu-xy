@@ -387,6 +387,9 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, storage_file(dir, Path::new("/x/a.toml")));
         assert!(a.starts_with(dir));
+        // named from the path alone, as every release has named it: a change of the emulator's
+        // defaults (the board's config hash) must not lose what the unit saved
+        assert_eq!(a, dir.join("board-8ecacc6895b78ff4.emmc"));
         let mut f = board::BoardFile::default();
         assert_eq!(
             apply(&mut f, Path::new("/x/a.toml"), Some(dir)),
