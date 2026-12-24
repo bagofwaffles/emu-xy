@@ -149,6 +149,12 @@ pub fn u64_to_f32(a: u64) -> u32 {
     bits(a as f32)
 }
 
+/// `rom_i64_to_f32` (R1:R0, signed): round to nearest even, as the other integer conversions
+/// were measured to; this one was not asked.
+pub fn i64_to_f32(a: u64) -> u32 {
+    bits(a as i64 as f32)
+}
+
 /// `x * 2^bits` truncated toward zero and saturated to a signed 32-bit integer of `max` and
 /// `-max - 1`; a NaN saturates by its sign (measured).
 fn to_fixed(a: u32, bits: i32, max: i32) -> u32 {

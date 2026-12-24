@@ -51,6 +51,7 @@ pub enum Op {
     U32ToF32,
     /// `(float)(uint64_t)R1:R0`.
     U64ToF32,
+    I64ToF32,
     F32ToI32,
     F32ToU32,
     F32ToFr32,
@@ -176,6 +177,12 @@ pub const ROUTINES: &[Routine] = &[
     // observed: rapidjson `ParseNumber` (0x8d4f0fce and 3 more) converts its uint64_t
     // mantissa with R1:R0 = the value; other sites multiply the result by 1e6.
     r(0x0402_173c, "rom_u64_to_f32", 22, Op::U64ToF32),
+    // The signed one (proposed name rom_i64_to_f32), right before the unsigned one as
+    // rom_i32_to_f32 is before rom_u32_to_f32. observed: OS 1.2.5's fit of the MIDI clock's times
+    // (0x8c17c260, 7 calls) and its tempo estimate (0x8c17c7c0) pass sign-extended 64-bit
+    // counts, sums and time differences in R1:R0 and give R0 to the float routines. The rounding
+    // is the other three conversions'; it is not measured here.
+    r(0x0402_16d8, "rom_i64_to_f32", 0, Op::I64ToF32),
     // float to long double (proposed name rom_f32_to_f64). observed: the OS's scanf float
     // store (0x8fed230e) converts the parsed float with it for the `L` modifier only and stores
     // R0, R1 as the 8-byte long double; `l` and no modifier store R0.
@@ -477,6 +484,7 @@ pub fn call_with(
         Op::I32ToF32 => regs.r[0] = float::i32_to_f32(a),
         Op::U32ToF32 => regs.r[0] = float::u32_to_f32(a),
         Op::U64ToF32 => regs.r[0] = float::u64_to_f32(a64),
+        Op::I64ToF32 => regs.r[0] = float::i64_to_f32(a64),
         Op::F32ToI32 => regs.r[0] = float::f32_to_i32(a),
         Op::F32ToU32 => regs.r[0] = float::f32_to_u32(a),
         Op::F32ToFr32 => regs.r[0] = float::f32_to_fr32(a),

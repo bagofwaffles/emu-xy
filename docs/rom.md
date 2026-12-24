@@ -469,7 +469,8 @@ Rows with signature `-` that nothing identifies stop the run with their name. Th
 return an invented value.
 
 **Coverage**:
-- The ROM table has **66 rows**: 62 routines plus 4 boot-API slots.
+- The ROM table has **66 rows**: 62 routines plus 4 boot-API slots. The model has one entry more,
+  a proposed row (`rom_i64_to_f32`).
 - The model also handles two entries that are not rows: the reset vector and `adi_rom_Boot`.
 - **Every row is modelled**; none stops as `Unmodelled`. Several routines were identified from
   their OS call sites ("The OS's references into the ROM", below).
@@ -491,6 +492,7 @@ return an invented value.
 | 20 | `040212cc` | `rom_f32_to_fr32` | `x * 2^31` truncated, saturated to Q31; a NaN saturates by its sign bit | measured; hand-derived cases |
 | 21 | `04021310` | `rom_f32_to_fr16` | `x * 2^15` truncated toward zero, saturated to Q15, sign-extended; a NaN saturates by its sign bit | measured; observed: its one site's knob step (below) |
 | 22 | `0402173c` | `rom_u64_to_f32` | R1:R0 unsigned, round to nearest even | measured (14 values); rapidjson ParseNumber passes its uint64_t mantissa |
+| - | `040216d8` | `rom_i64_to_f32` | R1:R0 signed, round to nearest even | not measured; observed: the MIDI clock fit of OS 1.2.5 (below). Proposed row; the rounding is that of the three conversions a unit was asked for |
 | 23 | `04020f84` | `rom_f32_to_f64` | `float` to `long double`, binary32 to binary64 in R1:R0, exact; a NaN keeps its sign, high word `0x7ff00000` with the fraction's low 20 bits, low word the fraction shifted left by 9 | measured; observed: the OS scanf `L` store (below); exact widening on 50,000 random bit patterns |
 | 25 | `04010d54` | `rom_asinf` | asinf; NaN outside [-1, 1] | measured: identified, ≤ 2 ulp (45 values); observed: `prism_screen_update` refracts with asin(n sin(t - A)) + A, n = 1.69 in R1 (Snell's law out of the prism); within 1 ulp of binary64 asin (bit-identical on 39,918 cases) |
 | 26 | `04011354` | `rom_atan2f` | binary64 evaluation, one rounding; C99 F.9.1.4 special cases | measured: ≤ 1 ulp (45 pairs); host binary64 `atan2`, ≤ 1 ulp on 20,000 random pairs (all bit-identical, observed on macOS arm64); special cases |
@@ -557,7 +559,8 @@ all 997 OS segments for `CALL.A`, `JUMP.A`, `reg = imm32`, absolute loads and st
 `bfdis`.
 
 - **Calls**: 5,092 `CALL.A` and 5 `JUMP.A` (all to `rom_sparse_switch`); every target is a row
-  of the table. Indirect: `P1 = 0x04000054` and `0x04000048` (`CALL (P1)`) only, the OTP API.
+  of the table. OS 1.2.5 has 5,157 `CALL.A`; the one target the earlier OS does not call is
+  `rom_i64_to_f32` (`0x040216d8`, 8 calls). Indirect: `P1 = 0x04000054` and `0x04000048` (`CALL (P1)`) only, the OTP API.
 - **Data**: the only addresses the OS dereferences are the five already mapped in `rom::data`
   (`_Ctype` + 2 at 27 sites, `_Tolower` + 2 at 3, `_Toupper` + 2 at 2, `[_FInf]` at 5, `[_FNan]`
   at 1). The other immediates in the window are not reads: `0x04000000` (a 2^26 multiplier at
@@ -599,6 +602,12 @@ Corrected by a unit:
   (`0x8d519ec8`), the sample's rate had no effect: a 22,050 Hz sample played an octave high.
 
 Also identified from their call sites:
+- `0x040216d8`, signed 64-bit integer to float. OS 1.2.5 calls it eight times, seven in the line
+  fit of the MIDI clock's times (`0x8c17c260`) and once in the tempo estimate (`0x8c17c7c0`), with
+  counts, sums of products and differences of microseconds, each sign-extended into R1:R0, and
+  gives R0 to the float multiply, subtract and divide. It is right before `rom_u64_to_f32`
+  (`0x0402173c`), as `rom_i32_to_f32` is before `rom_u32_to_f32`. Until it was modelled the OS
+  stopped at the second MIDI clock (`UnknownEntry`).
 - `0x04021310` (`0x8c098756`), float to Q15. R0 = `(float)v / 2^31` with `v` an encoder event's
   fract32; the result goes to ctl_knob `0x8c089cae` as R1, which sign-extends its low half and
   adds it to the knob's clamped value. R1 is not an argument: it is the first word of the

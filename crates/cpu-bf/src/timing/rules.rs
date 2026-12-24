@@ -141,7 +141,7 @@ rules! {
         "As B-ROM-F32-MUL, for 0x040217fc and 0x040217d0 (assumed the same). Measured on the same rows: 22.5 (rom_f32_lt) against 15.";
     BaseRomToF32 = "B-ROM-TO-F32", 1, "Boot ROM conversion of an integer to single precision served by the ROM model", "-", Some(19), "cycles",
         MeasuredCorrected, None,
-        "As B-ROM-F32-MUL, for 0x04021854 (from a signed word) and 0x040218a0, 0x0402173c (unsigned and 64-bit, assumed the same). Measured on the same rows: 22.4 (rom_i32_to_f32) against 3.";
+        "As B-ROM-F32-MUL, for 0x04021854 (from a signed word) and 0x040218a0, 0x0402173c, 0x040216d8 (unsigned and 64-bit, assumed the same). Measured on the same rows: 22.4 (rom_i32_to_f32) against 3.";
     BaseRomFromF32 = "B-ROM-FROM-F32", 1, "Boot ROM conversion of single precision to an integer or fraction served by the ROM model", "-", Some(17), "cycles",
         MeasuredCorrected, None,
         "As B-ROM-F32-MUL, for 0x04020fd8 (to a signed word) and 0x0402101c, 0x040212cc, 0x04021310, 0x04020f84 (unsigned, fractions and widening, assumed the same). Measured on the same rows: 14.4 (rom_f32_to_i32) against 0; the emulator's row reads this less 3 (the conversion's result needs no add the base loop's does), so 17.";

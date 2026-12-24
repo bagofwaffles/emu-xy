@@ -638,7 +638,7 @@ impl TimingModel {
             0x0402_18e2 | 0x0402_18e0 => RuleId::BaseRomF32Add,
             0x0402_19e4 => RuleId::BaseRomF32Div,
             0x0402_17d0 | 0x0402_17fc => RuleId::BaseRomF32Cmp,
-            0x0402_1854 | 0x0402_18a0 | 0x0402_173c => RuleId::BaseRomToF32,
+            0x0402_1854 | 0x0402_18a0 | 0x0402_173c | 0x0402_16d8 => RuleId::BaseRomToF32,
             0x0402_0fd8 | 0x0402_101c | 0x0402_12cc | 0x0402_1310 | 0x0402_0f84 => {
                 RuleId::BaseRomFromF32
             }

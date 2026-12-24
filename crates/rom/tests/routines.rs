@@ -60,7 +60,7 @@ fn table_has_the_66_rows_and_the_pending_additions_once_each() {
 /// Entries identified in emu-xy and proposed for `bf70x_rom.tsv` but not yet rows of it
 /// (`tsv_line` 0). When a row is added there, [`table_matches_bf70x_rom_tsv`] fails
 /// until the entry gets its line number and leaves this list.
-const PENDING_TSV_ROWS: &[(u32, &str)] = &[];
+const PENDING_TSV_ROWS: &[(u32, &str)] = &[(0x0402_16d8, "rom_i64_to_f32")];
 
 /// Rows whose name in `bf70x_rom.tsv` a unit showed to be wrong, with that name. When the row is
 /// corrected there, [`table_matches_bf70x_rom_tsv`] fails until it leaves this list.
@@ -961,6 +961,27 @@ fn u64_to_f32_rounds_to_nearest_even() {
         18_446_744_073_709_551_616f32.to_bits(),
         "unsigned"
     );
+}
+
+/// `0x040216d8` (proposed name `rom_i64_to_f32`): R1:R0 signed. The values are the kind OS 1.2.5's
+/// MIDI clock fit passes (small counts, negative differences of microseconds), then the edges.
+#[test]
+fn i64_to_f32_is_signed_and_rounds_to_nearest_even() {
+    let mut b = bus();
+    let f = 0x0402_16d8;
+    let mut c = |v: i64| call(&mut b, f, &[v as u32, (v >> 32) as u32]).r[0];
+    assert_eq!(c(0), 0, "+0");
+    assert_eq!(c(24), 24f32.to_bits());
+    assert_eq!(c(-20_000), (-20_000f32).to_bits(), "the high word's sign");
+    assert_eq!(c(1 << 40), 0x5380_0000, "R1 is the high word");
+    assert_eq!(c(-(1 << 40)), 0xd380_0000);
+    // 2^24 + 1 is a tie between 2^24 and 2^24 + 2, 2^24 + 3 one between + 2 and + 4: to even
+    for (v, want) in [((1 << 24) + 1, 0x4b80_0000), ((1 << 24) + 3, 0x4b80_0002)] {
+        assert_eq!(c(v), want);
+        assert_eq!(c(-v), want | 0x8000_0000, "the same magnitude");
+    }
+    assert_eq!(c(i64::MAX), 0x5f00_0000);
+    assert_eq!(c(i64::MIN), 0xdf00_0000);
 }
 
 #[test]
