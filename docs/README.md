@@ -23,4 +23,7 @@ map.
 - `trace_formats.md`: the `mmr.log` and `trace.log` formats.
 - `fixtures.md`: the oracle fixtures the core is compared against.
 - `ui/golden/`: reference pictures for the face renderer's tests.
-- `ui/window.png`: the window, as the top README shows it.
+- `ui/window.png`, `ui/setup.png`, `ui/storage.png`: the window, as the top README and the wiki show it.
+
+The user guide is the wiki. Its pages are in [`../wiki/`](../wiki/Home.md), and `tools/wiki-publish.sh`
+copies them to GitHub.
