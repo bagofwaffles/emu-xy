@@ -20,11 +20,11 @@ use frontend::debug::{Breakpoints, Stop};
 use frontend::gdb_server::GdbListener;
 use frontend::platform::Platform;
 use frontend::rewind::RewindConfig;
-use frontend::runner::{Driver, Engine, Published, RunConfig};
+use frontend::runner::{Driver, Engine, RunConfig, Shared};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use synth::{elf, guest_machine, Synth, COUNTER, TEXT, TEXT_AT};
 
@@ -115,7 +115,7 @@ fn session<P: Platform>(
         ..RunConfig::default()
     };
     let (_tx, rx) = channel();
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let mut d = Driver::new(Engine::new(p, cfg, None), rx, shared.clone(), None);
     let (mut io, peer) = loop {
         if let Some(c) = l.accept() {

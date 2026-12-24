@@ -248,6 +248,16 @@ impl Frame {
         v
     }
 
+    /// Whether `o` shows the same picture: all but the TE pulse count.
+    pub fn same_picture(&self, o: &Frame) -> bool {
+        (self.width, self.height) == (o.width, o.height)
+            && self.madctl == o.madctl
+            && self.display_on == o.display_on
+            && self.sleeping == o.sleeping
+            && self.inverted == o.inverted
+            && self.pixels == o.pixels
+    }
+
     /// The visible area: columns 49–270, all 480 rows (222 × 480).
     pub fn visible(&self) -> Vec<u16> {
         self.window(FIRST_COL, 0, VISIBLE_W, GRAM_H)
@@ -459,6 +469,21 @@ impl Panel {
             inverted: self.inverted,
             te_pulses: self.te_pulses,
         }
+    }
+
+    /// Whether [`Panel::frame`] would be [`Frame::same_picture`] as `f`, without the copy.
+    pub fn same_picture(&self, f: &Frame) -> bool {
+        (f.width, f.height) == (GRAM_W, GRAM_H)
+            && self.madctl == f.madctl
+            && self.display_on == f.display_on
+            && self.sleeping == f.sleeping
+            && self.inverted == f.inverted
+            && self.gram == f.pixels
+    }
+
+    /// TE pulses so far ([`Frame::te_pulses`]).
+    pub fn te_pulses(&self) -> u64 {
+        self.te_pulses
     }
 
     fn finish_command(&mut self) {

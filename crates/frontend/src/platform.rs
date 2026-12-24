@@ -104,6 +104,16 @@ pub trait Platform {
     fn step(&mut self, ns: u64) -> Result<(), PlatformError>;
     /// What the panel holds now.
     fn frame(&self) -> Frame;
+    /// What the panel holds, unless it is the picture of `last` ([`Frame::same_picture`]), and
+    /// its TE pulse count.
+    fn frame_after(&self, last: Option<&Frame>) -> (Option<Frame>, u64) {
+        let f = self.frame();
+        let te = f.te_pulses;
+        (
+            Some(f).filter(|f| !last.is_some_and(|l| l.same_picture(f))),
+            te,
+        )
+    }
     /// The 72 LED values as `led_set` sent them (bit 15: blink; `devices::psoc`).
     fn leds(&self) -> [u16; LEDS];
     /// Power mode and battery.

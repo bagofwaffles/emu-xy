@@ -6,11 +6,11 @@
 #![cfg(unix)]
 
 use frontend::remote::{Attached, Spawned};
-use frontend::runner::{Command, CommandLink, Published};
+use frontend::runner::{Command, CommandLink, Shared};
 use std::path::PathBuf;
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_emu-xy-gui");
@@ -23,7 +23,7 @@ fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
-fn guest_ns(p: &Mutex<Published>) -> u64 {
+fn guest_ns(p: &Shared) -> u64 {
     p.lock().unwrap().status.guest_ns
 }
 
@@ -56,7 +56,7 @@ fn a_listening_emulator_keeps_running_between_windows() {
     std::thread::sleep(Duration::from_millis(100));
 
     // the first window: snapshots arrive, then it detaches (as Ctrl+Q does)
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let a = Attached::connect(path.clone(), &shared, rx).expect("attach");
     wait_for("guest time in the first window", 20, || {
@@ -73,7 +73,7 @@ fn a_listening_emulator_keeps_running_between_windows() {
     );
 
     // the second window sees the guest time go on from where the first left it
-    let shared2 = Arc::new(Mutex::new(Published::default()));
+    let shared2 = Arc::new(Shared::default());
     let (tx2, rx2) = channel();
     let mut b = Attached::connect(path.clone(), &shared2, rx2).expect("attach again");
     wait_for("the second window's snapshot", 5, || {
@@ -108,7 +108,7 @@ fn a_listening_emulator_keeps_running_between_windows() {
 
 #[test]
 fn a_dead_emulator_process_is_started_again() {
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let link = CommandLink::new(tx);
     let args: Vec<String> = ["--fake", "--no-audio"].map(String::from).to_vec();

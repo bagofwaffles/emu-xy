@@ -425,7 +425,7 @@ fn a_step_over_a_watched_store_reports_it() {
 // ---- GDB in the window (`frontend::gdb_server`) ----
 
 use frontend::platform::{Platform, PlatformError};
-use frontend::runner::{Command, Driver, Engine, Published, RunConfig};
+use frontend::runner::{Command, Driver, Engine, Published, RunConfig, Shared};
 use gdb::packet::{frame, Decoder, Event};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -444,9 +444,9 @@ fn unthrottled() -> RunConfig {
 }
 
 /// The emulation thread's loop over the synthetic platform, driven from the test.
-fn driver() -> (Driver<Synth>, Sender<Command>, Arc<Mutex<Published>>) {
+fn driver() -> (Driver<Synth>, Sender<Command>, Arc<Shared>) {
     let (tx, rx) = channel();
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let eng = Engine::new(synth(), unthrottled(), None);
     (Driver::new(eng, rx, shared.clone(), None), tx, shared)
 }
@@ -667,7 +667,7 @@ fn a_gdb_client_connects_over_tcp() {
         Err(e) => panic!("bind: {e}"),
     };
     let addr = l.local_addr().unwrap();
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel();
     let h = frontend::runner::spawn_with(
         |_| Ok(synth()),
@@ -730,7 +730,7 @@ fn reloading_driver(
     fail: Arc<std::sync::atomic::AtomicBool>,
 ) -> (Driver<Synth>, Sender<Command>, Arc<Mutex<u32>>) {
     let (tx, rx) = channel();
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let builds = Arc::new(Mutex::new(0u32));
     let b = builds.clone();
     let build = move |start: frontend::runner::Start| {
@@ -1263,7 +1263,7 @@ fn gdb_runs_backward_with_rewind() {
         e.run_slice().expect("slice");
     }
     let (_tx, rx) = channel();
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let mut d = Driver::new(e, rx, shared, None);
     frontend::gdb_server::attach(&mut d, "test").expect("attach");
     let mut g = Gdb::new();
@@ -1324,7 +1324,7 @@ fn guest_session_with(drift: bool) -> (Driver<Synth>, Gdb, Sender<Command>) {
     };
     let e = Engine::new(Synth::new(guest_machine_with(drift), false), cfg, None);
     let (tx, rx) = channel();
-    let mut d = Driver::new(e, rx, Arc::new(Mutex::new(Published::default())), None);
+    let mut d = Driver::new(e, rx, Arc::new(Shared::default()), None);
     frontend::gdb_server::attach(&mut d, "test").expect("attach");
     (d, Gdb::new(), tx)
 }

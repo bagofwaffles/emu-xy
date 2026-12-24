@@ -1,7 +1,7 @@
 //! The emulation thread: steps a [`Platform`] in guest-time slices, applies commands from the
 //! window between slices (an input's timestamp is the slice boundary it is applied at), paces
 //! to real time where the machine is fast enough, feeds the audio ring, and publishes a
-//! snapshot (frame, LEDs, status) for the window at about 60 Hz.
+//! snapshot (frame, LEDs, status) for the window at about 60 Hz ([`Shared`]).
 //!
 //! Pacing ([`crate::pacing::Cushion`]): while audio flows the thread keeps `audio_lead` of audio
 //! queued in the ring and sleeps only when the fill is at or above it; otherwise (no device, no
@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,31 @@ pub struct Status {
     pub startup: Option<Startup>,
 }
 
+impl Status {
+    /// Whether `o` differs in nothing but the figures that move as the guest runs (its time and
+    /// speed, the audio's fill, the inputs and the checkpoints counted, a video's length): when
+    /// it does, the window has something to show at once.
+    pub fn same_state(&self, o: &Status) -> bool {
+        self.stopped == o.stopped
+            && self.paused == o.paused
+            && self.message == o.message
+            && self.startup == o.startup
+            && self.throttled == o.throttled
+            && self.recording == o.recording
+            && self.hit == o.hit
+            && self.watch_hit == o.watch_hit
+            && self.breaks == o.breaks
+            && self.watchpoints == o.watchpoints
+            && self.gdb == o.gdb
+            && self.video.is_some() == o.video.is_some()
+            && self.video_saved == o.video_saved
+            && self.power == o.power
+            && self.platform == o.platform
+            && self.audio_rate == o.audio_rate
+            && self.audio_underruns == o.audio_underruns
+    }
+}
+
 /// A phase of the start-up the window shows over the display (`docs/frontend.md`, "Start-up
 /// status"). Host-side only: nothing of it reaches the guest.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -207,10 +232,13 @@ impl Startup {
 /// What the window reads.
 #[derive(Clone, Debug)]
 pub struct Published {
-    /// The last frame.
-    pub frame: Option<Frame>,
-    /// Bumped with every frame published.
-    pub frame_seq: u64,
+    /// Bumped with every change ([`Shared::update`]).
+    pub seq: u64,
+    /// The last frame: a new one (another `Arc`) only when the picture changed
+    /// ([`Platform::frame_after`]). In a message between processes `None`: as before.
+    pub frame: Option<Arc<Frame>>,
+    /// The panel's TE pulses so far, which go on under a still picture.
+    pub te_pulses: u64,
     /// LED values.
     pub leds: [u16; LEDS],
     /// Status.
@@ -224,8 +252,9 @@ pub struct Published {
     pub audio: Option<crate::ui::AudioReport>,
     /// The audio meter's figures since the window last took them ([`crate::meter`]).
     pub meter: crate::meter::Meter,
-    /// The monitors' numbers, filled at each publish ([`Platform::metrics`]).
-    pub metrics: crate::metrics::Metrics,
+    /// The monitors' numbers ([`Platform::metrics`]), new (another `Arc`) every
+    /// [`METRICS_EVERY`]. In a message between processes `None`: as before.
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
     /// The debugger's view of the cores ([`Platform::debug_view`]), while the window's debugger
     /// asks for it ([`DebugCommand::View`]); `None` otherwise.
     pub debug: Option<DebugView>,
@@ -239,8 +268,9 @@ pub struct Published {
 impl Default for Published {
     fn default() -> Self {
         Published {
+            seq: 0,
             frame: None,
-            frame_seq: 0,
+            te_pulses: 0,
             leds: [0; LEDS],
             status: Status::default(),
             midi_out: Vec::new(),
@@ -252,6 +282,66 @@ impl Default for Published {
             names: None,
             storage: None,
         }
+    }
+}
+
+/// How often the monitors' numbers are read, with the publish that is due then: the panel shows
+/// them ten times a second and its histories take four samples a second.
+pub const METRICS_EVERY: Duration = Duration::from_millis(60);
+
+/// How often the emulation thread publishes while the guest stands still and no command comes
+/// (the audio queue draining, a video being finished; the histories' samples).
+pub const STANDING_EVERY: Duration = Duration::from_millis(125);
+
+/// The [`Published`] both sides share, and the wake-up for whoever waits for it to change.
+#[derive(Debug, Default)]
+pub struct Shared {
+    published: Mutex<Published>,
+    changed: Condvar,
+}
+
+impl Shared {
+    /// Holding `p`.
+    pub fn new(p: Published) -> Shared {
+        Shared {
+            published: Mutex::new(p),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Read it, or take what is for the taking (the MIDI, the meter). What others wait for is
+    /// changed with [`Shared::update`].
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Published>> {
+        self.published.lock()
+    }
+
+    /// Change it (or replace it) and wake those in [`Shared::wait`].
+    pub fn update(&self, f: impl FnOnce(&mut Published)) {
+        if let Ok(mut p) = self.published.lock() {
+            let seq = p.seq + 1;
+            f(&mut p);
+            p.seq = seq;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Wait until its `seq` is not `seen`, at most `limit`; `None` when it still is.
+    pub fn wait(&self, seen: u64, limit: Duration) -> Option<MutexGuard<'_, Published>> {
+        let p = self.published.lock().ok()?;
+        let (p, _) = self
+            .changed
+            .wait_timeout_while(p, limit, |p| p.seq == seen)
+            .ok()?;
+        (p.seq != seen).then_some(p)
+    }
+}
+
+/// Whether `a` and `b` are one and the same (or both nothing): what [`Published`] holds is
+/// replaced when it is new.
+pub fn same_arc<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -341,6 +431,8 @@ pub struct Engine<P: Platform> {
     video_done: Vec<crate::capture::Finishing>,
     /// The storage listing to publish next ([`Command::Storage`]).
     storage_out: Option<crate::storage::StorageListing>,
+    /// When the monitors' numbers were last read.
+    metrics_at: Option<Instant>,
 }
 
 /// What the engine keeps while a GDB client has the cores: the window debugger's own
@@ -427,6 +519,7 @@ impl<P: Platform> Engine<P> {
             video: None,
             video_done: Vec::new(),
             storage_out: None,
+            metrics_at: None,
             cfg,
         }
     }
@@ -446,6 +539,7 @@ impl<P: Platform> Engine<P> {
         // a video ends with the guest it was of
         self.stop_video();
         self.p = p;
+        self.metrics_at = None;
         if let Some(r) = self.rewind.as_mut() {
             r.clear();
         }
@@ -1085,8 +1179,11 @@ impl<P: Platform> Engine<P> {
             self.status.audio_fill_ms = a.ring.len() as f64 * 1e3 / f64::from(a.rate.max(1));
             self.status.audio_underruns = a.ring.underruns();
         }
-        out.frame = Some(self.p.frame());
-        out.frame_seq += 1;
+        let (frame, te_pulses) = self.p.frame_after(out.frame.as_deref());
+        if let Some(f) = frame {
+            out.frame = Some(Arc::new(f));
+        }
+        out.te_pulses = te_pulses;
         out.leds = self.p.leds();
         self.status.rewind = self
             .rewind
@@ -1095,7 +1192,15 @@ impl<P: Platform> Engine<P> {
         self.status.timeline = self.timeline();
         self.status.startup = self.p.startup();
         out.status = self.status.clone();
-        self.p.metrics(&mut out.metrics);
+        let now = Instant::now();
+        let due = |t| now.saturating_duration_since(t) >= METRICS_EVERY;
+        // a guest standing still is published seldom, and after each command
+        if out.metrics.is_none() || !self.running() || self.metrics_at.is_none_or(due) {
+            let mut m = crate::metrics::Metrics::default();
+            self.p.metrics(&mut m);
+            out.metrics = Some(Arc::new(m));
+            self.metrics_at = Some(now);
+        }
         self.meter.publish(&mut out.meter);
         if self.view.is_some() && self.rewind.is_some() {
             // the history on demand, at a stop (`crate::rewind`)
@@ -1133,7 +1238,7 @@ pub fn spawn<P, F>(
     factory: F,
     cfg: RunConfig,
     audio: Option<AudioSink>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     rx: Receiver<Command>,
 ) -> std::io::Result<JoinHandle<()>>
 where
@@ -1150,7 +1255,7 @@ pub fn spawn_with<P, F>(
     factory: F,
     cfg: RunConfig,
     audio: Option<AudioSink>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     rx: Receiver<Command>,
     gdb: Option<GdbListener>,
 ) -> std::io::Result<JoinHandle<()>>
@@ -1196,17 +1301,15 @@ pub(crate) fn watch_quit(
     Ok(out)
 }
 
-fn publish_to<P: Platform>(eng: &mut Engine<P>, shared: &Mutex<Published>, speed: Option<f64>) {
-    if let Ok(mut out) = shared.lock() {
-        eng.publish(&mut out, speed);
-    }
+fn publish_to<P: Platform>(eng: &mut Engine<P>, shared: &Shared, speed: Option<f64>) {
+    shared.update(|out| eng.publish(out, speed));
 }
 
 fn run<P, F>(
     factory: F,
     cfg: RunConfig,
     audio: Option<AudioSink>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     rx: Receiver<Command>,
     gdb: Option<GdbListener>,
 ) where
@@ -1214,19 +1317,19 @@ fn run<P, F>(
     F: FnMut(Start) -> Result<P, PlatformError> + 'static,
 {
     // Building a board reads its images and can take seconds; say so meanwhile.
-    if let Ok(mut out) = shared.lock() {
+    shared.update(|out| {
         out.status.message = "starting the platform".into();
         // the factory may name its phases itself (the window's: `src/bin/emu-xy-gui.rs`)
         out.status.startup = Some(Startup::new("Starting the emulator", ""));
-    }
+    });
     let mut factory = factory;
     let p = match factory(Start::First) {
         Ok(p) => p,
         Err(e) => {
-            if let Ok(mut out) = shared.lock() {
+            shared.update(|out| {
                 out.status.stopped = Some(format!("platform did not start: {e}"));
                 out.status.startup = None;
-            }
+            });
             return;
         }
     };
@@ -1244,7 +1347,7 @@ fn run<P, F>(
 pub struct Driver<P: Platform> {
     pub(crate) eng: Engine<P>,
     rx: Receiver<Command>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     pacer: Cushion,
     meter: SpeedMeter,
     last_pub: Option<Instant>,
@@ -1265,7 +1368,7 @@ impl<P: Platform> Driver<P> {
     pub fn new(
         eng: Engine<P>,
         rx: Receiver<Command>,
-        shared: Arc<Mutex<Published>>,
+        shared: Arc<Shared>,
         gdb: Option<GdbListener>,
     ) -> Driver<P> {
         let poll = Duration::from_nanos(eng.cfg.slice_ns.max(1));
@@ -1404,7 +1507,12 @@ impl<P: Platform> Driver<P> {
         if !self.eng.running() {
             self.meter.reset();
             self.publish(None);
-            match self.rx.recv_timeout(self.publish_every) {
+            // a GDB client is looked for at each pass
+            let wait = match self.gdb {
+                Some(_) => self.publish_every,
+                None => self.publish_every.max(STANDING_EVERY),
+            };
+            match self.rx.recv_timeout(wait) {
                 Ok(c) => {
                     if !self.handle(c) {
                         return false;
@@ -1454,6 +1562,69 @@ mod tests {
     use super::*;
     use crate::fake::FakePlatform;
     use std::sync::mpsc::channel;
+
+    /// Whoever waits is woken by a change, sees each once, and is never left behind by a
+    /// restart that puts a fresh `Published` in place.
+    #[test]
+    fn a_change_wakes_who_waits_for_it() {
+        let s = Arc::new(Shared::default());
+        assert!(s.wait(0, Duration::from_millis(1)).is_none(), "no change");
+        let waiter = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let p = s.wait(0, Duration::from_secs(20)).expect("woken");
+                (p.seq, p.status.message.clone())
+            })
+        };
+        s.update(|p| p.status.message = "one".into());
+        assert_eq!(waiter.join().unwrap(), (1, "one".to_string()));
+        s.update(|p| *p = Published::default());
+        let p = s.wait(1, Duration::ZERO).expect("the restart is a change");
+        assert_eq!((p.seq, p.status.message.as_str()), (2, ""));
+    }
+
+    /// A still picture is published as the frame it already is, a new one as another; the
+    /// monitors' numbers are read again only when due, or while the guest stands still.
+    #[test]
+    fn a_still_picture_is_not_copied_again() {
+        let mut e = Engine::new(FakePlatform::new(), RunConfig::default(), None);
+        let mut out = Published::default();
+        e.publish(&mut out, None);
+        let (f, m) = (out.frame.clone().unwrap(), out.metrics.clone().unwrap());
+        let mut still = Frame::clone(&f);
+        still.te_pulses += 1;
+        assert!(still.same_picture(&f), "a TE pulse is not a picture");
+        still.pixels[7] ^= 1;
+        assert!(!still.same_picture(&f));
+        e.publish(&mut out, None);
+        assert!(Arc::ptr_eq(&f, out.frame.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&m, out.metrics.as_ref().unwrap()));
+        e.handle(Command::TogglePause);
+        e.publish(&mut out, None);
+        assert!(!Arc::ptr_eq(&m, out.metrics.as_ref().unwrap()));
+        // what the window shows is another platform's now
+        out.frame = Some(Arc::new(still));
+        e.publish(&mut out, None);
+        assert_eq!(out.frame.as_deref(), Some(&*f));
+    }
+
+    #[test]
+    fn a_state_is_the_same_while_only_its_figures_move() {
+        let a = Status::default();
+        let moved = Status {
+            guest_ns: 5,
+            speed: Some(1.0),
+            inputs: 3,
+            audio_fill_ms: 80.0,
+            ..a.clone()
+        };
+        assert!(a.same_state(&moved));
+        let paused = Status {
+            paused: true,
+            ..a.clone()
+        };
+        assert!(!a.same_state(&paused));
+    }
 
     /// A storage edit stops the machine (no restart): it stays stopped, through a pause
     /// toggle, until the platform is replaced (the Refresh's restart).
@@ -1576,7 +1747,6 @@ mod tests {
         assert!(out.iter().any(|s| s[0] != 0.0));
         let mut p = Published::default();
         e.publish(&mut p, Some(0.5));
-        assert_eq!(p.frame_seq, 1);
         assert!(p.frame.is_some());
         assert_eq!(p.leds[3] & 0x80ff, 0x80ff);
         assert_eq!(p.status.inputs, 1);
@@ -1608,7 +1778,7 @@ mod tests {
 
     #[test]
     fn thread_runs_unthrottled_and_quits() {
-        let shared = Arc::new(Mutex::new(Published::default()));
+        let shared = Arc::new(Shared::default());
         let (tx, rx) = channel();
         let cfg = RunConfig {
             throttled: false,
@@ -1634,7 +1804,7 @@ mod tests {
         let p = shared.lock().unwrap();
         assert!(p.status.guest_ns >= 50_000_000);
         assert_eq!(p.status.inputs, 1);
-        assert!(p.frame_seq > 0);
+        assert!(p.seq > 0);
     }
 
     /// A factory still building the platform (the window's `--precompile`) sees a Quit, or the
@@ -1643,7 +1813,7 @@ mod tests {
     #[test]
     fn a_quit_reaches_a_factory_still_building_the_platform() {
         for close in [false, true] {
-            let shared = Arc::new(Mutex::new(Published::default()));
+            let shared = Arc::new(Shared::default());
             let (tx, rx) = channel();
             let cfg = RunConfig::default();
             let quit = cfg.quit.clone();
@@ -1689,7 +1859,7 @@ mod tests {
             ring: ring.clone(),
             rate: 48_000,
         };
-        let shared = Arc::new(Mutex::new(Published::default()));
+        let shared = Arc::new(Shared::default());
         let (tx, rx) = channel();
         let cfg = RunConfig {
             publish_every: Duration::from_millis(5),
@@ -1881,7 +2051,7 @@ mod tests {
 
     #[test]
     fn a_platform_that_fails_to_start_is_reported() {
-        let shared = Arc::new(Mutex::new(Published::default()));
+        let shared = Arc::new(Shared::default());
         let (_tx, rx) = channel::<Command>();
         let h = spawn(
             |_| -> Result<FakePlatform, _> { Err(PlatformError::Failed("no images".into())) },

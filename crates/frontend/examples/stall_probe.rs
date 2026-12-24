@@ -29,7 +29,7 @@ use frontend::os::{load_board_file, OsPlatform};
 use frontend::pacing::lead_frames;
 use frontend::platform::{Frame, Input, Platform, PlatformError, Power, LEDS};
 use frontend::ring::Ring;
-use frontend::runner::{self, AudioSink, Command, Engine, Published, RunConfig};
+use frontend::runner::{self, AudioSink, Command, Engine, RunConfig, Shared};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -267,7 +267,7 @@ fn paced(board: &str, o: &Paced) {
         audio_lead: Duration::from_millis(o.lead_ms),
         ..RunConfig::default()
     };
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel::<Command>();
     // the consumer starts with the window's audio device, before the board is built
     let stop = Arc::new(AtomicBool::new(false));

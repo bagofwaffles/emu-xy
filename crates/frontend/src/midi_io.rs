@@ -1,10 +1,8 @@
-//! MIDI ports through midir, opened only at run time. Input messages go to a channel as raw
-//! bytes (the window maps them with [`crate::keymap::Mapper::midi`] and stamps them by sending
-//! them to the emulation thread). Output is a stub: the window forwards whatever the platform's
+//! MIDI ports through midir, opened only at run time. Input messages go to a callback as raw
+//! bytes, on the thread they arrive on (the window's maps them with
+//! [`crate::keymap::Mapper::midi`] and sends them to the emulation thread). Output is a stub: the window forwards whatever the platform's
 //! [`crate::platform::Platform::pull_midi_out`] yields (the fake and the OS platform yield nothing;
 //! the guest's USB MIDI comes through `Platform::pull_usb_midi`).
-
-use std::sync::mpsc::Sender;
 
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
@@ -74,10 +72,10 @@ pub fn port_names() -> Result<(Vec<String>, Vec<String>), String> {
 }
 
 /// Connect every input port whose name contains `filter` (all when `None`); each message is
-/// sent to `tx`. Returns the open connections with their names (dropping one closes it).
+/// given to `on_in`. Returns the open connections with their names (dropping one closes it).
 pub fn open_inputs(
     filter: Option<&str>,
-    tx: &Sender<Vec<u8>>,
+    on_in: impl Fn(&[u8]) + Clone + Send + 'static,
 ) -> Result<Vec<(String, MidiInputConnection<()>)>, String> {
     let n = MidiInput::new(CLIENT)
         .map_err(|e| e.to_string())?
@@ -93,15 +91,8 @@ pub fn open_inputs(
         if own(&name) || !matches(&name, filter) {
             continue;
         }
-        let tx = tx.clone();
-        match mi.connect(
-            &port,
-            "emu-xy-in",
-            move |_us, msg, _| {
-                let _ = tx.send(msg.to_vec());
-            },
-            (),
-        ) {
+        let on_in = on_in.clone();
+        match mi.connect(&port, "emu-xy-in", move |_us, msg, _| on_in(msg), ()) {
             Ok(c) => conns.push((name, c)),
             Err(e) => eprintln!("emu-xy-gui: MIDI in {name}: {e}"),
         }

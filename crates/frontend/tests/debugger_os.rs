@@ -296,8 +296,8 @@ fn unused_watchpoints_change_nothing_and_a_used_one_stops_the_guest() {
 /// clean boot.
 #[test]
 fn a_reload_is_a_clean_boot_with_the_breakpoints_kept() {
-    use frontend::runner::{Command, Driver, Engine, Published, RunConfig, Start};
-    use std::sync::{mpsc::channel, Arc, Mutex};
+    use frontend::runner::{Command, Driver, Engine, RunConfig, Shared, Start};
+    use std::sync::{mpsc::channel, Arc};
     let Some((images, tools)) = inputs() else {
         eprintln!(
             "SKIPPED: needs OPXY_IMAGES with opxy_flash.bin, blackfin/bin/os.ldr and ../tools"
@@ -314,7 +314,7 @@ fn a_reload_is_a_clean_boot_with_the_breakpoints_kept() {
     let build = move |_: Start| OsPlatform::new(&f);
     let first = build(Start::First).expect("board");
     let eng = Engine::new(first, cfg.clone(), None);
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let mut d = Driver::new(eng, rx, shared, None).with_builder(Box::new(build));
     use frontend::debug::DebugCommand as D;
     for (core, addr) in [(0, NOWHERE), (1, NOWHERE + 2)] {

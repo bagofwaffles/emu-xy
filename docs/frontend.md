@@ -186,14 +186,16 @@ Unix socket in the temporary directory, removed once the emulator has connected.
 process builds the board, runs the emulation thread (`runner`, unchanged) and owns the audio
 device, so pacing on the audio ring's fill works as in one process; the window process has the window,
 the keyboard, the mouse and MIDI (MIDI in becomes inputs there; the guest's MIDI out arrives in
-the snapshots). `--single-process` puts the emulator on a thread of the window's process; on
+the snapshots and goes to the ports from the thread that waits for them, whatever the window is
+doing). `--single-process` puts the emulator on a thread of the window's process; on
 other platforms that is the only way.
 
 - **Messages** (`wire.rs`): the window sends the same `Command`s as the in-process channel
   (inputs in the input-script format, which round-trips every input); the emulator sends the
-  same `Published` snapshot as the in-process mutex, at most every 4 ms, the frame only when it
-  changed (about 300 KiB, at the 60 Hz publish rate about 18 MiB/s over the socket), plus the
-  audio device's figures for the panel. A message is a `u32` length and its bytes; both ends are
+  same `Published` snapshot as the in-process one (`runner::Shared`) each time the emulation
+  thread publishes (about 60 Hz), plus the audio device's figures for the panel. The frame (about
+  300 KiB) goes only when the picture changed, and the monitors' numbers when they were read
+  again; a window that attaches gets both at once. A message is a `u32` length and its bytes; both ends are
   one build, so the format is not versioned.
 - **Ending:** closing the window sends Quit and waits for the emulator process, which saves the
   code cache as the thread did (during `--precompile`'s pass it cancels the pass and ends at
@@ -486,13 +488,14 @@ points to device pixels before hit-testing, so a click lands on the same key at 
 The face is a texture at one texel per device pixel, drawn nearest; the glass's picture is the
 display shrunk on the CPU by the area-weighted filter (`view::blit_resized`).
 
-The window paints when something it shows changes: a waker thread looks at what the emulator
-published every 8 ms and asks for a repaint when a new frame or LED state is there (so the
-window paints at the display's frame rate, about 60 a second while the OS animates), the panel's
-values are rebuilt ten times a second while the guest runs, blinking LEDs ask for a repaint every
-50 ms, and input repaints as it comes. Textures are uploaded only when their picture changed:
+The window paints when something it shows changes: a waker thread waits for what the emulator
+publishes and asks for a repaint when the picture, an LED or the emulator's state (paused,
+stopped, a message) is new (so the window paints at the display's frame rate, about 60 a second
+while the OS animates, and not for a still screen), the shown tab's values are rebuilt ten times a
+second while the guest runs, blinking LEDs ask for a repaint every 50 ms, and input repaints as it
+comes. A paused guest is published eight times a second and after each command. Textures are uploaded only when their picture changed:
 the face when its look does (an LED, a key held, a knob, the legend, the selection, the size),
-the glass and the display when a frame arrives (`gui::face_view`, test
+the glass and the display (when it is under the face) when the picture does (`gui::face_view`, test
 `the_column_uploads_only_what_changed`).
 
 ### Assets
@@ -564,10 +567,9 @@ the panel's buttons: Restart and Restart into bootloader ("Restart and the bootl
 Screenshot, Window shot and Record video ("Screenshots and video"), Edit key map ("The key
 editor"), the last file saved and the hotkeys; a click on a button does what its hotkey does, a
 greyed one nothing. The cores' blocks stand side by side, master left. Values refresh ten times
-a second, histories (30 s, four samples a second) as they come; the graphs slide left every
-frame by the time since their newest sample (`gui::panel::graph_shift`, held at two samples
-when sampling stops), the newest value carried to the right edge, so they move as smoothly as
-the level bars, and the window repaints at the display's rate while they do. The content is the panel model
+a second, histories (30 s, four samples a second) as they come; the graphs slide left about 30
+times a second, by the time since their newest sample (`gui::panel::graph_shift`, held at two samples
+when sampling stops), the newest value carried to the right edge, less than a pixel a step. The content is the panel model
 (`ui::panel_with`: sections of rows, `ui::Section`, `ui::Row`), which `gui::panel` draws: text
 rows painted in one line each, graphs, level bars, the trace and the Timeline painted, buttons
 as egui buttons.
@@ -585,7 +587,7 @@ as egui buttons.
 | Display | panel | on / off / sleeping, the panel's TE pulse count, its MADCTL (`devices::display::Frame`) |
 | | in the face | the display in the face's glass: `1:1, 480 x 222` when one display pixel is one device pixel (`2:1`, `1:2` at twice and half), else the scale it is filtered to (`0.38, 183 x 85`) |
 | | under the face | `off (Ctrl+Z)`, or the zoom of the enlarged display under the face and its size in points (`1.5x, 720 x 333`); the zoom set when a small window shows a lower one (`1x (2x set), 480 x 222`; a fit below 1x as `0.59x (1.5x set), …`); `filtered` when the zoom is not a whole number of device pixels (1.5x at density 1), so the resize filter draws it rather than pixel replication; the picture itself is in the left column ("The window") |
-| CPU, per core | load | the share of guest time the core spent executing rather than idle over the last publish interval: cycles executed (`bus::MachineStats::executed`, the machine's count, idle excluded) over the guest time elapsed times the core's clock; the graph is each quarter second's share |
+| CPU, per core | load | the share of guest time the core spent executing rather than idle over the last reading's interval (about 64 ms): cycles executed (`bus::MachineStats::executed`, the machine's count, idle excluded) over the guest time elapsed times the core's clock; the graph is each quarter second's share |
 | | instr / s | guest instructions per guest second and per host (wall) second (`Cpu::instructions`) |
 | | pc, mode | the pc; user or supervisor (IPEND clear but for bit 4, or not; PRM, Events and Interrupts), the highest-priority event in service (IVG15, IVTMR, ...), and idle when the core executed IDLE |
 | | where | the places the core was most often over the last second, as many as the panel's height leaves room for (at least 5, at most 24, fitted each frame to the room the Monitors tab has, `gui::window::fit`; the same number for both cores, blank rows when there are fewer places; a place with no samples is not shown, one under one percent shows `<1 %`): one sample per 1 ms slice (1000 samples, "Where samples" below), counted by function when the board file names functions (`[names] functions` and `[os] functions`, merged, then the functions of `[names] elf`, whose names win at a shared address; the nearest named entry at or below the pc, within the function's size when an ELF symbol gives one, else within 64 KiB), shown as `name+0x194`, the offset of the pc sampled most often under it (a table's names carry no sizes, so a large offset may be another, unnamed function; a pc past a sized function's end is counted by address; a name too long for the row is cut, the offset never), and by address otherwise (sampled addresses no name covers, each within 128 bytes of the next, are one place, shown as its lowest and highest sampled address: `8d01ba44..8d01bab6`, so a loop in unnamed code is one line); `(idle)` for a core in the Idle state; `(woken)` for one executing in a stretch too short to see a pc of. On a steady workload the `(idle)` share agrees with one less the load within a few points |
@@ -625,7 +627,8 @@ Heap usage is firmware-specific and not shown; a watch on the allocator's own co
 generic way to see it.
 
 Where the numbers come from: `metrics::Metrics`, plain data the platform fills on the emulation
-thread at each publish (about 60 Hz; `Platform::metrics`, `runner::Published::metrics`) from
+thread at every fourth publish (`runner::METRICS_EVERY`, about 15 a second, and each one while
+the guest stands still; `Platform::metrics`, `runner::Published::metrics`) from
 read-only accessors, and the pc samples the platform takes in each slice. Rates and
 histories are computed on the window's thread (`metrics::Monitor`). Nothing changes what the
 guest does: no hook is installed (the board stays on `Observers::NONE`), no wall-clock time is
@@ -1165,7 +1168,12 @@ taken, no after running on, yes after the restore).
 The emulation has its own thread; the window never waits for it. The panel's Run section
 shows guest time and the measured speed as a fraction of real time (over the last second; `-`
 while paused), with its 30 s history. Inputs apply at the next slice
-boundary (1 ms of guest time).
+boundary (1 ms of guest time). A key that plays the unit is sent as the window's event loop gets
+it, and MIDI in from the thread it arrives on. (The event loop stands while the window paints
+and waits for the display's refresh, so a key can come up to a refresh late while something
+moves every frame, as the meter does; MIDI does not. A hotkey,
+and a key for the panel or typed after one the window has not yet dealt with, is handled at the
+window's next frame, so the order of the keys holds.)
 
 On an Apple M1 Pro the OS board runs at about real time, with little margin.
 

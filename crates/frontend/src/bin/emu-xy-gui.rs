@@ -10,11 +10,13 @@
 //! (`frontend::remote`; the audio device is that process's), or with `--single-process` on a
 //! thread of this one. See `--help` and `docs/frontend.md`, "Two processes".
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,7 +51,7 @@ use frontend::os::{load_board_file, OsPlatform};
 use frontend::platform::PlatformError;
 use frontend::platform::LEDS;
 use frontend::runner::{
-    self, AudioSink, Command, CommandLink, Published, RunConfig, Start, Startup,
+    self, AudioSink, Command, CommandLink, Published, RunConfig, Shared, Start, Startup,
 };
 use frontend::settings::{self, Category, Change, Key, MidiIn, Prefs, Settings};
 use frontend::storage::StorageCommand;
@@ -719,7 +721,7 @@ fn run(t0: Instant) -> Result<(), String> {
         print!("{}", map.to_text());
         return Ok(());
     }
-    let mapper = Mapper::new(map);
+    let mapper = Arc::new(Mutex::new(Mapper::new(map)));
     // read here, so that a bad script fails before the window opens
     let script = args.ui_script.as_deref().map(Script::load).transpose()?;
     let note = (!bad_settings.is_empty()).then(|| {
@@ -728,7 +730,7 @@ fn run(t0: Instant) -> Result<(), String> {
         (m, Instant::now())
     });
 
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel::<Command>();
     // every sender of commands goes through the link, which a restart points at the new emulator
     let link = CommandLink::new(tx);
@@ -808,11 +810,17 @@ fn run(t0: Instant) -> Result<(), String> {
     // MIDI on its own thread: CoreMIDI's set-up takes about 0.6 s, at times several seconds,
     // and the window (and a fast start's first frame) does not wait for it; the ports join
     // the loop when they are open.
-    let (midi_tx, midi_rx) = channel::<Vec<u8>>();
+    let (shown, midi_shown) = channel::<Input>();
+    let midi_in = MidiKeys {
+        mapper: mapper.clone(),
+        link: link.clone(),
+        shown,
+        window: Default::default(),
+    };
     let midi_open = Some(spawn_midi(
         MidiWant::new(&args, prefs.now()),
         Midi::default(),
-        midi_tx.clone(),
+        midi_in.clone(),
         link.clone(),
     )?);
 
@@ -864,6 +872,7 @@ fn run(t0: Instant) -> Result<(), String> {
     }
     let outcome = script.as_ref().map(Script::outcome);
     let gui = Gui {
+        ctx: None,
         args,
         t0,
         link,
@@ -882,24 +891,20 @@ fn run(t0: Instant) -> Result<(), String> {
         user_map,
         saved_at,
         record_path,
-        midi_tx,
-        midi_rx,
+        midi_in,
+        midi_shown,
         midi_open,
         midi_again: false,
         midi_ports: Default::default(),
         ports_asked: false,
-        midi: Some(Midi::default()),
+        midi: Arc::new(Mutex::new(Some(Midi::default()))),
         opts,
         geo,
         board_name,
         title: String::new(),
         start: Instant::now(),
         screen: vec![0u32; (view::UI_W * view::UI_H) as usize],
-        enlarged: (
-            view::UI_W,
-            view::UI_H,
-            vec![0u32; (view::UI_W * view::UI_H) as usize],
-        ),
+        enlarged: None,
         mon: Monitor::new(),
         meter: MeterView::new(),
         meter_shown: meter_shown.clone(),
@@ -908,7 +913,10 @@ fn run(t0: Instant) -> Result<(), String> {
         last_hit: None,
         phase_clock: Default::default(),
         last_frame: None,
-        seen_seq: 0,
+        picture: 0,
+        te_pulses: 0,
+        seen_seq: u64::MAX,
+        metrics: None,
         held: HashSet::new(),
         snap: Published::default(),
         redraw: true,
@@ -932,6 +940,7 @@ fn run(t0: Instant) -> Result<(), String> {
         debugger: Vec::new(),
         keys_sections: Vec::new(),
         lines_at: Instant::now() - Duration::from_secs(1),
+        lines_of: None,
         where_n: ui::WHERE_MIN,
         asm_lines: debugger::ASM_BEFORE + debugger::ASM_AFTER,
         column: FaceView::new(),
@@ -968,7 +977,7 @@ fn run_window(
     gui: Gui,
     keys: Keys,
     size: (u32, u32),
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     [stop_waker, meter_shown]: [Arc<std::sync::atomic::AtomicBool>; 2],
 ) -> Result<(), String> {
     let mut builder = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event();
@@ -993,31 +1002,38 @@ fn run_window(
         renderer: eframe::Renderer::Glow,
         ..eframe::NativeOptions::default()
     };
-    let scale = gui.geo.ui;
+    let (scale, midi) = (gui.geo.ui, gui.midi.clone());
+    let gui = Rc::new(RefCell::new(gui));
+    let view = Window(gui.clone());
     let app = eframe::create_native(
         "emu-xy",
         options,
         Box::new(move |cc| {
-            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-            let mut gui = gui;
+            {
+                let mut gui = view.0.borrow_mut();
+                gui.ctx = Some(cc.egui_ctx.clone());
+                let _ = gui.midi_in.window.set(cc.egui_ctx.clone());
+            }
             frontend::gui::install_fonts(&cc.egui_ctx);
             frontend::gui::style(&cc.egui_ctx, scale);
-            spawn_waker(cc.egui_ctx.clone(), shared, stop_waker, meter_shown);
+            spawn_waker(cc.egui_ctx.clone(), shared, midi, stop_waker, meter_shown);
             // a script finds its menus in the window
             #[cfg(target_os = "macos")]
             if !scripted {
+                let mut gui = view.0.borrow_mut();
                 let tree = gui.menu_tree();
                 match frontend::gui::native_menu::NativeMenu::new(&tree, cc.egui_ctx.clone()) {
                     Ok(m) => gui.native_menu = Some(m),
                     Err(e) => eprintln!("emu-xy-gui: {e}; the menus are in the window"),
                 }
             }
-            Ok(Box::new(gui))
+            Ok(Box::new(view))
         }),
         &event_loop,
     );
     let mut host = RawKeys {
         app,
+        gui,
         keys,
         scripted,
         mods: winit::keyboard::ModifiersState::empty(),
@@ -1044,10 +1060,23 @@ enum KeyIn {
 /// egui merges the keypad's digits into the digit row's and has no Shift key alone).
 struct RawKeys<'a> {
     app: eframe::EframeWinitApplication<'a>,
+    gui: Rc<RefCell<Gui>>,
     keys: Keys,
     /// The keys come from a script: the computer's are left out.
     scripted: bool,
     mods: winit::keyboard::ModifiersState,
+}
+
+impl RawKeys<'_> {
+    /// A key that plays the unit goes to it now; the others wait for the window's next frame,
+    /// and so does all that comes after one that waits.
+    fn key(&mut self, k: KeyIn) {
+        let Ok(mut q) = self.keys.lock() else { return };
+        let now = q.is_empty() && self.gui.try_borrow_mut().is_ok_and(|mut g| g.key_now(&k));
+        if !now {
+            q.push_back(k);
+        }
+    }
 }
 
 impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
@@ -1067,22 +1096,16 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event: k, .. } => {
                 if let Some(name) = frontend::hostkeys::name_of(k.physical_key) {
-                    if let Ok(mut q) = self.keys.lock() {
-                        q.push_back(KeyIn::Key(RawKey {
-                            name,
-                            down: k.state == ElementState::Pressed,
-                            repeat: k.repeat,
-                            ctrl: self.mods.control_key(),
-                            shift: self.mods.shift_key(),
-                        }));
-                    }
+                    self.key(KeyIn::Key(RawKey {
+                        name,
+                        down: k.state == ElementState::Pressed,
+                        repeat: k.repeat,
+                        ctrl: self.mods.control_key(),
+                        shift: self.mods.shift_key(),
+                    }));
                 }
             }
-            WindowEvent::Focused(false) => {
-                if let Ok(mut q) = self.keys.lock() {
-                    q.push_back(KeyIn::Unfocused);
-                }
-            }
+            WindowEvent::Focused(false) => self.key(KeyIn::Unfocused),
             _ => {}
         }
         self.app.window_event(el, id, event);
@@ -1126,12 +1149,31 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
     }
 }
 
+/// The window as eframe has it; the raw keys ([`RawKeys`]) have it too.
+struct Window(Rc<RefCell<Gui>>);
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.borrow_mut().ui(ui);
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.0.borrow_mut().raw_input(ctx, raw);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.0.borrow_mut().finish();
+    }
+}
+
 /// The window's state between frames.
 struct Gui {
+    /// The window's egui, once it is open.
+    ctx: Option<egui::Context>,
     args: Args,
     t0: Instant,
     link: CommandLink,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     /// `None` once [`Gui::finish`] has run.
     emu: Option<Emu>,
     /// What the master boots (`None`: no board, the fake platform), and waffle-boot's download
@@ -1151,16 +1193,17 @@ struct Gui {
     /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
     stop_shown: bool,
     audio: Option<AudioOut>,
-    mapper: Mapper,
+    mapper: Arc<Mutex<Mapper>>,
     user_map: Option<PathBuf>,
     saved_at: String,
     record_path: PathBuf,
-    midi_tx: Sender<Vec<u8>>,
-    midi_rx: Receiver<Vec<u8>>,
+    midi_in: MidiKeys,
+    /// The inputs MIDI made, sent already: for the face.
+    midi_shown: Receiver<Input>,
     midi_open: Option<JoinHandle<Midi>>,
     /// The MIDI settings changed while the ports were being opened: open them again.
     midi_again: bool,
-    midi: Option<Midi>,
+    midi: Arc<Mutex<Option<Midi>>>,
     /// The computer's MIDI inputs, for the Settings tab (looked at on a thread when its page
     /// is opened).
     midi_ports: Arc<Mutex<Option<Vec<String>>>>,
@@ -1171,7 +1214,7 @@ struct Gui {
     title: String,
     start: Instant,
     screen: Vec<u32>,
-    enlarged: (u32, u32, Vec<u32>),
+    enlarged: Option<(u32, u32, Vec<u32>)>,
     mon: Monitor,
     meter: MeterView,
     /// The Audio section is on screen (the waker wakes the window for the meter only then).
@@ -1187,8 +1230,13 @@ struct Gui {
     last_hit: Option<(u8, u32)>,
     /// When the start-up card's phase began (`frontend::gui::startup`).
     phase_clock: frontend::gui::startup::PhaseClock,
-    last_frame: Option<devices::display::Frame>,
+    last_frame: Option<Arc<devices::display::Frame>>,
+    /// Counts the pictures `last_frame` had.
+    picture: u64,
+    te_pulses: u64,
+    /// The snapshot looked at last ([`Published::seq`]), and its monitors' numbers.
     seen_seq: u64,
+    metrics: Option<Arc<frontend::metrics::Metrics>>,
     held: HashSet<String>,
     snap: Published,
     redraw: bool,
@@ -1219,6 +1267,8 @@ struct Gui {
     debugger: Vec<ui::Section>,
     keys_sections: Vec<ui::Section>,
     lines_at: Instant,
+    /// The tab they are of (`None`: the panel is closed).
+    lines_of: Option<Tab>,
     /// Each core's "where" list's length and the Code listing's, fitted to the panel.
     where_n: usize,
     asm_lines: usize,
@@ -1248,15 +1298,15 @@ struct Gui {
     stop_waker: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl eframe::App for Gui {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl Gui {
+    /// A frame.
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.quitting {
             return;
         }
         let mut actions = Vec::new();
-        let mut inputs = Vec::new();
-        let mut quit = self.before(&ctx, &mut inputs, &mut actions);
+        let mut quit = self.before(&ctx, &mut actions);
         self.poll_download();
         let tab = self.tab();
         let note = self.dbg.note.clone();
@@ -1267,13 +1317,15 @@ impl eframe::App for Gui {
                 .copied()
                 .unwrap_or("core")
         );
-        let help = self.help_on.then(|| ui::help_lines(&self.mapper.map));
+        let help = self
+            .help_on
+            .then(|| ui::help_lines(&lock(&self.mapper).map));
         let (message, mcolor) = self.message();
         let hint = self.emu.as_mut().and_then(Emu::hint);
         let attached = self.emu.as_ref().is_some_and(Emu::attached);
         let d = self.density(&ctx);
         let (legend, selected, blink_on) = self.face_look(&ctx);
-        let volume = self.mapper.knob(face::VOLUME).unwrap_or(0);
+        let volume = lock(&self.mapper).knob(face::VOLUME).unwrap_or(0);
         let fs = FaceState {
             leds: &self.snap.leds,
             blink_on,
@@ -1284,14 +1336,17 @@ impl eframe::App for Gui {
             selected,
         };
         // a new picture when a frame arrives or the view's switches change
-        let seq = self.seen_seq
+        let seq = self.picture
             ^ (u64::from(self.opts.swap_rb) << 62)
             ^ (u64::from(self.opts.invert) << 61)
             ^ (u64::from(self.opts.orientation == Orientation::Panel) << 60);
         let col = face_view::Column {
             face: &fs,
             screen: &self.screen,
-            enlarged: (self.enlarged.0, self.enlarged.1, &self.enlarged.2),
+            enlarged: match &self.enlarged {
+                Some((w, h, px)) => (*w, *h, px),
+                None => (view::UI_W, view::UI_H, &self.screen),
+            },
             seq,
         };
         let startup_elapsed = self
@@ -1383,13 +1438,10 @@ impl eframe::App for Gui {
         self.storage_poll();
         self.fit(drawn.spare);
         self.display_lay = Some(lay);
+        let mut inputs = Vec::new();
         self.mouse(&ctx, drawn.column, &lay, &mut inputs);
         for i in inputs {
-            self.face_in.note(&i);
-            if let (Some(s), Input::Key { down: true, .. }) = (&mut self.script, &i) {
-                s.note_press();
-            }
-            self.send(Command::Input(i));
+            self.input(i);
         }
         if self.script.as_ref().is_some_and(Script::wants_shot) {
             actions.push(PanelButton::ShotWindow);
@@ -1413,22 +1465,33 @@ impl eframe::App for Gui {
             self.title = t;
         }
         // the panel's values at ten a second while the guest runs (the waker thread wakes the
-        // window for each new frame); a note goes after 5 s
-        if self.snap.status.stopped.is_none() || self.note.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        // window for a new picture or state); no slower than the graphs' samples can stand
+        // when they are not on screen; a note goes after 5 s
+        let shown = self.geo.panel && tab == Tab::Monitors;
+        let status = &self.snap.status;
+        if status.stopped.is_none() || self.note.is_some() {
+            let values = shown || (self.geo.panel && tab == Tab::Debugger);
+            ctx.request_repaint_after(Duration::from_millis(match values {
+                true => 100,
+                false if status.paused => 250,
+                false => 125,
+            }));
         }
         // the meter at the display's rate while it shows something moving (signal, a fall, a
-        // hold, a lit clip box) and is on screen; still when silent
-        let shown = self.geo.panel && tab == Tab::Monitors;
+        // hold, a lit clip box) and is on screen; still when silent. The delay holds it to a
+        // rate when the display is asleep and does not.
         self.meter_shown
             .store(shown, std::sync::atomic::Ordering::Relaxed);
-        // and the graphs, which slide every frame while the guest runs
-        if shown && (self.meter.active(ui::LEVEL_FLOOR_DB) || self.graphs_moving()) {
-            ctx.request_repaint();
+        if shown && self.meter.active(ui::LEVEL_FLOOR_DB) {
+            ctx.request_repaint_after(Duration::from_millis(4));
+        } else if shown && self.graphs_moving() {
+            // the graphs slide less than a pixel in a 30th of a second
+            ctx.request_repaint_after(GRAPH_STEP);
         }
     }
 
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    /// The input of the next frame, before egui has it.
+    fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(s) = &mut self.script {
             let keys = s.feed(ctx, raw);
             if let Ok(mut q) = self.keys.lock() {
@@ -1468,12 +1531,6 @@ impl eframe::App for Gui {
         });
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.finish();
-    }
-}
-
-impl Gui {
     fn refresh(&mut self) {
         self.lines_at = Instant::now() - Duration::from_secs(1);
     }
@@ -1515,9 +1572,9 @@ impl Gui {
             self.midi_again = true;
             return;
         }
-        let have = self.midi.take().unwrap_or_default();
+        let have = lock(&self.midi).take().unwrap_or_default();
         let want = MidiWant::new(&self.args, self.desk.prefs.now());
-        match spawn_midi(want, have, self.midi_tx.clone(), self.link.clone()) {
+        match spawn_midi(want, have, self.midi_in.clone(), self.link.clone()) {
             Ok(h) => self.midi_open = Some(h),
             Err(e) => self.note = Some((e, Instant::now())),
         }
@@ -1549,6 +1606,75 @@ impl Gui {
 
     fn send(&self, c: Command) {
         self.link.send(c);
+    }
+
+    /// An input for the unit, shown on the face.
+    fn input(&mut self, i: Input) {
+        self.face_in.note(&i);
+        if let (Some(s), Input::Key { down: true, .. }) = (&mut self.script, &i) {
+            s.note_press();
+        }
+        self.send(Command::Input(i));
+    }
+
+    /// A key as it comes from the system, between frames: when it plays the unit (as
+    /// [`Gui::keyboard`] would have it at the next frame) it is sent, or let go, now. False when
+    /// it is the frame's: a hotkey, or a key the panel has the use of.
+    fn key_now(&mut self, k: &KeyIn) -> bool {
+        let k = match k {
+            KeyIn::Key(k) => k,
+            KeyIn::Unfocused => {
+                self.let_go();
+                return true;
+            }
+        };
+        if k.down {
+            // the system's repeats are the command line's alone
+            if k.repeat && !self.dbg.focused {
+                return true;
+            }
+            let on_page = self.on_settings() && self.ctx.as_ref().is_some_and(page::has_keyboard);
+            if !self.plays(k, on_page) {
+                return false;
+            }
+        }
+        self.key_to_unit(k);
+        true
+    }
+
+    /// Whether the key `k` pressed now is the unit's, with the Settings page's controls having
+    /// the keyboard or not (`on_page`).
+    fn plays(&self, k: &RawKey, on_page: bool) -> bool {
+        let page = self.on_settings() && page::takes_key(on_page, k.name == "Tab", k.ctrl);
+        let mac = cfg!(target_os = "macos");
+        !page
+            && !storage_keys::takes(self.browser_keys(), k.name, k.ctrl, k.shift, mac)
+            && ui::route_key(k.name, k.ctrl, k.shift, self.dbg.focused, self.editor.on)
+                == ui::KeyRoute::Device
+    }
+
+    /// The unit's key `k`: down, or up when it was down.
+    fn key_to_unit(&mut self, k: &RawKey) {
+        if !k.down && !self.held.remove(k.name) {
+            return;
+        }
+        let i = lock(&self.mapper).host_key(k.name, k.down);
+        if let Some(i) = i {
+            if k.down {
+                self.held.insert(k.name.to_string());
+            }
+            self.input(i);
+        }
+    }
+
+    /// The unit's held keys are let go: the keyboard is another's now.
+    fn let_go(&mut self) {
+        for name in std::mem::take(&mut self.held) {
+            let i = lock(&self.mapper).host_key(&name, false);
+            if let Some(i) = i {
+                self.input(i);
+            }
+        }
     }
 
     /// Whether the computer's keys are the file browser's now, not the unit's.
@@ -1594,12 +1720,7 @@ impl Gui {
 
     /// Before the chrome is drawn: the keys, MIDI, the emulator's snapshot, the panel's
     /// sections (ten times a second), a window shot. Returns whether to quit.
-    fn before(
-        &mut self,
-        ctx: &egui::Context,
-        inputs: &mut Vec<Input>,
-        actions: &mut Vec<PanelButton>,
-    ) -> bool {
+    fn before(&mut self, ctx: &egui::Context, actions: &mut Vec<PanelButton>) -> bool {
         let mut quit = self
             .args
             .quit_after
@@ -1621,28 +1742,24 @@ impl Gui {
                 }
             }
         }
-        self.keyboard(ctx, inputs, actions, &mut quit);
-        while let Ok(m) = self.midi_rx.try_recv() {
-            inputs.extend(self.mapper.midi(&m));
+        self.keyboard(ctx, actions, &mut quit);
+        while let Ok(i) = self.midi_shown.try_recv() {
+            self.face_in.note(&i);
         }
         self.take_published();
         // the meter's needles step every frame; the panel's figures at ten a second
         self.meter.refresh(self.start.elapsed().as_secs_f64());
-        if self.lines_at.elapsed() >= Duration::from_millis(100) {
-            self.sections();
+        let tab = self.geo.panel.then(|| self.tab());
+        if tab != self.lines_of || self.lines_at.elapsed() >= Duration::from_millis(100) {
+            self.lines_of = tab;
+            self.sections(tab);
             self.lines_at = Instant::now();
         }
         quit
     }
 
     /// The keys from winit: hotkeys, the command line's keys, the key editor's, the device's.
-    fn keyboard(
-        &mut self,
-        ctx: &egui::Context,
-        inputs: &mut Vec<Input>,
-        actions: &mut Vec<PanelButton>,
-        quit: &mut bool,
-    ) {
+    fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<PanelButton>, quit: &mut bool) {
         let was_focused = self.dbg.focused;
         let was_editing = self.editor.on;
         let settings = self.on_settings();
@@ -1659,20 +1776,12 @@ impl Gui {
                 KeyIn::Key(k) => k,
                 KeyIn::Unfocused => {
                     // a key let go while another window had the keyboard is never seen
-                    for name in std::mem::take(&mut self.held) {
-                        if let Some(i) = self.mapper.host_key(&name, false) {
-                            inputs.push(i);
-                        }
-                    }
+                    self.let_go();
                     continue;
                 }
             };
             if !k.down {
-                if self.held.remove(k.name) {
-                    if let Some(i) = self.mapper.host_key(k.name, false) {
-                        inputs.push(i);
-                    }
-                }
+                self.key_to_unit(&k);
                 continue;
             }
             // the command line, with the focus, takes repeats (its text: egui's)
@@ -1716,21 +1825,16 @@ impl Gui {
                 }
                 // the key editor has the keyboard: the key is bound, nothing reaches the device
                 ui::KeyRoute::Editor => {
-                    if self.editor.key(&mut self.mapper.map, name) == KeyOutcome::Changed {
+                    if self.editor.key(&mut lock(&self.mapper).map, name) == KeyOutcome::Changed {
                         self.note = Some((
-                            save_user_map(self.user_map.as_deref(), &self.mapper.map),
+                            save_user_map(self.user_map.as_deref(), &lock(&self.mapper).map),
                             Instant::now(),
                         ));
                     }
                     self.refresh();
                 }
                 // Escape is a key like any other (it does not quit): the map's
-                ui::KeyRoute::Device => {
-                    if let Some(i) = self.mapper.host_key(name, true) {
-                        self.held.insert(name.to_string());
-                        inputs.push(i);
-                    }
-                }
+                ui::KeyRoute::Device => self.key_to_unit(&k),
             }
         }
         // the command line, the key editor, the Settings page or the file browser took the
@@ -1741,11 +1845,7 @@ impl Gui {
             || to_page
             || to_browser
         {
-            for name in std::mem::take(&mut self.held) {
-                if let Some(i) = self.mapper.host_key(&name, false) {
-                    inputs.push(i);
-                }
-            }
+            self.let_go();
         }
     }
 
@@ -2034,7 +2134,7 @@ impl Gui {
                 }
                 Some(Target::Volume) => {
                     let (x0, y0) = pos.unwrap_or((0.0, 0.0));
-                    let v = i32::from(self.mapper.knob(face::VOLUME).unwrap_or(0) as i16);
+                    let v = i32::from(lock(&self.mapper).knob(face::VOLUME).unwrap_or(0) as i16);
                     self.vol_grab = Some((v, x0, y0));
                 }
                 None => {}
@@ -2042,7 +2142,7 @@ impl Gui {
         } else if mouse_down {
             if let (Some((v0, x0, y0)), Some((x, y))) = (self.vol_grab, pos) {
                 let v = face::volume_drag(v0, x - x0, y - y0, lay.k);
-                inputs.extend(self.mapper.set_control(face::VOLUME, v));
+                inputs.extend(lock(&self.mapper).set_control(face::VOLUME, v));
             }
             if let (Some(g), Some((x, y))) = (self.grab.as_mut(), pos) {
                 let (dx, dy) = (x - g.x0, y - g.y0);
@@ -2116,13 +2216,12 @@ impl Gui {
             return;
         }
         let i = match target {
-            Some(Target::Encoder(n)) => self.mapper.turn(n, dy),
+            Some(Target::Encoder(n)) => lock(&self.mapper).turn(n, dy),
             Some(Target::Volume) => {
-                let v = i32::from(self.mapper.knob(face::VOLUME).unwrap_or(0) as i16);
-                self.mapper
-                    .set_control(face::VOLUME, v + (dy * 512.0) as i32)
+                let v = i32::from(lock(&self.mapper).knob(face::VOLUME).unwrap_or(0) as i16);
+                lock(&self.mapper).set_control(face::VOLUME, v + (dy * 512.0) as i32)
             }
-            _ => self.mapper.wheel(dy),
+            _ => lock(&self.mapper).wheel(dy),
         };
         inputs.extend(i);
     }
@@ -2235,14 +2334,14 @@ impl Gui {
                 String::new()
             }
             PanelButton::ClearKey => {
-                if self.editor.clear(&mut self.mapper.map) == KeyOutcome::Changed {
-                    save_user_map(self.user_map.as_deref(), &self.mapper.map)
+                if self.editor.clear(&mut lock(&self.mapper).map) == KeyOutcome::Changed {
+                    save_user_map(self.user_map.as_deref(), &lock(&self.mapper).map)
                 } else {
                     String::new()
                 }
             }
             PanelButton::ResetKeys => {
-                self.editor.reset(&mut self.mapper.map);
+                self.editor.reset(&mut lock(&self.mapper).map);
                 // the file goes, so a later built-in map applies
                 match self.user_map.as_deref().map(std::fs::remove_file) {
                     Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -2371,11 +2470,11 @@ impl Gui {
             },
             legend: self.help_on,
             key_map: own
-                .filter(|_| self.mapper.map != KeyMap::default_map())
+                .filter(|_| lock(&self.mapper).map != KeyMap::default_map())
                 .map(Path::to_path_buf),
             key_map_given: self.args.config.is_some(),
             midi_ports: self.midi_ports.lock().map(|p| p.clone()).unwrap_or(None),
-            midi_open: match (&self.midi_open, &self.midi) {
+            midi_open: match (&self.midi_open, &*lock(&self.midi)) {
                 (None, Some(m)) => Some(m.ins.iter().map(|(n, _)| n.clone()).collect()),
                 _ => None,
             },
@@ -2618,10 +2717,10 @@ impl Gui {
         let _ = h.join();
         let (tx, rx) = channel::<Command>();
         self.link.replace(tx);
-        if let Ok(mut p) = self.shared.lock() {
+        self.shared.update(|p| {
             *p = Published::default();
             p.status.message = "restarting the emulator".into();
-        }
+        });
         self.args.board = path;
         self.args.boot = boot;
         if audio {
@@ -2714,21 +2813,23 @@ impl Gui {
     /// The emulator's latest snapshot: the frame, the status, the guest's MIDI out, the meter,
     /// the debugger's view and names.
     fn take_published(&mut self) {
-        if let Ok(mut p) = self.shared.lock() {
-            if p.frame_seq != self.seen_seq {
-                self.seen_seq = p.frame_seq;
-                self.last_frame = p.frame.take();
+        let shared = self.shared.clone();
+        if let Some(mut p) = shared.lock().ok().filter(|p| p.seq != self.seen_seq) {
+            self.seen_seq = p.seq;
+            if !runner::same_arc(&self.last_frame, &p.frame) {
+                self.last_frame.clone_from(&p.frame);
+                self.picture += 1;
                 self.redraw = true;
-                self.mon.update(
-                    self.start.elapsed().as_secs_f64(),
-                    &p.metrics,
-                    p.status.speed,
-                );
+            }
+            self.te_pulses = p.te_pulses;
+            if !runner::same_arc(&self.metrics, &p.metrics) {
+                self.metrics.clone_from(&p.metrics);
+                let now = self.start.elapsed().as_secs_f64();
+                let m = p.metrics.clone().unwrap_or_default();
+                self.mon.update(now, &m, p.status.speed);
             }
             self.snap.leds = p.leds;
             self.snap.status = p.status.clone();
-            self.snap.midi_out = std::mem::take(&mut p.midi_out);
-            self.snap.usb_midi_out = std::mem::take(&mut p.usb_midi_out);
             self.snap.audio = p.audio;
             self.meter.add(std::mem::take(&mut p.meter));
             self.snap.debug.clone_from(&p.debug);
@@ -2742,7 +2843,7 @@ impl Gui {
         }
         // the window's volume to each boot, at the fast start's mark
         if self.volume_sync.update(&self.snap.status) {
-            self.send(Command::Input(self.mapper.volume_input()));
+            self.send(Command::Input(lock(&self.mapper).volume_input()));
         }
         if self.snap.status.video_saved != self.seen_video_saved {
             self.seen_video_saved
@@ -2766,22 +2867,10 @@ impl Gui {
         }
         if self.midi_open.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(Ok(m)) = self.midi_open.take().map(|h| h.join()) {
-                self.midi = Some(m);
+                *lock(&self.midi) = Some(m);
             }
             if std::mem::take(&mut self.midi_again) {
                 self.open_midi();
-            }
-        }
-        if let Some(midi) = self.midi.as_mut() {
-            for m in self.snap.usb_midi_out.drain(..) {
-                if let Some(u) = midi.usb.as_mut() {
-                    let _ = u.output.send(&m);
-                }
-            }
-            for m in self.snap.midi_out.drain(..) {
-                if let Some(c) = midi.out.as_mut() {
-                    let _ = c.send(&m);
-                }
             }
         }
         if self.redraw {
@@ -2795,26 +2884,22 @@ impl Gui {
                 Some(f) => view::render(f, &land).2,
                 None => vec![0; (view::UI_W * view::UI_H) as usize],
             };
-            self.enlarged = match (&self.last_frame, self.opts.orientation) {
-                (_, Orientation::Landscape) => (view::UI_W, view::UI_H, self.screen.clone()),
-                (Some(f), o) => view::render(
-                    f,
-                    &ViewOpts {
-                        orientation: o,
-                        ..self.opts
-                    },
-                ),
-                (None, o) => {
+            // drawn only when the window shows it, and the glass's when it is the same
+            let o = self.opts.orientation;
+            let other = o != Orientation::Landscape && self.geo.zoom != ui::DisplayZoom::Off;
+            self.enlarged = other.then(|| match &self.last_frame {
+                Some(f) => view::render(f, &self.opts),
+                None => {
                     let (w, h) = view::screen_size(o);
                     (w, h, vec![0; (w * h) as usize])
                 }
-            };
+            });
             self.redraw = false;
         }
     }
 
-    /// The side panel's sections for what the window shows now.
-    fn sections(&mut self) {
+    /// The side panel's sections of the tab it shows (`None`: it is closed).
+    fn sections(&mut self, tab: Option<Tab>) {
         if self
             .note
             .as_ref()
@@ -2822,6 +2907,28 @@ impl Gui {
         {
             self.note = None;
         }
+        match tab {
+            Some(Tab::Monitors) => self.monitor_sections(),
+            Some(Tab::Debugger) => {
+                let before = (self.asm_lines / 3).min(debugger::ASM_BEFORE);
+                self.debugger = self.dbg.sections_sized(
+                    self.snap.debug.as_ref(),
+                    &self.snap.status,
+                    &self.mon.now.watches,
+                    (before, self.asm_lines - before),
+                );
+            }
+            Some(Tab::Keys) => {
+                self.keys_sections = self
+                    .editor
+                    .sections(&lock(&self.mapper).map, &self.saved_at);
+            }
+            Some(Tab::Storage | Tab::Settings) | None => {}
+        }
+    }
+
+    /// The Monitors tab's.
+    fn monitor_sections(&mut self) {
         let audio_report = self
             .audio
             .as_ref()
@@ -2842,7 +2949,7 @@ impl Gui {
                 seen: true,
                 on: f.display_on,
                 sleeping: f.sleeping,
-                te_pulses: f.te_pulses,
+                te_pulses: self.te_pulses,
                 madctl: f.madctl,
                 ..ui::DisplayInfo::default()
             },
@@ -2851,13 +2958,13 @@ impl Gui {
         if let Some(l) = &self.display_lay {
             display = display.of(l);
         }
-        let midi_ins = self.midi.as_ref().map_or(0, |m| m.ins.len());
+        let midi_ins = lock(&self.midi).as_ref().map_or(0, |m| m.ins.len());
         let ctx = ui::Context {
             status: &self.snap.status,
             audio: audio_report.as_ref(),
             midi_ins,
             note: self.note.as_ref().map(|(n, _)| n.as_str()),
-            volume: self.mapper.knob(face::VOLUME).unwrap_or(0),
+            volume: lock(&self.mapper).knob(face::VOLUME).unwrap_or(0),
             display,
             more: ui::More {
                 hint,
@@ -2867,22 +2974,6 @@ impl Gui {
             },
         };
         self.monitors = ui::panel_with(&ctx, &self.mon, self.where_n).sections;
-        self.debugger = if self.dbg.open {
-            let before = (self.asm_lines / 3).min(debugger::ASM_BEFORE);
-            self.dbg.sections_sized(
-                self.snap.debug.as_ref(),
-                &self.snap.status,
-                &self.mon.now.watches,
-                (before, self.asm_lines - before),
-            )
-        } else {
-            Vec::new()
-        };
-        self.keys_sections = if self.editor.on {
-            self.editor.sections(&self.mapper.map, &self.saved_at)
-        } else {
-            Vec::new()
-        };
     }
 
     /// The face's look besides the LEDs and the keys held: the legend while the help or the key
@@ -2895,15 +2986,9 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         let legend: Option<Vec<String>> = (self.help_on || self.editor.on).then(|| {
+            let map = lock(&self.mapper);
             (0..KEYS)
-                .map(|k| {
-                    self.mapper
-                        .map
-                        .key_labels(k)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default()
-                })
+                .map(|k| map.map.key_labels(k).into_iter().next().unwrap_or_default())
                 .collect()
         });
         let selected = self.editor.on.then(|| self.editor.highlight()).flatten();
@@ -2933,7 +3018,7 @@ impl Gui {
             }));
         }
         for name in std::mem::take(&mut self.held) {
-            if let Some(i) = self.mapper.host_key(&name, false) {
+            if let Some(i) = lock(&self.mapper).host_key(&name, false) {
                 self.send(Command::Input(i));
             }
         }
@@ -2949,17 +3034,18 @@ impl Gui {
             Command::Quit
         });
         emu.join(&self.args);
-        self.midi = None;
+        *lock(&self.midi) = None;
     }
 }
 
-/// The waker: a thread that looks at what the emulator published every 8 ms and asks for a
-/// repaint when a new frame or LED state is there, so that the window paints at the display's
-/// rate and not otherwise (the panel's values come at ten a second, `Gui::ui`). Ends when
-/// `stop` is set.
+/// The waker: a thread that waits for what the emulator publishes. The guest's MIDI goes from
+/// here to the computer's ports, whatever the window is doing; and it asks for a repaint when
+/// there is a new picture, LED or state to show, so that the window paints then and not
+/// otherwise (the panel's values come at ten a second, `Gui::ui`). Ends when `stop` is set.
 fn spawn_waker(
     ctx: egui::Context,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
+    midi: Arc<Mutex<Option<Midi>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     meter_shown: Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -2968,26 +3054,46 @@ fn spawn_waker(
     let _ = std::thread::Builder::new()
         .name("emu-xy waker".into())
         .spawn(move || {
-            let mut seen = (u64::MAX, [0u16; LEDS]);
+            let mut seq = u64::MAX;
+            let (mut frame, mut leds, mut status) = (None, [0u16; LEDS], runner::Status::default());
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(8));
-                let (now, sound) = match shared.lock() {
-                    Ok(p) => (
-                        (p.frame_seq, p.leds),
-                        p.meter.peak[0].max(p.meter.peak[1]) > audible,
-                    ),
-                    Err(_) => break,
+                let Some(mut p) = shared.wait(seq, Duration::from_millis(100)) else {
+                    continue;
                 };
-                // a new frame or LED state; sound for a meter on screen (the window then
-                // paints every frame while the meter moves, `Gui::ui`)
-                let sound = sound && meter_shown.load(std::sync::atomic::Ordering::Relaxed);
-                if now != seen || sound {
-                    seen = now;
-                    ctx.request_repaint();
+                seq = p.seq;
+                let mut wake = !runner::same_arc(&frame, &p.frame) || leds != p.leds;
+                if wake {
+                    frame.clone_from(&p.frame);
+                    leds = p.leds;
+                }
+                if !status.same_state(&p.status) {
+                    status = p.status.clone();
+                    wake = true;
+                }
+                // nothing else wakes the window of an emulator that stopped
+                wake |= p.status.stopped.is_some();
+                // sound for a meter on screen (the window then paints every frame while the
+                // meter moves, `Gui::ui`)
+                wake |= meter_shown.load(std::sync::atomic::Ordering::Relaxed)
+                    && p.meter.peak[0].max(p.meter.peak[1]) > audible;
+                let usb = std::mem::take(&mut p.usb_midi_out);
+                let din = std::mem::take(&mut p.midi_out);
+                drop(p);
+                if !(usb.is_empty() && din.is_empty()) {
+                    if let Some(m) = lock(&midi).as_mut() {
+                        m.play(usb, din);
+                    }
+                }
+                if wake {
+                    // (a request for no delay at all is two repaints to egui)
+                    ctx.request_repaint_after(Duration::from_millis(1));
                 }
             }
         });
 }
+
+/// How often the Monitors tab's graphs move.
+const GRAPH_STEP: Duration = Duration::from_millis(33);
 
 /// A wheel event's movement in the map's wheel units (one encoder step a unit): a line is one
 /// (a mouse wheel's notch), a trackpad's 20 points one, a page ten.
@@ -3055,7 +3161,7 @@ fn spawn_emulation(
     scenario: Option<Vec<Event>>,
     t0: Instant,
     sink: Option<AudioSink>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     rx: Receiver<Command>,
 ) -> Result<JoinHandle<()>, String> {
     // Fast start: the snapshot goes beside the code cache (derived from the images, so never in
@@ -3257,10 +3363,8 @@ fn reload_board_file(
 }
 
 /// The start-up phase in the published status, for the window's start-up card (host-side only).
-fn show_phase(shared: &Mutex<Published>, s: Option<Startup>) {
-    if let Ok(mut p) = shared.lock() {
-        p.status.startup = s;
-    }
+fn show_phase(shared: &Shared, s: Option<Startup>) {
+    shared.update(|p| p.status.startup = s);
 }
 
 /// `--precompile` (`docs/frontend.md`, "Start-up status"): `emu-xy precompile BOARD
@@ -3271,7 +3375,7 @@ fn show_phase(shared: &Mutex<Published>, s: Option<Startup>) {
 fn precompile_if_missing(
     board: &Path,
     boot: Option<board::boot::BootSource>,
-    shared: &Mutex<Published>,
+    shared: &Shared,
     quit: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<String> {
     use cli::precompile::{execute_with, PrecompileArgs, Progress};
@@ -3435,7 +3539,7 @@ fn headless_emulator(
 ) -> Result<Headless, String> {
     let audio = open_audio(args);
     let sink = audio_sink(audio.as_ref());
-    let shared = Arc::new(Mutex::new(Published::default()));
+    let shared = Arc::new(Shared::default());
     let (tx, rx) = channel::<Command>();
     for c in break_commands(args) {
         let _ = tx.send(c);
@@ -3457,7 +3561,7 @@ fn headless_emulator(
 #[cfg(unix)]
 struct Headless {
     audio: Option<AudioOut>,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     tx: Sender<Command>,
     emu: JoinHandle<()>,
 }
@@ -3531,7 +3635,7 @@ impl Emu {
     fn respawn(
         &mut self,
         link: &CommandLink,
-        shared: &Arc<Mutex<Published>>,
+        shared: &Arc<Shared>,
         src: Option<&BootSource>,
         board: Option<&Path>,
     ) -> Result<String, String> {
@@ -3609,7 +3713,7 @@ impl Emu {
 
     /// Ctrl+Shift+R once the emulator has ended: start the emulator process again, or attach
     /// again; the outcome for the panel's message.
-    fn restart(&mut self, link: &CommandLink, shared: &Arc<Mutex<Published>>) -> String {
+    fn restart(&mut self, link: &CommandLink, shared: &Arc<Shared>) -> String {
         #[cfg(not(unix))]
         let _ = (link, shared);
         if !self.ended() {
@@ -3687,24 +3791,73 @@ struct Midi {
     usb: Option<midi_io::UsbPorts>,
 }
 
+impl Midi {
+    /// What the guest played, to the computer's ports.
+    fn play(&mut self, usb: Vec<Vec<u8>>, din: Vec<Vec<u8>>) {
+        if let Some(u) = self.usb.as_mut() {
+            for m in usb {
+                let _ = u.output.send(&m);
+            }
+        }
+        if let Some(c) = self.out.as_mut() {
+            for m in din {
+                let _ = c.send(&m);
+            }
+        }
+    }
+}
+
+/// What the computer's MIDI inputs play: each message goes to the emulator from the thread it
+/// arrives on, whatever the window is doing (it draws nothing while it is covered).
+#[derive(Clone)]
+struct MidiKeys {
+    mapper: Arc<Mutex<Mapper>>,
+    link: CommandLink,
+    shown: Sender<Input>,
+    /// The window once there is one, to show the key on the face.
+    window: Arc<OnceLock<egui::Context>>,
+}
+
+impl MidiKeys {
+    fn message(&self, m: &[u8]) {
+        // the map is held until it is sent: two ports' turns of one knob go in their order
+        let mut map = lock(&self.mapper);
+        let Some(i) = map.midi(m) else {
+            return;
+        };
+        self.link.send(Command::Input(i.clone()));
+        drop(map);
+        let _ = self.shown.send(i);
+        if let Some(c) = self.window.get() {
+            c.request_repaint();
+        }
+    }
+}
+
+/// What the window shares with the MIDI threads (the map with its knobs' places, the open
+/// ports), held for one call at a time.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// [`open_midi`] on a thread of its own.
 fn spawn_midi(
     want: MidiWant,
     have: Midi,
-    midi_tx: Sender<Vec<u8>>,
+    keys: MidiKeys,
     tx: CommandLink,
 ) -> Result<JoinHandle<Midi>, String> {
     std::thread::Builder::new()
         .name("emu-xy midi".into())
-        .spawn(move || open_midi(&want, have, &midi_tx, tx))
+        .spawn(move || open_midi(&want, have, &keys, tx))
         .map_err(|e| format!("MIDI thread: {e}"))
 }
 
-/// Open the MIDI inputs (each message to `midi_tx`), the output and, with `usb_midi`, the
+/// Open the MIDI inputs (each message to `keys`), the output and, with `usb_midi`, the
 /// guest's USB MIDI function as virtual ports: what apps send to the destination goes to the
 /// guest's bulk OUT endpoint (through `tx`); what the guest sends comes out of the source.
 /// `have`: what is open now; its inputs are closed, its output and USB ports kept if wanted.
-fn open_midi(want: &MidiWant, have: Midi, midi_tx: &Sender<Vec<u8>>, tx: CommandLink) -> Midi {
+fn open_midi(want: &MidiWant, have: Midi, keys: &MidiKeys, tx: CommandLink) -> Midi {
     let Midi { ins, out, usb } = have;
     drop(ins);
     let filter = match &want.midi_in {
@@ -3715,7 +3868,8 @@ fn open_midi(want: &MidiWant, have: Midi, midi_tx: &Sender<Vec<u8>>, tx: Command
     let ins = if off {
         Vec::new()
     } else {
-        midi_io::open_inputs(filter, midi_tx).unwrap_or_else(|e| {
+        let keys = keys.clone();
+        midi_io::open_inputs(filter, move |m| keys.message(m)).unwrap_or_else(|e| {
             eprintln!("emu-xy-gui: MIDI in: {e}");
             Vec::new()
         })

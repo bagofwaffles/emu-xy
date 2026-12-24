@@ -786,6 +786,16 @@ impl Platform for OsPlatform {
         self.io.frame().unwrap_or_else(|| self.blank.clone())
     }
 
+    fn frame_after(&self, last: Option<&Frame>) -> (Option<Frame>, u64) {
+        let Some(d) = &self.io.display else {
+            return (last.is_none().then(|| self.blank.clone()), 0);
+        };
+        d.with(|p| {
+            let same = last.is_some_and(|l| p.same_picture(l));
+            ((!same).then(|| p.frame()), p.te_pulses())
+        })
+    }
+
     fn leds(&self) -> [u16; LEDS] {
         self.io.leds()
     }

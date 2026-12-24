@@ -12,6 +12,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::debug::{
     CoreView, DebugCommand, DebugView, MemAt, MemView, StackFrame, Unwound, ViewRequest,
@@ -483,9 +484,10 @@ fn frame(e: &mut Enc, f: &Frame) {
     e.u32(f.width);
     e.u32(f.height);
     e.len(f.pixels.len());
-    e.0.reserve(f.pixels.len() * 2);
-    for p in &f.pixels {
-        e.u16(*p);
+    let at = e.0.len();
+    e.0.resize(at + f.pixels.len() * 2, 0);
+    for (b, p) in e.0[at..].as_chunks_mut::<2>().0.iter_mut().zip(&f.pixels) {
+        *b = p.to_le_bytes();
     }
     e.u8(f.madctl);
     e.bool(f.display_on);
@@ -765,13 +767,14 @@ fn read_metrics(d: &mut Dec) -> io::Result<Metrics> {
     })
 }
 
-/// A published snapshot as bytes (without the length). The frame is sent as `p.frame` holds it
-/// (the sender leaves it `None` when it has not changed since the last message).
+/// A published snapshot as bytes (without the length). The frame and the monitors' numbers are
+/// sent as `p` holds them (the sender leaves out what has not changed since the last message);
+/// `seq` is each side's own.
 pub fn encode_published(p: &Published) -> Vec<u8> {
     let mut e = Enc::default();
     e.u8(0x80);
-    e.opt(&p.frame, frame);
-    e.u64(p.frame_seq);
+    e.opt(&p.frame, |e, f| frame(e, f));
+    e.u64(p.te_pulses);
     for l in &p.leds {
         e.u16(*l);
     }
@@ -784,7 +787,7 @@ pub fn encode_published(p: &Published) -> Vec<u8> {
         e.u64(a.underruns);
         e.u64(a.overrun_frames);
     });
-    metrics(&mut e, &p.metrics);
+    e.opt(&p.metrics, |e, m| metrics(e, m));
     meter(&mut e, &p.meter);
     e.opt(&p.debug, debug_view);
     e.opt(&p.names, |e, v| {
@@ -1060,15 +1063,16 @@ pub fn decode_published(b: &[u8]) -> io::Result<Published> {
     if d.u8()? != 0x80 {
         return Err(bad("not a published snapshot"));
     }
-    let frame = d.opt(read_frame)?;
-    let frame_seq = d.u64()?;
+    let frame = d.opt(read_frame)?.map(Arc::new);
+    let te_pulses = d.u64()?;
     let mut leds = [0u16; LEDS];
     for l in &mut leds {
         *l = d.u16()?;
     }
     let p = Published {
+        seq: 0,
         frame,
-        frame_seq,
+        te_pulses,
         leds,
         status: read_status(&mut d)?,
         midi_out: d.vec(|d| d.bytes())?,
@@ -1081,7 +1085,7 @@ pub fn decode_published(b: &[u8]) -> io::Result<Published> {
                 overrun_frames: d.u64()?,
             })
         })?,
-        metrics: read_metrics(&mut d)?,
+        metrics: d.opt(read_metrics)?.map(Arc::new),
         meter: read_meter(&mut d)?,
         debug: d.opt(read_debug_view)?,
         names: d.opt(|d| {
@@ -1136,7 +1140,7 @@ mod tests {
 
     fn sample() -> Published {
         Published {
-            frame: Some(Frame {
+            frame: Some(Arc::new(Frame {
                 width: 3,
                 height: 2,
                 pixels: vec![0, 1, 0xf800, 0x07e0, 0x001f, 0xffff],
@@ -1145,8 +1149,9 @@ mod tests {
                 sleeping: false,
                 inverted: true,
                 te_pulses: 12345,
-            }),
-            frame_seq: 7,
+            })),
+            seq: 0,
+            te_pulses: 12399,
             leds: std::array::from_fn(|i| ((i as u16) * 3) | (0x8000 * (i as u16 & 1))),
             status: Status {
                 platform: "OS BOARD (translator)".into(),
@@ -1212,7 +1217,7 @@ mod tests {
                 underruns: 1,
                 overrun_frames: 2,
             }),
-            metrics: Metrics {
+            metrics: Some(Arc::new(Metrics {
                 guest_ns: 3_600_000_000,
                 cores: vec![CoreMetrics {
                     name: "master".into(),
@@ -1247,7 +1252,7 @@ mod tests {
                 }],
                 io: vec![("spi".into(), "3 words".into())],
                 watches: vec![],
-            },
+            })),
             meter: Meter {
                 frames: 4800,
                 peak: [0.5, 1.0],
@@ -1346,7 +1351,7 @@ mod tests {
         let p = sample();
         let q = decode_published(&encode_published(&p)).unwrap();
         assert_eq!(q.frame, p.frame);
-        assert_eq!(q.frame_seq, p.frame_seq);
+        assert_eq!(q.te_pulses, p.te_pulses);
         assert_eq!(q.leds, p.leds);
         assert_eq!(q.status, p.status);
         assert_eq!(q.midi_out, p.midi_out);
@@ -1359,12 +1364,12 @@ mod tests {
         assert_eq!(q.storage, p.storage);
         let none = Published {
             frame: None,
+            metrics: None,
             ..sample()
         };
-        assert_eq!(
-            decode_published(&encode_published(&none)).unwrap().frame,
-            None
-        );
+        let q = decode_published(&encode_published(&none)).unwrap();
+        assert_eq!(q.frame, None);
+        assert_eq!(q.metrics, None);
     }
 
     #[test]

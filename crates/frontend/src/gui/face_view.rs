@@ -120,7 +120,9 @@ impl FaceView {
         let (ew, eh, epx) = c.enlarged;
         let smooth = !replicated(l, (ew, eh));
         let dk = (c.seq, ew, eh, smooth);
-        if self.display.as_ref().map(|d| d.0) != Some(dk) {
+        // only when the layout has a place for it
+        let shown = l.display.2 > 0 && l.display.3 > 0;
+        if shown && self.display.as_ref().map(|d| d.0) != Some(dk) {
             let img = image(ew, eh, epx);
             let opts = if smooth {
                 egui::TextureOptions::LINEAR
@@ -212,11 +214,18 @@ mod tests {
             ..Geometry::new(Orientation::Landscape)
         };
         let l = layout(&g, (1000, 720));
+        let l2 = layout(
+            &Geometry {
+                zoom: crate::ui::DisplayZoom::X2,
+                ..g
+            },
+            (1000, 1000),
+        );
         let screen = vec![0x0011_2233u32; (UI_W * UI_H) as usize];
         let mut leds = [0u16; LEDS];
         let pressed = [false; LEDS];
         let mut v = FaceView::new();
-        let frame = |v: &mut FaceView, leds: &[u16; LEDS], seq: u64| {
+        let frame = |v: &mut FaceView, l: &Layout, leds: &[u16; LEDS], seq: u64| {
             let fs = FaceState {
                 leds,
                 blink_on: true,
@@ -228,7 +237,7 @@ mod tests {
             };
             v.update(
                 &ctx,
-                &l,
+                l,
                 &Column {
                     face: &fs,
                     screen: &screen,
@@ -237,26 +246,26 @@ mod tests {
                 },
             );
         };
-        frame(&mut v, &leds, 1);
-        assert_eq!(v.uploads, 3, "the face, the glass, the display");
-        frame(&mut v, &leds, 1);
-        assert_eq!(v.uploads, 3, "nothing changed");
-        frame(&mut v, &leds, 2);
-        assert_eq!(v.uploads, 5, "a new frame: the glass and the display");
+        frame(&mut v, &l, &leds, 1);
+        assert_eq!(v.uploads, 2, "the face, the glass; no display under it");
+        frame(&mut v, &l, &leds, 1);
+        assert_eq!(v.uploads, 2, "nothing changed");
+        frame(&mut v, &l, &leds, 2);
+        assert_eq!(v.uploads, 3, "a new frame: the glass");
         leds[0x0e] = 0x00ff;
-        frame(&mut v, &leds, 2);
-        assert_eq!(v.uploads, 6, "an LED: the face");
+        frame(&mut v, &l, &leds, 2);
+        assert_eq!(v.uploads, 4, "an LED: the face");
+        // the display under the face: uploaded as it comes there, and with each frame
+        v.uploads = 0;
+        frame(&mut v, &l2, &leds, 2);
+        assert!(v.display.as_ref().is_some_and(|d| d.0 .0 == 2));
+        v.uploads = 0;
+        frame(&mut v, &l2, &leds, 3);
+        assert_eq!(v.uploads, 2, "a new frame: the glass and the display");
         // the face's picture has the drawing in it (not only the backdrop)
         assert!(v.face_px.iter().any(|&p| p != crate::face::BACKDROP));
         // 1.5x on a 1x screen is filtered; 2x replicated
         assert!(!replicated(&l, (UI_W, UI_H)));
-        let l2 = layout(
-            &Geometry {
-                zoom: crate::ui::DisplayZoom::X2,
-                ..g
-            },
-            (1000, 1000),
-        );
         assert!(replicated(&l2, (UI_W, UI_H)));
     }
 }

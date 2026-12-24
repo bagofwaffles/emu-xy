@@ -77,12 +77,14 @@ fn run<P: Platform>(
         if n.is_multiple_of(16) {
             let speed = e.status().guest_ns as f64 / 1e9 / t0.elapsed().as_secs_f64();
             e.publish(&mut out, Some(speed));
-            mon.update(t0.elapsed().as_secs_f64(), &out.metrics, out.status.speed);
+            let m = out.metrics.clone().unwrap_or_default();
+            mon.update(t0.elapsed().as_secs_f64(), &m, out.status.speed);
         }
     }
     let speed = e.status().guest_ns as f64 / 1e9 / t0.elapsed().as_secs_f64();
     e.publish(&mut out, Some(speed));
-    mon.update(t0.elapsed().as_secs_f64(), &out.metrics, out.status.speed);
+    let m = out.metrics.clone().unwrap_or_default();
+    mon.update(t0.elapsed().as_secs_f64(), &m, out.status.speed);
     out
 }
 
@@ -490,12 +492,7 @@ fn main() {
         let debugger = match &dbg {
             Some((d, v, s)) => {
                 let before = (asm / 3).min(frontend::debugger::ASM_BEFORE);
-                d.sections_sized(
-                    Some(v),
-                    s,
-                    &published.metrics.watches,
-                    (before, asm - before),
-                )
+                d.sections_sized(Some(v), s, &mon.now.watches, (before, asm - before))
             }
             None => Vec::new(),
         };

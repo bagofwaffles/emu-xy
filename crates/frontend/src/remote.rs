@@ -12,7 +12,8 @@
 //!   monitors replaced, the guest's MIDI appended);
 //! - in the emulator process ([`engine_side`]): the commands from the socket to the emulation
 //!   thread's channel (a closed socket is a [`Command::Quit`]), and the emulation thread's
-//!   snapshot to the socket at most every [`SEND_EVERY`], with the frame only when it changed.
+//!   snapshot to the socket when it published one, with the frame and the monitors' numbers
+//!   only when they are new.
 //!
 //! A listening emulator (`emu-xy-gui --listen SOCKET`: [`listen`], [`serve_windows`]) runs
 //! without a window and serves one window at a time (`emu-xy-gui --attach SOCKET`,
@@ -30,20 +31,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::runner::{Command, CommandLink, Published, Status};
+use crate::metrics::Metrics;
+use crate::platform::Frame;
+use crate::runner::{self, Command, CommandLink, Published, Shared, Status};
 use crate::ui::AudioReport;
 use crate::wire;
 
 /// The emulator process's argument naming the socket to connect to.
 pub const ENGINE_ARG: &str = "--engine";
 
-/// How often the emulator process looks for a new snapshot to send (the emulation thread
-/// publishes about every 16 ms).
-pub const SEND_EVERY: Duration = Duration::from_millis(4);
+/// How long the emulator process waits for a new snapshot to send before it looks whether the
+/// emulation thread or the window is gone.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How long the window waits for the emulator process to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,7 +126,7 @@ pub fn spawn_engine_from(
 /// [`Command::Detach`] or when the channel closes, the reader when the socket closes.
 pub fn window_side(
     stream: UnixStream,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     rx: Receiver<Command>,
 ) -> io::Result<[JoinHandle<()>; 2]> {
     let read = stream.try_clone()?;
@@ -147,7 +150,7 @@ pub fn window_side(
             let why = loop {
                 match wire::read_message(&mut r, &mut buf) {
                     Ok(true) => match wire::decode_published(&buf) {
-                        Ok(m) => merge(&shared, m),
+                        Ok(m) => shared.update(|p| merge(p, m)),
                         Err(e) => break format!("bad message from the emulator process: {e}"),
                     },
                     Ok(false) => break "the emulator process ended".into(),
@@ -164,25 +167,26 @@ pub fn window_side(
                     Err(e) => break format!("the emulator process's socket: {e}"),
                 }
             };
-            if let Ok(mut p) = shared.lock() {
+            shared.update(|p| {
                 if p.status.stopped.is_none() {
                     p.status.stopped = Some(why);
                 }
-            }
+            });
         })?;
     Ok([writer, reader])
 }
 
 /// One snapshot from the emulator into the window's [`Published`].
-fn merge(shared: &Mutex<Published>, m: Published) {
-    let Ok(mut p) = shared.lock() else { return };
-    if let Some(f) = m.frame {
-        p.frame = Some(f);
+fn merge(p: &mut Published, m: Published) {
+    if m.frame.is_some() {
+        p.frame = m.frame;
     }
-    p.frame_seq = m.frame_seq;
+    p.te_pulses = m.te_pulses;
     p.leds = m.leds;
     p.status = m.status;
-    p.metrics = m.metrics;
+    if m.metrics.is_some() {
+        p.metrics = m.metrics;
+    }
     p.audio = m.audio;
     p.meter.merge(m.meter);
     p.debug = m.debug;
@@ -192,7 +196,6 @@ fn merge(shared: &Mutex<Published>, m: Published) {
     if m.storage.is_some() {
         p.storage = m.storage;
     }
-    let p = &mut *p;
     for (to, from) in [
         (&mut p.midi_out, m.midi_out),
         (&mut p.usb_midi_out, m.usb_midi_out),
@@ -227,7 +230,7 @@ enum SessionEnd {
 /// close.
 pub fn engine_side(
     stream: UnixStream,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     tx: Sender<Command>,
     emu: &JoinHandle<()>,
     audio: impl Fn() -> Option<AudioReport>,
@@ -237,12 +240,13 @@ pub fn engine_side(
 
 /// One window's session: its commands to `tx` (on [`OnClose::Quit`] a closed socket is a
 /// [`Command::Quit`]; on [`OnClose::Keep`] a [`Command::Detach`] or a closed socket ends the
-/// session and the emulator keeps running), `shared` to it every [`SEND_EVERY`] (the frame only
-/// when it changed since this session's last message, so a new window gets one at once).
+/// session and the emulator keeps running), `shared` to it at each change (the frame and the
+/// monitors' numbers only when they are new since this session's last message, so a new window
+/// gets them at once).
 /// `others`: a listener whose further windows are told that this one is attached, and closed.
 fn session(
     stream: UnixStream,
-    shared: &Arc<Mutex<Published>>,
+    shared: &Arc<Shared>,
     tx: &Sender<Command>,
     emu: &JoinHandle<()>,
     audio: &dyn Fn() -> Option<AudioReport>,
@@ -281,16 +285,17 @@ fn session(
             })?
     };
     let mut w = BufWriter::with_capacity(1 << 20, &stream);
-    let mut sent_seq = None;
+    let mut sent = Sent::nothing();
     let mut open = true;
     let end = loop {
         let done = emu.is_finished();
         if let Some((l, path)) = others {
             refuse_others(l, path);
         }
-        let msg = shared.lock().ok().map(|mut p| {
+        let limit = if done { Duration::ZERO } else { LOOK_EVERY };
+        let msg = shared.wait(sent.seq, limit).map(|mut p| {
             p.audio = audio();
-            take_message(&mut p, &mut sent_seq)
+            take_message(&mut p, &mut sent)
         });
         if let (Some(m), true) = (msg, open) {
             if wire::write_message(&mut w, &wire::encode_published(&m)).is_err() {
@@ -309,7 +314,6 @@ fn session(
         if on_close == OnClose::Keep && gone.load(Ordering::Acquire) {
             break SessionEnd::Window;
         }
-        std::thread::sleep(SEND_EVERY);
     };
     drop(w);
     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -339,7 +343,7 @@ pub fn listen(path: &Path) -> io::Result<UnixListener> {
 pub fn serve_windows(
     listener: UnixListener,
     path: &Path,
-    shared: Arc<Mutex<Published>>,
+    shared: Arc<Shared>,
     tx: Sender<Command>,
     emu: &JoinHandle<()>,
     audio: impl Fn() -> Option<AudioReport>,
@@ -402,21 +406,47 @@ fn refuse_others(l: &UnixListener, path: &Path) {
     }
 }
 
-/// What to send of the emulation thread's snapshot: everything but the frame, which goes only
-/// when its sequence number moved since `sent_seq`; the guest's MIDI is taken (as the window
-/// takes it in one process).
-fn take_message(p: &mut Published, sent_seq: &mut Option<u64>) -> Published {
-    let fresh = *sent_seq != Some(p.frame_seq);
-    *sent_seq = Some(p.frame_seq);
+/// What a session's last message had, to tell what is new.
+struct Sent {
+    seq: u64,
+    frame: Option<Arc<Frame>>,
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl Sent {
+    /// Nothing yet: the first message goes at once and has everything.
+    fn nothing() -> Sent {
+        Sent {
+            seq: u64::MAX,
+            frame: None,
+            metrics: None,
+        }
+    }
+}
+
+/// `now` if it is not what was `sent`, which it then is.
+fn news<T>(now: &Option<Arc<T>>, sent: &mut Option<Arc<T>>) -> Option<Arc<T>> {
+    if now.is_none() || runner::same_arc(now, sent) {
+        return None;
+    }
+    sent.clone_from(now);
+    now.clone()
+}
+
+/// What to send of the emulation thread's snapshot: everything but a frame and monitors'
+/// numbers `sent` before; the guest's MIDI is taken (as the window takes it in one process).
+fn take_message(p: &mut Published, sent: &mut Sent) -> Published {
+    sent.seq = p.seq;
     Published {
-        frame: if fresh { p.frame.clone() } else { None },
-        frame_seq: p.frame_seq,
+        seq: p.seq,
+        frame: news(&p.frame, &mut sent.frame),
+        te_pulses: p.te_pulses,
         leds: p.leds,
         status: p.status.clone(),
         midi_out: std::mem::take(&mut p.midi_out),
         usb_midi_out: std::mem::take(&mut p.usb_midi_out),
         audio: p.audio,
-        metrics: p.metrics.clone(),
+        metrics: news(&p.metrics, &mut sent.metrics),
         meter: std::mem::take(&mut p.meter),
         debug: p.debug.clone(),
         names: p.names.take(),
@@ -425,8 +455,8 @@ fn take_message(p: &mut Published, sent_seq: &mut Option<u64>) -> Published {
 }
 
 /// The window's [`Published`] while an emulator is started or attached again: empty, saying so.
-fn restarting(shared: &Mutex<Published>, what: &str) {
-    if let Ok(mut p) = shared.lock() {
+fn restarting(shared: &Shared, what: &str) {
+    shared.update(|p| {
         *p = Published {
             status: Status {
                 message: what.to_string(),
@@ -434,7 +464,7 @@ fn restarting(shared: &Mutex<Published>, what: &str) {
             },
             ..Published::default()
         };
-    }
+    });
 }
 
 /// `args` running the board file at `board`: `--board` replaced, and `--fake`, `--flash X` and
@@ -487,7 +517,7 @@ impl Spawned {
         exe: PathBuf,
         args: Vec<String>,
         socket: PathBuf,
-        shared: &Arc<Mutex<Published>>,
+        shared: &Arc<Shared>,
         rx: Receiver<Command>,
     ) -> io::Result<Spawned> {
         let (child, stream) = spawn_engine_from(&exe, &args, &socket)?;
@@ -534,11 +564,7 @@ impl Spawned {
     /// start): an old process still running is told to quit, so that it saves what the unit
     /// wrote ([`crate::saves`]), and killed only when it does not within [`QUIT_WAIT`]; `link` is
     /// pointed at a new channel and `shared` emptied until the new process publishes.
-    pub fn restart(
-        &mut self,
-        link: &CommandLink,
-        shared: &Arc<Mutex<Published>>,
-    ) -> io::Result<()> {
+    pub fn restart(&mut self, link: &CommandLink, shared: &Arc<Shared>) -> io::Result<()> {
         link.send(Command::Quit);
         // one whose socket is closed has saved, and is about to end if it has not
         let limit = if self.ended() {
@@ -611,7 +637,7 @@ impl Attached {
     /// Connect to the emulator listening at `path`.
     pub fn connect(
         path: PathBuf,
-        shared: &Arc<Mutex<Published>>,
+        shared: &Arc<Shared>,
         rx: Receiver<Command>,
     ) -> io::Result<Attached> {
         let s = UnixStream::connect(&path)
@@ -629,11 +655,7 @@ impl Attached {
 
     /// Connect again (an emulator listening at the same path): `link` is pointed at a new
     /// channel and `shared` emptied until the emulator publishes.
-    pub fn restart(
-        &mut self,
-        link: &CommandLink,
-        shared: &Arc<Mutex<Published>>,
-    ) -> io::Result<()> {
+    pub fn restart(&mut self, link: &CommandLink, shared: &Arc<Shared>) -> io::Result<()> {
         let (tx, rx) = channel();
         link.replace(tx);
         for h in self.threads.take().into_iter().flatten() {
@@ -657,7 +679,7 @@ impl Attached {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Frame;
+    use std::sync::Mutex;
 
     /// A process that ends is waited for; one that does not is killed at the limit.
     #[test]
@@ -705,8 +727,8 @@ mod tests {
         );
     }
 
-    fn frame(v: u16) -> Frame {
-        Frame {
+    fn frame(v: u16) -> Arc<Frame> {
+        Arc::new(Frame {
             width: 1,
             height: 1,
             pixels: vec![v],
@@ -715,54 +737,51 @@ mod tests {
             sleeping: false,
             inverted: false,
             te_pulses: 0,
-        }
+        })
     }
 
     #[test]
-    fn the_frame_goes_once_and_midi_is_taken() {
+    fn what_is_new_goes_once_and_midi_is_taken() {
         let mut p = Published {
             frame: Some(frame(1)),
-            frame_seq: 1,
+            metrics: Some(Arc::default()),
             midi_out: vec![vec![0x90, 1, 2]],
             ..Published::default()
         };
-        let mut seq = None;
-        let a = take_message(&mut p, &mut seq);
+        let mut sent = Sent::nothing();
+        let a = take_message(&mut p, &mut sent);
         assert_eq!(a.frame, Some(frame(1)));
+        assert!(a.metrics.is_some());
         assert_eq!(a.midi_out, vec![vec![0x90, 1, 2]]);
         assert!(p.midi_out.is_empty());
-        let b = take_message(&mut p, &mut seq);
+        let b = take_message(&mut p, &mut sent);
         assert_eq!(b.frame, None);
+        assert!(b.metrics.is_none());
         assert!(b.midi_out.is_empty());
         p.frame = Some(frame(2));
-        p.frame_seq = 2;
-        assert_eq!(take_message(&mut p, &mut seq).frame, Some(frame(2)));
+        assert_eq!(take_message(&mut p, &mut sent).frame, Some(frame(2)));
     }
 
     #[test]
     fn merging_keeps_the_last_frame_and_caps_midi() {
-        let shared = Mutex::new(Published::default());
+        let mut p = Published::default();
         merge(
-            &shared,
+            &mut p,
             Published {
                 frame: Some(frame(5)),
-                frame_seq: 3,
                 midi_out: vec![vec![1]; MIDI_CAP - 1],
                 ..Published::default()
             },
         );
         merge(
-            &shared,
+            &mut p,
             Published {
                 frame: None,
-                frame_seq: 3,
                 midi_out: vec![vec![2]; 5],
                 ..Published::default()
             },
         );
-        let p = shared.lock().unwrap();
         assert_eq!(p.frame, Some(frame(5)));
-        assert_eq!(p.frame_seq, 3);
         assert_eq!(p.midi_out.len(), MIDI_CAP);
         assert_eq!(p.midi_out.last(), Some(&vec![2]));
     }
@@ -782,25 +801,25 @@ mod tests {
             meter: loud.clone(),
             ..Published::default()
         };
-        let mut seq = None;
-        let a = take_message(&mut emu, &mut seq);
+        let mut sent = Sent::nothing();
+        let a = take_message(&mut emu, &mut sent);
         assert_eq!(a.meter, loud);
         assert_eq!(emu.meter, Meter::default(), "taken");
-        let win = Mutex::new(Published::default());
-        merge(&win, a);
+        let mut win = Published::default();
+        merge(&mut win, a);
         let quiet = Meter {
             frames: 48,
             peak: [0.1, 0.2],
             ..Meter::default()
         };
         merge(
-            &win,
+            &mut win,
             Published {
                 meter: quiet,
                 ..Published::default()
             },
         );
-        let m = &win.lock().unwrap().meter;
+        let m = &win.meter;
         assert_eq!(m.frames, 96);
         assert_eq!(m.peak, [0.9, 0.2]);
         assert_eq!(m.scope, vec![[0.9, 0.1]], "the last trace kept");
@@ -811,13 +830,12 @@ mod tests {
     #[test]
     fn the_two_sides_talk_over_a_socket() {
         let (a, b) = UnixStream::pair().unwrap();
-        let win_shared = Arc::new(Mutex::new(Published::default()));
+        let win_shared = Arc::new(Shared::default());
         let (win_tx, win_rx) = std::sync::mpsc::channel();
         let win = window_side(a, win_shared.clone(), win_rx).unwrap();
 
-        let emu_shared = Arc::new(Mutex::new(Published {
+        let emu_shared = Arc::new(Shared::new(Published {
             frame: Some(frame(9)),
-            frame_seq: 4,
             ..Published::default()
         }));
         let (emu_tx, emu_rx) = std::sync::mpsc::channel::<Command>();
@@ -841,7 +859,7 @@ mod tests {
         };
         win_tx.send(Command::TogglePause).unwrap();
         let t0 = Instant::now();
-        while win_shared.lock().unwrap().frame_seq != 4 {
+        while win_shared.lock().unwrap().frame.is_none() {
             assert!(t0.elapsed() < Duration::from_secs(5), "no snapshot arrived");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -861,7 +879,7 @@ mod tests {
     fn a_socket_closed_inside_a_message_is_the_emulator_ended() {
         use std::io::Write as _;
         let (a, mut b) = UnixStream::pair().unwrap();
-        let shared = Arc::new(Mutex::new(Published::default()));
+        let shared = Arc::new(Shared::default());
         let (_tx, rx) = channel();
         let [_writer, reader] = window_side(a, shared.clone(), rx).unwrap();
         // a 100-byte message, of which only 10 bytes come
@@ -891,9 +909,8 @@ mod tests {
     fn a_listening_emulator_outlives_its_windows() {
         let path = std::env::temp_dir().join(format!("emu-xy-listen-{}.sock", std::process::id()));
         let listener = listen(&path).unwrap();
-        let emu_shared = Arc::new(Mutex::new(Published {
+        let emu_shared = Arc::new(Shared::new(Published {
             frame: Some(frame(7)),
-            frame_seq: 1,
             ..Published::default()
         }));
         let (emu_tx, emu_rx) = channel::<Command>();
@@ -918,14 +935,14 @@ mod tests {
             })
         };
         // the first window: a frame, a command, then it detaches
-        let shared1 = Arc::new(Mutex::new(Published::default()));
+        let shared1 = Arc::new(Shared::default());
         let (tx1, rx1) = channel();
         let a = Attached::connect(path.clone(), &shared1, rx1).unwrap();
         wait_for("the first window's frame", || {
             shared1.lock().unwrap().frame == Some(frame(7))
         });
         // a window that comes meanwhile is refused
-        let shared_x = Arc::new(Mutex::new(Published::default()));
+        let shared_x = Arc::new(Shared::default());
         let (_tx_x, rx_x) = channel();
         let x = Attached::connect(path.clone(), &shared_x, rx_x).unwrap();
         wait_for("the refusal", || x.ended());
@@ -936,7 +953,7 @@ mod tests {
         wait_for("the first window's end", || a.ended());
         a.join();
         // the emulation thread is still there; the second window gets the frame again at once
-        let shared2 = Arc::new(Mutex::new(Published::default()));
+        let shared2 = Arc::new(Shared::default());
         let (tx2, rx2) = channel();
         let b = Attached::connect(path.clone(), &shared2, rx2).unwrap();
         wait_for("the second window's frame", || {
@@ -946,7 +963,7 @@ mod tests {
         drop(tx2);
         wait_for("the second window's end", || b.ended());
         b.join();
-        let shared3 = Arc::new(Mutex::new(Published::default()));
+        let shared3 = Arc::new(Shared::default());
         let (tx3, rx3) = channel();
         let c = Attached::connect(path.clone(), &shared3, rx3).unwrap();
         wait_for("the third window's frame", || {
