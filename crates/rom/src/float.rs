@@ -1,18 +1,18 @@
 //! Single-precision arithmetic and the libm subset, as the functional ROM model computes them.
 //!
 //! **Not ADI's libm.** The boot ROM's software-float and libm routines are ADI's code, which is
-//! not available; these are written from the C/IEEE 754 semantics of the functions the firmware
-//! calls (the ROM routine table names them from their call sites). The
-//! results differ from the real ROM's in low bits wherever ADI's algorithms round differently,
-//! so audio and other float-dependent behaviour is not bit-exact until a real ROM image is
-//! used (`docs/rom.md`).
+//! not available; these are written from the C/IEEE 754 semantics of the functions, and from
+//! what a unit's ROM returned for some 5,700 calls (2026-12-24; `docs/rom.md`, "Measured on a
+//! unit"). The arithmetic, compares, conversions, `floorf`, `frexpf`, `modff` and the `_FD*`
+//! helpers reproduce every measured result, NaNs and subnormals included. The transcendental
+//! functions, `sqrtf` and `fmodf` differ from the ROM's by up to 3 ulp, so audio and other
+//! float-dependent behaviour is not bit-exact until a real ROM image is used.
 //!
 //! **Determinism.** Every result is a function of the input bits only, identical on macOS
 //! arm64 and Windows x64:
 //! - `+ - * /`, `sqrt`, `floor` and the integer/float conversions are IEEE 754 binary32
-//!   operations (round to nearest even, gradual underflow), which Rust specifies exactly and both
-//!   hosts implement in hardware. They are the same operations Java's `float` performs, which
-//!   is what the function oracle's `romCall` model uses.
+//!   operations (round to nearest even, gradual underflow but in the division), which Rust
+//!   specifies exactly and both hosts implement in hardware.
 //! - `sin cos tan exp log log10 asin atan atan2` do not call the platform's libm (whose low bits differ
 //!   between hosts): they are evaluated here in binary64 with basic operations only (argument
 //!   reduction, polynomials), then rounded once to binary32. The binary64 error is about 1e-16
@@ -22,12 +22,13 @@
 //! - `fmod` and `frexp` are exact and computed with integer arithmetic; `modf` is exact
 //!   (truncation and an exact subtraction).
 //! - NaN results: Rust leaves a NaN's sign and payload to the hardware, which differs between
-//!   the hosts, so every NaN result is replaced by the quiet NaN `0x7fc00000` ([`CANONICAL_NAN`]).
-//!   What ADI's ROM returns for a NaN is unknown.
+//!   the hosts, so no host NaN gets out. The arithmetic and the conversions compute the ROM's
+//!   bits from the operands' (measured); a libm routine's NaN result, which was not measured, is
+//!   the quiet NaN `0x7fc00000` ([`CANONICAL_NAN`]).
 
 use core::f64::consts::{FRAC_PI_2 as PI_2, FRAC_PI_4 as PI_4, LN_10 as LN10, LOG2_E, PI};
 
-/// The NaN every routine returns in place of any NaN result.
+/// The NaN the libm routines return in place of any NaN result.
 pub const CANONICAL_NAN: u32 = 0x7fc0_0000;
 
 /// The bits of a result, with NaNs canonicalized.
@@ -39,6 +40,18 @@ pub fn bits(f: f32) -> u32 {
     }
 }
 
+/// The word the arithmetic returns for an invalid operation (0 / 0, inf - inf, 0 * inf and, in
+/// the multiplication, two NaNs), and the division for any NaN operand. Measured.
+pub const INVALID: u32 = 0xffff_ffff;
+
+const SIGN: u32 = 0x8000_0000;
+const INF: u32 = 0x7f80_0000;
+
+/// An infinity or a NaN: exponent field 255.
+fn special(b: u32) -> bool {
+    b & INF == INF
+}
+
 /// From register bits.
 pub fn f(b: u32) -> f32 {
     f32::from_bits(b)
@@ -48,24 +61,77 @@ pub fn f(b: u32) -> f32 {
 // The arithmetic entries (the function oracle's `romCall`: f32_add/sub/mul/div, conversions,
 // compares).
 
-/// `rom_f32_add`.
+/// `rom_f32_add`. With an infinity or a NaN operand the ROM returns the operand of the larger
+/// magnitude as it is (so a NaN's bits, and of two NaNs the larger payload), and [`INVALID`] for
+/// two of the same magnitude and opposite signs (measured).
 pub fn add(a: u32, b: u32) -> u32 {
-    bits(f(a) + f(b))
+    if special(a) || special(b) {
+        let (ma, mb) = (a & !SIGN, b & !SIGN);
+        return if ma > mb || a == b {
+            a
+        } else if mb > ma {
+            b
+        } else {
+            INVALID
+        };
+    }
+    (f(a) + f(b)).to_bits()
 }
 
-/// `rom_f32_sub`.
+/// `rom_f32_sub`: [`add`] of `b` with its sign flipped, a NaN's too (measured).
 pub fn sub(a: u32, b: u32) -> u32 {
-    bits(f(a) - f(b))
+    add(a, b ^ SIGN)
 }
 
-/// `rom_f32_mul`.
+/// `rom_f32_mul`. An infinity or a NaN times a number or an infinity keeps the first operand of
+/// the two that is one, bits and all, with the product's sign; times 0 or a NaN after it, it is
+/// [`INVALID`] (measured).
 pub fn mul(a: u32, b: u32) -> u32 {
-    bits(f(a) * f(b))
+    let sign = (a ^ b) & SIGN;
+    let nan = |x: u32| x & !SIGN > INF;
+    let zero = |x: u32| x & !SIGN == 0;
+    if special(a) {
+        return if zero(b) || nan(b) {
+            INVALID
+        } else {
+            a & !SIGN | sign
+        };
+    }
+    if special(b) {
+        return if zero(a) { INVALID } else { b & !SIGN | sign };
+    }
+    (f(a) * f(b)).to_bits()
 }
 
-/// `rom_f32_div`.
+/// `rom_f32_div`. As IEEE's for normal operands and results; the rest measured:
+/// - any NaN operand, 0 / 0 and inf / inf give [`INVALID`];
+/// - a result below the smallest normal number is a zero with the quotient's sign;
+/// - a subnormal operand is read with the hidden bit a normal number has, as
+///   `1.fraction * 2^-127` (so `1.0 / 2^-149` is `0x7efffffe`, not infinity);
+/// - divided by 1.0 or -1.0 a subnormal comes back as it is, with the quotient's sign (five of
+///   five measured; whether other powers of two do the same was not asked).
 pub fn div(a: u32, b: u32) -> u32 {
-    bits(f(a) / f(b))
+    let (x, y) = (f(a), f(b));
+    let q = x / y;
+    if x.is_nan() || y.is_nan() || q.is_nan() {
+        return INVALID;
+    }
+    if x == 0.0 || y == 0.0 || special(a) || special(b) || y.abs() == 1.0 {
+        return q.to_bits();
+    }
+    let widen = |bits: u32| {
+        let (m, e) = (bits & 0x7f_ffff | 0x80_0000, (bits >> 23 & 0xff) as i32);
+        f64::from(m) * pow2(e - 150)
+    };
+    // The binary64 quotient rounded again to binary32 is the correctly rounded one (53 >= 2 * 24
+    // + 2), and a quotient of two 24-bit significands never rounds up to a power of two.
+    let q = widen(a) / widen(b);
+    let sign = (a ^ b) & SIGN;
+    if q < f64::from(f32::MIN_POSITIVE) {
+        sign
+    } else {
+        (q as f32).to_bits() | sign
+    }
 }
 
 /// `rom_i32_to_f32`: round to nearest even.
@@ -83,56 +149,63 @@ pub fn u64_to_f32(a: u64) -> u32 {
     bits(a as f32)
 }
 
-/// `rom_f32_to_i32`: truncation toward zero, saturating, NaN to 0 (Java's `(int)` cast, as
-/// the function oracle's model; Rust's `as` is the same). ROM behaviour out of range: unknown.
-pub fn f32_to_i32(a: u32) -> u32 {
-    f(a) as i32 as u32
+/// `x * 2^bits` truncated toward zero and saturated to a signed 32-bit integer of `max` and
+/// `-max - 1`; a NaN saturates by its sign (measured).
+fn to_fixed(a: u32, bits: i32, max: i32) -> u32 {
+    let x = f(a);
+    let v = if x.is_nan() {
+        f64::INFINITY.copysign(if a & SIGN != 0 { -1.0 } else { 1.0 })
+    } else {
+        f64::from(x) * pow2(bits)
+    };
+    // `as` truncates toward zero and saturates.
+    (v as i32).clamp(-max - 1, max) as u32
 }
 
-/// `rom_f32_to_u32`: `x <= 0` (and NaN) give 0; otherwise truncation to a 64-bit integer
-/// (saturating at `i64::MAX`) whose low 32 bits are the result. This is the oracle's model
-/// (`f <= 0 ? 0 : (long) f & 0xffffffff`) bit for bit, including its wrap for `x >= 2^32`
-/// (`2^32` gives 0), where a saturating conversion would give `0xffffffff`. ROM behaviour out
-/// of range: unknown.
+/// `rom_f32_to_i32`: truncation toward zero, saturating; a NaN saturates by its sign bit.
+/// Measured.
+pub fn f32_to_i32(a: u32) -> u32 {
+    to_fixed(a, 0, i32::MAX)
+}
+
+/// `rom_f32_to_u32`: the magnitude truncated to an integer, modulo 2^32, whatever the sign
+/// (-1.0 gives 1). The 24-bit significand is shifted left by the exponent as a signed 6-bit
+/// count, as the core's shifts take theirs, so from 2^55 on (a count of 32 and more) it is
+/// shifted right instead: 1e20 gives 5. A NaN and -inf give 0, +inf `0xffffffff`. Measured, with
+/// three magnitudes from 2^55 on.
 pub fn f32_to_u32(a: u32) -> u32 {
-    let x = f(a);
-    if x <= 0.0 || x.is_nan() {
-        0
-    } else {
-        x as i64 as u32
+    if special(a) {
+        return if a == INF { u32::MAX } else { 0 };
     }
+    if f(a).abs() < 1.0 {
+        return 0;
+    }
+    let (m, e) = decompose(a & !SIGN);
+    let count = (e << 26) >> 26;
+    let v = if e < 0 {
+        m >> -e
+    } else if count < 0 {
+        m >> -count
+    } else {
+        m << count
+    };
+    v as u32
 }
 
 /// `0x04021310` (proposed `rom_f32_to_fr16`): to a Q15 fraction, `x * 2^15` truncated toward
-/// zero and saturated to `[-2^15, 2^15 - 1]`, sign-extended to 32 bits, NaN to 0.
+/// zero and saturated to `[-2^15, 2^15 - 1]`, sign-extended to 32 bits; a NaN saturates by its
+/// sign bit. Measured.
 /// `// observed:` its one OS site (0x8c098756) turns an encoder event's fract32 into the int16
-/// step its ctl_knob adds, where the same page's other knobs use the event's high half; no
-/// oracle. Truncation and the sign extension are assumptions (the site reads only the low half).
+/// step its ctl_knob adds, where the same page's other knobs use the event's high half.
 pub fn f32_to_fr16(a: u32) -> u32 {
-    let x = f64::from(f(a));
-    if x.is_nan() {
-        return 0;
-    }
-    (x * 32_768.0).trunc().clamp(-32_768.0, 32_767.0) as i32 as u32
+    to_fixed(a, 15, 0x7fff)
 }
 
 /// `rom_f32_to_fr32`: to a Q31 fraction, `x * 2^31` truncated toward zero and saturated to
-/// `[-2^31, 2^31 - 1]`, NaN to 0. No oracle: the function oracle has no model of it; the
-/// bf70x_rom.tsv row only shows the result used as a saturating Q31 operand. Truncation (rather
-/// than rounding) is an assumption.
+/// `[-2^31, 2^31 - 1]`; a NaN saturates by its sign bit. Measured (no negative argument with
+/// bits below 2^-31 was among them: truncation there is `rom_f32_to_i32`'s).
 pub fn f32_to_fr32(a: u32) -> u32 {
-    let x = f64::from(f(a));
-    if x.is_nan() {
-        return 0;
-    }
-    let v = (x * 2_147_483_648.0).trunc();
-    if v >= 2_147_483_647.0 {
-        0x7fff_ffff
-    } else if v <= -2_147_483_648.0 {
-        0x8000_0000
-    } else {
-        v as i32 as u32
-    }
+    to_fixed(a, 31, i32::MAX)
 }
 
 /// `rom_f32_cmp_040217fc`: `a < b` (false when either is NaN).
@@ -148,8 +221,11 @@ pub fn ge(a: u32, b: u32) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Exact libm entries.
 
-/// `floorf`.
+/// `floorf`. A zero of either sign gives +0 (measured; C's keeps the sign).
 pub fn floorf(a: u32) -> u32 {
+    if a == SIGN {
+        return 0;
+    }
     bits(f(a).floor())
 }
 
@@ -230,11 +306,9 @@ pub fn frexpf(xa: u32) -> (u32, i32) {
 /// Dinkumware's `_FDscale(float *px, long lexp)` on the value `xa`: `(x * 2^lexp, class)`
 /// (ISO C 7.12.6.6 `ldexpf`, rounded to nearest even, F.9.3.6). A NaN, infinity or zero is
 /// returned as it is, with class 2, 1 or 0. Otherwise the class is 1 when the result
-/// overflows to infinity, 0 when it underflows to zero (the exact value is below 2^-150, half
-/// the smallest subnormal) and -1 (finite) else. Observed: the OS's `ldexpf` raises underflow
-/// on 0 and overflow on 1 (`0x8fed2f3a`), and its `_FDunscale` (`0x8fed36cc`) uses the same
-/// codes. Assumed: an exact 2^-150, which rounds to zero, is finite (-1), as the scaled-value
-/// rule gives; the ROM's answer there is unverified.
+/// overflows to infinity, 0 when it rounds to zero (at 2^-150, half the smallest subnormal, and
+/// below) and -1 (finite) else. Measured on 110 calls; the OS's `ldexpf` raises underflow on 0
+/// and overflow on 1 (`0x8fed2f3a`), and its `_FDunscale` (`0x8fed36cc`) uses the same codes.
 pub fn fdscale(xa: u32, lexp: i32) -> (u32, i32) {
     let x = f(xa);
     if x.is_nan() {
@@ -252,7 +326,7 @@ pub fn fdscale(xa: u32, lexp: i32) -> (u32, i32) {
     let r = v as f32;
     let code = if r.is_infinite() {
         1
-    } else if v.abs() < p2(-150) {
+    } else if r == 0.0 {
         0
     } else {
         -1
@@ -278,16 +352,15 @@ pub fn modff(xa: u32) -> (u32, u32) {
     ((x - ip).to_bits() | sign, ip.to_bits())
 }
 
-/// The binary64 quiet NaN [`f32_to_f64`] returns for any NaN (the widening of [`CANONICAL_NAN`]).
-pub const CANONICAL_NAN64: u64 = 0x7ff8_0000_0000_0000;
-
 /// `float` to `long double`, binary32 to binary64 (the ROM's `long double` is binary64): exact,
-/// C99 6.3.1.5 and IEEE 754 5.4.2 `convertFormat`. A NaN gives [`CANONICAL_NAN64`]; which NaN
-/// the ROM returns is unobserved.
+/// C99 6.3.1.5 and IEEE 754 5.4.2 `convertFormat`. A NaN keeps its sign and the low 20 bits of
+/// its fraction in the high word, and the fraction shifted left by 9 is the low word (measured:
+/// not IEEE's widening, but a NaN still).
 pub fn f32_to_f64(xa: u32) -> u64 {
     let x = f(xa);
     if x.is_nan() {
-        CANONICAL_NAN64
+        let hi = xa & SIGN | 0x7ff0_0000 | xa & 0xf_ffff;
+        u64::from(hi) << 32 | u64::from(xa << 9)
     } else {
         f64::from(x).to_bits()
     }
@@ -296,8 +369,7 @@ pub fn f32_to_f64(xa: u32) -> u64 {
 /// Dinkumware's `_FDtest(float *px)` on the value `xa`: 2 for a NaN, 1 for an infinity, 0 for
 /// a zero, -1 for a normal and -2 for a subnormal number (C99 7.12.3.1's classes; the codes
 /// are the ones [`fdscale`] returns, and observed: the OS's `ldexpf` scales only on a negative
-/// code). Normal -1 against subnormal -2 is Dinkumware's split (`_FINITE`, `_DENORM`), which
-/// no OS caller observed here distinguishes.
+/// code). Normal -1 against subnormal -2 is Dinkumware's split (`_FINITE`, `_DENORM`). Measured.
 pub fn fdtest(xa: u32) -> i32 {
     match ((xa >> 23) & 0xff, xa & 0x7f_ffff) {
         (0xff, 0) => 1,
@@ -313,8 +385,8 @@ pub fn fdtest(xa: u32) -> i32 {
 /// fraction is shifted left until its top bit is the hidden bit, which is then dropped, and
 /// `xchar = 1 - shift`, so `|x| = 1.f * 2^(xchar - 127)` with the word's exponent field still
 /// zero and the sign kept. Observed: the OS's `_FDunscale` (`0x8fed36cc`) completes `frexpf`
-/// from it (exponent 126 ORed in, `xchar - 126` stored). An argument with a nonzero exponent
-/// field (no OS caller passes one) is treated by its fraction alone.
+/// from it (exponent 126 ORed in, `xchar - 126` stored). Measured. An argument with a nonzero
+/// exponent field (no OS caller passes one) is treated by its fraction alone.
 pub fn fdnorm(xa: u32) -> (u32, i32) {
     let sign = xa & 0x8000_0000;
     let m = xa & 0x7f_ffff;

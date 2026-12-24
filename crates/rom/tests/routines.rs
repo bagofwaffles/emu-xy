@@ -7,7 +7,7 @@ mod common;
 use bus::SystemBus;
 use common::*;
 use cpu_api::{Bus, Regs, Width};
-use rom::float::{self, CANONICAL_NAN};
+use rom::float::{self, CANONICAL_NAN, INVALID};
 use rom::routines::{self, ASTAT_CC};
 use rom::{Outcome, RomModel};
 
@@ -292,7 +292,7 @@ fn float_arithmetic_edge_cases() {
     assert_eq!(op(&mut b, add, 0x8000_0000, 0x8000_0000), 0x8000_0000); // -0 + -0
     assert_eq!(op(&mut b, add, fb(1.0), fb(-1.0)), 0); // +0 in round-to-nearest
     assert_eq!(op(&mut b, sub, fb(1.0), fb(0.5)), fb(0.5));
-    assert_eq!(op(&mut b, sub, 0x7f80_0000, 0x7f80_0000), CANONICAL_NAN);
+    assert_eq!(op(&mut b, sub, 0x7f80_0000, 0x7f80_0000), INVALID);
     assert_eq!(op(&mut b, mul, 0, fb(-1.0)), 0x8000_0000);
     assert_eq!(op(&mut b, mul, 1, fb(0.5)), 0, "2^-150 ties to even: 0");
     assert_eq!(
@@ -301,15 +301,22 @@ fn float_arithmetic_edge_cases() {
         "1.5 * 2^-149 ties to even: 2 * 2^-149"
     );
     assert_eq!(op(&mut b, mul, 0x7f7f_ffff, fb(2.0)), 0x7f80_0000);
-    assert_eq!(op(&mut b, mul, 0x7f80_0000, 0), CANONICAL_NAN);
+    assert_eq!(op(&mut b, mul, 0x7f80_0000, 0), INVALID);
     assert_eq!(op(&mut b, div, fb(1.0), 0), 0x7f80_0000);
     assert_eq!(op(&mut b, div, fb(-1.0), 0), 0xff80_0000);
-    assert_eq!(op(&mut b, div, 0, 0), CANONICAL_NAN);
+    assert_eq!(op(&mut b, div, 0, 0), INVALID);
     assert_eq!(op(&mut b, div, fb(1.0), fb(3.0)), 0x3eaa_aaab);
+    // NaN operands and subnormal divisions, as a unit's ROM (all its values: unit_results.rs).
+    assert_eq!(op(&mut b, div, 0xffc1_2345, fb(1.0)), INVALID);
+    assert_eq!(op(&mut b, add, fb(1.0), 0xffc1_2345), 0xffc1_2345);
+    assert_eq!(op(&mut b, sub, fb(1.0), 0xffc1_2345), 0x7fc1_2345);
+    assert_eq!(op(&mut b, mul, 0x7f80_0001, fb(-1.0)), 0xff80_0001);
+    assert_eq!(op(&mut b, mul, 0x7fc0_0000, 0x7fc0_0000), INVALID);
+    assert_eq!(op(&mut b, div, fb(1.0), fb(f32::MAX)), 0, "2^-128: to zero");
     assert_eq!(
-        op(&mut b, div, 0xffc1_2345, fb(1.0)),
-        CANONICAL_NAN,
-        "payloads not kept"
+        op(&mut b, div, fb(1.0), 1),
+        0x7eff_fffe,
+        "1 / 1.0000001p-127"
     );
 }
 
@@ -332,18 +339,19 @@ fn conversions() {
     assert_eq!(c(&mut b, f2i, fb(-1.9)), (-1i32) as u32);
     assert_eq!(c(&mut b, f2i, fb(2.5e9)), i32::MAX as u32);
     assert_eq!(c(&mut b, f2i, fb(-2.5e9)), i32::MIN as u32);
-    assert_eq!(c(&mut b, f2i, CANONICAL_NAN), 0);
-    assert_eq!(c(&mut b, f2u, fb(-1.0)), 0);
+    assert_eq!(c(&mut b, f2i, 0x7fc0_0000), i32::MAX as u32);
+    assert_eq!(c(&mut b, f2i, 0xffc1_2345), i32::MIN as u32);
+    assert_eq!(c(&mut b, f2u, fb(-1.0)), 1, "the magnitude");
     assert_eq!(c(&mut b, f2u, fb(3.99)), 3);
     assert_eq!(c(&mut b, f2u, fb(4_294_967_040.0)), 4_294_967_040);
-    assert_eq!(
-        c(&mut b, f2u, fb(4_294_967_296.0)),
-        0,
-        "the function oracle's long cast and mask"
-    );
+    assert_eq!(c(&mut b, f2u, fb(4_294_967_296.0)), 0, "modulo 2^32");
     assert_eq!(c(&mut b, f2u, fb(1e10)), 1_410_065_408);
-    assert_eq!(c(&mut b, f2u, fb(3e38)), u32::MAX);
-    assert_eq!(c(&mut b, f2u, CANONICAL_NAN), 0);
+    // From 2^55 on the shift count wraps to a right shift.
+    assert_eq!(c(&mut b, f2u, fb(1e15)), 0xa400_0000);
+    assert_eq!(c(&mut b, f2u, fb(1e20)), 5);
+    assert_eq!(c(&mut b, f2u, 0x7f80_0000), u32::MAX);
+    assert_eq!(c(&mut b, f2u, 0xff80_0000), 0);
+    assert_eq!(c(&mut b, f2u, 0x7fc0_0000), 0);
     assert_eq!(c(&mut b, f2fr, fb(0.5)), 0x4000_0000);
     assert_eq!(c(&mut b, f2fr, fb(-0.5)), 0xc000_0000);
     assert_eq!(c(&mut b, f2fr, fb(1.0)), 0x7fff_ffff);
@@ -380,7 +388,8 @@ fn f32_to_fr16_returns_the_knob_step() {
     assert_eq!(c(&mut b, fb(-1.0)), 0xffff_8000);
     assert_eq!(c(&mut b, fb(-7.0)), 0xffff_8000);
     assert_eq!(c(&mut b, fb(1e30)), 0x7fff);
-    assert_eq!(c(&mut b, CANONICAL_NAN), 0);
+    assert_eq!(c(&mut b, 0x7fc0_0000), 0x7fff);
+    assert_eq!(c(&mut b, 0xffc0_0000), 0xffff_8000);
     assert_eq!(c(&mut b, fb(-3.0e-6)), 0, "-0.098 truncates toward zero");
     assert_eq!(c(&mut b, fb(0.999)), 32735, "32735.2 truncates");
 }
@@ -736,7 +745,7 @@ fn exact_functions() {
     // floor, sqrt.
     let c = |b: &mut SystemBus, a, x: f32| f32::from_bits(call(b, a, &[fb(x)]).r[0]);
     assert_eq!(c(&mut b, 0x0401_75a4, -1.5), -2.0);
-    assert_eq!(c(&mut b, 0x0401_75a4, -0.0).to_bits(), 0x8000_0000);
+    assert_eq!(c(&mut b, 0x0401_75a4, -0.0).to_bits(), 0, "measured");
     assert_eq!(c(&mut b, 0x0401_d7e0, 2.0), std::f32::consts::SQRT_2);
     assert_eq!(c(&mut b, 0x0401_d7e0, -0.0).to_bits(), 0x8000_0000);
     assert_eq!(call(&mut b, 0x0401_d7e0, &[fb(-1.0)]).r[0], CANONICAL_NAN);
@@ -1170,7 +1179,7 @@ fn fdscale_scales_in_place_and_classifies() {
         let want = v as f32;
         let code = if want.is_infinite() {
             1
-        } else if v.abs() < p2(-150) {
+        } else if want == 0.0 {
             0
         } else {
             -1
@@ -1261,14 +1270,12 @@ fn f32_to_f64_widens_exactly() {
         let r = call(&mut b, 0x0402_0f84, &[x]);
         u64::from(r.r[1]) << 32 | u64::from(r.r[0])
     };
-    for x in random_bits(17, 50_000, false) {
-        let want = if x.is_nan() {
-            0x7ff8_0000_0000_0000
-        } else {
-            f64::from(x).to_bits()
-        };
-        assert_eq!(run(fb(x)), want, "{x:e}");
+    for x in random_bits(17, 50_000, true) {
+        assert_eq!(run(fb(x)), f64::from(x).to_bits(), "{x:e}");
     }
+    // A NaN's bits, as a unit's ROM moves them.
+    assert_eq!(run(0x7fc0_0000), 0x7ff0_0000_8000_0000);
+    assert_eq!(run(0xffc1_2345), 0xfff1_2345_8246_8a00);
     assert_eq!(run(fb(1.0)), 0x3ff0_0000_0000_0000);
     assert_eq!(run(fb(-0.0)), 0x8000_0000_0000_0000);
     assert_eq!(run(1), (1023 - 149) << 52);

@@ -474,26 +474,26 @@ return an invented value.
 
 | tsv line | Address | Name | Model | Checked against |
 | --- | --- | --- | --- | --- |
-| 10 | `04021ac0` | `rom_f32_mul` | IEEE binary32 `*`, RNE, gradual underflow | hand-derived bit patterns (ties to even at 2^-150, overflow, inf·0); romCall `f32_mul` on a JVM |
-| 11 | `040219e4` | `rom_f32_div` | `/` | same; romCall `f32_div` |
-| 12 | `040218e2` | `rom_f32_add` | `+` | same; romCall `f32_add` |
-| 13 | `040218e0` | `rom_f32_sub` | `-` | same; romCall `f32_sub` |
-| 14 | `04021854` | `rom_i32_to_f32` | RNE | 2^24+1 ties to even; romCall |
-| 15 | `04020fd8` | `rom_f32_to_i32` | truncation, saturating, NaN → 0 | romCall (Java `(int)`) |
-| 16 | `0402101c` | `rom_f32_to_u32` | `x <= 0` or NaN → 0, else `(i64) x` mod 2^32 (`2^32` → 0) | romCall bit for bit; a saturating variant is caught by the same comparison (negative control) |
-| 17 | `040217d0` | `rom_f32_cmp_040217d0` | CC = `a >= b` (NaN → false) | the OS's float printing (the 1e7 boundary); romCall `f32_ge` |
-| 18 | `040217fc` | `rom_f32_cmp_040217fc` | CC = `a < b` | the OS's float printing (the 1e6 boundary); romCall `f32_lt` |
-| 19 | `040218a0` | `rom_u32_to_f32` | RNE | romCall |
-| 20 | `040212cc` | `rom_f32_to_fr32` | `x * 2^31` truncated, saturated to Q31, NaN → 0 | no oracle (not in romCall); hand-derived cases. Truncation is an assumption |
-| 21 | `04021310` | `rom_f32_to_fr16` | `x * 2^15` truncated toward zero, saturated to Q15, sign-extended; NaN → 0 | observed: its one site's knob step (below); no oracle. Truncation and the sign extension are assumptions, as for fr32 |
-| 22 | `0402173c` | `rom_u64_to_f32` | R1:R0 unsigned, round to nearest even | rapidjson ParseNumber passes its uint64_t mantissa |
-| 23 | `04020f84` | `rom_f32_to_f64` | `float` to `long double`, binary32 to binary64 in R1:R0, exact; NaN → `0x7ff8000000000000` | observed: the OS scanf `L` store (below); exact widening on 50,000 random bit patterns |
+| 10 | `04021ac0` | `rom_f32_mul` | IEEE binary32 `*`, RNE, gradual underflow; NaNs as below | measured; hand-derived bit patterns (ties to even at 2^-150, overflow, inf·0); romCall `f32_mul` on a JVM |
+| 11 | `040219e4` | `rom_f32_div` | `/`, RNE; results below 2^-126 → 0, subnormal operands and NaNs as below | measured; the rest as `rom_f32_mul`; romCall `f32_div` |
+| 12 | `040218e2` | `rom_f32_add` | `+`; NaNs as below | measured; as `rom_f32_mul`; romCall `f32_add` |
+| 13 | `040218e0` | `rom_f32_sub` | `-`: `+` with the sign of R1 flipped, a NaN's too | measured; as `rom_f32_mul`; romCall `f32_sub` |
+| 14 | `04021854` | `rom_i32_to_f32` | RNE | measured; 2^24+1 ties to even; romCall |
+| 15 | `04020fd8` | `rom_f32_to_i32` | truncation, saturating; a NaN saturates by its sign bit | measured; romCall (Java `(int)`) but for NaN |
+| 16 | `0402101c` | `rom_f32_to_u32` | the magnitude truncated, mod 2^32 (-1.0 → 1); from 2^55 on shifted right instead; +inf → `0xffffffff`, -inf and NaN → 0 | measured; romCall for 0 to 2^55; a saturating variant is caught by the same comparison (negative control) |
+| 17 | `040217d0` | `rom_f32_cmp_040217d0` | CC = `a >= b` (NaN → false) | measured; the OS's float printing (the 1e7 boundary); romCall `f32_ge` |
+| 18 | `040217fc` | `rom_f32_cmp_040217fc` | CC = `a < b` | measured; the OS's float printing (the 1e6 boundary); romCall `f32_lt` |
+| 19 | `040218a0` | `rom_u32_to_f32` | RNE | measured; romCall |
+| 20 | `040212cc` | `rom_f32_to_fr32` | `x * 2^31` truncated, saturated to Q31; a NaN saturates by its sign bit | measured; hand-derived cases |
+| 21 | `04021310` | `rom_f32_to_fr16` | `x * 2^15` truncated toward zero, saturated to Q15, sign-extended; a NaN saturates by its sign bit | measured; observed: its one site's knob step (below) |
+| 22 | `0402173c` | `rom_u64_to_f32` | R1:R0 unsigned, round to nearest even | measured (14 values); rapidjson ParseNumber passes its uint64_t mantissa |
+| 23 | `04020f84` | `rom_f32_to_f64` | `float` to `long double`, binary32 to binary64 in R1:R0, exact; a NaN keeps its sign, high word `0x7ff00000` with the fraction's low 20 bits, low word the fraction shifted left by 9 | measured; observed: the OS scanf `L` store (below); exact widening on 50,000 random bit patterns |
 | 25 | `04010d54` | `rom_asinf` | asinf; NaN outside [-1, 1] | observed: `prism_screen_update` refracts with asin(n sin(t - A)) + A, n = 1.69 in R1 (Snell's law out of the prism); within 1 ulp of binary64 asin (bit-identical on 39,918 cases) |
 | 26 | `04011354` | `rom_atan2f` | binary64 evaluation, one rounding; C99 F.9.1.4 special cases | host binary64 `atan2`, ≤ 1 ulp on 20,000 random pairs (all bit-identical, observed on macOS arm64); special cases |
 | 27 | `04011830` | `rom_atanf` | binary64 evaluation, one rounding; C99 F.9.1.3 special cases | host binary64 `atan`, ≤ 1 ulp on 20,000 random values (all bit-identical, observed on macOS arm64); special cases. Observed: its four sites (`prism_screen_setup` 0x8d52211a, 0x8d5221a6; `prism_screen_update` 0x8d5256ec, 0x8d525752) take the angle of a Q10 slope, then asin(n sin(t − A)) + A and `tanf` (Snell's law), and the order on the C names, asinf < atan2f < atanf < ceilf < cosf, fits. Modelled as `ceilf`, the prism page's line clip asserted |
 | 28 | `04015188` | `rom_cosf` | exact reduction mod π/2 (256 bits of 2/π), binary64 kernel, one rounding | host binary64 `cos`, ≤ 1 ulp on 45,016 values incl. huge arguments (all bit-identical, observed on macOS arm64) |
 | 29 | `04016a40` | `rom_expf` | binary64 Cody-Waite + Taylor, one rounding | host `exp`, 30,000 values (all bit-identical, observed on macOS arm64); overflow and underflow |
-| 30 | `040175a4` | `rom_floorf` | exact | special cases |
+| 30 | `040175a4` | `rom_floorf` | exact; a zero of either sign → +0 | measured; special cases |
 | 31 | `04017760` | `rom_fmodf` | exact, integer arithmetic | bit-identical to the host's exact `fmod` on 50,000 random pairs incl. NaN/inf/subnormal |
 | 32 | `04017868` | `rom_frexpf` | exact; exponent stored at `[R1]` | `m * 2^e == x` exactly on 50,000 values incl. subnormals |
 | 33 | `0401a450` | `rom_log10f` | binary64 `ln` / `ln 10`, one rounding | host `log10`, 30,000 values (all bit-identical, observed on macOS arm64); `log10(10^k) == k` exactly |
@@ -532,7 +532,7 @@ return an invented value.
 | 68 | `04023384` | `rom_strrchr` | C | C |
 | 69 | `0402339c` | `rom_strspn` | length of the prefix of R0 made of bytes of R1 | C; OS strtok_r call site |
 | 70 | `040233c4` | `rom_strstr` | empty needle → haystack | C |
-| 71 | `04023434` | `rom_fdscale` | Dinkumware's `_FDscale(float *px, long lexp)`: `[R0] *= 2^R1`, class in R0 (2 NaN, 1 inf or overflow, 0 zero or underflow, -1 finite) | observed: the OS's `ldexpf` at `0x8fed2f3a` and its unscale-multiply-rescale at `0x8fed354c`; ISO C `ldexpf` (`float::fdscale`) |
+| 71 | `04023434` | `rom_fdscale` | Dinkumware's `_FDscale(float *px, long lexp)`: `[R0] *= 2^R1`, class in R0 (2 NaN, 1 inf or overflow, 0 when the result is zero, -1 finite) | measured (110 calls, an exact 2^-150 among them: 0); observed: the OS's `ldexpf` at `0x8fed2f3a` and its unscale-multiply-rescale at `0x8fed354c`; ISO C `ldexpf` (`float::fdscale`) |
 | 72 | `04023564` | `rom_fdnorm` | Dinkumware's `_FDnorm(unsigned short *ps)`: normalizes the zero-exponent float at `[R0]`, exponent character in R0 (1 for zero) | observed: the OS's `_FDunscale` (below); frexpf's identity on 20,000 random subnormals |
 | 73 | `04022a84` | `rom_sparse_switch` | P0 = {N, key[N], default, target[N]}, R0 = value; jumps, registers untouched | the function oracle's model |
 | 74 | `04022e6c` | `rom_fdtest` | Dinkumware's `_FDtest(float *px)`: class of `[R0]` in R0 (2 NaN, 1 inf, 0 zero, -1 normal, -2 subnormal) | observed: the OS's `ldexpf` (below); C99 7.12.3.1 classes on 20,000 random bit patterns |
@@ -628,19 +628,37 @@ reference's quotient 0.
 ### Software float: rounding, special cases, determinism
 
 - **`+ - * /`, the conversions, `sqrt`, `floor`**: IEEE 754 binary32 operations with
-  round-to-nearest-even and gradual underflow (no flush to zero). These are the operations
-  Java's `float` performs, which the function oracle's `romCall` model uses, and Rust specifies them
-  exactly on both hosts.
-  - The integer and arithmetic routines were checked against a JVM running our own
-    re-expression of `romCall`'s per-op Java expressions (`tests/romcall_oracle.rs`): 508,880
+  round-to-nearest-even and, but for the division, gradual underflow. Rust specifies them exactly
+  on both hosts. Every measured result of the arithmetic, the compares and the conversions is the
+  model's, bit for bit.
+  - The integer and arithmetic routines were also checked against a JVM running our own
+    re-expression of `romCall`'s per-op Java expressions (`tests/romcall_oracle.rs`): 485,852
     cases over 22 ops, bit-identical. The cases were every pair of 56 edge values per op plus
-    20,000 random ones.
-  - Two exceptions are counted and pinned by tests: NaN bits (next item), and `i64_ashift` by
-    exactly `i32::MIN`. There Java's `-sh` overflows to a shift of 0; the model shifts by 63.
-- **NaN results are canonical `0x7fc00000`**. Rust (and Java) leave a NaN's sign and payload to
-  the hardware, and x86 and ARM differ, so a host NaN would break cross-platform determinism.
-  ADI's NaN is unknown. 4,279 oracle cases had NaN results; they count as equal when Java's
-  result is any NaN.
+    20,000 random ones. Where a unit answers otherwise the unit wins and the case is left out
+    (23,028: a divisor of 0, `f32_to_u32` of negatives and from 2^55 on, conversions of a NaN,
+    subnormal divisions); 4,279 NaN results count as equal when both are NaNs. One more
+    exception is pinned by a test: `i64_ashift` by exactly `i32::MIN`, where Java's `-sh`
+    overflows to a shift of 0; the model shifts by 63.
+- **NaNs in the arithmetic** (measured). Rust and Java leave a NaN's sign and payload to the
+  hardware, and x86 and ARM differ, so the model computes the ROM's bits itself:
+  - an invalid operation (inf - inf, 0 · inf, 0 / 0, inf / inf) gives `0xffffffff`;
+  - `+` with an infinity or a NaN returns the operand of the larger magnitude as it is, so a
+    NaN's bits come back, and of two NaNs the one with the larger payload; two of the same
+    magnitude and opposite signs give `0xffffffff`. `-` flips the sign of its second operand
+    first, a NaN's as well;
+  - `*` keeps the NaN's bits with the product's sign; with 0, with an infinity before it or with
+    another NaN it gives `0xffffffff`;
+  - `/` gives `0xffffffff` for any NaN operand.
+- **Subnormals in the division** (measured; the other three are IEEE's there). A result below
+  2^-126 is a zero with the quotient's sign. A subnormal operand is read as `1.fraction * 2^-127`,
+  as if it had a normal number's hidden bit: `1.0 / 0x00000001` is `0x7efffffe`, not infinity,
+  and `0x00800000 / 0x00400000` is `0x3faaaaab`, not 2.0. Divided by 1.0 or -1.0 a subnormal comes
+  back as it is; whether it does for another power of two whose quotient is subnormal was not
+  asked.
+- **`f32_to_u32` from 2^55 on** (measured at 1e20, 1e30 and `FLT_MAX`): the shift count is
+  a signed 6-bit number, as the core's shifts take it, so the significand goes right instead of
+  left and 1e20 gives 5.
+- **A libm routine's NaN result** is the quiet NaN `0x7fc00000`; the ROM's was not measured.
 - **`sin cos tan exp log log10 asin atan atan2`** never call the platform's libm, whose low bits
   differ between macOS and Windows. They are evaluated in binary64 with basic operations only and
   rounded once to binary32:
@@ -672,6 +690,6 @@ reference's quotient 0.
 | Reference `bkStep` | none in the `bootkernel` lines of the "boot" scenario's BootKernel call (1,001 lines) | — |
 | Reference boot runs' ROM map | `0x04020b22` writes the remainder to R3:R2, as a unit does; the reference's default `i64_div` leaves R3:R2. The bootloader's boot and hold paths call it 18,734 and 154,287 times | the model follows the unit. A whole-image trace comparison would differ where a caller reads R2 or R3 after the call; `[rom] i64_div_remainder = false` selects the reference's behaviour for both divisions |
 | Reference boot runs' ROM map, romCall | `0x04020c02` writes the remainder to R3:R2, as a unit does; the reference's `u64_div` leaves R3:R2 | the model follows the unit. Two OS callers compare R2 with a ring index of 0 to 99 after dividing by 100, and with the divisor left there their loop never ends |
-| romCall | NaN bits | canonical NaN (determinism); counted, pinned |
+| romCall | NaN bits, subnormal divisions, `f32_to_i32` of a NaN, `f32_to_u32` of a negative, a NaN or from 2^55 on | the unit's ("Software float"); counted |
 | romCall | `i64_ashift` by `i32::MIN` | Java's overflow artefact not reproduced; pinned |
 | romCall | `/0` results | the unit's ("A divisor of 0"); romCall returns stand-ins of its own, and the function oracle's `rom_div0_skip` leaves such cases out |
