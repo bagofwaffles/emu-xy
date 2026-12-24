@@ -13,7 +13,7 @@
 //!   operations (round to nearest even, gradual underflow), which Rust specifies exactly and both
 //!   hosts implement in hardware. They are the same operations Java's `float` performs, which
 //!   is what the function oracle's `romCall` model uses.
-//! - `sin cos exp log10 pow atan atan2` do not call the platform's libm (whose low bits differ
+//! - `sin cos tan exp log log10 asin atan atan2` do not call the platform's libm (whose low bits differ
 //!   between hosts): they are evaluated here in binary64 with basic operations only (argument
 //!   reduction, polynomials), then rounded once to binary32. The binary64 error is about 1e-16
 //!   relative, far below the binary32 half-ulp, so the result is the correctly rounded one
@@ -610,55 +610,21 @@ pub fn log10f(a: u32) -> u32 {
     bits((ln64(f64::from(x)) / LN10) as f32)
 }
 
-fn is_odd_integer(y: f32) -> bool {
-    y.is_finite() && y.floor() == y && y.abs() < 16_777_216.0 && (y as i64) & 1 == 1
-}
-
-/// `powf`, with the special cases of C99 F.9.4.4.
-pub fn powf(xa: u32, ya: u32) -> u32 {
-    let (x, y) = (f(xa), f(ya));
-    if y == 0.0 || x == 1.0 {
-        return 1.0f32.to_bits();
-    }
-    if x.is_nan() || y.is_nan() {
+/// `logf`, the natural logarithm (`0x0401a76c`). Measured on a unit: 120 arguments inside the
+/// domain, one 2 ulp from `ln x` and the rest within 1, whatever R1 holds. Outside it (zero, negative, infinity,
+/// NaN) C's results, assumed: the ROM was not asked, and an `errno` it may write is not modelled.
+pub fn logf(a: u32) -> u32 {
+    let x = f(a);
+    if x.is_nan() || x < 0.0 {
         return CANONICAL_NAN;
     }
-    let y_odd = is_odd_integer(y);
-    let y_int = y.is_infinite() || y.floor() == y;
     if x == 0.0 {
-        let neg = xa & 0x8000_0000 != 0 && y_odd;
-        let mag = if y < 0.0 { f32::INFINITY } else { 0.0 };
-        return if neg { (-mag).to_bits() } else { mag.to_bits() };
-    }
-    if y.is_infinite() {
-        let ax = x.abs();
-        let r = if ax == 1.0 {
-            1.0
-        } else if (ax < 1.0) == (y < 0.0) {
-            f32::INFINITY
-        } else {
-            0.0
-        };
-        return r.to_bits();
+        return f32::NEG_INFINITY.to_bits();
     }
     if x.is_infinite() {
-        let neg = x < 0.0 && y_odd;
-        let mag = if y < 0.0 { 0.0 } else { f32::INFINITY };
-        return if neg { (-mag).to_bits() } else { mag.to_bits() };
+        return a;
     }
-    if x < 0.0 && !y_int {
-        return CANONICAL_NAN;
-    }
-    let t = f64::from(y) * ln64(f64::from(x.abs()));
-    let mag = if t > 200.0 {
-        f32::INFINITY
-    } else if t < -200.0 {
-        0.0
-    } else {
-        exp64(t) as f32
-    };
-    let r = if x < 0.0 && y_odd { -mag } else { mag };
-    bits(r)
+    bits(ln64(f64::from(x)) as f32)
 }
 
 /// `atanf(x)`: binary64 evaluation, one rounding; C99 F.9.1.3 (`atan(±0) = ±0`,

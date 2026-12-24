@@ -1,7 +1,7 @@
 # The boot ROM (`crates/rom`)
 
 > **The functional model is not ADI's ROM, and it cannot be bit-identical to ADI's libm.** The
-> boot ROM's software-float and libm routines (`sinf`, `cosf`, `expf`, `powf`, `log10f`,
+> boot ROM's software-float and libm routines (`sinf`, `cosf`, `expf`, `logf`, `log10f`,
 > `atan2f` and the rest) are modelled from their C/IEEE semantics, not from ADI's code, which
 > has not been dumped. Wherever ADI's algorithms round differently, results differ in the low
 > bits. The OS computes its filter coefficients, envelopes and pitch tables through these
@@ -497,7 +497,7 @@ return an invented value.
 | 31 | `04017760` | `rom_fmodf` | exact, integer arithmetic | bit-identical to the host's exact `fmod` on 50,000 random pairs incl. NaN/inf/subnormal |
 | 32 | `04017868` | `rom_frexpf` | exact; exponent stored at `[R1]` | `m * 2^e == x` exactly on 50,000 values incl. subnormals |
 | 33 | `0401a450` | `rom_log10f` | binary64 `ln` / `ln 10`, one rounding | host `log10`, 30,000 values (all bit-identical, observed on macOS arm64); `log10(10^k) == k` exactly |
-| 34 | `0401a76c` | `rom_powf` | `exp(y ln x)` in binary64, C99 F.9.4.4 special cases | host `pow`, 30,000 pairs (all bit-identical, observed on macOS arm64); `2^k` exact for k = -126..127; special cases |
+| 34 | `0401a76c` | `rom_logf` (the table's row: `rom_powf`) | the natural logarithm of R0: binary64 `ln`, one rounding; 0 → -inf, negative or NaN → NaN, inf → inf (C's, assumed) | measured on a unit: 120 arguments, one 2 ulp from `ln x` and the rest within 1, whatever R1 holds (below); host `ln`, 50,000 values, ≤ 1 ulp |
 | 35 | `0401adec` | `rom_modff` | exact: IEEE truncation stored at `[R1]`, fraction (sign of `x`) in R0; C99 F.9.3.12 | hand-derived cases (±0, ±inf, NaN, integral, subnormal, 2^23 − 0.5, `FLT_MAX`); `ip + frac == x` exactly, `ip == trunc(x)`, signs, on 50,000 random bit patterns |
 | 36 | `0401cfb8` | `rom_sinf` | as `cosf` | as `cosf`; sin(-0) = -0 |
 | 37 | `0401d7e0` | `rom_sqrtf` | IEEE squareRoot | special cases |
@@ -581,7 +581,15 @@ Identified from their call sites and modelled:
   call that float is multiplied by 0.0625 and R0 is overwritten unread. So the firmware observes
   only the stored integer part (truncation, as in Cody and Waite's REDUCE); the returned fraction
   follows C. The name is a medium-confidence guess: the libm block is otherwise alphabetical,
-  and `modf` would sit between `log10` and `pow`, not after `pow`.
+  and `modf` after `log` fits it.
+
+Corrected by a unit:
+- `0x0401a76c`, `logf`. The table names it `rom_powf`, from a call with R0 = 2.0 whose result is
+  scaled by 1200 (cents) and from the ROM's alphabetical order (after `log10f`), and the model
+  computed `pow(R0, R1)` until a unit was asked: 2.0 gives 0.693147 and 10.0 gives 2.302585 with
+  any R1. The order and the cents (1200 / ln 2) fit `logf` as well. The OS calls it with one
+  argument at its three sites, in the key-pressure curve and in a drum's pitch, so there the
+  model took whatever R1 held as an exponent.
 
 Also identified from their call sites:
 - `0x04021310` (`0x8c098756`), float to Q15. R0 = `(float)v / 2^31` with `v` an encoder event's
@@ -614,8 +622,8 @@ Also identified from their call sites:
   the hardware, and x86 and ARM differ, so a host NaN would break cross-platform determinism.
   ADI's NaN is unknown. 4,279 oracle cases had NaN results; they count as equal when Java's
   result is any NaN.
-- **`sin cos exp log10 pow atan2`** never call the platform's libm, whose low bits differ
-  between macOS and Windows. They are evaluated in binary64 with basic operations only and
+- **`sin cos tan exp log log10 asin atan atan2`** never call the platform's libm, whose low bits
+  differ between macOS and Windows. They are evaluated in binary64 with basic operations only and
   rounded once to binary32:
   - argument reduction: exact Payne-Hanek for sin and cos, with 256 bits of 2/π computed with
     Machin's formula; Cody-Waite for exp;

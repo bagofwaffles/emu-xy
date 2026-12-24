@@ -62,6 +62,10 @@ fn table_has_the_66_rows_and_the_pending_additions_once_each() {
 /// until the entry gets its line number and leaves this list.
 const PENDING_TSV_ROWS: &[(u32, &str)] = &[];
 
+/// Rows whose name in `bf70x_rom.tsv` a unit showed to be wrong, with that name. When the row is
+/// corrected there, [`table_matches_bf70x_rom_tsv`] fails until it leaves this list.
+const MISNAMED_TSV_ROWS: &[(u32, &str)] = &[(0x0401_a76c, "rom_powf")];
+
 /// The table agrees with `bf70x_rom.tsv` (path in `OPXY_ROM_TSV`): every row's address, name
 /// and line number; the only other entries are the pending additions, which are not rows.
 #[test]
@@ -80,7 +84,10 @@ fn table_matches_bf70x_rom_tsv() {
         let addr = u32::from_str_radix(f.next().unwrap(), 16).unwrap();
         let name = f.next().unwrap();
         let r = routines::find(addr).unwrap_or_else(|| panic!("{addr:08x} missing"));
-        assert_eq!(r.name, name);
+        match MISNAMED_TSV_ROWS.iter().find(|&&(a, _)| a == addr) {
+            Some(&(_, old)) => assert_eq!(name, old, "{} is corrected in the table", r.name),
+            None => assert_eq!(r.name, name),
+        }
         assert_eq!(usize::from(r.tsv_line), i + 1, "{name}");
         assert!(
             !PENDING_TSV_ROWS.iter().any(|&(a, _)| a == addr),
@@ -572,49 +579,36 @@ fn expf_log10f_within_one_ulp() {
     assert_eq!(float::log10f(fb(-1.0)), CANONICAL_NAN);
 }
 
+/// `0x0401a76c`, named `rom_powf` until a unit was asked, is the natural logarithm of R0.
 #[test]
-fn powf_within_one_ulp_and_special_cases() {
-    let mut g = SplitMix64(6);
-    let mut worst = 0;
-    let mut exact = 0;
-    let n = 30_000;
-    for _ in 0..n {
-        let x = (g.next_u32() as f32 / 4_294_967_296.0) * 1000.0 + 1e-3;
-        let y = (g.next_u32() as f32 / 4_294_967_296.0) * 40.0 - 20.0;
-        let got = float::powf(fb(x), fb(y));
-        let want = float::bits(f64::from(x).powf(f64::from(y)) as f32);
-        let d = ulps(got, want);
-        assert!(d <= 1, "powf({x}, {y}): {got:08x} vs {want:08x}");
-        worst = worst.max(d);
-        exact += usize::from(d == 0);
+fn logf_within_one_ulp_and_ignores_r1() {
+    let mut xs: Vec<f32> = random_bits(6, 30_000, true)
+        .into_iter()
+        .map(f32::abs)
+        .collect();
+    xs.retain(|x| *x > 0.0);
+    xs.extend(sweep(16, 20_000, 0.5, 2.0));
+    let e = within_one_ulp("logf", &xs, float::logf, f64::ln);
+    eprintln!("logf {e}/{} bit-identical", xs.len());
+    let mut b = bus();
+    // Measured on a unit, the second with R1 = 10.0.
+    for (x, r1, ln) in [
+        (fb(2.0), 0, 0x3f31_7218),
+        (fb(2.0), fb(10.0), 0x3f31_7218),
+        (fb(10.0), 0, 0x4013_5d8e),
+        (0x3f87_9c7d, fb(-3.0), 0x3d6c_982e),
+        (fb(1.0), 0, 0),
+    ] {
+        let r = call(&mut b, 0x0401_a76c, &[x, r1]);
+        assert!(ulps(r.r[0], ln) <= 2, "ln {x:08x}: {:08x}", r.r[0]);
+        assert_eq!(r.r[1], r1, "R1 is no result");
     }
-    eprintln!("powf {exact}/{n} bit-identical, worst {worst} ulp");
-    for k in -126..=127 {
-        assert_eq!(
-            float::powf(fb(2.0), fb(k as f32)),
-            fb(2f32.powi(k)),
-            "2^{k}"
-        );
-    }
-    let p = |x: f32, y: f32| f32::from_bits(float::powf(fb(x), fb(y)));
-    assert_eq!(p(10.0, 2.0), 100.0);
-    assert_eq!(p(-2.0, 3.0), -8.0);
-    assert_eq!(p(-2.0, 2.0), 4.0);
-    assert!(p(-2.0, 0.5).is_nan());
-    assert_eq!(p(f32::NAN, 0.0), 1.0);
-    assert_eq!(p(1.0, f32::NAN), 1.0);
-    assert_eq!(p(-1.0, f32::INFINITY), 1.0);
-    assert_eq!(p(0.5, f32::INFINITY), 0.0);
-    assert_eq!(p(0.5, f32::NEG_INFINITY), f32::INFINITY);
-    assert_eq!(p(2.0, f32::NEG_INFINITY), 0.0);
-    assert_eq!(float::powf(0x8000_0000, fb(-3.0)), 0xff80_0000);
-    assert_eq!(float::powf(0x8000_0000, fb(3.0)), 0x8000_0000);
-    assert_eq!(float::powf(0x8000_0000, fb(2.0)), 0);
-    assert_eq!(float::powf(0, fb(-2.0)), 0x7f80_0000);
-    assert_eq!(float::powf(0xff80_0000, fb(-3.0)), 0x8000_0000);
-    assert_eq!(float::powf(0xff80_0000, fb(3.0)), 0xff80_0000);
-    assert_eq!(float::powf(0xff80_0000, fb(2.0)), 0x7f80_0000);
-    assert_eq!(p(f32::INFINITY, -1.0), 0.0);
+    // Outside the domain: C99 F.9.3.7, assumed.
+    assert_eq!(float::logf(0), 0xff80_0000);
+    assert_eq!(float::logf(0x8000_0000), 0xff80_0000);
+    assert_eq!(float::logf(fb(-1.0)), CANONICAL_NAN);
+    assert_eq!(float::logf(0x7fc0_0001), CANONICAL_NAN);
+    assert_eq!(float::logf(0x7f80_0000), 0x7f80_0000);
 }
 
 /// `rom_atanf` (`0x04011830`, the row first named `rom_ceilf`). observed: every call

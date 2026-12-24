@@ -74,12 +74,13 @@ pub enum Op {
     Fmodf,
     Frexpf,
     Log10f,
+    /// The natural logarithm ([`float::logf`]).
+    Logf,
     /// `modff(float x, float *iptr)`: the integer part stored at `[R1]`, the fraction in R0.
     Modff,
     /// Dinkumware's `_FDscale(float *px, long lexp)`: `[R0] *= 2^R1`, the class in R0
     /// ([`float::fdscale`]).
     FDscale,
-    Powf,
     Sinf,
     Asinf,
     Tanf,
@@ -198,7 +199,10 @@ pub const ROUTINES: &[Routine] = &[
     r(0x0401_7760, "rom_fmodf", 31, Op::Fmodf),
     r(0x0401_7868, "rom_frexpf", 32, Op::Frexpf),
     r(0x0401_a450, "rom_log10f", 33, Op::Log10f),
-    r(0x0401_a76c, "rom_powf", 34, Op::Powf),
+    // The table's row says rom_powf, read off the ROM order (log10f < powf). Measured on a unit:
+    // the natural logarithm of R0 alone (2.0 gives 0.693147, 10.0 gives 2.302585, with any R1).
+    // The OS's callers pass one argument: a key-pressure curve and a drum's pitch.
+    r(0x0401_a76c, "rom_logf", 34, Op::Logf),
     // Not a row yet (tsv_line 0, proposed in docs/rom.md §The routines): the OS's own powf
     // (L2 0x0800fc68) calls it four times, at 0x0800fed8/ff30/ff80/ffc4, with R0 = the
     // preceding rom_f32_mul's 16*v and R1 = the address of a stack float, then multiplies the
@@ -453,6 +457,7 @@ pub fn call_with(
             regs.r[0] = m;
         }
         Op::Log10f => regs.r[0] = float::log10f(a),
+        Op::Logf => regs.r[0] = float::logf(a),
         Op::Modff => {
             let (frac, ip) = float::modff(a);
             bus.write(b, Width::B4, u64::from(ip))
@@ -477,7 +482,6 @@ pub fn call_with(
                 .map_err(StopReason::Bus)?;
             regs.r[0] = class as u32;
         }
-        Op::Powf => regs.r[0] = float::powf(a, b),
         Op::Sinf => regs.r[0] = float::sinf(a),
         Op::Asinf => regs.r[0] = float::asinf(a),
         Op::Tanf => regs.r[0] = float::tanf(a),
