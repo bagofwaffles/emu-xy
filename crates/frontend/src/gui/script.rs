@@ -1011,7 +1011,7 @@ mod tests {
                     let key = matches!(e, Event::Key { .. } | Event::Text(_) | Event::Paste(_));
                     !key || (has && passes(e, true))
                 });
-                let _ = ctx.run_ui(raw, |ui| {
+                let mut out = ctx.run_ui(raw, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(&mut self.name));
                     r.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Name")
@@ -1026,6 +1026,8 @@ mod tests {
                         ui.ctx().copy_text("pasted".into());
                     }
                 });
+                // Nothing is drawn here; a debug build of egui panics on textures left unapplied.
+                out.textures_delta.clear();
                 std::thread::sleep(Duration::from_millis(1));
             }
             let o = s.outcome().lock().unwrap().take();
