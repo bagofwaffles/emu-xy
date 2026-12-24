@@ -164,6 +164,9 @@ pub struct Extras {
     /// GPIO pin listeners: (port, mask, device) ([`Gpio::add_pin_listener`]), a peripheral told
     /// of its pins' level and FER (the slave's SPORT0 of its frame-sync pin).
     pub gpio_pin_listeners: Vec<(u8, u32, DeviceId)>,
+    /// Inputs a chip holds low while its enable is driven low: (port, the enable, the inputs)
+    /// ([`Gpio::add_held_low`]).
+    pub gpio_held_low: Vec<(u8, u32, u32)>,
     /// PINT `INV_SET` watchers: (block, mask, device, token) ([`Pint::add_inv_set_listener`]).
     pub pint_inv_set_listeners: Vec<(u8, u32, DeviceId, u64)>,
     /// SPI0's far end in place of the scenario's [`FirstByteAnswer`] (the two-core board:
@@ -279,6 +282,9 @@ pub fn install_with(bus: &mut SystemBus, cfg: Config, extras: Extras) -> Result<
     }
     for &(port, mask, dev) in &extras.gpio_pin_listeners {
         gpio.add_pin_listener(port, mask, dev);
+    }
+    for &(port, output, inputs) in &extras.gpio_held_low {
+        gpio.add_held_low(port, output, inputs);
     }
 
     let mut pint = if extras.pint2 {

@@ -236,6 +236,9 @@ pub struct Gpio {
     listeners: Vec<DeviceId>,
     /// Told when a pin of `mask` on `port` changes level or FER: (port, mask, device).
     pin_listeners: Vec<(usize, u32, DeviceId)>,
+    /// Inputs a chip on the board holds low while the port drives its enable low: (port, the
+    /// output, the inputs).
+    held_low: Vec<(usize, u32, u32)>,
     rules: PortRules,
 }
 
@@ -252,6 +255,7 @@ impl Gpio {
             set_listeners: Vec::new(),
             listeners: Vec::new(),
             pin_listeners: Vec::new(),
+            held_low: Vec::new(),
             rules: PortRules::default(),
         }
     }
@@ -259,6 +263,13 @@ impl Gpio {
     /// The rule set ([`PortRules`]).
     pub fn set_rules(&mut self, rules: PortRules) {
         self.rules = rules;
+    }
+
+    /// The inputs `inputs` of `port` read low while the port drives the pin `output` low, whatever
+    /// level is injected: a chip whose enable is `output` and that lets its lines go high only
+    /// when enabled (the class-D amplifier's interrupt). Wiring, not state.
+    pub fn add_held_low(&mut self, port: u8, output: u32, inputs: u32) {
+        self.held_low.push((usize::from(port), output, inputs));
     }
 
     /// Tell `device` of every value or FER change with a [`pin_token`].
@@ -344,7 +355,15 @@ impl Gpio {
     /// The levels of `port`'s pins: driven outputs, injected inputs (what `PORT_DATA` reads,
     /// unless [`PortRules::inen_hardware`] gates it by `INEN`).
     pub fn value(&self, port: usize) -> u32 {
-        (self.data[port] & self.dir[port]) | (self.input[port] & !self.dir[port])
+        let driven_low = self.dir[port] & !self.data[port];
+        let held = self.held_low.iter().fold(0, |h, &(p, output, inputs)| {
+            h | if p == port && driven_low & output != 0 {
+                inputs
+            } else {
+                0
+            }
+        });
+        (self.data[port] & self.dir[port]) | (self.input[port] & !self.dir[port] & !held)
     }
 
     /// `port`'s `INEN` (the one register of [`PortRules::inen_hardware`]).
@@ -500,7 +519,13 @@ impl Device for Gpio {
             _ => {}
         }
         if self.pint_view(ctx, p) != pint_before {
-            self.tell_pint(ctx, p, false);
+            // an input the write moved through its chip (`add_held_low`) is a pin change
+            let moved = (self.value(p) ^ before) & !self.dir[p];
+            let held = self
+                .held_low
+                .iter()
+                .any(|&(hp, _, inputs)| hp == p && moved & inputs != 0);
+            self.tell_pint(ctx, p, held);
         }
         if self.value(p) != before || self.fer[p] != fer_before {
             self.tell_listeners(ctx, p);
@@ -630,6 +655,35 @@ mod tests {
         let mut g2 = Gpio::new([0; 3]);
         g2.restore(&mut s.as_slice()).unwrap();
         assert_eq!(g2.value(2), 0x820);
+    }
+
+    /// An input a chip holds low while its enable is driven low (`add_held_low`): low only then,
+    /// not while the enable is undriven or high, and the PINT latches the fall as it does an
+    /// injected one.
+    #[test]
+    fn an_input_is_held_low_while_its_chips_enable_is_driven_low() {
+        use crate::pint;
+        let (mut b, _log) = bus();
+        let sec = add(&mut b, crate::sec::Sec::new());
+        let mut g = Gpio::new([0x8000, 0, 0]);
+        g.add_held_low(PORT_A, 0x800, 0x8000);
+        g.set_pint(DeviceId(sec.0 + 2));
+        add(&mut b, g);
+        add(&mut b, pint::Pint::with_pint2(sec));
+        b.reset_devices();
+        w32(&mut b, reg(PORT_A, INEN_SET), 0x8000);
+        let pa15 = |b: &mut _| r32(b, reg(PORT_A, DATA)) & 0x8000;
+        assert_eq!(pa15(&mut b), 0x8000, "the enable undriven");
+        w32(&mut b, reg(PORT_A, DIR_SET), 0x800);
+        assert_eq!(pa15(&mut b), 0, "driven low");
+        w32(&mut b, reg(PORT_A, DATA_SET), 0x800);
+        assert_eq!(pa15(&mut b), 0x8000, "driven high");
+        // active low, by level: high nothing latches, the fall with the enable does
+        w32(&mut b, pint::reg(2, pint::INV_SET), 0x8000);
+        w32(&mut b, pint::reg(2, pint::LATCH), 0xffff_ffff);
+        assert_eq!(r32(&mut b, pint::reg(2, pint::LATCH)) & 0x8000, 0);
+        w32(&mut b, reg(PORT_A, DATA_CLR), 0x800);
+        assert_eq!(r32(&mut b, pint::reg(2, pint::LATCH)) & 0x8000, 0x8000);
     }
 
     /// `INEN`, `INEN_SET`, `INEN_CLR`: three stored registers without `PortRules::inen_hardware`
