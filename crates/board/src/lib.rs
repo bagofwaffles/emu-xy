@@ -88,9 +88,10 @@ pub struct BoardFile {
     /// `[paths] root`: the root directory the scenario's relative paths (`patches`) are
     /// under.
     pub root: Option<PathBuf>,
-    /// `[rom] i64_div_remainder`: whether the ROM model's `rom_i64_div` writes R3:R2 (the
-    /// `rom` crate's default, observed on the firmware); `false` reproduces the reference's model
-    /// for the comparisons (`docs/board.md`, differences table).
+    /// `[rom] i64_div_remainder`: whether the ROM model's 64-bit divisions (`rom_i64_div` and
+    /// `rom_u64_div`) write the remainder to R3:R2 (the `rom` crate's default, as the firmware's
+    /// callers expect); `false` reproduces the reference's model for the comparisons
+    /// (`docs/board.md`, differences table).
     pub rom_i64_div_remainder: bool,
     /// `[cpu]`: the core per CPU, the tier, the clock.
     pub cpu: CpuSection,

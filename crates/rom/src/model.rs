@@ -154,9 +154,9 @@ impl RomModel {
         }
     }
 
-    /// Whether `rom_i64_div` writes the remainder to R3:R2 (default `true`, observed on the
-    /// firmware); `false` is the reference boot emulator's model, which the whole-image
-    /// comparisons reproduce (`docs/board.md`).
+    /// Whether the 64-bit divisions (`rom_i64_div` and `rom_u64_div`) write the remainder to
+    /// R3:R2 (default `true`: the firmware's callers read it there); `false` is the reference
+    /// boot emulator's model, which the whole-image comparisons reproduce (`docs/board.md`).
     pub fn with_i64_div_remainder(mut self, on: bool) -> RomModel {
         self.i64_div_remainder = on;
         self

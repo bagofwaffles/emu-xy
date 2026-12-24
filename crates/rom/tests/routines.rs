@@ -13,12 +13,17 @@ use rom::{Outcome, RomModel};
 
 /// Call the routine at `addr` with R0..R3 and return the registers after.
 fn call(bus: &mut SystemBus, addr: u32, args: &[u32]) -> Regs {
+    call_on(RomModel::new(), bus, addr, args)
+}
+
+/// [`call`] on the given model.
+fn call_on(mut model: RomModel, bus: &mut SystemBus, addr: u32, args: &[u32]) -> Regs {
     let mut regs = Regs::reset(addr);
     for (i, a) in args.iter().enumerate() {
         regs.r[i] = *a;
     }
     regs.rets = 0x11a0_0040;
-    let o = RomModel::new().service_regs(&mut regs, bus);
+    let o = model.service_regs(&mut regs, bus);
     assert_eq!(o, Outcome::Continue, "routine {addr:08x}");
     regs
 }
@@ -138,12 +143,43 @@ fn integer_division_and_edges() {
     assert_eq!((q as i64, rm as i64), (-2_500_000, -7));
     let r = call(&mut b, 0x0402_0b22, &[5, 0, 0, 0]);
     assert_eq!((r.r[0], r.r[1], r.r[2], r.r[3]), (0, 0, 5, 0));
-    let r = call(&mut b, 0x0402_0c02, &[0, 1, 1000, 0]);
-    assert_eq!(
-        u64::from(r.r[1]) << 32 | u64::from(r.r[0]),
-        (1u64 << 32) / 1000
-    );
-    assert_eq!((r.r[2], r.r[3]), (1000, 0), "u64_div leaves R3:R2");
+}
+
+/// `rom_u64_div`: the quotient in R1:R0 and the remainder in R3:R2, both unsigned; without
+/// `i64_div_remainder` R3:R2 stay as the caller left them, for `rom_i64_div` too.
+#[test]
+fn unsigned_64_bit_division_returns_the_remainder() {
+    let mut b = bus();
+    let words = |x: u64, y: u64| [x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32];
+    for (x, y, q, rm) in [
+        (1u64 << 32, 1000u64, 0x0041_8937u64, 296u64),
+        // A remainder over 32 bits.
+        (
+            0x0000_0012_3456_789a,
+            0x0000_0010_0000_0000,
+            1,
+            0x0000_0002_3456_789a,
+        ),
+        // The top bit set, in the dividend and in the divisor: not signed.
+        (u64::MAX, 10, 0x1999_9999_9999_9999, 5),
+        (5, 0x8000_0000_0000_0000, 0, 5),
+        (u64::MAX, 0x8000_0000_0000_0000, 1, 0x7fff_ffff_ffff_ffff),
+        // By 0: assumed, as `rom_i64_div`.
+        (0x0000_0007_0000_0005, 0, 0, 0x0000_0007_0000_0005),
+    ] {
+        let r = call(&mut b, 0x0402_0c02, &words(x, y));
+        assert_eq!(r.r[..4], words(q, rm), "{x:#x} / {y:#x}");
+        let off = RomModel::new().with_i64_div_remainder(false);
+        let r = call_on(off, &mut b, 0x0402_0c02, &words(x, y));
+        assert_eq!(
+            r.r[..4],
+            words(q, y),
+            "{x:#x} / {y:#x} without the remainder"
+        );
+    }
+    let off = RomModel::new().with_i64_div_remainder(false);
+    let r = call_on(off, &mut b, 0x0402_0b22, &words(1007, 400));
+    assert_eq!(r.r[..4], words(2, 400), "rom_i64_div without the remainder");
 }
 
 #[test]

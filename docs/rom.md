@@ -448,7 +448,8 @@ never in this repository.
 
 The register ABI comes from the ROM table's header and the call sites:
 - **Arguments**: R0, R1, R2; 64-bit values in R1:R0 and R3:R2.
-- **Results**: R0, or R1:R0 for 64 bits; the 32-bit divmods also return the remainder in R1;
+- **Results**: R0, or R1:R0 for 64 bits; the 32-bit divmods also return the remainder in R1,
+  the 64-bit divisions in R3:R2;
   float compares answer in `ASTAT.CC` (bit 5, PRM Table 2-18) only.
 - **Return**: through RETS.
 - **Other registers**: left as they were. The real routines clobber the C ABI's scratch
@@ -508,7 +509,7 @@ return an invented value.
 | 44 | `04020a70` | `rom_i32_divmod` | R0 quotient, R1 remainder; `/0` → (a, 0) | romCall |
 | 45 | `04020b84` | `rom_u32_divmod` | same | romCall |
 | 46 | `04020b22` | `rom_i64_div` | R1:R0 quotient, **R3:R2 remainder**; `/0` → (0, a) | romCall `i64_divmod` (the OS's `_format_u64_digits` reads R2 as the remainder) |
-| 47 | `04020c02` | `rom_u64_div` | R1:R0 quotient; R3:R2 untouched | romCall |
+| 47 | `04020c02` | `rom_u64_div` | R1:R0 quotient, **R3:R2 remainder**, unsigned; `/0` → (0, a) (assumed) | quotient: romCall; remainder: inferred from three OS callers that read R2 as the remainder (`0x8c1aceac`, `0x8c1ad314`, `0x8c17b96a`), not measured on a unit (R3 unconfirmed) |
 | 48 | `04022340` | `rom_i64_shl` | signed count: `<<` for n ≥ 0, logical `>>` for n < 0, 0 for \|n\| ≥ 64 | romCall's default `i64_lshift` (the OS's `sha256_final` passes `R2 = -n`) |
 | 49 | `040224a2` | `rom_fn64_040224a2` | 64 × 64 → low 64 | romCall `i64_mul` (the OS's yaffs and `mktime` call sites) |
 | 50 | `04020920` | `rom_fn_04020920` | the divide-by-invariant reciprocal: R0 = m, R1 = ⌈log2 d⌉ | romCall `u32_recip`; ccblkfn's sequence is exact on 200,000 random (n, d) and the edges |
@@ -643,6 +644,7 @@ Also identified from their call sites:
 | Reference `bkStep` | INIT blocks: called vs not handled | the reference never sees one on its path (the OS has none) |
 | Reference `bkStep` | none in the `bootkernel` lines of the "boot" scenario's BootKernel call (1,001 lines) | — |
 | Reference boot runs' ROM map | `0x04020b22` writes the remainder to R3:R2; the reference's default `i64_div` leaves R3:R2. The bootloader's boot and hold paths call it 18,734 and 154,287 times | **open**: if any caller there reads R2/R3 after the call, a whole-image trace comparison differs. The model follows the call-site analysis (`_format_u64_digits` reads R2 as the remainder); neither side was changed |
+| Reference boot runs' ROM map, romCall | `0x04020c02` writes the remainder to R3:R2; the reference's `u64_div` leaves R3:R2 | the model follows the OS's callers: two compare R2 with a ring index of 0 to 99 after dividing by 100, and with the divisor left there their loop never ends. `[rom] i64_div_remainder = false` selects the reference's behaviour for both divisions |
 | romCall | NaN bits | canonical NaN (determinism); counted, pinned |
 | romCall | `i64_ashift` by `i32::MIN` | Java's overflow artefact not reproduced; pinned |
 | romCall | `/0` results | romCall's stand-ins reproduced. The real ROM's are unknown, and the function oracle's `rom_div0_skip` exists for that reason |

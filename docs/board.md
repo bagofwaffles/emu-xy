@@ -239,9 +239,9 @@ per n steps), `M1_DEBUG_EVENTS=<mmr line>` (every event, cycles-read and spin de
 `M1_REGTRACE_FROM=<mmr line>` (the registers after every instruction in a pc range),
 `M1_BUDGET=n` (stop after n steps), `M1_HOT=1` (the function at every 4096th step).
 
-One divergence from the `rom` crate's default is deliberate: the reference's `i64_div` model
-leaves R3:R2 alone where the ROM routine writes the remainder there; the board file's
-`[rom] i64_div_remainder = false` selects the reference's behaviour for the comparison
+One divergence from the `rom` crate's default is deliberate: the reference's `i64_div` and
+`u64_div` models leave R3:R2 alone where the `rom` crate returns the remainder there; the board
+file's `[rom] i64_div_remainder = false` selects the reference's behaviour for the comparison
 (`RomModel::with_i64_div_remainder`). The step counts differ from the reference's by its
 pseudo-steps (interrupt entries, `RTI`, stubs, ROM calls are iterations there); `end.json`'s
 `steps` is the reference's count and `instructions` the core's.

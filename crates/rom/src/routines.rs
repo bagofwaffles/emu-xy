@@ -92,7 +92,7 @@ pub enum Op {
     I32Divmod,
     U32Divmod,
     I64Divmod,
-    U64Div,
+    U64Divmod,
     I64Lshift,
     I64Mul,
     U32Recip,
@@ -221,7 +221,10 @@ pub const ROUTINES: &[Routine] = &[
     // Also returns the remainder in R3:R2, observed (_format_u64_digits reads
     // R2 after the call as the remainder); the function oracle's rom_extra op i64_divmod.
     r(0x0402_0b22, "rom_i64_div", 46, Op::I64Divmod),
-    r(0x0402_0c02, "rom_u64_div", 47, Op::U64Div),
+    // The remainder in R3:R2 too, inferred from the OS's callers (0x8c1aceac, 0x8c1ad314 and
+    // 0x8c17b96a read R2 after the call as the remainder), not measured on a unit; R3 and the
+    // result for a divisor of 0 are assumed to be as `rom_i64_div`'s.
+    r(0x0402_0c02, "rom_u64_div", 47, Op::U64Divmod),
     // A signed count (negative = logical right shift): the oracle's default model since the
     // final pass ("i64_lshift"), from sha256_final's R2 = -n calls (observed).
     r(0x0402_2340, "rom_i64_shl", 48, Op::I64Lshift),
@@ -408,10 +411,11 @@ pub fn call(rt: &Routine, regs: &mut Regs, bus: &mut dyn Bus) -> Result<Next, St
     call_with(rt, regs, bus, true)
 }
 
-/// [`call`] with the one modelling choice the oracles disagree on: whether `rom_i64_div`
-/// (`0x04020b22`) also writes the remainder to R3:R2 (observed on the firmware, the default) or
-/// leaves them as the reference boot emulator's `i64_div` does. The board's comparisons with the
-/// reference runs use `false`.
+/// [`call`] with the one modelling choice the oracles disagree on: whether the 64-bit divisions,
+/// `rom_i64_div` (`0x04020b22`) and `rom_u64_div` (`0x04020c02`), also write the remainder to
+/// R3:R2 (the default: the firmware's callers read it there) or leave them as the reference boot
+/// emulator's `i64_div` and `u64_div` do. The board's comparisons with the reference runs use
+/// `false`.
 pub fn call_with(
     rt: &Routine,
     regs: &mut Regs,
@@ -521,7 +525,15 @@ pub fn call_with(
                 regs.r[3] = (rm as u64 >> 32) as u32;
             }
         }
-        Op::U64Div => set64(regs, a64.checked_div(b64).unwrap_or(0)),
+        Op::U64Divmod => {
+            // x / 0: quotient 0, remainder x, as the signed division (assumed).
+            set64(regs, a64.checked_div(b64).unwrap_or(0));
+            if i64_div_remainder {
+                let rm = a64.checked_rem(b64).unwrap_or(a64);
+                regs.r[2] = rm as u32;
+                regs.r[3] = (rm >> 32) as u32;
+            }
+        }
         Op::I64Lshift => {
             let sc = c as i32;
             let q = if !(-63..=63).contains(&sc) {

@@ -5,8 +5,10 @@
 //! maintainers' function oracle (the default ROM table plus the
 //! `rom_extra` ops the tracks use: f32 arithmetic, conversions, compares, `i64_divmod`,
 //! `i64_mul`, `i64_ashift`, `u32_recip`), with the same Java types and casts, so a JVM computes
-//! exactly what that model computes. Needs `java` (on `PATH` or under `JAVA_HOME`) with the
-//! single-file source launcher (JDK 11+); SKIPPED otherwise.
+//! exactly what that model computes. One op says more than `romCall`: its `u64_div` leaves R3:R2,
+//! ours returns the unsigned remainder there, as the firmware's callers read it. Needs `java`
+//! (on `PATH` or under `JAVA_HOME`) with the single-file source launcher (JDK 11+); SKIPPED
+//! otherwise.
 //!
 //! The comparison is bit-exact on R0–R3 and CC, with two documented exceptions, each counted
 //! and each pinned by a test of its own:
@@ -49,7 +51,8 @@ public class RomCallOracle {
                 case "u32_mod": r0 = b == 0 ? 0 : a % b; break;
                 case "i32_divmod": if (b != 0) { r0 = (int) a / (int) b; r1 = (int) a % (int) b; } break;
                 case "u32_divmod": if (b != 0) { r0 = a / b; r1 = a % b; } break;
-                case "u64_div": { long q = b64 == 0 ? 0 : Long.divideUnsigned(a64, b64); r0 = q; r1 = q >>> 32; break; }
+                case "u64_div": { long q = b64 == 0 ? 0 : Long.divideUnsigned(a64, b64); r0 = q; r1 = q >>> 32;
+                    long rm = b64 == 0 ? a64 : Long.remainderUnsigned(a64, b64); r2 = rm & 0xffffffffL; r3 = rm >>> 32; break; }
                 case "i64_lshift": { int sc = (int) c; long q = sc >= 64 || sc <= -64 ? 0 : sc >= 0 ? a64 << sc : a64 >>> -sc; r0 = q; r1 = q >>> 32; break; }
                 case "f32_add": r0 = Float.floatToRawIntBits(Float.intBitsToFloat((int) a) + Float.intBitsToFloat((int) b)) & 0xffffffffL; break;
                 case "f32_sub": r0 = Float.floatToRawIntBits(Float.intBitsToFloat((int) a) - Float.intBitsToFloat((int) b)) & 0xffffffffL; break;
