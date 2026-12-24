@@ -2810,11 +2810,11 @@ impl Gui {
             })
     }
 
-    /// The emulator's latest snapshot: the frame, the status, the guest's MIDI out, the meter,
-    /// the debugger's view and names.
+    /// The emulator's latest snapshot: the frame, the status, the meter, the debugger's view and
+    /// names (the guest's MIDI out is the waker's, [`spawn_waker`]).
     fn take_published(&mut self) {
         let shared = self.shared.clone();
-        if let Some(mut p) = shared.lock().ok().filter(|p| p.seq != self.seen_seq) {
+        if let Some(mut p) = Some(shared.lock()).filter(|p| p.seq != self.seen_seq) {
             self.seen_seq = p.seq;
             if !runner::same_arc(&self.last_frame, &p.frame) {
                 self.last_frame.clone_from(&p.frame);

@@ -1,8 +1,9 @@
 //! MIDI ports through midir, opened only at run time. Input messages go to a callback as raw
 //! bytes, on the thread they arrive on (the window's maps them with
-//! [`crate::keymap::Mapper::midi`] and sends them to the emulation thread). Output is a stub: the window forwards whatever the platform's
-//! [`crate::platform::Platform::pull_midi_out`] yields (the fake and the OS platform yield nothing;
-//! the guest's USB MIDI comes through `Platform::pull_usb_midi`).
+//! [`crate::keymap::Mapper::midi`] and sends them to the emulation thread). Output is a stub:
+//! the window forwards whatever the platform's [`crate::platform::Platform::pull_midi_out`]
+//! yields (the fake and the OS platform yield nothing; the guest's USB MIDI comes through
+//! `Platform::pull_usb_midi`).
 
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 

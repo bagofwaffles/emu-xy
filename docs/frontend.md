@@ -195,8 +195,8 @@ other platforms that is the only way.
   same `Published` snapshot as the in-process one (`runner::Shared`) each time the emulation
   thread publishes (about 60 Hz), plus the audio device's figures for the panel. The frame (about
   300 KiB) goes only when the picture changed, and the monitors' numbers when they were read
-  again; a window that attaches gets both at once. A message is a `u32` length and its bytes; both ends are
-  one build, so the format is not versioned.
+  again; a window that attaches gets both at once. A message is a `u32` length and its bytes; both
+  ends are one build, so the format is not versioned.
 - **Ending:** closing the window sends Quit and waits for the emulator process, which saves the
   code cache as the thread did (during `--precompile`'s pass it cancels the pass and ends at
   once: "Start-up status" below). A window that dies closes the socket, which the emulator takes
@@ -493,10 +493,10 @@ publishes and asks for a repaint when the picture, an LED or the emulator's stat
 stopped, a message) is new (so the window paints at the display's frame rate, about 60 a second
 while the OS animates, and not for a still screen), the shown tab's values are rebuilt ten times a
 second while the guest runs, blinking LEDs ask for a repaint every 50 ms, and input repaints as it
-comes. A paused guest is published eight times a second and after each command. Textures are uploaded only when their picture changed:
-the face when its look does (an LED, a key held, a knob, the legend, the selection, the size),
-the glass and the display (when it is under the face) when the picture does (`gui::face_view`, test
-`the_column_uploads_only_what_changed`).
+comes. A paused guest is published eight times a second and after each command. Textures are
+uploaded only when their picture changed: the face when its look does (an LED, a key held, a knob,
+the legend, the selection, the size), the glass and the display (when it is under the face) when
+the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`).
 
 ### Assets
 
@@ -568,11 +568,11 @@ Screenshot, Window shot and Record video ("Screenshots and video"), Edit key map
 editor"), the last file saved and the hotkeys; a click on a button does what its hotkey does, a
 greyed one nothing. The cores' blocks stand side by side, master left. Values refresh ten times
 a second, histories (30 s, four samples a second) as they come; the graphs slide left about 30
-times a second, by the time since their newest sample (`gui::panel::graph_shift`, held at two samples
-when sampling stops), the newest value carried to the right edge, less than a pixel a step. The content is the panel model
-(`ui::panel_with`: sections of rows, `ui::Section`, `ui::Row`), which `gui::panel` draws: text
-rows painted in one line each, graphs, level bars, the trace and the Timeline painted, buttons
-as egui buttons.
+times a second, by the time since their newest sample (`gui::panel::graph_shift`, held at two
+samples when sampling stops), the newest value carried to the right edge, less than a pixel a
+step. The content is the panel model (`ui::panel_with`: sections of rows, `ui::Section`,
+`ui::Row`), which `gui::panel` draws: text rows painted in one line each, graphs, level bars, the
+trace and the Timeline painted, buttons as egui buttons.
 
 | Section | Row | What it is, where it comes from |
 |---|---|---|

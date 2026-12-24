@@ -333,7 +333,7 @@ fn paced(board: &str, o: &Paced) {
     loop {
         std::thread::sleep(Duration::from_millis(2));
         let (g, stopped, filling) = {
-            let p = shared.lock().unwrap();
+            let p = shared.lock();
             (
                 p.status.guest_ns,
                 p.status.stopped.clone(),

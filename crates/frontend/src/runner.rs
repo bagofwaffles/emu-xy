@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -293,7 +293,9 @@ pub const METRICS_EVERY: Duration = Duration::from_millis(60);
 /// (the audio queue draining, a video being finished; the histories' samples).
 pub const STANDING_EVERY: Duration = Duration::from_millis(125);
 
-/// The [`Published`] both sides share, and the wake-up for whoever waits for it to change.
+/// The [`Published`] both sides share, and the wake-up for whoever waits for it to change. An
+/// emulation thread that panicked in the middle of a change leaves it as it was then: the window
+/// goes on showing it, and a restart puts a fresh one in its place.
 #[derive(Debug, Default)]
 pub struct Shared {
     published: Mutex<Published>,
@@ -311,27 +313,27 @@ impl Shared {
 
     /// Read it, or take what is for the taking (the MIDI, the meter). What others wait for is
     /// changed with [`Shared::update`].
-    pub fn lock(&self) -> LockResult<MutexGuard<'_, Published>> {
-        self.published.lock()
+    pub fn lock(&self) -> MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Change it (or replace it) and wake those in [`Shared::wait`].
     pub fn update(&self, f: impl FnOnce(&mut Published)) {
-        if let Ok(mut p) = self.published.lock() {
-            let seq = p.seq + 1;
-            f(&mut p);
-            p.seq = seq;
-            self.changed.notify_all();
-        }
+        let mut p = self.lock();
+        let seq = p.seq + 1;
+        f(&mut p);
+        p.seq = seq;
+        self.changed.notify_all();
     }
 
     /// Wait until its `seq` is not `seen`, at most `limit`; `None` when it still is.
     pub fn wait(&self, seen: u64, limit: Duration) -> Option<MutexGuard<'_, Published>> {
-        let p = self.published.lock().ok()?;
         let (p, _) = self
             .changed
-            .wait_timeout_while(p, limit, |p| p.seq == seen)
-            .ok()?;
+            .wait_timeout_while(self.lock(), limit, |p| p.seq == seen)
+            .unwrap_or_else(PoisonError::into_inner);
         (p.seq != seen).then_some(p)
     }
 }
@@ -1583,6 +1585,29 @@ mod tests {
         assert_eq!((p.seq, p.status.message.as_str()), (2, ""));
     }
 
+    /// An emulation thread that panics in the middle of a change does not make the waiters spin,
+    /// and what a restart puts in its place is seen.
+    #[test]
+    fn a_panic_in_a_change_leaves_the_others_waiting_and_seeing() {
+        let s = Arc::new(Shared::default());
+        s.update(|p| p.status.message = "before".into());
+        let t = {
+            let s = s.clone();
+            std::thread::spawn(move || s.update(|_| panic!("a panic the test makes")))
+        };
+        assert!(t.join().is_err());
+        let limit = Duration::from_millis(50);
+        for _ in 0..2 {
+            let t0 = Instant::now();
+            assert!(s.wait(1, limit).is_none(), "nothing new");
+            assert!(t0.elapsed() >= limit, "{:?}", t0.elapsed());
+        }
+        assert_eq!(s.lock().status.message, "before");
+        s.update(|p| *p = Published::default());
+        let p = s.wait(1, Duration::ZERO).expect("the restart is a change");
+        assert_eq!((p.seq, p.status.message.as_str()), (2, ""));
+    }
+
     /// A still picture is published as the frame it already is, a new one as another; the
     /// monitors' numbers are read again only when due, or while the guest stands still.
     #[test]
@@ -1793,7 +1818,7 @@ mod tests {
         .unwrap();
         let t0 = Instant::now();
         loop {
-            let g = shared.lock().unwrap().status.guest_ns;
+            let g = shared.lock().status.guest_ns;
             if g >= 50_000_000 || t0.elapsed() > Duration::from_secs(20) {
                 break;
             }
@@ -1801,7 +1826,7 @@ mod tests {
         }
         tx.send(Command::Quit).unwrap();
         h.join().unwrap();
-        let p = shared.lock().unwrap();
+        let p = shared.lock();
         assert!(p.status.guest_ns >= 50_000_000);
         assert_eq!(p.status.inputs, 1);
         assert!(p.seq > 0);
@@ -1845,7 +1870,7 @@ mod tests {
             assert!(seen, "close {close}: the factory did not see the quit");
             let took = at.duration_since(sent);
             assert!(took < Duration::from_secs(1), "close {close}: {took:?}");
-            let st = shared.lock().unwrap().status.clone();
+            let st = shared.lock().status.clone();
             assert!(st.stopped.is_some(), "{st:?}");
         }
     }
@@ -1895,7 +1920,7 @@ mod tests {
         let mut seen = false;
         while t0.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(5));
-            let s = shared.lock().unwrap().status.clone();
+            let s = shared.lock().status.clone();
             if s.audio_paced && s.audio_fill_ms >= 60.0 && ring.playing() {
                 seen = true;
                 break;
@@ -1905,7 +1930,7 @@ mod tests {
         h.join().unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         consumer.join().unwrap();
-        assert!(seen, "{:?}", shared.lock().unwrap().status);
+        assert!(seen, "{:?}", shared.lock().status);
         // Paced on the fill, the ring never comes near full.
         assert_eq!(ring.overrun_frames(), 0);
     }
@@ -2062,7 +2087,7 @@ mod tests {
         )
         .unwrap();
         h.join().unwrap();
-        let s = shared.lock().unwrap().status.stopped.clone().unwrap();
+        let s = shared.lock().status.stopped.clone().unwrap();
         assert!(s.contains("no images"), "{s}");
     }
 

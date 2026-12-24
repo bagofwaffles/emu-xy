@@ -355,9 +355,7 @@ pub fn serve_windows(
                 s.set_nonblocking(false)?;
                 eprintln!("emu-xy-gui: a window attached");
                 // the meter's figures gathered while no window was there are not this one's
-                if let Ok(mut p) = shared.lock() {
-                    p.meter = Default::default();
-                }
+                shared.lock().meter = Default::default();
                 let end = session(
                     s,
                     &shared,
@@ -859,18 +857,18 @@ mod tests {
         };
         win_tx.send(Command::TogglePause).unwrap();
         let t0 = Instant::now();
-        while win_shared.lock().unwrap().frame.is_none() {
+        while win_shared.lock().frame.is_none() {
             assert!(t0.elapsed() < Duration::from_secs(5), "no snapshot arrived");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(win_shared.lock().unwrap().frame, Some(frame(9)));
+        assert_eq!(win_shared.lock().frame, Some(frame(9)));
         win_tx.send(Command::Quit).unwrap();
         side.join().unwrap();
         for h in win {
             h.join().unwrap();
         }
         assert_eq!(*got.lock().unwrap(), [Command::TogglePause, Command::Quit]);
-        assert!(win_shared.lock().unwrap().status.stopped.is_some());
+        assert!(win_shared.lock().status.stopped.is_some());
     }
 
     /// An emulator process killed while it writes a snapshot leaves the window half a message:
@@ -887,7 +885,7 @@ mod tests {
         b.write_all(&[0; 10]).unwrap();
         drop(b);
         reader.join().unwrap();
-        let why = shared.lock().unwrap().status.stopped.clone();
+        let why = shared.lock().status.stopped.clone();
         assert_eq!(
             why.as_deref(),
             Some("the emulator process ended in the middle of a message")
@@ -939,14 +937,14 @@ mod tests {
         let (tx1, rx1) = channel();
         let a = Attached::connect(path.clone(), &shared1, rx1).unwrap();
         wait_for("the first window's frame", || {
-            shared1.lock().unwrap().frame == Some(frame(7))
+            shared1.lock().frame == Some(frame(7))
         });
         // a window that comes meanwhile is refused
         let shared_x = Arc::new(Shared::default());
         let (_tx_x, rx_x) = channel();
         let x = Attached::connect(path.clone(), &shared_x, rx_x).unwrap();
         wait_for("the refusal", || x.ended());
-        let why = shared_x.lock().unwrap().status.stopped.clone().unwrap();
+        let why = shared_x.lock().status.stopped.clone().unwrap();
         assert!(why.contains("another window is attached"), "{why}");
         tx1.send(Command::TogglePause).unwrap();
         tx1.send(Command::Detach).unwrap();
@@ -957,7 +955,7 @@ mod tests {
         let (tx2, rx2) = channel();
         let b = Attached::connect(path.clone(), &shared2, rx2).unwrap();
         wait_for("the second window's frame", || {
-            shared2.lock().unwrap().frame == Some(frame(7))
+            shared2.lock().frame == Some(frame(7))
         });
         // a window that dies (its socket closes without a Detach) leaves it running too
         drop(tx2);
@@ -967,7 +965,7 @@ mod tests {
         let (tx3, rx3) = channel();
         let c = Attached::connect(path.clone(), &shared3, rx3).unwrap();
         wait_for("the third window's frame", || {
-            shared3.lock().unwrap().frame.is_some()
+            shared3.lock().frame.is_some()
         });
         tx3.send(Command::Quit).unwrap();
         server.join().unwrap();

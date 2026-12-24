@@ -543,7 +543,7 @@ fn gdb_in_the_window_runs_the_guest_through_the_loop() {
     assert!(st.paused && st.gdb.as_deref() == Some("test"));
     assert!(st.breaks.is_empty(), "the window's are put aside");
     assert!(d.engine().platform().bps.of(0).is_empty(), "and disarmed");
-    assert_eq!(shared.lock().unwrap().status.gdb.as_deref(), Some("test"));
+    assert_eq!(shared.lock().status.gdb.as_deref(), Some("test"));
     let mut g = Gdb::new();
     assert_eq!(g.req(&mut d, "qfThreadInfo"), "m1,2");
     // a breakpoint at the idle loop's IDLE: the boot runs to it through the loop's slices
@@ -554,7 +554,7 @@ fn gdb_in_the_window_runs_the_guest_through_the_loop() {
     let st = d.engine().status();
     assert!(st.paused);
     assert_eq!(st.hit, Some((0, AT_IDLE)), "the panel shows the stop");
-    assert_eq!(shared.lock().unwrap().status.hit, Some((0, AT_IDLE)));
+    assert_eq!(shared.lock().status.hit, Some((0, AT_IDLE)));
     // a step executes the IDLE; the next continue stops there the next time round
     assert_eq!(g.req(&mut d, "s"), "T05thread:1;");
     assert_eq!(g.pc(&mut d, 1), AT_IDLE + 2);
@@ -704,7 +704,7 @@ fn a_gdb_client_connects_over_tcp() {
     // the program's own bytes at the IDLE (no patching): 0x0020
     assert_eq!(req(&mut s, &format!("m{AT_IDLE:x},2")), "2000");
     {
-        let p = shared.lock().unwrap();
+        let p = shared.lock();
         assert_eq!(p.status.gdb, Some(s.local_addr().unwrap().to_string()));
         assert_eq!(p.status.hit, Some((0, AT_IDLE)));
     }
@@ -712,7 +712,7 @@ fn a_gdb_client_connects_over_tcp() {
     // detached: running again
     let t0 = std::time::Instant::now();
     loop {
-        let st = shared.lock().unwrap().status.clone();
+        let st = shared.lock().status.clone();
         if st.gdb.is_none() && !st.paused && st.guest_ns > 50_000_000 {
             break;
         }

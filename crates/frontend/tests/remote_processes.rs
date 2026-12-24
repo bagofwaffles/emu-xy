@@ -24,7 +24,7 @@ fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 }
 
 fn guest_ns(p: &Shared) -> u64 {
-    p.lock().unwrap().status.guest_ns
+    p.lock().status.guest_ns
 }
 
 fn socket(name: &str) -> PathBuf {
@@ -79,7 +79,7 @@ fn a_listening_emulator_keeps_running_between_windows() {
     wait_for("the second window's snapshot", 5, || {
         guest_ns(&shared2) > left_at
     });
-    assert!(shared2.lock().unwrap().frame.is_some(), "a frame at once");
+    assert!(shared2.lock().frame.is_some(), "a frame at once");
     // a window that dies (its socket closed without a word) leaves it running as well
     drop(tx2);
     wait_for("the second window's end", 5, || b.ended());
@@ -90,7 +90,7 @@ fn a_listening_emulator_keeps_running_between_windows() {
     let link = CommandLink::new(tx3);
     b.restart(&link, &shared2).expect("attach again");
     wait_for("snapshots after attaching again", 5, || {
-        shared2.lock().unwrap().status.stopped.is_none() && guest_ns(&shared2) > 0
+        shared2.lock().status.stopped.is_none() && guest_ns(&shared2) > 0
     });
     assert!(link.send(Command::Quit));
     let t0 = Instant::now();
@@ -129,7 +129,7 @@ fn a_dead_emulator_process_is_started_again() {
         .expect("kill");
     assert!(killed.success());
     wait_for("the window sees it end", 10, || p.ended());
-    let why = shared.lock().unwrap().status.stopped.clone();
+    let why = shared.lock().status.stopped.clone();
     assert!(
         why.as_deref().is_some_and(|w| w.contains("ended")),
         "why the window says it stopped: {why:?}"
@@ -138,12 +138,12 @@ fn a_dead_emulator_process_is_started_again() {
     p.restart(&link, &shared).expect("restart");
     assert_ne!(p.id(), first);
     wait_for("the new emulator's snapshots", 20, || {
-        let s = shared.lock().unwrap();
+        let s = shared.lock();
         s.status.stopped.is_none() && s.status.guest_ns > 0 && s.frame.is_some()
     });
     // commands sent through the link reach the new process
     assert!(link.send(Command::SetPaused(true)));
-    wait_for("the pause", 5, || shared.lock().unwrap().status.paused);
+    wait_for("the pause", 5, || shared.lock().status.paused);
     assert!(link.send(Command::Quit));
     p.join();
 }

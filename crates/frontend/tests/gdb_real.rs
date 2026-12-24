@@ -132,7 +132,7 @@ fn session<P: Platform>(
         // the client's output is read while it runs, so its pipe never fills
         let client = s.spawn(move || {
             if ctrl_c {
-                while shared.lock().unwrap().status.guest_ns < 20 * MS {
+                while shared.lock().status.guest_ns < 20 * MS {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 interrupt(&child);
