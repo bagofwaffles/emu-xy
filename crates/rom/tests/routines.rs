@@ -120,12 +120,10 @@ fn integer_division_and_edges() {
         call(&mut b, 0x0402_058c, &[0x8000_0000, u32::MAX]).r[0],
         0x8000_0000
     );
-    assert_eq!(call(&mut b, 0x0402_058c, &[5, 0]).r[0], 0);
     assert_eq!(
         call(&mut b, 0x0402_0610, &[0xffff_ffff, 0xea60_0000]).r[0],
         1
     );
-    assert_eq!(call(&mut b, 0x0402_0610, &[5, 0]).r[0], 0);
     assert_eq!(
         call(&mut b, 0x0402_279c, &[(-7i32) as u32, 3]).r[0],
         (-1i32) as u32
@@ -134,12 +132,6 @@ fn integer_division_and_edges() {
     assert_eq!(call(&mut b, 0x0402_287c, &[17, 5]).r[0], 2);
     let r = call(&mut b, 0x0402_0a70, &[(-7i32) as u32, 2]);
     assert_eq!((r.r[0], r.r[1]), ((-3i32) as u32, (-1i32) as u32));
-    let r = call(&mut b, 0x0402_0a70, &[9, 0]);
-    assert_eq!(
-        (r.r[0], r.r[1]),
-        (9, 0),
-        "function oracle: quotient a, remainder 0"
-    );
     let r = call(&mut b, 0x0402_0b84, &[1234, 10]);
     assert_eq!((r.r[0], r.r[1]), (123, 4));
     // i64_div(-1000000007, 400) with remainder in R3:R2
@@ -148,8 +140,32 @@ fn integer_division_and_edges() {
     let q = u64::from(r.r[1]) << 32 | u64::from(r.r[0]);
     let rm = u64::from(r.r[3]) << 32 | u64::from(r.r[2]);
     assert_eq!((q as i64, rm as i64), (-2_500_000, -7));
-    let r = call(&mut b, 0x0402_0b22, &[5, 0, 0, 0]);
-    assert_eq!((r.r[0], r.r[1], r.r[2], r.r[3]), (0, 0, 5, 0));
+}
+
+/// A divisor of 0 gives what the ROM's division leaves (measured on a unit; the values here are
+/// some of `tests/unit_results.tsv`'s, which `tests/unit_results.rs` compares in full).
+#[test]
+fn a_divisor_of_zero_gives_the_units_results() {
+    let mut b = bus();
+    let mut c = |addr, args: &[u32]| {
+        let r = call(&mut b, addr, args).r;
+        [r[0], r[1], r[2], r[3]]
+    };
+    assert_eq!(c(0x0402_0610, &[100, 0])[0], 0xd);
+    assert_eq!(c(0x0402_287c, &[7, 0])[0], 1);
+    assert_eq!(c(0x0402_0b84, &[0x23, 0])[..2], [0xe, 1]);
+    assert_eq!(c(0x0402_058c, &[100, 0])[0], 0x4d);
+    assert_eq!(c(0x0402_058c, &[0x8000_0000, 0])[0], 0xc000_0001);
+    assert_eq!(c(0x0402_279c, &[(-7i32) as u32, 0])[0], u32::MAX);
+    assert_eq!(
+        c(0x0402_0a70, &[(-7i32) as u32, 0])[..2],
+        [-4i32 as u32, u32::MAX]
+    );
+    assert_eq!(c(0x0402_0a70, &[0, 0])[..2], [0x8000_0000, 0]);
+    assert_eq!(c(0x0402_0c02, &[5, 7, 0, 0]), [u32::MAX, 7, 1, 0]);
+    assert_eq!(c(0x0402_0b22, &[5, 0, 0, 0]), [1, 0, 1, 0]);
+    let minus = u32::MAX;
+    assert_eq!(c(0x0402_0b22, &[-5i32 as u32, minus, 0, 0]), [minus; 4]);
 }
 
 /// `rom_u64_div`: the quotient in R1:R0 and the remainder in R3:R2, both unsigned; without
@@ -171,8 +187,6 @@ fn unsigned_64_bit_division_returns_the_remainder() {
         (u64::MAX, 10, 0x1999_9999_9999_9999, 5),
         (5, 0x8000_0000_0000_0000, 0, 5),
         (u64::MAX, 0x8000_0000_0000_0000, 1, 0x7fff_ffff_ffff_ffff),
-        // By 0: assumed, as `rom_i64_div`.
-        (0x0000_0007_0000_0005, 0, 0, 0x0000_0007_0000_0005),
     ] {
         let r = call(&mut b, 0x0402_0c02, &words(x, y));
         assert_eq!(r.r[..4], words(q, rm), "{x:#x} / {y:#x}");
@@ -187,6 +201,12 @@ fn unsigned_64_bit_division_returns_the_remainder() {
     let off = RomModel::new().with_i64_div_remainder(false);
     let r = call_on(off, &mut b, 0x0402_0b22, &words(1007, 400));
     assert_eq!(r.r[..4], words(2, 400), "rom_i64_div without the remainder");
+    // The reference's quotient for a divisor of 0 is 0.
+    for addr in [0x0402_0b22, 0x0402_0c02] {
+        let off = RomModel::new().with_i64_div_remainder(false);
+        let r = call_on(off, &mut b, addr, &words(0x7_0000_0005, 0));
+        assert_eq!(r.r[..4], [0; 4], "{addr:08x} by 0 without the remainder");
+    }
 }
 
 #[test]
@@ -255,7 +275,7 @@ fn u32_recip_divides_exactly() {
         let n = g.next_u32();
         assert_eq!(quot(n, d), n / d, "{n} / {d}");
     }
-    assert_eq!(routines::u32_recip(0), (0, 0));
+    assert_eq!(routines::u32_recip(0), (2, u32::MAX), "measured");
     let r = call(&mut bus(), 0x0402_0920, &[25_000_000]);
     assert_eq!((r.r[0], r.r[1]), routines::u32_recip(25_000_000));
 }

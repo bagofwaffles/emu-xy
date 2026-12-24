@@ -502,18 +502,18 @@ return an invented value.
 | 36 | `0401cfb8` | `rom_sinf` | as `cosf` | as `cosf`; sin(-0) = -0 |
 | 37 | `0401d7e0` | `rom_sqrtf` | IEEE squareRoot | special cases |
 | 38 | `0401dc0c` | `rom_tanf` | tanf on the exact reduction | observed: `prism_screen_update` uses tan(angle)*1024 as a Q10 ray slope; bit-identical to binary64 tan on 45,008 cases |
-| 40 | `0402058c` | `rom_i32_div` | truncating, `MIN / -1` wraps, `/0` → 0 | romCall |
-| 41 | `04020610` | `rom_u32_div` | `/0` → 0 | romCall |
-| 42 | `0402279c` | `rom_i32_mod` | C `%`, `/0` → 0 | romCall |
-| 43 | `0402287c` | `rom_u32_mod` | `/0` → 0 | romCall |
-| 44 | `04020a70` | `rom_i32_divmod` | R0 quotient, R1 remainder; `/0` → (a, 0) | romCall |
-| 45 | `04020b84` | `rom_u32_divmod` | same | romCall |
-| 46 | `04020b22` | `rom_i64_div` | R1:R0 quotient, **R3:R2 remainder**; `/0` → (0, a) | romCall `i64_divmod` (the OS's `_format_u64_digits` reads R2 as the remainder) |
-| 47 | `04020c02` | `rom_u64_div` | R1:R0 quotient, **R3:R2 remainder**, unsigned; `/0` → (0, a) (assumed) | quotient: romCall; remainder: inferred from three OS callers that read R2 as the remainder (`0x8c1aceac`, `0x8c1ad314`, `0x8c17b96a`), not measured on a unit (R3 unconfirmed) |
+| 40 | `0402058c` | `rom_i32_div` | truncating, `MIN / -1` wraps; `/0`: below | romCall; measured |
+| 41 | `04020610` | `rom_u32_div` | unsigned; `/0`: below | romCall; measured |
+| 42 | `0402279c` | `rom_i32_mod` | C `%`; `/0`: below | romCall; measured |
+| 43 | `0402287c` | `rom_u32_mod` | unsigned; `/0`: below | romCall; measured |
+| 44 | `04020a70` | `rom_i32_divmod` | R0 quotient, R1 remainder; `/0`: below | romCall; measured |
+| 45 | `04020b84` | `rom_u32_divmod` | the same, unsigned; `/0`: below | romCall; measured |
+| 46 | `04020b22` | `rom_i64_div` | R1:R0 quotient, **R3:R2 remainder**, the full 64 bits; `/0`: below | measured, the remainder too; romCall `i64_divmod` (the OS's `_format_u64_digits` reads R2 as the remainder) |
+| 47 | `04020c02` | `rom_u64_div` | R1:R0 quotient, **R3:R2 remainder**, the full 64 bits, unsigned; `/0`: below | measured, the remainder too; quotient: romCall. Three OS callers read R2 as the remainder (`0x8c1aceac`, `0x8c1ad314`, `0x8c17b96a`) |
 | 48 | `04022340` | `rom_i64_shl` | signed count: `<<` for n ≥ 0, logical `>>` for n < 0, 0 for \|n\| ≥ 64 | romCall's default `i64_lshift` (the OS's `sha256_final` passes `R2 = -n`) |
 | 49 | `040224a2` | `rom_fn64_040224a2` | 64 × 64 → low 64 | romCall `i64_mul` (the OS's yaffs and `mktime` call sites) |
-| 50 | `04020920` | `rom_fn_04020920` | the divide-by-invariant reciprocal: R0 = m, R1 = ⌈log2 d⌉ | romCall `u32_recip`; ccblkfn's sequence is exact on 200,000 random (n, d) and the edges |
-| 51 | `04020860` | `rom_i32_recip` | the signed divide-by-invariant reciprocal: R0 = m − 2^32, R1 = l − 1 (Granlund-Montgomery Fig. 5.2) | observed: both OS sites divide with that figure's sequence (below); exact on 100,000 random (n, d) and the edges |
+| 50 | `04020920` | `rom_fn_04020920` | the divide-by-invariant reciprocal: R0 = m, R1 = ⌈log2 d⌉; `d = 0` → (2, -1) | measured (16 divisors); romCall `u32_recip`; ccblkfn's sequence is exact on 200,000 random (n, d) and the edges |
+| 51 | `04020860` | `rom_i32_recip` | the signed divide-by-invariant reciprocal: R0 = m − 2^32, R1 = l − 1 (Granlund-Montgomery Fig. 5.2) | measured (ten positive divisors); both OS sites divide with that figure's sequence (below); exact on 100,000 random (n, d) and the edges |
 | 52 | `040204ec` | `rom_fn_040204ec` | 64-bit shift by a signed count, arithmetic right | romCall `i64_ashift` except count `i32::MIN` (below) |
 | 54 | `040201c4` | `rom_memcpy` | reads all, then writes (overlap-safe) | C semantics; the function oracle's model |
 | 55 | `04020218` | `rom_memmove` | same | overlap test |
@@ -606,6 +606,25 @@ Also identified from their call sites:
 - `0x0401dc0c` (`0x8d525858`): `(int)(f(table[i]) * 1024)`; after `sqrtf` in ROM order, so
   `tanf` or `tanhf`.
 
+### A divisor of 0
+
+C leaves it undefined; the ROM's division runs and leaves what it leaves. A unit's answers follow
+one rule, which the model has, for all 480 calls measured. With `m` the dividend (its
+magnitude, in the signed routines) and `t` the place of its top bit:
+
+- the remainder is `m mod 2`;
+- the quotient of a dividend below 2^32 is the complement of the `t` bits below the top bit,
+  without the lowest: `(~m mod 2^t) >> 1`. The signed 32-bit routines add `2^t` and keep 31 bits;
+- the quotient of a longer dividend (the 64-bit routines) is `2^(t+1) - 1`;
+- a signed routine gives both results the dividend's sign;
+- 0 / 0 gives quotient 1 and remainder 0 (`rom_i32_divmod`: `0x80000000` and 0), and in the
+  unsigned routines and `rom_i64_div` 1 / 0 gives 0 and 0.
+
+So 100 / 0 is `0xd` from `rom_u32_div` and `0x4d` from `rom_i32_div`, and `0x700000005` / 0 is
+quotient `0x7ffffffff`, remainder 1. The model returned 0 (the divmods the dividend and 0)
+before, as romCall does. With `[rom] i64_div_remainder = false` the two 64-bit divisions keep the
+reference's quotient 0.
+
 ### Software float: rounding, special cases, determinism
 
 - **`+ - * /`, the conversions, `sqrt`, `floor`**: IEEE 754 binary32 operations with
@@ -651,8 +670,8 @@ Also identified from their call sites:
 | Reference `bkStep` | IGNORE with a payload: skipped vs neither loaded nor skipped | model choice (`ldr_unpack.py`'s); no real stream has one; pinned |
 | Reference `bkStep` | INIT blocks: called vs not handled | the reference never sees one on its path (the OS has none) |
 | Reference `bkStep` | none in the `bootkernel` lines of the "boot" scenario's BootKernel call (1,001 lines) | — |
-| Reference boot runs' ROM map | `0x04020b22` writes the remainder to R3:R2; the reference's default `i64_div` leaves R3:R2. The bootloader's boot and hold paths call it 18,734 and 154,287 times | **open**: if any caller there reads R2/R3 after the call, a whole-image trace comparison differs. The model follows the call-site analysis (`_format_u64_digits` reads R2 as the remainder); neither side was changed |
-| Reference boot runs' ROM map, romCall | `0x04020c02` writes the remainder to R3:R2; the reference's `u64_div` leaves R3:R2 | the model follows the OS's callers: two compare R2 with a ring index of 0 to 99 after dividing by 100, and with the divisor left there their loop never ends. `[rom] i64_div_remainder = false` selects the reference's behaviour for both divisions |
+| Reference boot runs' ROM map | `0x04020b22` writes the remainder to R3:R2, as a unit does; the reference's default `i64_div` leaves R3:R2. The bootloader's boot and hold paths call it 18,734 and 154,287 times | the model follows the unit. A whole-image trace comparison would differ where a caller reads R2 or R3 after the call; `[rom] i64_div_remainder = false` selects the reference's behaviour for both divisions |
+| Reference boot runs' ROM map, romCall | `0x04020c02` writes the remainder to R3:R2, as a unit does; the reference's `u64_div` leaves R3:R2 | the model follows the unit. Two OS callers compare R2 with a ring index of 0 to 99 after dividing by 100, and with the divisor left there their loop never ends |
 | romCall | NaN bits | canonical NaN (determinism); counted, pinned |
 | romCall | `i64_ashift` by `i32::MIN` | Java's overflow artefact not reproduced; pinned |
-| romCall | `/0` results | romCall's stand-ins reproduced. The real ROM's are unknown, and the function oracle's `rom_div0_skip` exists for that reason |
+| romCall | `/0` results | the unit's ("A divisor of 0"); romCall returns stand-ins of its own, and the function oracle's `rom_div0_skip` leaves such cases out |

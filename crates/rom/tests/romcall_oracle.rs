@@ -10,11 +10,12 @@
 //! (on `PATH` or under `JAVA_HOME`) with the single-file source launcher (JDK 11+); SKIPPED
 //! otherwise.
 //!
-//! The comparison is bit-exact on R0–R3 and CC, with two documented exceptions, each counted
-//! and each pinned by a test of its own:
-//! - NaN results: Java's NaN bits are the host's (they differ between x86 and ARM); the model
-//!   returns the canonical `0x7fc00000`. A case counts as equal when Java's result is a NaN and
-//!   the model's is the canonical NaN.
+//! The comparison is bit-exact on R0–R3 and CC, with documented exceptions, each counted. In all
+//! but the last a unit's ROM answers other than `romCall` and the model follows the unit
+//! (`unit_results.rs` compares it with every measured value):
+//! - NaN results: a case counts as equal when both results are NaNs, whatever their bits;
+//! - what [`unit_differs`] lists: a divisor of 0, the conversions of a NaN, of a negative number
+//!   to `u32` and of one from 2^55 on, and divisions with a subnormal operand or result;
 //! - `i64_ashift` with a count of exactly `i32::MIN`: Java's `-sh` overflows, so its shift
 //!   amount is `MIN & 63 = 0` and the value comes back unshifted; the model shifts by 63.
 
@@ -122,6 +123,21 @@ const OPS: &[(&str, u32, bool)] = &[
     ("f32_lt", 0x0402_17fc, false),
     ("f32_ge", 0x0402_17d0, false),
 ];
+
+/// Whether a unit's ROM is known to answer a case other than `romCall` does (NaN results apart).
+fn unit_differs(op: &str, a: &[u32; 4], theirs: u32) -> bool {
+    let subnormal = |b: u32| f32::from_bits(b).is_subnormal();
+    let x = f32::from_bits(a[0]);
+    match op {
+        "i32_div" | "u32_div" | "i32_mod" | "u32_mod" | "i32_divmod" | "u32_divmod" => a[1] == 0,
+        "i64_divmod" | "u64_div" => a[2] | a[3] == 0,
+        "u32_recip" => a[0] == 0,
+        "f32_to_i32" => x.is_nan(),
+        "f32_to_u32" => x.is_nan() || x < 0.0 || x >= 2f32.powi(55),
+        "f32_div" => subnormal(a[0]) || subnormal(a[1]) || subnormal(theirs),
+        _ => false,
+    }
+}
 
 fn java() -> Option<std::path::PathBuf> {
     let cands: Vec<std::path::PathBuf> = std::env::var_os("JAVA_HOME")
@@ -282,6 +298,7 @@ fn integer_and_float_routines_match_reference_romcall() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), cases.len());
     let mut nan_cases = 0usize;
+    let mut unit_cases = 0usize;
     let mut ashift_min = 0usize;
     let mut per_op = vec![0usize; OPS.len()];
     // Negative control: a plausible alternative model (a saturating f32_to_u32) must be caught
@@ -299,9 +316,13 @@ fn integer_and_float_routines_match_reference_romcall() {
             alt_caught += 1;
         }
         if float_result && f32::from_bits(theirs[0]).is_nan() {
-            assert_eq!(ours[0], rom::float::CANONICAL_NAN, "{name} {a:x?}");
+            assert!(f32::from_bits(ours[0]).is_nan(), "{name} {a:x?}");
             ours[0] = theirs[0];
             nan_cases += 1;
+        }
+        if unit_differs(name, a, theirs[0]) {
+            unit_cases += 1;
+            continue;
         }
         if name == "i64_ashift" && a[2] == 0x8000_0000 {
             ashift_min += 1;
@@ -316,7 +337,7 @@ fn integer_and_float_routines_match_reference_romcall() {
     }
     eprintln!(
         "romCall oracle: {} cases over {} ops bit-identical; {nan_cases} NaN results equal up to \
-         NaN bits; {ashift_min} i64_ashift cases with count i32::MIN excluded (pinned below)",
+         NaN bits; {unit_cases} cases where a unit differs from romCall left out; {ashift_min} i64_ashift cases with count i32::MIN excluded (pinned below)",
         per_op.iter().sum::<usize>(),
         OPS.len()
     );
@@ -330,7 +351,7 @@ fn integer_and_float_routines_match_reference_romcall() {
     }
 }
 
-/// The one deliberate difference from `romCall` outside NaN bits: a shift count of `i32::MIN`.
+/// The one difference from `romCall` that no unit was asked about: a shift count of `i32::MIN`.
 #[test]
 fn i64_ashift_by_i32_min_shifts_by_63() {
     let (r, _) = model(0x0402_04ec, [0, 0x8000_0000, 0x8000_0000, 0]);

@@ -10,11 +10,11 @@
 //! left as they were (the real routines clobber the C ABI's scratch registers; no caller may
 //! rely on those, so leaving them is one of the behaviours the real ROM may have).
 //!
-//! Semantics, in order of authority: the routine's C standard (libc, libm, the compiler's
+//! Semantics, in order of authority: what a unit's ROM returned (`tests/unit_results.rs`,
+//! `docs/rom.md`, "Measured on a unit"); the routine's C standard (libc, libm, the compiler's
 //! integer support); the function oracle's `romCall` model (the
 //! maintainers' reference runner), which 2,360 verified functions have exercised,
-//! for the choices C leaves open (division by zero, out-of-range conversions, the compares'
-//! sense); later observations on the firmware where they refine the table (cited
+//! for the choices C leaves open (the compares' sense); later observations on the firmware where they refine the table (cited
 //! per row). Rows whose signature is `-` and that no note has identified are
 //! [`Op::Unmodelled`]: calling one stops the run with its name rather than returning a value
 //! nobody knows.
@@ -222,12 +222,10 @@ pub const ROUTINES: &[Routine] = &[
     r(0x0402_287c, "rom_u32_mod", 43, Op::U32Mod),
     r(0x0402_0a70, "rom_i32_divmod", 44, Op::I32Divmod),
     r(0x0402_0b84, "rom_u32_divmod", 45, Op::U32Divmod),
-    // Also returns the remainder in R3:R2, observed (_format_u64_digits reads
-    // R2 after the call as the remainder); the function oracle's rom_extra op i64_divmod.
+    // Both also return the 64-bit remainder in R3:R2, measured on a unit (docs/rom.md); the OS's
+    // callers read it (_format_u64_digits after the signed one; 0x8c1aceac, 0x8c1ad314 and
+    // 0x8c17b96a after the unsigned one). The function oracle's rom_extra op is i64_divmod.
     r(0x0402_0b22, "rom_i64_div", 46, Op::I64Divmod),
-    // The remainder in R3:R2 too, inferred from the OS's callers (0x8c1aceac, 0x8c1ad314 and
-    // 0x8c17b96a read R2 after the call as the remainder), not measured on a unit; R3 and the
-    // result for a divisor of 0 are assumed to be as `rom_i64_div`'s.
     r(0x0402_0c02, "rom_u64_div", 47, Op::U64Divmod),
     // A signed count (negative = logical right shift): the oracle's default model since the
     // final pass ("i64_lshift"), from sha256_final's R2 = -n calls (observed).
@@ -381,10 +379,10 @@ fn set_cc(regs: &mut Regs, cc: bool) {
 
 /// `ceil(log2 d)` and the Granlund-Montgomery multiplier `floor(2^32 (2^l - d) / d) + 1`, so
 /// that `n / d == (((n - t) >> min(l, 1)) + t) >> max(l - 1, 0)` with `t = mulhi(m, n)` for
-/// every 32-bit `n`. `d = 0` has none: (0, 0).
+/// every 32-bit `n`. `d = 0` has none; the ROM returns (2, -1) (measured).
 pub fn u32_recip(d: u32) -> (u32, u32) {
     if d == 0 {
-        return (0, 0);
+        return (2, u32::MAX);
     }
     let l = 32 - (d - 1).leading_zeros();
     let l = if d == 1 { 0 } else { l };
@@ -398,8 +396,8 @@ pub fn u32_recip(d: u32) -> (u32, u32) {
 /// l - 1)`, so that `q0 = ((n + mulsh(m - 2^32, n)) >> (l - 1)) - (n >> 31)` and
 /// `q = (q0 ^ (d >> 31)) - (d >> 31)` is `n / d` truncated for every 32-bit `n` (the OS's
 /// sequence; observed at `0x8d4d4ac0`). Any multiplier and shift the sequence divides with
-/// would serve the OS; which one the ROM picks is unobserved. `d = 0` has none: (0, 0), as
-/// [`u32_recip`].
+/// would serve the OS; the ROM returned this one for each of the ten positive divisors a unit was
+/// asked. `d = 0` has none: (0, 0), assumed.
 pub fn i32_recip(d: u32) -> (u32, u32) {
     let ad = (d as i32).unsigned_abs();
     if ad == 0 {
@@ -410,6 +408,51 @@ pub fn i32_recip(d: u32) -> (u32, u32) {
     (m as u32, l - 1)
 }
 
+/// `m / 0` as the ROM's unsigned divisions answer it: `(quotient, remainder)`, measured on a unit
+/// (`docs/rom.md`, "A divisor of 0"). The remainder is `m mod 2`. The quotient of a dividend of
+/// 32 bits is the complement of the bits below its top bit, without the lowest; of a longer one,
+/// all ones up to the top bit. The dividends 0 and 1 give (1, 0) and (0, 0).
+fn div_by_zero(m: u64) -> (u64, u64) {
+    if m < 2 {
+        return (u64::from(m == 0), 0);
+    }
+    let below = (1u64 << m.ilog2()) - 1;
+    let q = if m >> 32 != 0 {
+        below << 1 | 1
+    } else {
+        (!m & below) >> 1
+    };
+    (q, m & 1)
+}
+
+/// `a / 0` of the signed 32-bit divisions: on the magnitude, whose top bit stays in the 31-bit
+/// quotient, with the dividend's sign on both results (measured). `zero` is `0 / 0`'s quotient,
+/// 1 or, in the divmod, `0x80000000`.
+fn i32_div_by_zero(a: u32, zero: u32) -> (u32, u32) {
+    if a == 0 {
+        return (zero, 0);
+    }
+    let m = (a as i32).unsigned_abs();
+    let top = 1u32 << m.ilog2();
+    let q = (top | (!m & (top - 1)) >> 1) & 0x7fff_ffff;
+    if a >> 31 != 0 {
+        (q.wrapping_neg(), (m & 1).wrapping_neg())
+    } else {
+        (q, m & 1)
+    }
+}
+
+/// `x / 0` of the signed 64-bit division: [`div_by_zero`] of the magnitude, with the dividend's
+/// sign on both results (measured).
+fn i64_div_by_zero(x: i64) -> (i64, i64) {
+    let (q, r) = div_by_zero(x.unsigned_abs());
+    if x < 0 {
+        ((q as i64).wrapping_neg(), -(r as i64))
+    } else {
+        (q as i64, r as i64)
+    }
+}
+
 /// Run one routine (any [`Op`] except the boot API's, which the model handles).
 pub fn call(rt: &Routine, regs: &mut Regs, bus: &mut dyn Bus) -> Result<Next, StopReason> {
     call_with(rt, regs, bus, true)
@@ -417,9 +460,9 @@ pub fn call(rt: &Routine, regs: &mut Regs, bus: &mut dyn Bus) -> Result<Next, St
 
 /// [`call`] with the one modelling choice the oracles disagree on: whether the 64-bit divisions,
 /// `rom_i64_div` (`0x04020b22`) and `rom_u64_div` (`0x04020c02`), also write the remainder to
-/// R3:R2 (the default: the firmware's callers read it there) or leave them as the reference boot
-/// emulator's `i64_div` and `u64_div` do. The board's comparisons with the reference runs use
-/// `false`.
+/// R3:R2 (the default, and what a unit does) or leave them as the reference boot emulator's
+/// `i64_div` and `u64_div` do, whose quotient for a divisor of 0 is 0. The board's comparisons
+/// with the reference runs use `false`.
 pub fn call_with(
     rt: &Routine,
     regs: &mut Regs,
@@ -486,42 +529,56 @@ pub fn call_with(
         Op::Asinf => regs.r[0] = float::asinf(a),
         Op::Tanf => regs.r[0] = float::tanf(a),
         Op::Sqrtf => regs.r[0] = float::sqrtf(a),
-        // Division by zero: the ROM's result is unknown; 0 (and the divmods' (a, 0)) is
-        // the function oracle's stand-in. i32::MIN / -1 wraps, as Java's int division does.
+        // i32::MIN / -1 wraps, as Java's int division does; a divisor of 0 is `div_by_zero`'s.
         Op::I32Div => {
             regs.r[0] = if b == 0 {
-                0
+                i32_div_by_zero(a, 1).0
             } else {
                 (a as i32).wrapping_div(b as i32) as u32
             }
         }
-        Op::U32Div => regs.r[0] = a.checked_div(b).unwrap_or(0),
+        Op::U32Div => {
+            regs.r[0] = a
+                .checked_div(b)
+                .unwrap_or(div_by_zero(u64::from(a)).0 as u32)
+        }
         Op::I32Mod => {
             regs.r[0] = if b == 0 {
-                0
+                i32_div_by_zero(a, 1).1
             } else {
                 (a as i32).wrapping_rem(b as i32) as u32
             }
         }
-        Op::U32Mod => regs.r[0] = a.checked_rem(b).unwrap_or(0),
+        Op::U32Mod => {
+            regs.r[0] = a
+                .checked_rem(b)
+                .unwrap_or(div_by_zero(u64::from(a)).1 as u32)
+        }
         Op::I32Divmod => {
-            if b != 0 {
-                regs.r[0] = (a as i32).wrapping_div(b as i32) as u32;
-                regs.r[1] = (a as i32).wrapping_rem(b as i32) as u32;
+            (regs.r[0], regs.r[1]) = if b == 0 {
+                i32_div_by_zero(a, 0x8000_0000)
+            } else {
+                let (x, y) = (a as i32, b as i32);
+                (x.wrapping_div(y) as u32, x.wrapping_rem(y) as u32)
             }
         }
         Op::U32Divmod => {
-            if let (Some(q), Some(m)) = (a.checked_div(b), a.checked_rem(b)) {
-                regs.r[0] = q;
-                regs.r[1] = m;
-            }
+            (regs.r[0], regs.r[1]) = match a.checked_div(b) {
+                Some(q) => (q, a % b),
+                None => {
+                    let (q, m) = div_by_zero(u64::from(a));
+                    (q as u32, m as u32)
+                }
+            };
         }
         Op::I64Divmod => {
             let (x, y) = (a64 as i64, b64 as i64);
-            let (q, rm) = if y == 0 {
-                (0, x)
-            } else {
+            let (q, rm) = if y != 0 {
                 (x.wrapping_div(y), x.wrapping_rem(y))
+            } else if i64_div_remainder {
+                i64_div_by_zero(x)
+            } else {
+                (0, 0)
             };
             set64(regs, q as u64);
             if i64_div_remainder {
@@ -530,10 +587,13 @@ pub fn call_with(
             }
         }
         Op::U64Divmod => {
-            // x / 0: quotient 0, remainder x, as the signed division (assumed).
-            set64(regs, a64.checked_div(b64).unwrap_or(0));
+            let (q, rm) = match a64.checked_div(b64) {
+                Some(q) => (q, a64 % b64),
+                None if i64_div_remainder => div_by_zero(a64),
+                None => (0, 0),
+            };
+            set64(regs, q);
             if i64_div_remainder {
-                let rm = a64.checked_rem(b64).unwrap_or(a64);
                 regs.r[2] = rm as u32;
                 regs.r[3] = (rm >> 32) as u32;
             }
