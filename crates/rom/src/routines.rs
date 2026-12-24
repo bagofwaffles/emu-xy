@@ -167,12 +167,11 @@ pub const ROUTINES: &[Routine] = &[
     r(0x0402_17fc, "rom_f32_cmp_040217fc", 18, Op::F32Lt),
     r(0x0402_18a0, "rom_u32_to_f32", 19, Op::U32ToF32),
     r(0x0402_12cc, "rom_f32_to_fr32", 20, Op::F32ToFr32),
-    // Identified after the sweep (docs/rom.md): the one OS site (0x8c098756, init_controllers)
-    // passes R0 = an encoder event's fract32 / 2^31 and adds the result's low half to a
-    // ctl_knob value (0x8c089cb8), where the page's other knobs add the event's high half
-    // (0x8c08d5ca). R1 is the entry's label pointer ("brightness", the initializer at
-    // 0x84009310), not an argument. So float to Q15, the entry after f32_to_fr32 (0x44 bytes,
-    // the same length). Proposed tsv name `rom_f32_to_fr16`; truncation is assumed as for fr32.
+    // Float to Q15 (measured), the entry after f32_to_fr32. Its one OS site (0x8c098756,
+    // init_controllers) passes R0 = an encoder event's fract32 / 2^31 and adds the result's low
+    // half to a ctl_knob value (0x8c089cb8), where the page's other knobs add the event's high
+    // half (0x8c08d5ca). R1 is the entry's label pointer ("brightness", the initializer at
+    // 0x84009310), not an argument.
     r(0x0402_1310, "rom_f32_to_fr16", 21, Op::F32ToFr16),
     // observed: rapidjson `ParseNumber` (0x8d4f0fce and 3 more) converts its uint64_t
     // mantissa with R1:R0 = the value; other sites multiply the result by 1e6.
@@ -181,8 +180,7 @@ pub const ROUTINES: &[Routine] = &[
     // store (0x8fed230e) converts the parsed float with it for the `L` modifier only and stores
     // R0, R1 as the 8-byte long double; `l` and no modifier store R0.
     r(0x0402_0f84, "rom_f32_to_f64", 23, Op::F32ToF64),
-    // Unidentified: one float in and out at its one site (0x8d525782, prism_screen_update:
-    // f(sinf(t) * k) + c); acosf, asinf and atanf all fit the ROM order before atan2f.
+    // asinf, by a unit's results.
     // observed: `prism_screen_update` (0x8d525782) refracts with asin(n * sin(t - A)) + A,
     // n = 1.69 in R1 at the call; ROM order puts it before atan2f.
     r(0x0401_0d54, "rom_asinf", 25, Op::Asinf),
@@ -203,16 +201,14 @@ pub const ROUTINES: &[Routine] = &[
     // the natural logarithm of R0 alone (2.0 gives 0.693147, 10.0 gives 2.302585, with any R1).
     // The OS's callers pass one argument: a key-pressure curve and a drum's pitch.
     r(0x0401_a76c, "rom_logf", 34, Op::Logf),
-    // Not a row yet (tsv_line 0, proposed in docs/rom.md §The routines): the OS's own powf
-    // (L2 0x0800fc68) calls it four times, at 0x0800fed8/ff30/ff80/ffc4, with R0 = the
-    // preceding rom_f32_mul's 16*v and R1 = the address of a stack float, then multiplies the
-    // stored float by 0.0625 and never reads R0: Cody-Waite's REDUCE, trunc(16v)/16. The
-    // fraction in R0 is C's, unobserved.
+    // modff, by a unit's results. The OS's own powf (L2 0x0800fc68) calls it four times, at
+    // 0x0800fed8/ff30/ff80/ffc4, with R0 = the preceding rom_f32_mul's 16*v and R1 = the address
+    // of a stack float, then multiplies the stored float by 0.0625 and never reads R0:
+    // Cody-Waite's REDUCE, trunc(16v)/16.
     r(0x0401_adec, "rom_modff", 35, Op::Modff),
     r(0x0401_cfb8, "rom_sinf", 36, Op::Sinf),
     r(0x0401_d7e0, "rom_sqrtf", 37, Op::Sqrtf),
-    // Unidentified: one float in and out at its one site (0x8d525858, prism_screen_update:
-    // f(table[i]) * 1024 to int); after sqrtf in ROM order, so tanf or tanhf, not told apart.
+    // tanf, by a unit's results.
     // observed: `prism_screen_update` (0x8d525858) draws a ray with slope tan(angle) * 1024
     // (Q10, then y0 + (dx * slope) >> 10); ROM order puts it after sqrtf.
     r(0x0401_dc0c, "rom_tanf", 38, Op::Tanf),

@@ -1,12 +1,15 @@
 # The boot ROM (`crates/rom`)
 
-> **The functional model is not ADI's ROM, and it cannot be bit-identical to ADI's libm.** The
-> boot ROM's software-float and libm routines (`sinf`, `cosf`, `expf`, `logf`, `log10f`,
-> `atan2f` and the rest) are modelled from their C/IEEE semantics, not from ADI's code, which
-> has not been dumped. Wherever ADI's algorithms round differently, results differ in the low
-> bits. The OS computes its filter coefficients, envelopes and pitch tables through these
-> routines. **Audio and every other float-dependent behaviour will differ in low bits from a
-> real unit until a real ROM image is used.** A ROM dump replaces the model wholesale (below).
+> **The functional model is not ADI's ROM, and it is not bit-identical to ADI's libm.** The
+> boot ROM's routines are modelled from their C/IEEE semantics and from what a unit's ROM returned
+> when it was asked ("Measured on a unit" below), not from ADI's code, which has not been dumped.
+> The integer and 64-bit routines, the float arithmetic, compares and conversions, `floorf`,
+> `frexpf` and `modff` give the unit's bits in every measured call. `sinf`, `cosf`, `tanf`,
+> `asinf`, `atanf`, `atan2f`, `expf`, `logf`, `log10f`, `sqrtf` and `fmodf` differ from it by 1 to
+> 3 units in the last place in 5 to 52 % of the calls. The OS computes its filter coefficients,
+> envelopes and pitch tables through these routines. **Audio and every other float-dependent
+> behaviour will differ in low bits from a real unit until a real ROM image is used.** A ROM dump
+> replaces the model wholesale (below).
 
 Two back ends behind one `rom::Rom`:
 
@@ -457,9 +460,10 @@ The register ABI comes from the ROM table's header and the call sites:
   real ROM could have.
 
 Authority, in order:
-1. the C standard of the routine;
-2. the function oracle's `romCall`, for what C leaves open;
-3. later analysis of the call sites that refines a table row.
+1. what a unit's ROM returned ("Measured on a unit");
+2. the C standard of the routine;
+3. the function oracle's `romCall`, for what C leaves open;
+4. later analysis of the call sites that refines a table row.
 
 Rows with signature `-` that nothing identifies stop the run with their name. They never
 return an invented value.
@@ -488,20 +492,20 @@ return an invented value.
 | 21 | `04021310` | `rom_f32_to_fr16` | `x * 2^15` truncated toward zero, saturated to Q15, sign-extended; a NaN saturates by its sign bit | measured; observed: its one site's knob step (below) |
 | 22 | `0402173c` | `rom_u64_to_f32` | R1:R0 unsigned, round to nearest even | measured (14 values); rapidjson ParseNumber passes its uint64_t mantissa |
 | 23 | `04020f84` | `rom_f32_to_f64` | `float` to `long double`, binary32 to binary64 in R1:R0, exact; a NaN keeps its sign, high word `0x7ff00000` with the fraction's low 20 bits, low word the fraction shifted left by 9 | measured; observed: the OS scanf `L` store (below); exact widening on 50,000 random bit patterns |
-| 25 | `04010d54` | `rom_asinf` | asinf; NaN outside [-1, 1] | observed: `prism_screen_update` refracts with asin(n sin(t - A)) + A, n = 1.69 in R1 (Snell's law out of the prism); within 1 ulp of binary64 asin (bit-identical on 39,918 cases) |
-| 26 | `04011354` | `rom_atan2f` | binary64 evaluation, one rounding; C99 F.9.1.4 special cases | host binary64 `atan2`, ≤ 1 ulp on 20,000 random pairs (all bit-identical, observed on macOS arm64); special cases |
-| 27 | `04011830` | `rom_atanf` | binary64 evaluation, one rounding; C99 F.9.1.3 special cases | host binary64 `atan`, ≤ 1 ulp on 20,000 random values (all bit-identical, observed on macOS arm64); special cases. Observed: its four sites (`prism_screen_setup` 0x8d52211a, 0x8d5221a6; `prism_screen_update` 0x8d5256ec, 0x8d525752) take the angle of a Q10 slope, then asin(n sin(t − A)) + A and `tanf` (Snell's law), and the order on the C names, asinf < atan2f < atanf < ceilf < cosf, fits. Modelled as `ceilf`, the prism page's line clip asserted |
-| 28 | `04015188` | `rom_cosf` | exact reduction mod π/2 (256 bits of 2/π), binary64 kernel, one rounding | host binary64 `cos`, ≤ 1 ulp on 45,016 values incl. huge arguments (all bit-identical, observed on macOS arm64) |
-| 29 | `04016a40` | `rom_expf` | binary64 Cody-Waite + Taylor, one rounding | host `exp`, 30,000 values (all bit-identical, observed on macOS arm64); overflow and underflow |
+| 25 | `04010d54` | `rom_asinf` | asinf; NaN outside [-1, 1] | measured: identified, ≤ 2 ulp (45 values); observed: `prism_screen_update` refracts with asin(n sin(t - A)) + A, n = 1.69 in R1 (Snell's law out of the prism); within 1 ulp of binary64 asin (bit-identical on 39,918 cases) |
+| 26 | `04011354` | `rom_atan2f` | binary64 evaluation, one rounding; C99 F.9.1.4 special cases | measured: ≤ 1 ulp (45 pairs); host binary64 `atan2`, ≤ 1 ulp on 20,000 random pairs (all bit-identical, observed on macOS arm64); special cases |
+| 27 | `04011830` | `rom_atanf` | binary64 evaluation, one rounding; C99 F.9.1.3 special cases | measured: identified, ≤ 1 ulp (45 values); host binary64 `atan`, ≤ 1 ulp on 20,000 random values (all bit-identical, observed on macOS arm64); special cases. Observed: its four sites (`prism_screen_setup` 0x8d52211a, 0x8d5221a6; `prism_screen_update` 0x8d5256ec, 0x8d525752) take the angle of a Q10 slope, then asin(n sin(t − A)) + A and `tanf` (Snell's law), and the order on the C names, asinf < atan2f < atanf < ceilf < cosf, fits. Modelled as `ceilf`, the prism page's line clip asserted |
+| 28 | `04015188` | `rom_cosf` | exact reduction mod π/2 (256 bits of 2/π), binary64 kernel, one rounding | measured: ≤ 1 ulp (56 values); host binary64 `cos`, ≤ 1 ulp on 45,016 values incl. huge arguments (all bit-identical, observed on macOS arm64) |
+| 29 | `04016a40` | `rom_expf` | binary64 Cody-Waite + Taylor, one rounding | measured: ≤ 1 ulp (48 values); host `exp`, 30,000 values (all bit-identical, observed on macOS arm64); overflow and underflow |
 | 30 | `040175a4` | `rom_floorf` | exact; a zero of either sign → +0 | measured; special cases |
-| 31 | `04017760` | `rom_fmodf` | exact, integer arithmetic | bit-identical to the host's exact `fmod` on 50,000 random pairs incl. NaN/inf/subnormal |
-| 32 | `04017868` | `rom_frexpf` | exact; exponent stored at `[R1]` | `m * 2^e == x` exactly on 50,000 values incl. subnormals |
-| 33 | `0401a450` | `rom_log10f` | binary64 `ln` / `ln 10`, one rounding | host `log10`, 30,000 values (all bit-identical, observed on macOS arm64); `log10(10^k) == k` exactly |
+| 31 | `04017760` | `rom_fmodf` | exact, integer arithmetic | measured: identified, 19 of 20 pairs exact and one 1 ulp off; bit-identical to the host's exact `fmod` on 50,000 random pairs incl. NaN/inf/subnormal |
+| 32 | `04017868` | `rom_frexpf` | exact; exponent stored at `[R1]` | measured: exact (14 values); `m * 2^e == x` exactly on 50,000 values incl. subnormals |
+| 33 | `0401a450` | `rom_log10f` | binary64 `ln` / `ln 10`, one rounding | measured: ≤ 2 ulp (50 values); host `log10`, 30,000 values (all bit-identical, observed on macOS arm64); `log10(10^k) == k` exactly |
 | 34 | `0401a76c` | `rom_logf` (the table's row: `rom_powf`) | the natural logarithm of R0: binary64 `ln`, one rounding; 0 → -inf, negative or NaN → NaN, inf → inf (C's, assumed) | measured on a unit: 120 arguments, one 2 ulp from `ln x` and the rest within 1, whatever R1 holds (below); host `ln`, 50,000 values, ≤ 1 ulp |
-| 35 | `0401adec` | `rom_modff` | exact: IEEE truncation stored at `[R1]`, fraction (sign of `x`) in R0; C99 F.9.3.12 | hand-derived cases (±0, ±inf, NaN, integral, subnormal, 2^23 − 0.5, `FLT_MAX`); `ip + frac == x` exactly, `ip == trunc(x)`, signs, on 50,000 random bit patterns |
-| 36 | `0401cfb8` | `rom_sinf` | as `cosf` | as `cosf`; sin(-0) = -0 |
-| 37 | `0401d7e0` | `rom_sqrtf` | IEEE squareRoot | special cases |
-| 38 | `0401dc0c` | `rom_tanf` | tanf on the exact reduction | observed: `prism_screen_update` uses tan(angle)*1024 as a Q10 ray slope; bit-identical to binary64 tan on 45,008 cases |
+| 35 | `0401adec` | `rom_modff` | exact: IEEE truncation stored at `[R1]`, fraction (sign of `x`) in R0; C99 F.9.3.12 | measured: identified, exact (14 values); hand-derived cases (±0, ±inf, NaN, integral, subnormal, 2^23 − 0.5, `FLT_MAX`); `ip + frac == x` exactly, `ip == trunc(x)`, signs, on 50,000 random bit patterns |
+| 36 | `0401cfb8` | `rom_sinf` | as `cosf` | measured: ≤ 1 ulp (56 values); as `cosf`; sin(-0) = -0 |
+| 37 | `0401d7e0` | `rom_sqrtf` | IEEE squareRoot | measured: ≤ 1 ulp (294 values); special cases |
+| 38 | `0401dc0c` | `rom_tanf` | tanf on the exact reduction | measured: identified, ≤ 3 ulp (44 values); observed: `prism_screen_update` uses tan(angle)*1024 as a Q10 ray slope; bit-identical to binary64 tan on 45,008 cases |
 | 40 | `0402058c` | `rom_i32_div` | truncating, `MIN / -1` wraps; `/0`: below | romCall; measured |
 | 41 | `04020610` | `rom_u32_div` | unsigned; `/0`: below | romCall; measured |
 | 42 | `0402279c` | `rom_i32_mod` | C `%`; `/0`: below | romCall; measured |
@@ -510,11 +514,11 @@ return an invented value.
 | 45 | `04020b84` | `rom_u32_divmod` | the same, unsigned; `/0`: below | romCall; measured |
 | 46 | `04020b22` | `rom_i64_div` | R1:R0 quotient, **R3:R2 remainder**, the full 64 bits; `/0`: below | measured, the remainder too; romCall `i64_divmod` (the OS's `_format_u64_digits` reads R2 as the remainder) |
 | 47 | `04020c02` | `rom_u64_div` | R1:R0 quotient, **R3:R2 remainder**, the full 64 bits, unsigned; `/0`: below | measured, the remainder too; quotient: romCall. Three OS callers read R2 as the remainder (`0x8c1aceac`, `0x8c1ad314`, `0x8c17b96a`) |
-| 48 | `04022340` | `rom_i64_shl` | signed count: `<<` for n ≥ 0, logical `>>` for n < 0, 0 for \|n\| ≥ 64 | romCall's default `i64_lshift` (the OS's `sha256_final` passes `R2 = -n`) |
-| 49 | `040224a2` | `rom_fn64_040224a2` | 64 × 64 → low 64 | romCall `i64_mul` (the OS's yaffs and `mktime` call sites) |
+| 48 | `04022340` | `rom_i64_shl` | signed count: `<<` for n ≥ 0, logical `>>` for n < 0, 0 for \|n\| ≥ 64 | measured: exact (57 calls); romCall's default `i64_lshift` (the OS's `sha256_final` passes `R2 = -n`) |
+| 49 | `040224a2` | `rom_fn64_040224a2` | 64 × 64 → low 64 | measured: exact (16 calls); romCall `i64_mul` (the OS's yaffs and `mktime` call sites) |
 | 50 | `04020920` | `rom_fn_04020920` | the divide-by-invariant reciprocal: R0 = m, R1 = ⌈log2 d⌉; `d = 0` → (2, -1) | measured (16 divisors); romCall `u32_recip`; ccblkfn's sequence is exact on 200,000 random (n, d) and the edges |
 | 51 | `04020860` | `rom_i32_recip` | the signed divide-by-invariant reciprocal: R0 = m − 2^32, R1 = l − 1 (Granlund-Montgomery Fig. 5.2) | measured (ten positive divisors); both OS sites divide with that figure's sequence (below); exact on 100,000 random (n, d) and the edges |
-| 52 | `040204ec` | `rom_fn_040204ec` | 64-bit shift by a signed count, arithmetic right | romCall `i64_ashift` except count `i32::MIN` (below) |
+| 52 | `040204ec` | `rom_fn_040204ec` | 64-bit shift by a signed count, arithmetic right | measured: exact (57 calls); romCall `i64_ashift` except count `i32::MIN` (below) |
 | 54 | `040201c4` | `rom_memcpy` | reads all, then writes (overlap-safe) | C semantics; the function oracle's model |
 | 55 | `04020218` | `rom_memmove` | same | overlap test |
 | 56 | `04022ea8` | `rom_memset` | low byte of R1 | C |
@@ -533,9 +537,9 @@ return an invented value.
 | 69 | `0402339c` | `rom_strspn` | length of the prefix of R0 made of bytes of R1 | C; OS strtok_r call site |
 | 70 | `040233c4` | `rom_strstr` | empty needle → haystack | C |
 | 71 | `04023434` | `rom_fdscale` | Dinkumware's `_FDscale(float *px, long lexp)`: `[R0] *= 2^R1`, class in R0 (2 NaN, 1 inf or overflow, 0 when the result is zero, -1 finite) | measured (110 calls, an exact 2^-150 among them: 0); observed: the OS's `ldexpf` at `0x8fed2f3a` and its unscale-multiply-rescale at `0x8fed354c`; ISO C `ldexpf` (`float::fdscale`) |
-| 72 | `04023564` | `rom_fdnorm` | Dinkumware's `_FDnorm(unsigned short *ps)`: normalizes the zero-exponent float at `[R0]`, exponent character in R0 (1 for zero) | observed: the OS's `_FDunscale` (below); frexpf's identity on 20,000 random subnormals |
+| 72 | `04023564` | `rom_fdnorm` | Dinkumware's `_FDnorm(unsigned short *ps)`: normalizes the zero-exponent float at `[R0]`, exponent character in R0 (1 for zero) | measured: identified, exact (6 values); observed: the OS's `_FDunscale` (below); frexpf's identity on 20,000 random subnormals |
 | 73 | `04022a84` | `rom_sparse_switch` | P0 = {N, key[N], default, target[N]}, R0 = value; jumps, registers untouched | the function oracle's model |
-| 74 | `04022e6c` | `rom_fdtest` | Dinkumware's `_FDtest(float *px)`: class of `[R0]` in R0 (2 NaN, 1 inf, 0 zero, -1 normal, -2 subnormal) | observed: the OS's `ldexpf` (below); C99 7.12.3.1 classes on 20,000 random bit patterns |
+| 74 | `04022e6c` | `rom_fdtest` | Dinkumware's `_FDtest(float *px)`: class of `[R0]` in R0 (2 NaN, 1 inf, 0 zero, -1 normal, -2 subnormal) | measured: identified, exact (24 values); observed: the OS's `ldexpf` (below); C99 7.12.3.1 classes on 20,000 random bit patterns |
 | 76 | `04000008` | `adi_rom_BootKernel` | the kernel over the load hook | above |
 | 77 | `04000048` | `adi_rom_otp_get` | `rom::Otp` | above |
 | 78 | `0400004c` | `adi_rom_otp_adi_get` | `rom::Otp` | above |
@@ -570,7 +574,8 @@ Identified from their call sites and modelled:
 - `0x04020860`, signed reciprocal: at `0x8d4d4a62` and `0x8d4d4c8e`, R0 = `1000 << (4 - k)`;
   R0 and R1 are kept and used (`0x8d4d4ac0`) as `t = mulsh(n, R0)`, `q = ((t + n) >>> R1) -
   (n >>> 31)`, then `(q ^ s) - s` with `s` the divisor's sign: Granlund and Montgomery's
-  Figure 5.2, which fixes R0 = m − 2^32 and R1 = l − 1 up to the choice among valid pairs.
+  Figure 5.2, which fixes R0 = m − 2^32 and R1 = l − 1 up to the choice among valid pairs. A
+  unit returned that figure's pair for ten divisors.
 - `0x04022e6c`, `_FDtest`: in the OS's `ldexpf` (`0x8fed2f34`), `if (n != 0 && _FDtest(&x) < 0)`
   then `_FDscale(&x, n)` and the overflow and underflow flags from its code.
 - `0x04023564`, `_FDnorm`: in the OS's `_FDunscale` (`0x8fed36cc`), for exponent field 0 it
@@ -580,16 +585,18 @@ Identified from their call sites and modelled:
   result of a `rom_f32_mul` by 16.0 just before and R1 the address of a stack float; after the
   call that float is multiplied by 0.0625 and R0 is overwritten unread. So the firmware observes
   only the stored integer part (truncation, as in Cody and Waite's REDUCE); the returned fraction
-  follows C. The name is a medium-confidence guess: the libm block is otherwise alphabetical,
-  and `modf` after `log` fits it.
+  follows C. Measured on a unit: the fraction in R0 and the integer part in the cell are C's.
 
 Corrected by a unit:
 - `0x0401a76c`, `logf`. The table names it `rom_powf`, from a call with R0 = 2.0 whose result is
   scaled by 1200 (cents) and from the ROM's alphabetical order (after `log10f`), and the model
   computed `pow(R0, R1)` until a unit was asked: 2.0 gives 0.693147 and 10.0 gives 2.302585 with
   any R1. The order and the cents (1200 / ln 2) fit `logf` as well. The OS calls it with one
-  argument at its three sites, in the key-pressure curve and in a drum's pitch, so there the
-  model took whatever R1 held as an exponent.
+  argument at its three sites, where the model took whatever R1 held as an exponent. In the
+  key-pressure curve, `(ln p - 2.8) * 33.5` of the count a `0x42` key frame of 12 bytes carries
+  (`0x8d5b01cc`), every press came out at the curve's lower end; the PSoC peer's own key frames
+  have 9 bytes and do not reach it. In a drum's pitch, `1200 ln(rate / 44100) / ln 2` cents
+  (`0x8d519ec8`), the sample's rate had no effect: a 22,050 Hz sample played an octave high.
 
 Also identified from their call sites:
 - `0x04021310` (`0x8c098756`), float to Q15. R0 = `(float)v / 2^31` with `v` an encoder event's
@@ -602,9 +609,43 @@ Also identified from their call sites:
   `v >> 16 = x * 2^15`: a float to fract16 conversion, next to `rom_f32_to_fr32` (`0x040212cc`,
   0x44 bytes before it). Modelled as `float::f32_to_fr16`.
 - `0x04010d54` (`0x8d525782`): `c + f(sinf(t) * k)`; `acosf`, `asinf` and `atanf` all precede
-  `atan2f` in the ROM's alphabetical order and all fit.
+  `atan2f` in the ROM's alphabetical order and all fit. A unit's results are `asinf`'s.
 - `0x0401dc0c` (`0x8d525858`): `(int)(f(table[i]) * 1024)`; after `sqrtf` in ROM order, so
-  `tanf` or `tanhf`.
+  `tanf` or `tanhf`. A unit's results are `tanf`'s.
+
+### Measured on a unit
+
+On 2026-12-24 a unit's boot ROM was asked for 5,702 results of 44 of these routines, and every call
+returned. A small routine, loaded into RAM through the test OS's monitor, called each entry of a
+table with the table's R0 to R3 and wrote R0 to R3, `ASTAT` and the stack pointer's change to RAM;
+the routines that take a pointer got a cell in RAM. No register, flash or OTP was written.
+
+The arguments were edge values (every pair of 18 special floats for the arithmetic and the
+compares, divisors of 0, the saturation limits), ordinary random ones, and for the libm entries
+values inside their domain only. `crates/rom/tests/unit_results.tsv` has them with the results,
+without repeats and with 100 of the 250 ordinary random pairs of each arithmetic routine; the
+150 left out agreed too. `tests/unit_results.rs` runs the model over all of it.
+
+| Routines | Model against the unit |
+| --- | --- |
+| the 32 and 64-bit divisions and remainders, the two 64-bit shifts, the 64-bit multiply, the two reciprocals | every bit |
+| `+ - * /`, the compares, the conversions | every bit |
+| `floorf`, `frexpf`, `modff`, `_FDtest`, `_FDnorm`, `_FDscale` | every bit |
+| `sinf`, `cosf` | 11 and 16 of 56 differ, by 1 ulp |
+| `tanf` | 23 of 44, by up to 3 ulp |
+| `asinf`, `atanf`, `atan2f` | 22, 17 and 16 of 45, by up to 2, 1 and 1 ulp |
+| `expf` | 7 of 48, by 1 ulp |
+| `logf`, `log10f` | 16 of 120 and 21 of 50, by up to 2 ulp |
+| `sqrtf` | 77 of 294, by 1 ulp: the ROM's is not correctly rounded |
+| `fmodf` | 1 of 20 (`fmodf(1000.0, 0.1)`), by 1 ulp: the ROM's is not exact |
+
+In the last seven rows the model's values are the correctly rounded ones; the ROM's algorithms are
+not reproduced. Not measured: the libm entries outside their domain, the memory and string
+routines, the sparse switch, the boot and OTP calls.
+
+The measurement also settled the names that rested on call sites alone: `rom_asinf`, `rom_atanf`,
+`rom_tanf`, `rom_modff`, `rom_fmodf`, `rom_floorf`, `rom_fdtest`, `rom_fdnorm`, `rom_fdscale` and
+`rom_i32_recip` compute what those names say, and `0x0401a76c` was not what its row said (below).
 
 ### A divisor of 0
 
@@ -675,8 +716,8 @@ reference's quotient 0.
   - Negative control: a 2-ulp error is caught by the same check.
 - **`fmod` and `frexp`** are exact, computed with integer arithmetic; **`modf`** is exact
   (IEEE truncation, then an exact subtraction).
-- **What this means for the OS**: the model is close to correctly rounded. ADI's libm
-  presumably is not, so the two differ in the last bit or two. That is the difference the
+- **What this means for the OS**: the model is close to correctly rounded. ADI's libm is not, so
+  the two differ in the last bit or two ("Measured on a unit"). That is the difference the
   warning at the top is about.
 
 ## Known differences against the oracles

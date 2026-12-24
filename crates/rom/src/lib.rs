@@ -13,8 +13,8 @@
 //!    kernel, `adi_rom_Boot`, `adi_rom_BootKernel`, the OTP API and the routines of
 //!    `tools/rom/bf70x_rom.tsv`.
 //!
-//! **The functional model is not bit-identical to ADI's libm**: software-float and libm
-//! results can differ from the real ROM's in low bits, so the OS's audio and other
+//! **The functional model is not bit-identical to ADI's libm**: its libm results differ from the
+//! real ROM's in low bits (`docs/rom.md`, "Measured on a unit"), so the OS's audio and other
 //! float-dependent behaviour differ until a real ROM image is used ([`float`]).
 //!
 //! How the model runs: a core in model mode stops before executing any address in the ROM
