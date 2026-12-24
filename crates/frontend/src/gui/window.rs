@@ -355,16 +355,21 @@ fn command_line(ui: &mut Ui, c: &mut Chrome, out: &mut Vec<UiEvent>) {
                 .desired_width(f32::INFINITY)
                 .char_limit(96),
         );
-        if c.line_focused && !r.has_focus() {
-            r.request_focus();
-        } else if !c.line_focused && r.has_focus() {
-            r.surrender_focus();
+        // what egui did with the focus this frame (a click in the line gives it, one elsewhere
+        // takes it) is asked before the window's own say, which would undo it
+        let frame = ui.ctx().cumulative_frame_nr();
+        let had = ui
+            .data(|d| d.get_temp::<u64>(id))
+            .is_some_and(|n| n + 1 == frame);
+        match (c.line_focused, r.has_focus()) {
+            (true, false) if had => out.push(UiEvent::LineFocus(false)),
+            (true, false) => r.request_focus(),
+            (false, true) if !had => out.push(UiEvent::LineFocus(true)),
+            (false, true) => r.surrender_focus(),
+            _ => {}
         }
-        if r.gained_focus() && !c.line_focused {
-            out.push(UiEvent::LineFocus(true));
-        }
-        if r.lost_focus() && c.line_focused {
-            out.push(UiEvent::LineFocus(false));
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, frame));
         }
     });
 }
@@ -690,6 +695,51 @@ mod tests {
             .contains(&UiEvent::Panel(PanelEvent::Fold("Registers".into()))));
         // the folded section's rows are not drawn
         assert!(h.query_by_label("Code").is_some());
+    }
+
+    /// A click elsewhere gives the keyboard back to the unit and one in the line takes it; the
+    /// window's own say (Ctrl+E, Escape: `focused` set or cleared) still holds, also right after
+    /// either and when the tab was away in between.
+    #[test]
+    fn a_click_gives_the_command_line_the_keyboard_and_takes_it() {
+        let secs = vec![Section {
+            title: "Registers".into(),
+            rows: Vec::new(),
+            beside: false,
+            fold: Some(false),
+        }];
+        let mut h = harness(Tab::Debugger, secs);
+        h.run();
+        let typed = |h: &mut Harness<State>, t: &str| {
+            h.state_mut().line.clear();
+            h.event(egui::Event::Text(t.into()));
+            h.run();
+            h.state().line.clone()
+        };
+        assert_eq!(typed(&mut h, "a"), "a", "the window gave it the keyboard");
+        h.get_by_label("Registers").click();
+        h.run();
+        assert!(!h.state().focused, "a click elsewhere");
+        assert_eq!(typed(&mut h, "b"), "");
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run();
+        assert!(h.state().focused, "a click in the line");
+        assert_eq!(typed(&mut h, "c"), "c");
+        // Escape, then Ctrl+E on the next frame
+        h.state_mut().focused = false;
+        h.step();
+        h.state_mut().focused = true;
+        h.step();
+        h.run();
+        assert!(h.state().focused);
+        assert_eq!(typed(&mut h, "d"), "d");
+        // the tab away and back
+        h.state_mut().tab = Tab::Monitors;
+        h.run();
+        h.state_mut().tab = Tab::Debugger;
+        h.run();
+        assert!(h.state().focused);
+        assert_eq!(typed(&mut h, "e"), "e");
     }
 
     #[test]
