@@ -38,8 +38,10 @@
 //!   read with bit 7 set; a write to register 0 is taken as a software reset; other values
 //!   read back as written. Its registers live in the shared [`crate::sport::CodecPort`], so
 //!   the audio path and the control path are one object.
-//! - [`ClassD`] `0x38`: 2 address bytes, 1 data byte. `0x24ff` reads `0x41`; `0x2005`–`0x2007`
-//!   read 0 unless a status is injected; everything else reads back as written.
+//! - [`ClassD`] `0x38`: 2 address bytes, 1 data byte. `0x24ff` reads the id; `0x2005`–`0x2007`
+//!   read 0 unless a status is injected; everything else reads back as written. With its
+//!   interrupt line wired ([`Twi::wire_class_d`]) it follows a unit's: the line on PA15 is high
+//!   only while its registers have it driven, and its enable on PA11 low resets them.
 //! - [`Cs43131`] `0x33`: 3 address bytes, a zero byte, 1 data byte; a read writes those 4 and
 //!   reads 1. `0x0f0003` reads with bit 1 set.
 //! - [`ByteRegs`] `0x3e` (the CV supply regulator): a 1-byte register address, bytes after it;
@@ -51,6 +53,7 @@
 //! state (a flush write empties the FIFO once), `TXILEN`/`RXILEN`, `BUFWRERR` (a full receive
 //! FIFO stalls the transfer instead), the SCL/SDA sense and override bits.
 
+use crate::gpio::{decode_pin_token, Gpio};
 use crate::sec::Request;
 use crate::sport::CodecPortHandle;
 use bus::{Device, DeviceCtx, DeviceId, EventHandle, MmrRead, MmrWrite, Range};
@@ -103,8 +106,18 @@ pub const ADDR_CV_SUPPLY: u8 = 0x3e;
 pub const ADDR_CV_DAC: u8 = 0x48;
 /// The codec's device id.
 pub const CODEC_ID: u32 = 0x6360;
-/// The class-D amplifier's id.
+/// The class-D amplifier's id with its lines not wired (any of `0x41` to `0x43` does for the OS).
 pub const CLASS_D_ID: u8 = 0x41;
+/// The id a unit's amplifier reads ([`ClassD::wired`]).
+pub const CLASS_D_ID_UNIT: u8 = 0x42;
+/// The amplifier's interrupt control register, and the bits that make it drive its line high at
+/// rest: bit 0 the output enabled, bit 2 driven both ways rather than open drain. A unit's line
+/// stays low with 1 written and is high with 5; the split between the two bits is inferred.
+pub const CLASS_D_IRQ_CTL: u16 = 0x2011;
+pub const CLASS_D_IRQ_DRIVEN: u8 = 1 << 2 | 1;
+/// The amplifier's enable, an output of the slave, and its interrupt, an input: (port, pin).
+pub const CLASS_D_ENABLE_PIN: (u8, u8) = (crate::gpio::PORT_A, 11);
+pub const CLASS_D_IRQ_PIN: (u8, u8) = (crate::gpio::PORT_A, 15);
 
 const TOKEN_BYTE: u64 = 1;
 
@@ -124,6 +137,12 @@ pub trait I2cDevice {
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()>;
     /// The time, ns, told before each start and stop (for devices with timed states).
     fn at(&mut self, _now_ns: u64) {}
+    /// The level of its enable pin, told at each change (for a device with one wired).
+    fn enable(&mut self, _high: bool) {}
+    /// The level it gives its interrupt line, if it has one wired.
+    fn irq_line(&self) -> Option<bool> {
+        None
+    }
 }
 
 fn put_bytes_vec(w: &mut dyn Write, v: &[u8]) -> std::io::Result<()> {
@@ -279,10 +298,13 @@ pub struct ClassD {
     regs: BTreeMap<u16, u8>,
     buf: Vec<u8>,
     ptr: u16,
+    /// With the enable and interrupt lines wired ([`ClassD::wired`]): the enable's level.
+    enabled: Option<bool>,
 }
 
 impl ClassD {
-    /// With its id register set.
+    /// With its id register set, and neither its enable nor its interrupt wired: a store of
+    /// registers.
     pub fn new() -> ClassD {
         let mut regs = BTreeMap::new();
         regs.insert(0x24ff, CLASS_D_ID);
@@ -290,10 +312,30 @@ impl ClassD {
             regs,
             buf: Vec::new(),
             ptr: 0,
+            enabled: None,
         }
     }
 
-    /// Set a status register (`0x2005`–`0x2007`) so the OS's amp interrupt handler sees it.
+    /// With its enable (low until told) and its interrupt line wired, as a unit's was measured
+    /// (`docs/devices/twi.md`, "The class-D amplifier"): while the enable is low, and after a
+    /// software reset (1 written to `0x2000`, inferred), the registers hold their defaults; the
+    /// line follows them ([`ClassD::irq_line`]); the register pointer is 0 after a stop.
+    pub fn wired() -> ClassD {
+        let mut d = ClassD::new();
+        d.enabled = Some(false);
+        d.reset_regs();
+        d
+    }
+
+    /// The defaults of [`ClassD::wired`]: the id, and the interrupt control register's 1.
+    fn reset_regs(&mut self) {
+        self.regs.clear();
+        self.regs.insert(0x24ff, CLASS_D_ID_UNIT);
+        self.regs.insert(CLASS_D_IRQ_CTL, 1);
+    }
+
+    /// Set a status register (`0x2005`–`0x2007`) so the OS's amp interrupt handler sees it. Wired,
+    /// the interrupt line is low while one of them is not 0 (told to the GPIO at the next stop).
     pub fn inject_status(&mut self, reg: u16, value: u8) {
         self.regs.insert(reg, value);
     }
@@ -306,9 +348,14 @@ impl ClassD {
     fn commit(&mut self) {
         if self.buf.len() >= 2 {
             self.ptr = u16::from_be_bytes([self.buf[0], self.buf[1]]);
-            for (i, &b) in self.buf[2..].iter().enumerate() {
+            for (i, b) in self.buf.split_off(2).into_iter().enumerate() {
                 let reg = self.ptr.wrapping_add(i as u16);
-                if reg != 0x24ff {
+                if self.enabled == Some(false) || reg == 0x24ff {
+                    continue;
+                }
+                if self.enabled.is_some() && reg == 0x2000 && b == 1 {
+                    self.reset_regs();
+                } else {
                     self.regs.insert(reg, b);
                 }
             }
@@ -339,6 +386,21 @@ impl I2cDevice for ClassD {
     }
     fn stop(&mut self) {
         self.commit();
+        // a unit's: an address written, a stop and then a read gives register 0's value
+        if self.enabled.is_some() {
+            self.ptr = 0;
+        }
+    }
+    fn enable(&mut self, high: bool) {
+        if self.enabled.is_some() && self.enabled != Some(high) {
+            self.enabled = Some(high);
+            self.reset_regs();
+        }
+    }
+    fn irq_line(&self) -> Option<bool> {
+        self.enabled?;
+        let pending = (0x2005..=0x2007).any(|r| self.reg(r) != 0);
+        Some(self.reg(CLASS_D_IRQ_CTL) & CLASS_D_IRQ_DRIVEN == CLASS_D_IRQ_DRIVEN && !pending)
     }
     fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
         w.put_u32(self.regs.len() as u32)?;
@@ -347,7 +409,12 @@ impl I2cDevice for ClassD {
             w.put_u8(v)?;
         }
         put_bytes_vec(w, &self.buf)?;
-        w.put_u16(self.ptr)
+        w.put_u16(self.ptr)?;
+        // only with the lines wired, which is in the config hash
+        if let Some(e) = self.enabled {
+            w.put_u8(u8::from(e))?;
+        }
+        Ok(())
     }
     fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
         let n = r.get_u32()?;
@@ -359,6 +426,15 @@ impl I2cDevice for ClassD {
         }
         self.buf = get_bytes_vec(r)?;
         self.ptr = r.get_u16()?;
+        if self.enabled.is_some() {
+            // a machine snapshot (which no config hash guards) from before the lines were wired
+            // ends here: the OS sets the interrupt control up only with the enable high
+            let mut e = [0];
+            self.enabled = Some(match r.read(&mut e)? {
+                0 => self.regs.contains_key(&CLASS_D_IRQ_CTL),
+                _ => e[0] != 0,
+            });
+        }
         Ok(())
     }
 }
@@ -626,6 +702,9 @@ pub struct Twi {
     /// A device left addressed by a transfer that ended with a repeated start.
     held: Option<u8>,
     pending: Option<EventHandle>,
+    /// The GPIO and the label the class-D amplifier's interrupt line is driven under
+    /// ([`Twi::wire_class_d`]). Wiring, not state.
+    class_d_irq: Option<(DeviceId, usize)>,
     /// Transactions started, and the last address NAKed.
     pub transactions: u64,
     pub naks: u64,
@@ -650,6 +729,7 @@ impl Twi {
             xfer: None,
             held: None,
             pending: None,
+            class_d_irq: None,
             transactions: 0,
             naks: 0,
         }
@@ -669,6 +749,25 @@ impl Twi {
         t.add_device(ADDR_CV_SUPPLY, Box::new(ByteRegs::new()));
         t.add_device(ADDR_CV_DAC, Box::new(CvDac::new()));
         t
+    }
+
+    /// Wire the class-D amplifier's enable and interrupt ([`ClassD::wired`]) to `gpio`, which must
+    /// have this device as a pin listener of [`CLASS_D_ENABLE_PIN`] and hears the interrupt line on
+    /// [`CLASS_D_IRQ_PIN`] as an input under its label `label`.
+    pub fn wire_class_d(&mut self, gpio: DeviceId, label: usize) {
+        self.add_device(ADDR_CLASS_D, Box::new(ClassD::wired()));
+        self.class_d_irq = Some((gpio, label));
+    }
+
+    /// Tell the GPIO the level of the amplifier's interrupt line; it takes a change only.
+    fn tell_class_d_irq(&self, ctx: &mut DeviceCtx<'_>) {
+        let Some((gpio, label)) = self.class_d_irq else {
+            return;
+        };
+        if let Some(high) = self.devices.get(&ADDR_CLASS_D).and_then(|d| d.irq_line()) {
+            let (port, pin) = CLASS_D_IRQ_PIN;
+            ctx.notify(gpio, Gpio::input_token(port, 1 << pin, high, label));
+        }
     }
 
     fn irq(&mut self, ctx: &mut DeviceCtx<'_>) {
@@ -764,6 +863,9 @@ impl Twi {
         } else if let Some(d) = self.devices.get_mut(&x.addr) {
             d.at(ctx.now_ns());
             d.stop();
+        }
+        if x.addr == ADDR_CLASS_D {
+            self.tell_class_d_irq(ctx);
         }
         self.mstrstat &= !MPROG;
         if !rstart {
@@ -952,6 +1054,17 @@ impl Device for Twi {
     fn notify(&mut self, ctx: &mut DeviceCtx<'_>, from: DeviceId, token: u64) {
         if from == self.sec && token == u64::from(SID) {
             self.irq(ctx);
+            return;
+        }
+        // the amplifier's enable (an undriven one reads low, as the GPIO model has it)
+        if self.class_d_irq.is_some_and(|(gpio, _)| gpio == from) {
+            let (port, pin) = CLASS_D_ENABLE_PIN;
+            if let Some(p) = decode_pin_token(token).filter(|p| p.port == port) {
+                if let Some(d) = self.devices.get_mut(&ADDR_CLASS_D) {
+                    d.enable(p.value >> pin & 1 != 0);
+                }
+                self.tell_class_d_irq(ctx);
+            }
         }
     }
 
@@ -1323,6 +1436,109 @@ mod tests {
             assert_eq!(class_d_read(&mut b, reg), 0);
         }
         assert_eq!(class_d_read(&mut b, 0x2024), 0xe1);
+    }
+
+    /// The amplifier's interrupt line as a unit's slave read it: the enable alone leaves it low,
+    /// `0x2011` = 5 raises it, a status asserts it, the enable low resets the registers and the line,
+    /// and so does the software reset. The PINT serves the low level only.
+    #[test]
+    fn the_class_d_interrupt_line_follows_its_registers() {
+        use crate::{gpio, pint};
+        let (mut b, log) = bus();
+        let mut s = Sec::new();
+        s.add_retire_listener(SID, DeviceId(3));
+        let sec = add(&mut b, s);
+        let mut g = Gpio::new([0; 3]);
+        let label = g.add_label("class-d irq");
+        g.set_pint(DeviceId(2));
+        let (port, pin) = CLASS_D_ENABLE_PIN;
+        g.add_pin_listener(port, 1 << pin, DeviceId(3));
+        let gpio_id = add(&mut b, g);
+        add(&mut b, pint::Pint::with_pint2(sec));
+        let mut t = Twi::with_opxy_devices(sec, CodecPort::new());
+        t.wire_class_d(gpio_id, label);
+        assert_eq!(add(&mut b, t), DeviceId(3));
+        b.reset_devices();
+        w32(&mut b, sec::CCTL0, 1);
+        w32(&mut b, sec::GCTL, 1);
+        w32(&mut b, sec::SCTL0 + 8 * SID, SCTL_SEN_IEN);
+        Driver::init(&mut b);
+        let pa = |off| gpio::reg(gpio::PORT_A, off);
+        w32(&mut b, pa(gpio::INEN_SET), 1 << 15);
+        let line = |b: &mut bus::SystemBus| r32(b, pa(gpio::DATA)) >> 15 & 1;
+        assert_eq!(line(&mut b), 0, "the enable undriven");
+        w32(&mut b, pa(gpio::DIR_SET), 1 << 11);
+        // held in reset: a write does not reach the registers
+        class_d_write(&mut b, CLASS_D_IRQ_CTL, 5);
+        assert_eq!(line(&mut b), 0);
+        w32(&mut b, pa(gpio::DATA_SET), 1 << 11);
+        assert_eq!(line(&mut b), 0, "the enable alone");
+        assert_eq!(class_d_read(&mut b, 0x24ff), 0x42);
+        assert_eq!(class_d_read(&mut b, CLASS_D_IRQ_CTL), 1);
+        class_d_write(&mut b, CLASS_D_IRQ_CTL, 5);
+        assert_eq!(line(&mut b), 1);
+        assert_eq!(class_d_read(&mut b, CLASS_D_IRQ_CTL), 5);
+        // the pointer is not kept over a stop
+        class_d_write(&mut b, 0x2024, 0xe1);
+        Driver::transfer(&mut b, ADDR_CLASS_D, &[0x20, 0x24], 0).unwrap();
+        assert_eq!(Driver::transfer(&mut b, ADDR_CLASS_D, &[], 1).unwrap(), [0]);
+        // active low, by level: nothing latches at rest, a status does
+        w32(&mut b, pint::reg(2, pint::INV_SET), 1 << 15);
+        w32(&mut b, pint::reg(2, pint::LATCH), 0xffff_ffff);
+        let latch = |b: &mut _| r32(b, pint::reg(2, pint::LATCH)) >> 15 & 1;
+        assert_eq!(latch(&mut b), 0);
+        class_d_write(&mut b, 0x2005, 1);
+        assert_eq!((line(&mut b), latch(&mut b)), (0, 1));
+        class_d_write(&mut b, 0x2005, 0);
+        assert_eq!(line(&mut b), 1);
+        // the software reset
+        class_d_write(&mut b, 0x2000, 1);
+        assert_eq!(line(&mut b), 0);
+        assert_eq!(class_d_read(&mut b, 0x2024), 0);
+        class_d_write(&mut b, CLASS_D_IRQ_CTL, 5);
+        assert_eq!(line(&mut b), 1);
+        // the enable low, and high again
+        w32(&mut b, pa(gpio::DATA_CLR), 1 << 11);
+        assert_eq!(line(&mut b), 0);
+        w32(&mut b, pa(gpio::DATA_SET), 1 << 11);
+        assert_eq!(line(&mut b), 0);
+        assert_eq!(class_d_read(&mut b, CLASS_D_IRQ_CTL), 1);
+        let lines = model_lines(&log);
+        let moved: Vec<_> = lines.iter().filter(|l| l.contains("class-d")).collect();
+        assert_eq!(moved.len(), 6, "{moved:?}");
+    }
+
+    /// The wired amplifier's snapshot has the enable's level after the unwired one's bytes, and
+    /// takes a snapshot without it: enabled if the OS had set the interrupt control up.
+    #[test]
+    fn a_class_d_snapshot_from_before_the_lines_loads() {
+        let bytes = |d: &ClassD| {
+            let mut v = Vec::new();
+            d.snapshot(&mut v).unwrap();
+            v
+        };
+        let write = |d: &mut ClassD, reg: u16, v: u8| {
+            d.start(false, false);
+            for b in reg.to_be_bytes().into_iter().chain([v]) {
+                d.write(b);
+            }
+            d.stop();
+        };
+        let mut d = ClassD::wired();
+        d.enable(true);
+        write(&mut d, CLASS_D_IRQ_CTL, 5);
+        let mut e = ClassD::wired();
+        e.restore(&mut bytes(&d).as_slice()).unwrap();
+        assert_eq!((e.enabled, e.irq_line()), (Some(true), Some(true)));
+        assert_eq!(bytes(&e), bytes(&d));
+
+        let mut old = ClassD::new();
+        assert_eq!(old.irq_line(), None);
+        e.restore(&mut bytes(&old).as_slice()).unwrap();
+        assert_eq!((e.enabled, e.irq_line()), (Some(false), Some(false)));
+        write(&mut old, CLASS_D_IRQ_CTL, 5);
+        e.restore(&mut bytes(&old).as_slice()).unwrap();
+        assert_eq!((e.enabled, e.irq_line()), (Some(true), Some(true)));
     }
 
     /// `cs43131.cpp`: the status read, the poll, the writes.

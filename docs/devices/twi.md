@@ -22,10 +22,33 @@ read|write dcnt <n>`, `twi done <addr> <n> bytes`, `twi nak <addr>`.
 The devices (`I2cDevice`), with the wire formats the OS's drivers use: `Codec` `0x1a` (4-byte
 address, 2- or 4-byte data, MSB first; register 0 reads `0x6360` and a write to it resets;
 `0x1880`/`0x1980` read with bit 7 set; the registers live in the shared `sport::CodecPort`),
-`ClassD` `0x38` (2-byte address, 1 byte; `0x24ff` = `0x41`; `0x2005`–`0x2007` = 0 unless
-injected), `Cs43131` `0x33` (3 address bytes, a zero, 1 byte; `0x0f0003` bit 1 set),
+`ClassD` `0x38` (2-byte address, 1 byte; `0x24ff` the id; `0x2005`–`0x2007` = 0 unless
+injected; "The class-D amplifier" below), `Cs43131` `0x33` (3 address bytes, a zero, 1 byte; `0x0f0003` bit 1 set),
 `ByteRegs` `0x3e` (1-byte address), `CvDac` `0x48` (command + 2 bytes, recorded). An address
 with no device NAKs (MERR + ANAK).
+
+**The class-D amplifier.** On the board the amplifier's enable (PA11) and interrupt (PA15) are
+wired (`Twi::wire_class_d`) with `[strict] irq_idle_high`, the default; without the key it is a store
+of registers with the id `0x41`, whose lines do nothing. Wired, it does what a unit's did on
+2026-12-24 ([gpio.md](gpio.md), "The slave's audio interrupt lines"):
+
+- `0x24ff` reads `0x42` (the OS takes `0x41` to `0x43`) and `0x2011` reads 1 by default; every
+  other register reads 0 until written, as before (on the unit `0x2002` to `0x2007` and `0x23ff`
+  read 0).
+- The enable low resets the registers to those defaults. Whether the chip acknowledges its address
+  then was not tried: the model does, and drops what is written.
+- The interrupt line is high while `0x2011` has bits 0 and 2 set and no status is pending, low
+  otherwise. Assumed: a status is pending while one of `0x2005` to `0x2007` is not 0
+  (`ClassD::inject_status`), the line then going low at the end of the next transfer to the chip;
+  how the chip clears one is not modelled.
+- A write of 1 to `0x2000`, the OS's software reset, resets the registers as well (assumed: not
+  measured).
+- An address written and ended by a stop, then a read of its own, gives register 0's value (0): the
+  register pointer is not kept over a stop.
+
+A snapshot has the enable's level after the registers. A machine snapshot from before (which no
+configuration hash guards) loads: the amplifier counts as enabled if `0x2011` had been written, and
+PA15 follows it from the next transfer to the chip on.
 
 **Observed:** `init_i2c` (prescale 8, 400 kHz 50 %, `CLKDIV = 0x0d0c`, FAST, `IMSK = 0xf0`,
 SID `0x3e`), the reset (`IMSK`, `SLVCTL`, `MSTRCTL`, `MSTRSTAT = 0x3e`, `ISTAT = 0xff`, FIFO
@@ -39,6 +62,18 @@ not wired to the model); the 32-bit codec write stores a 32-bit value at the add
 class-D's bulk table is accepted anywhere (the model stores any register); the CV regulator's
 register contents (none known) read 0 unless written.
 
+**Measured, not modelled** (a unit's slave, 2026-12-24, the class-D amplifier addressed):
+
+- With the transmit FIFO empty and bytes still due the clock is held, with no deadline: `MSTRSTAT`
+  `0x1c1`, `ISTAT` `0xc040`. The model waits as long, with `MSTRSTAT` `0x101` and `ISTAT` `0x40`.
+- `MSTRSTAT` bit 7 reads 1 while the clock line is low, bit 6 while the data line is (0 in the model).
+- `ISTAT` bits 14 and 15 are set after bus activity, write-one-to-clear (0 in the model).
+- A register read (two address bytes, a repeated start, one byte) completed when `MDIR` was set in
+  `MSTRCTL` while the clock was held before the last address byte, and then, after `MCOMP`,
+  `MSTRCTL` was written with `RSTART` and at once without it, and without `STOP`. Written with
+  `STOP` together with `MDIR` and `DCNT` 1 the read never started (`MSTRSTAT` `0x181`, the clock held);
+  the model does that read.
+
 **Not modelled:** slave mode, SCCB, device clock stretching, arbitration, general call, 10-bit
 addresses, the flush bits' held state (a write flushes once), `TXILEN`/`RXILEN`, `BUFWRERR` (the
 model stalls a receive while the FIFO is full instead), `SCLSEN`/`SDASEN`, the SCL/SDA overrides, the codec's, amplifier's and DAC's internal
@@ -46,5 +81,6 @@ behaviour beyond their registers.
 
 **Tests:** `twi::tests` (each device's init sequence as the OS runs it, serviced from `ISTAT`
 as the ADI ISR does; the 32-bit codec write; an absent device's NAK; the byte time from
-`CLKDIV`; `dcnt_counts_down_as_bytes_transfer`,
+`CLKDIV`; `the_class_d_interrupt_line_follows_its_registers`,
+`a_class_d_snapshot_from_before_the_lines_loads`; `dcnt_counts_down_as_bytes_transfer`,
 `dcnt_rewritten_mid_transfer_counts_the_remaining_bytes`).
