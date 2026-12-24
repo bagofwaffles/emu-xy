@@ -1058,12 +1058,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let paste = if cfg!(target_os = "macos") {
-            "pasted"
-        } else {
-            ""
-        };
-        assert_eq!(w.name, format!("Kit b-1{paste}"));
+        assert_eq!(w.name, "Kit b-1pasted");
         assert_eq!(w.clicks, 1);
         assert_eq!(w.unit[..2], [("F2", true), ("F2", false)]);
         assert_eq!(w.unit[2..4], [("Z", true), ("Z", false)]);

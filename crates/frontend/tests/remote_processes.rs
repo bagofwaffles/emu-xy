@@ -53,15 +53,27 @@ fn a_listening_emulator_keeps_running_between_windows() {
     assert!(!second.status.success());
     let err = String::from_utf8_lossy(&second.stderr);
     assert!(err.contains("already listens"), "{err}");
-    std::thread::sleep(Duration::from_millis(100));
 
-    // the first window: snapshots arrive, then it detaches (as Ctrl+Q does)
-    let shared = Arc::new(Shared::default());
-    let (tx, rx) = channel();
-    let a = Attached::connect(path.clone(), &shared, rx).expect("attach");
-    wait_for("guest time in the first window", 20, || {
-        guest_ns(&shared) > 0
-    });
+    // the first window: snapshots arrive, then it detaches (as Ctrl+Q does). While the probe is
+    // still taken for a window, this one is refused, and tries again
+    let t0 = Instant::now();
+    let (shared, tx, a) = loop {
+        let shared = Arc::new(Shared::default());
+        let (tx, rx) = channel();
+        let a = Attached::connect(path.clone(), &shared, rx).expect("attach");
+        wait_for("guest time in the first window", 20, || {
+            guest_ns(&shared) > 0 || a.ended()
+        });
+        if guest_ns(&shared) > 0 {
+            break (shared, tx, a);
+        }
+        let why = shared.lock().status.stopped.clone().unwrap_or_default();
+        assert!(why.contains("another window is attached"), "{why}");
+        assert!(t0.elapsed() < Duration::from_secs(20), "{why}");
+        drop(tx);
+        a.join();
+        std::thread::sleep(Duration::from_millis(20));
+    };
     tx.send(Command::Detach).unwrap();
     wait_for("the first window's end", 5, || a.ended());
     a.join();
