@@ -1211,6 +1211,10 @@ audio flows the emulation thread paces on the audio ring instead (`pacing::Cushi
   at every check right after a slice that made audio, so the hand-over either way neither jumps
   nor sprints: from the wall clock to the fill the emulator runs ahead once by the cushion (the
   prefill, played as silence), and back it continues at real time from the last audio.
+- **The boot catches up**: the wall pacer drops a lag of more than 100 ms, but in the first 10 s of
+  guest time it keeps one of up to 1 s (`pacing::CatchUp`). A boot has short stretches that cost
+  more than real time, and then runs faster than real time until it has caught up. Once audio
+  flows, the fill paces and what is left of the lag is dropped.
 - The panel's Audio section shows the ring's fill and `paced` while the fill paces (`cushion`)
   and the underruns; `runner::Status` carries them (`audio_fill_ms`, `audio_paced`,
   `audio_underruns`). The window's title names only the program, the platform and the board

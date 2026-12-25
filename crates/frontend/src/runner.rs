@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::debug::{DebugCommand, DebugView, ViewRequest, WatchPoint, WatchStop, STEP_MAX};
 use crate::gdb_server::GdbListener;
-use crate::pacing::{lead_frames, Cushion, RingView, SpeedMeter};
+use crate::pacing::{lead_frames, CatchUp, Cushion, RingView, SpeedMeter};
 use crate::platform::{Frame, Input, Platform, PlatformError, Power, LEDS};
 use crate::resample::Resampler;
 use crate::ring::Ring;
@@ -367,6 +367,8 @@ pub struct RunConfig {
     pub throttled: bool,
     /// The pacer's rebase threshold (default 100 ms).
     pub max_lag: Duration,
+    /// The larger one while the guest boots (default [`CatchUp::BOOT`]).
+    pub catch_up: CatchUp,
     /// The audio cushion: how much audio to keep queued while it flows (default 80 ms; 0 paces
     /// on the wall clock only and plays whatever the ring holds, as before the cushion). The
     /// audio callback waits for this much before it starts and half of it after an underrun.
@@ -387,6 +389,7 @@ impl Default for RunConfig {
             publish_every: Duration::from_millis(16),
             throttled: true,
             max_lag: Duration::from_millis(100),
+            catch_up: CatchUp::BOOT,
             audio_lead: Duration::from_millis(80),
             rewind: None,
             quit: Arc::new(AtomicBool::new(false)),
@@ -1374,7 +1377,8 @@ impl<P: Platform> Driver<P> {
         gdb: Option<GdbListener>,
     ) -> Driver<P> {
         let poll = Duration::from_nanos(eng.cfg.slice_ns.max(1));
-        let pacer = Cushion::new(Instant::now(), eng.status.guest_ns, eng.cfg.max_lag, poll);
+        let pacer = Cushion::new(Instant::now(), eng.status.guest_ns, eng.cfg.max_lag, poll)
+            .with_catch_up(eng.cfg.catch_up);
         Driver {
             publish_every: eng.cfg.publish_every,
             eng,

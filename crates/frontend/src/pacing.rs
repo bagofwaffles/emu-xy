@@ -12,12 +12,33 @@ use crate::ring::Ring;
 
 /// Keeps guest time from running ahead of real time. When the guest falls behind (or jumps,
 /// as after a snapshot load) by more than `max_lag`, the reference is rebased instead of
-/// accumulating a debt it would later sprint to repay.
+/// accumulating a debt it would later sprint to repay. In the guest's first seconds the debt may
+/// be larger ([`Pacer::with_catch_up`]).
 #[derive(Clone, Debug)]
 pub struct Pacer {
     wall0: Instant,
     guest0: u64,
     max_lag: Duration,
+    catch_up: CatchUp,
+}
+
+/// How far the guest may fall behind while it boots and still catch up. A boot has short stretches
+/// that cost more than real time and is quicker than real time around them, and nothing is heard
+/// yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatchUp {
+    /// The guest time up to which it holds, ns (0: never).
+    pub until_ns: u64,
+    /// The lag kept as a debt up to there.
+    pub lag: Duration,
+}
+
+impl CatchUp {
+    /// The window's: a second, up to 10 s of guest time (the main screen comes before 6 s).
+    pub const BOOT: CatchUp = CatchUp {
+        until_ns: 10_000_000_000,
+        lag: Duration::from_secs(1),
+    };
 }
 
 impl Pacer {
@@ -27,7 +48,14 @@ impl Pacer {
             wall0: now,
             guest0: guest_ns,
             max_lag,
+            catch_up: CatchUp::default(),
         }
+    }
+
+    /// With the larger lag of `c` while the guest boots.
+    pub fn with_catch_up(mut self, c: CatchUp) -> Pacer {
+        self.catch_up = c;
+        self
     }
 
     /// Restart the reference (after a pause, or when running unthrottled).
@@ -52,7 +80,12 @@ impl Pacer {
             }
             ahead
         } else {
-            if wall - guest > self.max_lag {
+            let lag = if guest_ns < self.catch_up.until_ns {
+                self.max_lag.max(self.catch_up.lag)
+            } else {
+                self.max_lag
+            };
+            if wall - guest > lag {
                 self.rebase(now, guest_ns);
             }
             Duration::ZERO
@@ -133,6 +166,12 @@ impl Cushion {
             consumed: None,
             full_since: None,
         }
+    }
+
+    /// With the wall pacer's larger lag of `c` while the guest boots.
+    pub fn with_catch_up(mut self, c: CatchUp) -> Cushion {
+        self.wall = self.wall.with_catch_up(c);
+        self
     }
 
     /// Restart the wall reference (after a pause, or when running unthrottled).
@@ -252,6 +291,37 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// While the guest boots it catches up what a slow stretch cost, up to the larger lag; the
+    /// same stretch later is dropped.
+    #[test]
+    fn a_boot_catches_up_and_a_later_stall_does_not() {
+        let ms = Duration::from_millis;
+        let c = CatchUp {
+            until_ns: 2000 * MS,
+            lag: ms(1000),
+        };
+        // Behind by 350 ms, then a slice that costs nothing: is there time left to sleep?
+        let after = |guest0: u64, late: u64| {
+            let t0 = Instant::now();
+            let mut p = Cushion::new(t0, guest0, ms(100), ms(1)).with_catch_up(c);
+            assert_eq!(p.pace(t0 + ms(late), guest0 + MS, None, false), ms(0));
+            p.pace(t0 + ms(late), guest0 + 11 * MS, None, false)
+        };
+        assert_eq!(after(500 * MS, 350), ms(0), "still a debt");
+        assert_eq!(after(500 * MS, 1200), ms(10), "too far behind");
+        assert_eq!(after(2000 * MS, 350), ms(10), "the boot is over");
+        assert_eq!(after(2000 * MS, 90), ms(0), "the ordinary lag");
+        // A debt left when the boot is over goes at the first check after it.
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0, 1900 * MS, ms(100)).with_catch_up(c);
+        assert_eq!(p.pace(t0 + ms(400), 1999 * MS), ms(0));
+        assert_eq!(p.pace(t0 + ms(400), 2000 * MS), ms(0));
+        assert_eq!(p.pace(t0 + ms(400), 2005 * MS), ms(5));
+        // Ahead of real time it waits as ever.
+        let mut p = Pacer::new(t0, 0, ms(100)).with_catch_up(c);
+        assert_eq!(p.pace(t0, 20 * MS), ms(20));
+    }
 
     #[test]
     fn pacer_sleeps_when_ahead_and_rebases_when_far_behind() {
