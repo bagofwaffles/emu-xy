@@ -3,7 +3,13 @@
 //! CPLB change and by a block's code page, accesses made by the interpreter, both modes, pages
 //! granted only in part and multiple pushes and pops costs what it costs when the interpreter
 //! prices every access, and the map never says more than the page map and the table do.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//! Only with the estimated prices: exact data prices have no pinned tier under timing, and exact
+//! fetch prices differ in tier 0.
+#![cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(any(feature = "timing-data", feature = "timing-fetch"))
+))]
 mod harness;
 
 use cpu_api::{Budget, Cpu, Exit, HaltReason, TrapSlot, Traps};

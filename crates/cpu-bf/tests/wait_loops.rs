@@ -572,8 +572,13 @@ fn block_cfg() -> TimingConfig {
     c
 }
 
-/// Whether the host has the pinned tier, where the fast-forward runs under timing.
-const PINNED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+/// Whether the host has the pinned tier, where the fast-forward runs under timing; the builds
+/// with exact data or fetch prices have no fast-forward.
+const PINNED: bool = cfg!(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(any(feature = "timing-data", feature = "timing-fetch"))
+));
 
 /// Under timing there is no reference interpreter at block costs: the timed translator with the
 /// fast-forward off is the reference, and with it on every turn must take the same cycles and
