@@ -188,31 +188,72 @@ fn crc_bitwise(poly: u32, mut c: u32) -> u32 {
     c
 }
 
-/// Slicing-by-4 tables for one polynomial. [`crc_bitwise`] is linear over GF(2) in the
-/// register, so the update of a word is the XOR of the updates of its four bytes in place:
-/// `t[k][b] = crc_bitwise(poly, b << (24 - 8k))`.
+/// The update of one word as tables, one for each of its bytes.
+type WordTables = [[u32; 256]; 4];
+
+/// Words an update takes in one step ([`Lut::update`]).
+const STEP: usize = 4;
+
+/// Words mirrored at a time on the way through a block ([`CrcEngine::block`]).
+const BLOCK_WORDS: usize = 64;
+
+/// Update tables for one polynomial. [`crc_bitwise`] is linear over GF(2) in the register, so the
+/// update of a word is the XOR of the updates of its four bytes in place, and the updates of
+/// `STEP` words in a row the XOR of each word's, taken as many times as words follow it, itself
+/// included: `t[j][k][b]` is `b << (24 - 8k)` after `j + 1` updates.
 #[derive(Clone, Default)]
 struct Lut {
     poly: u32,
-    t: Option<Box<[[u32; 256]; 4]>>,
+    t: Option<Box<[WordTables; STEP]>>,
     /// Tests: run the bitwise definition instead.
     #[cfg(test)]
     bitwise: bool,
 }
 
+fn word_update(t: &WordTables, c: u32) -> u32 {
+    t[0][(c >> 24) as usize]
+        ^ t[1][((c >> 16) & 0xff) as usize]
+        ^ t[2][((c >> 8) & 0xff) as usize]
+        ^ t[3][(c & 0xff) as usize]
+}
+
 impl Lut {
-    fn tables(&mut self, poly: u32) -> &[[u32; 256]; 4] {
+    fn tables(&mut self, poly: u32) -> &[WordTables; STEP] {
         if self.poly != poly || self.t.is_none() {
-            let mut t = Box::new([[0u32; 256]; 4]);
-            for (k, row) in t.iter_mut().enumerate() {
-                for (b, e) in row.iter_mut().enumerate() {
-                    *e = crc_bitwise(poly, (b as u32) << (24 - 8 * k));
+            let mut t = Box::new([[[0u32; 256]; 4]; STEP]);
+            for k in 0..4 {
+                for b in 0..256 {
+                    let mut c = (b as u32) << (24 - 8 * k);
+                    for word in t.iter_mut() {
+                        c = crc_bitwise(poly, c);
+                        word[k][b] = c;
+                    }
                 }
             }
             self.poly = poly;
             self.t = Some(t);
         }
         self.t.as_deref().expect("built above")
+    }
+
+    /// The register `c` after `words`.
+    fn update(&mut self, poly: u32, mut c: u32, words: &[u32]) -> u32 {
+        #[cfg(test)]
+        if self.bitwise {
+            return words.iter().fold(c, |c, w| crc_bitwise(poly, c ^ w));
+        }
+        let t = self.tables(poly);
+        let (steps, rest) = words.as_chunks::<STEP>();
+        for w in steps {
+            c = word_update(&t[3], c ^ w[0])
+                ^ word_update(&t[2], w[1])
+                ^ word_update(&t[1], w[2])
+                ^ word_update(&t[0], w[3]);
+        }
+        for w in rest {
+            c = word_update(&t[0], c ^ w);
+        }
+        c
     }
 }
 
@@ -251,17 +292,22 @@ impl CrcEngine {
     }
 
     /// The input mirroring `CTL` selects, applied to one word.
-    pub fn mirror(&self, mut w: u32) -> u32 {
+    pub fn mirror(&self, w: u32) -> u32 {
+        let mut one = [w];
+        self.mirror_words(&mut one);
+        one[0]
+    }
+
+    fn mirror_words(&self, words: &mut [u32]) {
         if self.ctl & CTL_BITMIRR != 0 {
-            w = mirror_bits_in_bytes(w);
+            words.iter_mut().for_each(|w| *w = mirror_bits_in_bytes(*w));
         }
         if self.ctl & CTL_BYTMIRR != 0 {
-            w = w.swap_bytes();
+            words.iter_mut().for_each(|w| *w = w.swap_bytes());
         }
         if self.ctl & CTL_W16SWP != 0 {
-            w = w.rotate_left(16);
+            words.iter_mut().for_each(|w| *w = w.rotate_left(16));
         }
-        w
     }
 
     fn poly(&self) -> u32 {
@@ -273,18 +319,7 @@ impl CrcEngine {
     }
 
     fn crc_word(&mut self, w: u32) {
-        let poly = self.poly();
-        let c = self.result ^ w;
-        #[cfg(test)]
-        if self.lut.bitwise {
-            self.result = crc_bitwise(poly, c);
-            return;
-        }
-        let t = self.lut.tables(poly);
-        self.result = t[0][(c >> 24) as usize]
-            ^ t[1][((c >> 16) & 0xff) as usize]
-            ^ t[2][((c >> 8) & 0xff) as usize]
-            ^ t[3][(c & 0xff) as usize];
+        self.result = self.lut.update(self.poly(), self.result, &[w]);
     }
 
     fn result_view(&self, v: u32) -> u32 {
@@ -357,6 +392,52 @@ impl CrcEngine {
         let v = self.fillval;
         self.count();
         Some(v)
+    }
+
+    /// Up to `n` fill words at once: the word (`FILLVAL`) and how many, the same as that many
+    /// calls of [`CrcEngine::fill_word`].
+    pub fn fill_words(&mut self, n: usize) -> (u32, usize) {
+        let mut made = 0;
+        while made < n && self.can_fill() {
+            let k = self.before_expiry(n - made);
+            self.dcnt = self.dcnt.wrapping_sub(k as u32);
+            made += k;
+            if made < n {
+                self.count();
+                made += 1;
+            }
+        }
+        (self.fillval, made)
+    }
+
+    /// How many of the next `n` words only count `DCNT` down: those before the one that runs it
+    /// out.
+    fn before_expiry(&self, n: usize) -> usize {
+        n.min(self.dcnt.wrapping_sub(1) as usize)
+    }
+
+    /// Whole words through a counting copy or compute, none of which runs `DCNT` out
+    /// ([`CrcEngine::before_expiry`]): the same as [`CrcEngine::input_word`] on each, a copy's
+    /// words passed on in place.
+    fn block(&mut self, data: &mut [u8]) {
+        let poly = self.poly();
+        let pass_mirrored = self.mode() == MODE_COPY && self.ctl & CTL_FDSEL != 0;
+        let mut buf = [0u32; BLOCK_WORDS];
+        for part in data.chunks_mut(4 * BLOCK_WORDS) {
+            let words = part.as_chunks_mut::<4>().0;
+            let m = &mut buf[..words.len()];
+            for (m, w) in m.iter_mut().zip(words.iter()) {
+                *m = u32::from_le_bytes(*w);
+            }
+            self.mirror_words(m);
+            self.result = self.lut.update(poly, self.result, m);
+            if pass_mirrored {
+                for (w, m) in words.iter_mut().zip(m.iter()) {
+                    *w = m.to_le_bytes();
+                }
+            }
+            self.dcnt = self.dcnt.wrapping_sub(words.len() as u32);
+        }
     }
 
     /// One input word; returns the word passed on (copy mode), if any.
@@ -447,22 +528,29 @@ impl CrcEngine {
             *data = self.input_bytes(data);
             return;
         }
-        // Each word read is at or past each word written: `w <= r`.
+        // Each word read is at or past each word written: `w <= r`, and equal in a copy, which
+        // passes every word it takes.
         let whole = data.len() & !3;
-        let mut w = 0;
-        let mut taken = 0;
-        for r in (0..whole).step_by(4) {
-            if self.copy_held() {
-                break;
+        let copy = self.mode() == MODE_COPY;
+        let (mut r, mut w) = (0, 0);
+        while r < whole && !self.copy_held() {
+            if self.counting && (copy || self.mode() == MODE_COMPUTE) {
+                let n = 4 * self.before_expiry((whole - r) / 4);
+                if n > 0 {
+                    self.block(&mut data[r..r + n]);
+                    r += n;
+                    w += if copy { n } else { 0 };
+                    continue;
+                }
             }
             let word = u32::from_le_bytes([data[r], data[r + 1], data[r + 2], data[r + 3]]);
             if let Some(o) = self.input_word(word) {
                 data[w..w + 4].copy_from_slice(&o.to_le_bytes());
                 w += 4;
             }
-            taken = r + 4;
+            r += 4;
         }
-        self.partial.extend_from_slice(&data[taken..]);
+        self.partial.extend_from_slice(&data[r..]);
         data.truncate(w);
     }
 
@@ -908,6 +996,75 @@ mod tests {
         assert_eq!(v, [1, 2, 3]);
     }
 
+    /// The block paths ([`CrcEngine::input_in_place`], [`CrcEngine::fill_words`]) against the word
+    /// at a time with the bitwise update: every mode and mirroring, counts that run out before,
+    /// at and after a block's end, once and with a reload, and streams cut anywhere.
+    #[test]
+    fn blocks_equal_words() {
+        let mut s = 0x6a09_e667_f3bc_c908u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (mut expired_inside, mut held) = (0, 0);
+        for round in 0..3000u32 {
+            let ctl = CTL_BLKEN
+                | ((1 + round % 5) << 4)
+                | (rnd() as u32 & 0x7f << 16)
+                | (rnd() as u32 & (CTL_IRRSTALL | CTL_AUTOCLRZ | CTL_AUTOCLRF));
+            let (mut fast, mut slow) = (CrcEngine::new(), CrcEngine::new());
+            slow.lut.bitwise = true;
+            let near = |r: u64| match r % 4 {
+                0 => 0,
+                1 => 1 + (r >> 8) as u32 % 4,
+                2 => 60 + (r >> 8) as u32 % 10,
+                _ => (r >> 8) as u32 % 500,
+            };
+            let set = [
+                (POLY, rnd() as u32),
+                (DCNT, near(rnd())),
+                (DCNTRLD, near(rnd())),
+                (COMP, rnd() as u32),
+                (FILLVAL, rnd() as u32),
+                (RESULT_CUR, rnd() as u32),
+                (CTL, ctl),
+            ];
+            for (off, v) in set {
+                fast.write(off, v);
+                slow.write(off, v);
+            }
+            for _ in 0..6 {
+                // whole words mostly, so that few rounds stay on the partial word's path
+                let cut = if rnd() % 8 == 0 { rnd() % 4 } else { 0 };
+                let n = 4 * near(rnd()) as usize + cut as usize;
+                let data: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+                let mut got = data.clone();
+                let before = slow.dcnt;
+                fast.input_in_place(&mut got);
+                assert_eq!(got, slow.input_bytes(&data), "round {round} ctl {ctl:08x}");
+                assert_eq!(fast, slow, "round {round} ctl {ctl:08x} {n} bytes");
+                expired_inside += u32::from(before > 1 && (before as usize) < n / 4);
+                held += u32::from(slow.holds_stream());
+                let n = near(rnd()) as usize;
+                let made = (0..n).map_while(|_| slow.fill_word()).count();
+                let got = fast.fill_words(n);
+                assert_eq!(got, (slow.fillval, made), "round {round}: fill of {n}");
+                assert_eq!(fast, slow, "round {round} ctl {ctl:08x}: fill of {n}");
+                if rnd() % 4 == 0 {
+                    let v = near(rnd());
+                    fast.write(DCNT, v);
+                    slow.write(DCNT, v);
+                }
+            }
+        }
+        assert!(
+            expired_inside > 1000 && held > 100,
+            "{expired_inside} {held}"
+        );
+    }
+
     #[test]
     fn tables_equal_the_bitwise_update_in_every_mode() {
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
@@ -918,13 +1075,9 @@ mod tests {
             s
         };
         let mut lut = Lut::default();
-        for _ in 0..20_000 {
+        for _ in 0..5_000 {
             let (poly, c) = (rnd() as u32, rnd() as u32);
-            let t = lut.tables(poly);
-            let fast = t[0][(c >> 24) as usize]
-                ^ t[1][((c >> 16) & 0xff) as usize]
-                ^ t[2][((c >> 8) & 0xff) as usize]
-                ^ t[3][(c & 0xff) as usize];
+            let fast = word_update(&lut.tables(poly)[0], c);
             assert_eq!(fast, crc_bitwise(poly, c), "poly {poly:08x} reg {c:08x}");
         }
         let flags = [

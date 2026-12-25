@@ -635,11 +635,10 @@ impl Mdma {
                 let want = d.walk.remaining().min(4096) as usize;
                 let mut fill = std::mem::take(&mut self.fill);
                 fill.clear();
-                while fill.len() < want {
-                    match self.crc[k].fill_word() {
-                        Some(w) => fill.extend_from_slice(&w.to_le_bytes()),
-                        None => break,
-                    }
+                let (word, n) = self.crc[k].fill_words(want.div_ceil(4));
+                fill.resize(4 * n, 0);
+                for f in fill.as_chunks_mut::<4>().0 {
+                    *f = word.to_le_bytes();
                 }
                 self.fifo[k].extend(&fill);
                 self.fill = fill;
@@ -1592,6 +1591,117 @@ mod tests {
             model_lines(&rig.log),
             ["dma17 done", "dma16 done", "sec raise 36 (masked)"]
         );
+    }
+
+    /// Streams through CRC1 into RAM against a model that moves one byte and counts one word at a
+    /// time: random copies and fills, 1-D and 2-D walks of any length (whole words or not), counts
+    /// that run out before, at and after the end, with and without a reload. The memory, the CRC's
+    /// registers, whether the channels still run and what is left over for the next stream agree.
+    #[test]
+    fn streams_equal_bytes_and_words_one_by_one() {
+        let mut s = 0xa54f_f53a_5f1d_36f1u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        const DST: u32 = 0x4000;
+        const SIZE: usize = 0x8000;
+        let mut rig = display_rig();
+        let b = &mut rig.b;
+        let mut mem: Vec<u8> = (0..SIZE as u32).map(|i| (i * 151 + 7) as u8).collect();
+        b.load(FB, &mem).unwrap();
+        let mut e = CrcEngine::new();
+        let mut fifo = VecDeque::new();
+        let (mut stuck, mut odd) = (0, 0);
+        for round in 0..1500 {
+            let fill = rnd() & 1 != 0;
+            let mode = if fill { crc::MODE_FILL } else { crc::MODE_COPY };
+            let walk = |rnd: &mut dyn FnMut() -> u64, base: u32| {
+                let size = (rnd() % 5) as u32;
+                let elem = 1u32 << size;
+                let xmod = match rnd() % 3 {
+                    0 => rnd() as u32 % (3 * elem),
+                    _ => elem,
+                };
+                let regs = [
+                    (ADDRSTART, base + rnd() as u32 % 64),
+                    (XCNT, 1 + rnd() as u32 % 40),
+                    (XMOD, xmod),
+                    (YCNT, rnd() as u32 % 5),
+                    (YMOD, rnd() as u32 % (3 * elem)),
+                ];
+                let cfg = 1 | size << 8 | if rnd() & 1 != 0 { CFG_TWOD } else { 0 };
+                let [a, x, xm, y, ym] = regs.map(|r| r.1);
+                (regs, cfg, Walk::new(a, cfg, x, xm, y, ym))
+            };
+            let (src, scfg, mut sw) = walk(&mut rnd, FB);
+            let (dst, dcfg, mut dw) = walk(&mut rnd, FB + DST);
+            let words = dw.total().div_ceil(4) as u32;
+            let dcnt = match rnd() % 4 {
+                0 => words,
+                1 => 1 + rnd() as u32 % words,
+                _ => words + 1 + rnd() as u32 % 9,
+            };
+            let ctl = crc::CTL_BLKEN | mode << 4 | (rnd() as u32 & 0xf << 16);
+            for (off, v) in [
+                (crc::STAT, 0x12),
+                (crc::POLY, rnd() as u32),
+                (crc::DCNT, dcnt),
+                (crc::DCNTRLD, if rnd() % 3 == 0 { 5 } else { 0 }),
+                (crc::FILLVAL, rnd() as u32),
+                (crc::CTL, ctl),
+            ] {
+                w32(b, crcr(1, off), v);
+                e.write(off, v);
+            }
+            for (ch, regs, cfg) in [(21, dst, dcfg | 2), (20, src, scfg)] {
+                for (off, v) in regs {
+                    w32(b, reg(ch, off), v);
+                }
+                if ch == 21 || !fill {
+                    w32(b, reg(ch, CFG), cfg);
+                }
+            }
+            if !fill {
+                let mut data = Vec::new();
+                while !sw.done() {
+                    data.push(mem[(sw.next() - FB) as usize]);
+                }
+                fifo.extend(e.input_bytes(&data));
+            }
+            while !dw.done() {
+                if fifo.is_empty() {
+                    match e.fill_word() {
+                        Some(w) => fifo.extend(w.to_le_bytes()),
+                        None => break,
+                    }
+                }
+                mem[(dw.next() - FB) as usize] = fifo.pop_front().unwrap();
+            }
+            let what = format!("round {round} ctl {ctl:08x} dcnt {dcnt} of {words}");
+            assert!(b.memory(FB, SIZE).unwrap() == mem, "{what}: memory");
+            for off in [crc::DCNT, crc::STAT, crc::RESULT_CUR, crc::RESULT_FIN] {
+                assert_eq!(Some(r32(b, crcr(1, off))), e.read(off), "{what}: {off:x}");
+            }
+            let t = b.timeline().now() + 20_000;
+            run_events(b, t);
+            let runs = |b: &mut bus::SystemBus, ch| r32(b, reg(ch, STAT)) & 0x700 != 0;
+            assert_eq!(runs(b, 21), !dw.done(), "{what}: DMA21");
+            assert_eq!(runs(b, 20), !fill && e.holds_stream(), "{what}: DMA20");
+            stuck += u32::from(!dw.done());
+            odd += u32::from(fill && !fifo.is_empty());
+            // both channels and the engine off; what the FIFO holds goes to the next stream
+            w32(b, reg(21, CFG), 0);
+            w32(b, reg(20, CFG), 0);
+            if e.holds_stream() {
+                e.take_held();
+            }
+            w32(b, crcr(1, crc::CTL), 0);
+            e.write(crc::CTL, 0);
+        }
+        assert!(stuck > 100 && odd > 100, "{stuck} {odd}");
     }
 
     /// The white fill of the OS's routine at `0x8c0c9100` / `display_fill_gram` (CRC1 fill mode

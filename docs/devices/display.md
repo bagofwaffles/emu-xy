@@ -65,7 +65,9 @@ the GRAM address, BGR and inversion recorded; `COLMOD` 0x55 (and 0x66 converted)
 display on/off, TE on/off; `SWRESET` and the PA8 reset (pulses recorded with their times;
 registers to datasheet defaults, assumed: sleep in, off, `MADCTL 0`, `COLMOD 0x66`, full window);
 every other command recorded with its parameters (the first 1024); `RDDID` (dummy + configured
-ID) and `RDID4` (dummy, `00 77 96`). Bytes are dropped while CS is high or in reset.
+ID) and `RDID4` (dummy, `00 77 96`). Bytes are dropped while CS is high or in reset. A transfer's
+16-bit pixels are stored a window row at a time while MX and MV are clear (the firmware's `MADCTL`),
+one by one otherwise, with the same result (`pixel_runs_equal_byte_cycles`).
 
 **TE (PA7):** while `TEON` is in force and out of reset, PA7 rises once per frame (60 Hz) for
 500 µs (assumed), driven as a quiet GPIO input. With `pint::Pint::with_pint2` on the bus the

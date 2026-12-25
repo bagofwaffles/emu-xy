@@ -41,6 +41,12 @@ CRC engines only on the display path (CRC1 copy and fill, CRC0 fill), so no imag
 CRC in the hardware; the compute-mode
 test uses the bootloader's software polynomial.
 
+**Blocks.** A source's whole words up to the one that runs `DCNT` out go through a copy or compute as a
+block (`CrcEngine::block`): the mirroring decided once, the result brought on four words at a time
+with tables of the polynomial. The word that ends the count goes alone, through the one place that sets
+DCNTEXP, latches, compares, clears and reloads. Verify, a stream cut inside a word and a core's
+`DFIFO` words go word by word. Fill words are counted the same way (`fill_words`).
+
 **The stall at the end of a copy.** Observed on a real unit, one case: an image found `CRC1_CTL` at `0x000E0011`, and DMA21 delivered nothing to the panel's
 bank or to L2 until `CTL` was written 0, then at once. Run in the emulator, that case reaches this
 `CTL` with `DCNT` = `DCNTRLD` = 0 and DCNTEXP set: a copy of its count, never turned off. So the
@@ -60,7 +66,8 @@ its gating of data requests, sub-word data.
 **Tests:** `crc::tests` (compute mode with polynomial 0x04C11DB7, bit/byte/result mirroring and
 a ones seed equals `images::crc32` for 4–1024 bytes and through the byte path, COMP/CMPERR; the
 display's copy and fill set-ups, LUTDONE, FDSEL off, register read-back, snapshot; INEN set/clear, verify against COMP with DCNTCAP, transfer-mode
-compare and auto-clear at expiry).
+compare and auto-clear at expiry; `blocks_equal_words`: the block paths against the word at a time with
+the bitwise update, in every mode and mirroring, the count running out anywhere).
 
 ## Revision ID
 

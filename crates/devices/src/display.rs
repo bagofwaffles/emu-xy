@@ -555,14 +555,46 @@ impl Panel {
             self.gram[i] = v;
         }
         if self.col >= self.xe {
-            self.col = self.xs;
-            self.row = if self.row >= self.ye {
-                self.ys
-            } else {
-                self.row + 1
-            };
+            self.next_row();
         } else {
             self.col += 1;
+        }
+    }
+
+    fn next_row(&mut self) {
+        self.col = self.xs;
+        self.row = if self.row >= self.ye {
+            self.ys
+        } else {
+            self.row + 1
+        };
+    }
+
+    /// 16-bit pixels, high byte first: the same as [`Panel::pixel`] on each, what is left of a
+    /// row at once where columns run upward in GRAM (`MADCTL` MX and MV clear).
+    fn pixels(&mut self, mut px: &[[u8; 2]]) {
+        while !px.is_empty() {
+            if self.madctl & 0x60 != 0 {
+                self.pixel(u16::from_be_bytes(px[0]));
+                px = &px[1..];
+                continue;
+            }
+            // from the window's last column on, one pixel ends the row
+            let left = usize::from(self.xe.saturating_sub(self.col)) + 1;
+            let (now, rest) = px.split_at(left.min(px.len()));
+            if let Some(at) = self.gram_index() {
+                // columns past the panel's last are dropped
+                let on = (GRAM_W - u32::from(self.col)) as usize;
+                for (g, p) in self.gram[at..at + on].iter_mut().zip(now) {
+                    *g = u16::from_be_bytes(*p);
+                }
+            }
+            if now.len() == left {
+                self.next_row();
+            } else {
+                self.col += now.len() as u16;
+            }
+            px = rest;
         }
     }
 
@@ -603,9 +635,7 @@ impl Panel {
         } else {
             let (px, rest) = bytes.as_chunks::<2>();
             self.ram_bytes += 2 * px.len() as u64;
-            for &[hi, lo] in px {
-                self.pixel((u16::from(hi) << 8) | u16::from(lo));
-            }
+            self.pixels(px);
             bytes = rest;
         }
         for &b in bytes {
@@ -1141,7 +1171,7 @@ pub(crate) mod tests {
             s ^= s << 17;
             s
         };
-        for round in 0..300 {
+        for round in 0..1500 {
             let mut p = Panel::new();
             p.in_reset = false;
             p.pa = 1 << PIN_DC;
@@ -1155,9 +1185,14 @@ pub(crate) mod tests {
             p.ye = p.ys + (rnd() % 20) as u16;
             p.col = p.xs;
             p.row = p.ys;
+            if rnd() % 4 == 0 {
+                // the window moved under a write that goes on (`RAMWRC`)
+                p.col = (rnd() % 330) as u16;
+                p.row = (rnd() % 490) as u16;
+            }
             let mut q = p.clone();
             for _ in 0..20 {
-                let n = (rnd() % 50) as usize;
+                let n = (rnd() % 150) as usize;
                 let data: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
                 assert!(p.smc_write(&data, PinMux::SMC));
                 for b in &data {
