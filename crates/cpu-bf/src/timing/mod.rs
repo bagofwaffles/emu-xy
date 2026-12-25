@@ -448,6 +448,10 @@ struct DmaHold {
     end: u64,
 }
 
+/// Whether a price follows the DMA's DDR traffic ([`TimingModel::note_ddr_dma`]): the data side's
+/// and the fetch side's rules only.
+pub(crate) const DDR_DMA: bool = cfg!(any(feature = "timing-data", feature = "timing-fetch"));
+
 /// The timing model of one core.
 #[derive(Clone, Debug)]
 pub struct TimingModel {
@@ -482,7 +486,7 @@ pub struct TimingModel {
     /// The line of the data-cache fill in flight (`PipeState::fill`), `u32::MAX` for none:
     /// the timed translator's inline hit test reads it here ([`TimingModel::data_view`]).
     fill_line: Box<u32>,
-    /// The machine's time of the last `note_ddr_dma`.
+    /// The machine's time of the last `note_ddr_dma`. Neither is kept without [`DDR_DMA`].
     ddr_dma_at: Option<u64>,
     /// The paced DMA streams' DDR traffic now, bytes a microsecond (`note_ddr_streams`).
     ddr_stream: u64,
@@ -1096,6 +1100,9 @@ impl TimingModel {
     /// DMA engines deliver in bursts (a whole block at once), the hardware spreads them.
     pub fn note_ddr_dma(&mut self, bytes: u64, now_ns: u64) {
         const TAU_NS: u64 = 10_000_000;
+        if !DDR_DMA {
+            return;
+        }
         let dt = self.ddr_dma_at.map_or(0, |t| now_ns.saturating_sub(t));
         self.ddr_dma_at = Some(now_ns);
         // avg <- avg * tau / (tau + dt) + bytes. Called before every turn of the core, so the
@@ -2429,6 +2436,9 @@ impl TimingModel {
         }
         self.ddr_dma_avg = r.get_u64()?;
         self.ddr_dma_at = get_opt(r)?;
+        if !DDR_DMA {
+            (self.ddr_dma_avg, self.ddr_dma_at) = (0, None);
+        }
         self.pipe.leader_at = r.get_u64()?;
         let cross = r.get_u64()?;
         self.next_pc = get_opt(r)?.map(|v| v as u32);

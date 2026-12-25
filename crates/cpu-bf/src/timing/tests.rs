@@ -1320,6 +1320,31 @@ mod measured_events {
     }
 }
 
+/// Without a memory side that prices by it the DMA's DDR traffic is not kept, nor taken from a
+/// snapshot that has it.
+#[cfg(not(any(feature = "timing-data", feature = "timing-fetch")))]
+#[test]
+fn the_dma_rate_is_kept_only_where_a_price_follows_it() {
+    let snap = |m: &TimingModel| {
+        let mut b = Vec::new();
+        m.write_to(&mut b).unwrap();
+        b
+    };
+    let mut m = TimingModel::default();
+    let none = snap(&m);
+    m.note_ddr_dma(0, 0);
+    m.note_ddr_dma(500_000, 1);
+    assert!(m.ddr_dma_quiet());
+    assert_eq!(snap(&m), none);
+    (m.ddr_dma_avg, m.ddr_dma_at) = (500_000, Some(1));
+    let old = snap(&m);
+    assert_ne!(old, none);
+    let mut r = TimingModel::default();
+    r.read_from(&mut old.as_slice()).unwrap();
+    assert!(r.ddr_dma_quiet());
+    assert_eq!(snap(&r), none);
+}
+
 /// DDR contention from DMA (DMA-SYSTEM, scaled by DMA-DDR-FULL): nothing while the full rate is
 /// unknown; half the measured penalty at half the full rate; capped at the penalty.
 #[cfg(any(feature = "timing-data", feature = "timing-fetch"))]
