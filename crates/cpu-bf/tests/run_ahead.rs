@@ -155,11 +155,37 @@ fn wide(r: &mut Rng, code: &mut Vec<u16>) {
     }
 }
 
+/// A call of a routine of the boot ROM: an addition, a conversion, a division, or a copy between L1,
+/// L2 and the port, whose registers it writes byte by byte.
+fn rom_call(r: &mut Rng, code: &mut Vec<u16>) {
+    let to: u32 = match r.below(5) {
+        0 => 0x0402_18e2,
+        1 => 0x0402_0fd8,
+        2 => 0x0402_0b84,
+        _ => {
+            // R0 = Pa; R1 = Pb; R2 = 4 (X)
+            let (a, b) = [(1, 2), (2, 1), (0, 1), (1, 0), (3, 1)][r.below(5) as usize];
+            code.extend([0x3040 | a, 0x3048 | b, 0x6022]);
+            if a == 0 && r.below(2) == 0 {
+                // R0 += TIMER
+                code.push(0x6400 | (TIMER as u16) << 3);
+            }
+            0x0402_01c4
+        }
+    };
+    // CALL.A
+    code.extend([0xde00, (to >> 16) as u16, to as u16, 0]);
+}
+
 /// Blocks of a few instructions in a ring: P0 the port, P1 L1 data, P2 L2, P3 plain registers. An
-/// access to a register comes once in about `rare` instructions; `long`: blocks of up to so many.
-fn program(r: &mut Rng, rare: u64, long: u64, with_wide: bool) -> Vec<u16> {
+/// access to a register comes once in about `rare` instructions; `long`: blocks of up to so many;
+/// `calls`: with calls of the boot ROM.
+fn program(r: &mut Rng, rare: u64, long: u64, with_wide: bool, calls: bool) -> Vec<u16> {
     let mut code = Vec::new();
     for _ in 0..6 + r.below(20) {
+        if calls && r.below(2) == 0 {
+            rom_call(r, &mut code);
+        }
         for _ in 0..r.below(long) {
             if with_wide && r.below(6) == 0 {
                 wide(r, &mut code);
@@ -210,6 +236,8 @@ struct Spec {
     pinned: bool,
     /// The cores as the board has them, the boot ROM's model around the translator.
     rom: bool,
+    /// With calls of the boot ROM (`rom`).
+    calls: bool,
     quantum: u64,
     overrun: u64,
     /// With what [`wide`] makes.
@@ -225,11 +253,17 @@ struct Done {
     regs: Vec<String>,
     executed: Vec<u64>,
     joins: bus::JoinStats,
+    /// The boot ROM's services that did not end the core's run.
+    inline: u64,
 }
 
-fn core(s: &Spec, i: u8, r: &mut Rng) -> (Box<dyn Cpu>, SystemBus) {
+/// `served`: the boot ROM's services in the core's run (`Cpu::set_trap_service`).
+fn core(s: &Spec, i: u8, r: &mut Rng, served: bool) -> (Box<dyn Cpu>, SystemBus) {
     let mut bus = SystemBus::new(CoreId(i), MemoryMap::bf703_with_ddr(0x10000));
-    for (k, p) in program(r, s.rare, s.long, s.wide).iter().enumerate() {
+    for (k, p) in program(r, s.rare, s.long, s.wide, s.calls)
+        .iter()
+        .enumerate()
+    {
         bus.write(CODE + 2 * k as u32, Width::B2, u64::from(*p))
             .unwrap();
     }
@@ -268,21 +302,25 @@ fn core(s: &Spec, i: u8, r: &mut Rng) -> (Box<dyn Cpu>, SystemBus) {
     g.i[..3].copy_from_slice(&[FLASH, DATA + 64, DDR + 0x200]);
     g.r = std::array::from_fn(|_| r.below(1 << 32) as u32);
     let c: Box<dyn Cpu> = if s.rom {
-        Box::new(RomCore::new(Box::new(t), RomModel::new()))
+        let mut c = RomCore::new(Box::new(t), RomModel::new());
+        if !served {
+            c.inner_mut().set_trap_service(None);
+        }
+        Box::new(c)
     } else {
         Box::new(t)
     };
     (c, bus)
 }
 
-fn run(s: &Spec, ahead: bool) -> Done {
+fn run(s: &Spec, ahead: bool, served: bool) -> Done {
     let mut r = Rng(s.seed);
     let log = Log::default();
     let mut m = Machine::new(s.quantum);
     m.set_overrun(s.overrun);
     let mut open = Vec::new();
     for i in 0..2u8 {
-        let (cpu, mut bus) = core(s, i, &mut r);
+        let (cpu, mut bus) = core(s, i, &mut r, served);
         open.push(Rc::new(Cell::new(false)));
         bus.add_device(Box::new(Port {
             log: log.clone(),
@@ -329,11 +367,23 @@ fn run(s: &Spec, ahead: bool) -> Done {
         regs,
         executed: m.stats().executed.clone(),
         joins: m.join_stats(),
+        inline: (0..2).map(|i| services_inline(m.cpu(CoreId(i)))).sum(),
     }
 }
 
+fn services_inline(c: &dyn Cpu) -> u64 {
+    let rom = c.as_any().downcast_ref::<RomCore>();
+    rom.and_then(|c| c.inner().as_any().downcast_ref::<Translator>())
+        .map_or(0, |t| t.stats.rom_inline)
+}
+
 fn compare(s: &Spec) -> bus::JoinStats {
-    let (one, many) = (run(s, false), run(s, true));
+    let (one, many) = (run(s, false, true), run(s, true, true));
+    same(s, &one, &many);
+    many.joins
+}
+
+fn same(s: &Spec, one: &Done, many: &Done) {
     let same = one.log.iter().zip(&many.log).take_while(|(a, b)| a == b);
     let k = same.count();
     assert!(
@@ -357,7 +407,6 @@ fn compare(s: &Spec) -> bus::JoinStats {
     assert_eq!(one.regs, many.regs, "{s:?}");
     assert!(one.snaps == many.snaps, "the snapshots differ: {s:?}");
     assert_eq!(one.executed, many.executed, "{s:?}");
-    many.joins
 }
 
 #[test]
@@ -372,6 +421,7 @@ fn cores_ahead_leave_what_their_turns_leave() {
             long: [3, 9, 40, 90][r.below(4) as usize],
             pinned: r.below(8) != 0,
             rom: r.below(2) == 0,
+            calls: false,
             quantum: [50, 50, 100, 1000][r.below(4) as usize],
             overrun: [5, 20, 20, 90][r.below(4) as usize],
             wide: seed >= 10_000,
@@ -393,6 +443,43 @@ fn cores_ahead_leave_what_their_turns_leave() {
     } else {
         // Only the pinned tier runs ahead.
         assert_eq!(leads, 0);
+    }
+}
+
+/// Programs that call the boot ROM: the services in the core's run or ending it, in turns and ahead,
+/// all the same. A run ahead stops at a service.
+#[test]
+fn services_of_the_boot_rom_leave_what_they_leave_outside_the_run() {
+    let (mut inline, mut cycles) = (0, 0);
+    for seed in 20_000..20_030 {
+        let mut r = Rng(!seed);
+        let s = Spec {
+            seed,
+            rare: [3, 12, 60][r.below(3) as usize],
+            long: [3, 9, 40][r.below(3) as usize],
+            pinned: r.below(8) != 0,
+            rom: true,
+            calls: true,
+            quantum: [50, 50, 100, 1000][r.below(4) as usize],
+            overrun: [5, 20, 20, 90][r.below(4) as usize],
+            wide: false,
+            turns: [0, 5000][r.below(2) as usize],
+            pieces: vec![3000 + r.below(100), 20_000 + r.below(9000), 50_000],
+        };
+        let outside = run(&s, false, false);
+        assert_eq!(outside.inline, 0);
+        for ahead in [false, true] {
+            let d = run(&s, ahead, true);
+            same(&s, &outside, &d);
+            inline += d.inline;
+            cycles += d.joins.lead_cycles;
+        }
+        same(&s, &outside, &run(&s, true, false));
+    }
+    eprintln!("{inline} services in the run, {cycles} cycles ahead");
+    assert!(inline > 1000);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(cycles > 10_000);
     }
 }
 

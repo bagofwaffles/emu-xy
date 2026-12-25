@@ -2527,16 +2527,23 @@ impl Translator {
     /// as before (the service may have run and stopped, `ServiceOutcome::Stopped`, which the owner
     /// knows; or have left the pc in a trap again). Only where nothing of a fresh run's start would
     /// differ: only the `Rom` slot holds `pc` (a debugger's or a step's trap goes to its owner), no
-    /// timing model and no `mem` hook (their per-run map flush), no wait-loop witness or resync in
-    /// progress (its end-of-run step); the caller has checked the instruction budget is unlimited
-    /// (the owner's own instruction count). The progress of the run so far is reported first (the
-    /// owner's service runs after the run's `end_progress`). After the service, as the owner's
-    /// loop: a requested yield or a used-up soft budget ends the run, and a pc in the `Rom` slot
-    /// again goes back to the owner, which serves it before any event.
-    #[cold]
+    /// `mem` hook (its per-run map flush), no wait-loop witness or resync in progress (its
+    /// end-of-run step); the caller has checked the instruction budget is unlimited (the owner's
+    /// own instruction count). Nor in a run ahead (a service may reach anything), nor with the soft
+    /// budget used up (the owner ends its turn first).
+    ///
+    /// The timed translator's estimates keep nothing a run's start or end changes: the clock is the
+    /// sum `timed_base + progress`, the tick carry goes from run to run, and a service costs
+    /// nothing. The exact rules price the service (`Interp::service_cycles`): the owner's there.
+    ///
+    /// The progress of the run so far is reported first (the owner's service runs after the run's
+    /// `end_progress`). After the service, as the owner's loop: a requested yield ends the run, and
+    /// a pc in the `Rom` slot again goes back to the owner, which serves it before any event.
     #[inline(never)]
     fn serve_trap(&mut self, bus: &mut dyn Bus, pc: u32, n: u64, soft: u64) -> Served {
-        if self.interp.timing.is_some()
+        if (self.interp.timing.is_some() && (timed::EXACT_DATA || timed::EXACT_FETCH))
+            || self.ahead.on
+            || n >= soft
             || self.interp.hooks.mem.is_some()
             || (self.wl.on && self.wl.active())
             || !self.interp.slot_traps(TrapSlot::Rom).contains(pc)
@@ -2578,8 +2585,8 @@ impl Translator {
             }
         }
         self.stats.rom_inline += 1;
-        // The owner's loop: a yield or the soft budget used up ends its run at the budget.
-        if bus.yield_requested() || n >= soft {
+        // The owner's loop: a yield ends its run at the budget.
+        if bus.yield_requested() {
             return Served::End;
         }
         // A pc in the ROM again: the owner serves it at once, before any event (its loop runs
@@ -2592,6 +2599,7 @@ impl Translator {
         {
             Served::No
         } else {
+            self.wl.retried = false;
             Served::On
         }
     }

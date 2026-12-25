@@ -612,7 +612,9 @@ These stay in pinned code rather than leave it or run on the interpreter:
   between that exit and its next entry, done in the same order with the same tests, and the
   service through the dispatcher's own `serve_trap`. Wherever the loop would do anything else
   first (end the run, take an event, step a wait-loop witness, compile, enter the precise form)
-  the code leaves for it at that point with the loop's state there (`tests/rom_in_run.rs`).
+  the code leaves for it at that point with the loop's state there (`tests/rom_in_run.rs`,
+  `tests/rom_in_run_random.rs`). The timed translator's runs do this too, but for the builds with
+  exact prices ([rom.md](rom.md), "Services without an exit").
 - **Light call-outs.** Calls that read and write none of the pinned state go through a leaf thunk
   that keeps only the caller-saved pinned registers, NZCV and x30 on the host stack: the
   `func_entry` hook (`p_entry`), `RTI`/`RAISE`'s `h_sys` (`p_sys`), and a lone plain load or store

@@ -152,18 +152,28 @@ before touching anything and the loop serves them as before.
 
 The translator calls the service at a breakpoint only the `Rom` slot holds, from its dispatcher
 (`Translator::serve_trap`), only where nothing of a fresh run's start would differ: an unlimited
-instruction budget (this loop counts a service as an instruction), no timing model and no `mem`
-hook (their per-run map flush), no wait-loop witness in progress, the `Debug` and `Step` slots
-not holding the pc. It reports the run's progress first, as the run's end would, and after the
-service does what this loop and the next run's start would: a requested yield or a used-up soft
-budget ends the run at the budget; a pc in the ROM again goes back to this loop (which serves it
-before any event); otherwise the irq poll of a run's start, no MMR access seen, the last
-instruction not a stop point, and the wait-loop fast-forward's "first dispatch" moved to here.
+instruction budget (this loop counts a service as an instruction), some of the soft budget left
+(this loop ends a used-up turn before the service), no `mem` hook (its per-run map flush), no
+wait-loop witness in progress, the `Debug` and `Step` slots not holding the pc, not in a run ahead
+(a service may reach anything). It reports the run's progress first, as the run's end would, and
+after the service does what this loop and the next run's start would: a requested yield ends the
+run at the budget; a pc in the ROM again goes back to this loop (which serves it before any
+event); otherwise the irq poll of a run's start, no MMR access seen, the last instruction not a
+stop point, the wait-loop fast-forward's "first dispatch" moved to here, and in a run of several
+turns the look at `Bus::turns_over` before pinned code begins another one.
+
+With the timed translator the same holds: its clock is the sum of the cycles before the run and the
+run's own, a sixteenth of a cycle left over goes from run to run, and the default build's services
+cost nothing. In the builds with exact prices (`timing-data`, `timing-fetch`) this loop serves them
+all: it prices them (`Cpu::service_cycles`).
+
 A routine's stop (a bus fault) is reported by this loop as its own. The counts the service made
 are added to the model's and to `Cpu::instructions` before `RomCore::run` returns.
 `EMU_XY_ROM_INLINE=off` leaves every service to the loop (comparisons). The two paths give the
 same run: `cli/tests/os_snap.rs` compares the translator, which uses the service, with the
-interpreter, which has none.
+interpreter, which has none; `cpu-bf/tests/rom_in_run_random.rs` compares the core with the service
+and without over random programs and runs, timed and not, on both tiers, and
+`cpu-bf/tests/run_ahead.rs` does so for two cores with turns run together and ahead.
 
 ### Bulk memory
 

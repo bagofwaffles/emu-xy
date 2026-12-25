@@ -1992,6 +1992,13 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
     // and the loop's next iteration up to its entry into the block at the new pc.
     tr.interp.poll(bus);
     tr.interp.mmr_seen = false;
+    // SAFETY: plain fields of the live context.
+    unsafe {
+        // The turns lent at the entry, looked at again as `lend_turns` would.
+        if (*ctx).turns != 0 && bus.turns_over() {
+            (*ctx).turns = 0;
+        }
+    }
     let after = |tr: &mut super::Translator| {
         // As the dispatcher's visit before the entry it would make next.
         tr.interp.turn_end = false;
