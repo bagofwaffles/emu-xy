@@ -13,7 +13,7 @@
 //! (a) From reset on the content-less board to `OS_OBS_RESET_MS` (default 800), past both
 //! cores' hand-over to the OS. (b) From the
 //! content board's 3.6 s snapshot `OS_OBS_SNAP` (`emu-xy run os-content.toml --snapshot-at
-//! 3600`) with `tools/bench/play.txt` (PLAY at 3.9 s) to `OS_OBS_PLAY_MS` (default 4200), the
+//! 3600`) with [`PLAY`] to `OS_OBS_PLAY_MS` (default 4200), the
 //! benchmark's playing workload. (c) As (a) with `[os] fine_policy = "window"`, the policy whose
 //! bridge marks come from the MMR hooks (kept on a plain board). All need `$OPXY_IMAGES` as `m2_os.rs` does and report
 //! themselves SKIPPED otherwise; run in release.
@@ -23,6 +23,9 @@ use board::os_snap::{audio_hash, FNV0};
 use board::BoardFile;
 use cli::run::build_core;
 use std::path::{Path, PathBuf};
+
+/// PLAY (key 0x33) pressed at 3.9 s, for 50 ms.
+const PLAY: &str = "3900ms key 0x33 down\n3950ms key 0x33 up\n";
 
 fn inputs() -> Option<(PathBuf, PathBuf)> {
     let images = PathBuf::from(std::env::var_os("OPXY_IMAGES")?);
@@ -208,7 +211,6 @@ fn observers_do_not_change_the_guest_while_playing() {
     );
     let file = BoardFile::parse(&text, &images).expect("board file");
     let snap = std::fs::read(&snap).expect("read OS_OBS_SNAP");
-    let play = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/bench/play.txt");
-    let events = cli::run::read_script(&play).expect("play.txt");
+    let events = devices::script::parse(PLAY).expect("the script");
     compare(&file, Some(&snap), &events, ms("OS_OBS_PLAY_MS", 4200));
 }

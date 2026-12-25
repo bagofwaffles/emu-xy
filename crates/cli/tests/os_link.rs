@@ -4,7 +4,7 @@
 //!
 //! (a) From reset on the content-less board to `OS_LINK_RESET_MS` (default 300): the factory
 //! bootloader's and OS's exchanges with both peers. (b) From the content board's 3.6 s snapshot
-//! `OS_OBS_SNAP` (as `os_observers.rs`) with `tools/bench/play.txt` (PLAY at 3.9 s) to
+//! `OS_OBS_SNAP` (as `os_observers.rs`) with [`PLAY`] to
 //! `OS_LINK_PLAY_MS` (default 4000): the input script's injection reaches the master as an `rx`
 //! line, and the master's answers follow. Both need `$OPXY_IMAGES` as `m2_os.rs` does and report
 //! themselves SKIPPED otherwise; run in release.
@@ -14,6 +14,9 @@ use board::os_io::{run_file_with, SendAll};
 use board::{BoardFile, Tier};
 use cli::run::build_core;
 use std::path::{Path, PathBuf};
+
+/// PLAY (key 0x33) pressed at 3.9 s, for 50 ms.
+const PLAY: &str = "3900ms key 0x33 down\n3950ms key 0x33 up\n";
 
 fn inputs() -> Option<(PathBuf, PathBuf)> {
     let images = PathBuf::from(std::env::var_os("OPXY_IMAGES")?);
@@ -208,8 +211,7 @@ fn link_log_is_the_same_on_both_tiers_while_playing() {
         PathBuf::from(snap),
     );
     let file = BoardFile::parse(&text, &images).expect("board file");
-    let play = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/bench/play.txt");
-    let events = cli::run::read_script(&play).expect("play.txt");
+    let events = devices::script::parse(PLAY).expect("the script");
     let log = both_tiers(&file, &events, "os_link_play");
     // the script's PLAY press at 3.9 s reaches the master from the PSoC, which answers
     let first_rx = log
