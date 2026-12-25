@@ -235,7 +235,9 @@ pub trait Bus {
 
     /// Whether a run of several turns ([`crate::Cpu::run_turns`]) must end with the turn it is in:
     /// the core's accesses did something the machine or another core acts on between turns
-    /// (`bus::SystemBus::begin_turns`). The default, for a bus that does not know, is true.
+    /// (`bus::SystemBus::begin_turns`), or asked for the run's end ([`Bus::yield_requested`]): a turn
+    /// the core begins has no such request before it. The default, for a bus that does not know, is
+    /// true.
     fn turns_over(&mut self) -> bool {
         true
     }

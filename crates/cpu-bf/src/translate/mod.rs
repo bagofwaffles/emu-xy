@@ -150,10 +150,9 @@ pub struct Translator {
     /// A pc whose next dispatch must not enter pinned code (it declined there).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pin_skip: Option<u32>,
-    /// This run serves the `Rom` slot in the dispatcher (`trap_service` installed, no
-    /// instruction limit): the pinned tier may serve it in the run (`pin::p_rom`).
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pin_rom: bool,
+    /// This run may serve the `Rom` slot itself, by what holds for all of it
+    /// ([`Translator::serve_trap`]).
+    serves: bool,
     jit: Jit,
     pub(crate) blocks: Vec<Option<Box<BlockData>>>,
     free: Vec<u32>,
@@ -265,6 +264,10 @@ pub struct Translator {
     /// run at a breakpoint only that slot holds, where the owner would have served it and run
     /// the core on, so the run continues instead of returning.
     trap_service: Option<cpu_api::TrapService>,
+    /// Those of its routines pinned code calls itself (`Cpu::set_pure_services`), and the calls it
+    /// made since `take_pure_calls`.
+    pure: HashMap<u32, cpu_api::PureService>,
+    pure_calls: u64,
     /// The executed count at which the current run, or the part of it after the last trap
     /// service, began: a fresh run's 0 (the wait-loop fast-forward's "first dispatch").
     seg0: u64,
@@ -408,6 +411,8 @@ pub struct Stats {
     pub after: [u64; 9],
     /// ROM-trap services run inside a run (`Cpu::set_trap_service`; diagnostics only).
     pub rom_inline: u64,
+    /// Of those, the ones pinned code called by itself (`Cpu::set_pure_services`).
+    pub rom_pure: u64,
 }
 
 /// Where the map fills come from (diagnostics, `EMU_XY_STATS`; not state). Each
@@ -910,8 +915,7 @@ impl Translator {
             },
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             pin_skip: None,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            pin_rom: false,
+            serves: false,
             jit: Jit::new(),
             blocks: Vec::new(),
             free: Vec::new(),
@@ -964,6 +968,7 @@ impl Translator {
                 turns_used: 0,
                 turns_begun: 0,
                 late: [0; 3],
+                pure: 0,
             }),
             turns: cpu_api::Turns::default(),
             ahead: ahead::State::default(),
@@ -997,6 +1002,8 @@ impl Translator {
             turn_blocks: std::env::var("EMU_XY_TURN_BLOCKS").is_ok_and(|v| v != "0" && v != "off"),
             cache_log: None,
             trap_service: None,
+            pure: HashMap::default(),
+            pure_calls: 0,
             seg0: 0,
             warm: warm::WarmProf::from_env(),
             walk_due: false,
@@ -1880,6 +1887,7 @@ impl Translator {
                     func_entry,
                     flat: self.interp.flat,
                     rom,
+                    pure: rom.and_then(|t| self.pure.get(&t).copied()),
                     charge: b.charge.as_deref(),
                     fetch: b.fetch.as_deref(),
                 };
@@ -2003,6 +2011,7 @@ impl Translator {
             func_entry,
             flat: self.interp.flat,
             rom,
+            pure: rom.and_then(|t| self.pure.get(&t).copied()),
             charge: b.charge.as_deref(),
             fetch: b.fetch.as_deref(),
         };
@@ -2526,25 +2535,24 @@ impl Translator {
     /// `End` when it ends at the budget, `No` when it ends with `Exit::Breakpoint` at the pc now,
     /// as before (the service may have run and stopped, `ServiceOutcome::Stopped`, which the owner
     /// knows; or have left the pc in a trap again). Only where nothing of a fresh run's start would
-    /// differ: only the `Rom` slot holds `pc` (a debugger's or a step's trap goes to its owner), no
-    /// `mem` hook (its per-run map flush), no wait-loop witness or resync in progress (its
-    /// end-of-run step); the caller has checked the instruction budget is unlimited (the owner's
-    /// own instruction count). Nor in a run ahead (a service may reach anything), nor with the soft
-    /// budget used up (the owner ends its turn first).
+    /// differ: only the `Rom` slot holds `pc` (a debugger's or a step's trap goes to its owner), some
+    /// of the soft budget is left (the owner ends a used-up turn first), no wait-loop witness or
+    /// resync is in progress (its end-of-run step), and by [`Translator::serves`], which the caller
+    /// has checked, the instruction budget is unlimited (the owner's own instruction count), there is
+    /// no `mem` hook (its per-run map flush), and the run is not one ahead (a service may reach
+    /// anything).
     ///
     /// The timed translator's estimates keep nothing a run's start or end changes: the clock is the
     /// sum `timed_base + progress`, the tick carry goes from run to run, and a service costs
-    /// nothing. The exact rules price the service (`Interp::service_cycles`): the owner's there.
+    /// nothing. The exact rules price the service (`Interp::service_cycles`), so there `serves` is
+    /// false.
     ///
     /// The progress of the run so far is reported first (the owner's service runs after the run's
     /// `end_progress`). After the service, as the owner's loop: a requested yield ends the run, and
     /// a pc in the `Rom` slot again goes back to the owner, which serves it before any event.
     #[inline(never)]
     fn serve_trap(&mut self, bus: &mut dyn Bus, pc: u32, n: u64, soft: u64) -> Served {
-        if (self.interp.timing.is_some() && (timed::EXACT_DATA || timed::EXACT_FETCH))
-            || self.ahead.on
-            || n >= soft
-            || self.interp.hooks.mem.is_some()
+        if n >= soft
             || (self.wl.on && self.wl.active())
             || !self.interp.slot_traps(TrapSlot::Rom).contains(pc)
             || self.interp.slot_traps(TrapSlot::Debug).contains(pc)
@@ -2701,10 +2709,11 @@ impl Translator {
         self.ctx.unit = if timed { timed::UNIT } else { 1 };
         self.ctx.soft = soft;
         self.ctx.arena = self.interp.ram.arena().unwrap_or(0);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            self.pin_rom = self.trap_service.is_some() && budget.instructions == u64::MAX;
-        }
+        self.serves = self.trap_service.is_some()
+            && budget.instructions == u64::MAX
+            && !self.ahead.on
+            && self.interp.hooks.mem.is_none()
+            && !(timed && (timed::EXACT_DATA || timed::EXACT_FETCH));
         let mut stop = false;
         let mut n = 0u64;
         let mut prev = 0usize;
@@ -2795,7 +2804,7 @@ impl Translator {
             }
             let pc = self.interp.regs.pc;
             if self.interp.trapped(pc) {
-                if self.trap_service.is_some() && budget.instructions == u64::MAX {
+                if self.serves {
                     match self.serve_trap(bus, pc, n, soft) {
                         Served::On => {
                             // The run goes on as a fresh run would start: its poll, no MMR
@@ -2974,6 +2983,8 @@ impl Translator {
                 self.lend_turns(bus, remaining);
             }
             self.ctx.stop = 0;
+            // What `serve_trap` asks, as far as it can be so here.
+            self.ctx.pure = u64::from(self.serves && !self.wl.active());
             self.interp.turn_end = false;
             self.ctx.miss_cell = 0;
             self.ctx.exc_code = 0;
@@ -3091,6 +3102,9 @@ impl Translator {
             if let Some(p) = self.runprof.as_deref_mut() {
                 p.last = Some(std::time::Instant::now());
             }
+            self.pure_calls += self.ctx.pure.saturating_sub(1);
+            self.stats.rom_inline += self.ctx.pure.saturating_sub(1);
+            self.stats.rom_pure += self.ctx.pure.saturating_sub(1);
             // The turns pinned code began itself (`pin::PinTier::turn_stub`).
             if self.ctx.turns_used != 0 {
                 self.take_turns();
@@ -3469,6 +3483,18 @@ impl Cpu for Translator {
     fn set_trap_service(&mut self, service: Option<cpu_api::TrapService>) -> bool {
         self.trap_service = service;
         true
+    }
+
+    /// Called from pinned code (`pin::emit`, `pure_call`), which is dropped here.
+    fn set_pure_services(&mut self, services: Vec<(u32, cpu_api::PureService)>) {
+        if !(self.pure.is_empty() && services.is_empty()) {
+            self.pure = services.into_iter().collect();
+            self.flush();
+        }
+    }
+
+    fn take_pure_calls(&mut self) -> u64 {
+        std::mem::take(&mut self.pure_calls)
     }
 }
 

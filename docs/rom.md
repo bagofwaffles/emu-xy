@@ -167,6 +167,16 @@ run's own, a sixteenth of a cycle left over goes from run to run, and the defaul
 cost nothing. In the builds with exact prices (`timing-data`, `timing-fetch`) this loop serves them
 all: it prices them (`Cpu::service_cycles`).
 
+Most calls are of routines that only compute: R0 to R3 from R0 to R3 (the float sums and
+conversions, the divisions, the 64-bit shifts and the product). `RomCore` gives the inner core these
+as plain functions too (`Cpu::set_pure_services`, `routines::pure_table`; the same code as the
+service's), and pinned code calls them itself where it might have run the service, then goes on at
+the next block over a link, as after any call ([translator.md](translator.md), "ROM services in the
+run"). Such a routine reaches no device, so the interrupt lines, a yield and the turns are as they
+were at the core's last access, which looked at them. The core counts the calls
+(`Cpu::take_pure_calls`). There are none with a call observer or the per-routine diagnostics, which
+would not see them.
+
 A routine's stop (a bus fault) is reported by this loop as its own. The counts the service made
 are added to the model's and to `Cpu::instructions` before `RomCore::run` returns.
 `EMU_XY_ROM_INLINE=off` leaves every service to the loop (comparisons). The two paths give the
@@ -203,6 +213,8 @@ All are provided methods with defaults, so a core or bus that does not need them
 without them:
 - `cpu_api::Cpu::set_traps(&mut self, TrapSlot, Traps) -> bool`, default `false` (with
   `traps` and `instructions`; the GDB stub shares the trap slots, [gdb.md](gdb.md)).
+- `cpu_api::Cpu::set_pure_services(&mut self, Vec<(u32, PureService)>)` and
+  `take_pure_calls(&mut self) -> u64`, by default nothing and 0
 - `cpu_api::Cpu::set_trap_service(&mut self, Option<TrapService>) -> bool`, default `false`
   (`TrapService` and `ServiceOutcome` in `cpu_api::trap`).
 - `cpu_api::Bus::read_untraced` and `write_untraced`, defaulting to the traced access, and

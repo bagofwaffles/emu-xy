@@ -21,7 +21,7 @@
 
 use crate::float;
 use crate::StopReason;
-use cpu_api::{Bus, Regs, Width};
+use cpu_api::{Bus, PureService, Quad, Regs, Width};
 
 /// `ASTAT.CC`, bit 5 (PRM Table 2-18).
 pub const ASTAT_CC: u32 = 1 << 5;
@@ -367,9 +367,9 @@ fn copy(bus: &mut dyn Bus, dst: u32, src: u32, n: u32) -> Result<(), StopReason>
     Ok(())
 }
 
-fn set64(regs: &mut Regs, v: u64) {
-    regs.r[0] = v as u32;
-    regs.r[1] = (v >> 32) as u32;
+fn set64(r: &mut [u32; 4], v: u64) {
+    r[0] = v as u32;
+    r[1] = (v >> 32) as u32;
 }
 
 fn set_cc(regs: &mut Regs, cc: bool) {
@@ -461,105 +461,70 @@ pub fn call(rt: &Routine, regs: &mut Regs, bus: &mut dyn Bus) -> Result<Next, St
     call_with(rt, regs, bus, true)
 }
 
-/// [`call`] with the one modelling choice the oracles disagree on: whether the 64-bit divisions,
-/// `rom_i64_div` (`0x04020b22`) and `rom_u64_div` (`0x04020c02`), also write the remainder to
-/// R3:R2 (the default, and what a unit does) or leave them as the reference boot emulator's
-/// `i64_div` and `u64_div` do, whose quotient for a divisor of 0 is 0. The board's comparisons
-/// with the reference runs use `false`.
-pub fn call_with(
-    rt: &Routine,
-    regs: &mut Regs,
-    bus: &mut dyn Bus,
-    i64_div_remainder: bool,
-) -> Result<Next, StopReason> {
-    let op = rt.op;
-    let (a, b, c, d) = (regs.r[0], regs.r[1], regs.r[2], regs.r[3]);
+/// What a routine that only computes leaves in R0 to R3 (`None`: `op` does more, or another
+/// register or CC is its result).
+#[inline(always)]
+fn pure(op: Op, mut r: [u32; 4], i64_div_remainder: bool) -> Option<[u32; 4]> {
+    let [a, b, c, d] = r;
     let a64 = u64::from(b) << 32 | u64::from(a);
     let b64 = u64::from(d) << 32 | u64::from(c);
     match op {
-        Op::F32Mul => regs.r[0] = float::mul(a, b),
-        Op::F32Div => regs.r[0] = float::div(a, b),
-        Op::F32Add => regs.r[0] = float::add(a, b),
-        Op::F32Sub => regs.r[0] = float::sub(a, b),
-        Op::I32ToF32 => regs.r[0] = float::i32_to_f32(a),
-        Op::U32ToF32 => regs.r[0] = float::u32_to_f32(a),
-        Op::U64ToF32 => regs.r[0] = float::u64_to_f32(a64),
-        Op::I64ToF32 => regs.r[0] = float::i64_to_f32(a64),
-        Op::F32ToI32 => regs.r[0] = float::f32_to_i32(a),
-        Op::F32ToU32 => regs.r[0] = float::f32_to_u32(a),
-        Op::F32ToFr32 => regs.r[0] = float::f32_to_fr32(a),
-        Op::F32ToFr16 => regs.r[0] = float::f32_to_fr16(a),
-        Op::F32Lt => set_cc(regs, float::lt(a, b)),
-        Op::F32Ge => set_cc(regs, float::ge(a, b)),
-        Op::Atan2f => regs.r[0] = float::atan2f(a, b),
-        Op::Atanf => regs.r[0] = float::atanf(a),
-        Op::Cosf => regs.r[0] = float::cosf(a),
-        Op::Expf => regs.r[0] = float::expf(a),
-        Op::Floorf => regs.r[0] = float::floorf(a),
-        Op::Fmodf => regs.r[0] = float::fmodf(a, b),
-        Op::Frexpf => {
-            let (m, e) = float::frexpf(a);
-            bus.write(b, Width::B4, u64::from(e as u32))
-                .map_err(StopReason::Bus)?;
-            regs.r[0] = m;
-        }
-        Op::Log10f => regs.r[0] = float::log10f(a),
-        Op::Logf => regs.r[0] = float::logf(a),
-        Op::Modff => {
-            let (frac, ip) = float::modff(a);
-            bus.write(b, Width::B4, u64::from(ip))
-                .map_err(StopReason::Bus)?;
-            regs.r[0] = frac;
-        }
+        Op::F32Mul => r[0] = float::mul(a, b),
+        Op::F32Div => r[0] = float::div(a, b),
+        Op::F32Add => r[0] = float::add(a, b),
+        Op::F32Sub => r[0] = float::sub(a, b),
+        Op::I32ToF32 => r[0] = float::i32_to_f32(a),
+        Op::U32ToF32 => r[0] = float::u32_to_f32(a),
+        Op::U64ToF32 => r[0] = float::u64_to_f32(a64),
+        Op::I64ToF32 => r[0] = float::i64_to_f32(a64),
+        Op::F32ToI32 => r[0] = float::f32_to_i32(a),
+        Op::F32ToU32 => r[0] = float::f32_to_u32(a),
+        Op::F32ToFr32 => r[0] = float::f32_to_fr32(a),
+        Op::F32ToFr16 => r[0] = float::f32_to_fr16(a),
+        Op::Atan2f => r[0] = float::atan2f(a, b),
+        Op::Atanf => r[0] = float::atanf(a),
+        Op::Cosf => r[0] = float::cosf(a),
+        Op::Expf => r[0] = float::expf(a),
+        Op::Floorf => r[0] = float::floorf(a),
+        Op::Fmodf => r[0] = float::fmodf(a, b),
+        Op::Log10f => r[0] = float::log10f(a),
+        Op::Logf => r[0] = float::logf(a),
         Op::F32ToF64 => {
             let v = float::f32_to_f64(a);
-            regs.r[0] = v as u32;
-            regs.r[1] = (v >> 32) as u32;
+            r[0] = v as u32;
+            r[1] = (v >> 32) as u32;
         }
-        Op::FDtest => regs.r[0] = float::fdtest(rd32(bus, a)?) as u32,
-        Op::FDnorm => {
-            let (v, xchar) = float::fdnorm(rd32(bus, a)?);
-            bus.write(a, Width::B4, u64::from(v))
-                .map_err(StopReason::Bus)?;
-            regs.r[0] = xchar as u32;
-        }
-        Op::FDscale => {
-            let (v, class) = float::fdscale(rd32(bus, a)?, b as i32);
-            bus.write(a, Width::B4, u64::from(v))
-                .map_err(StopReason::Bus)?;
-            regs.r[0] = class as u32;
-        }
-        Op::Sinf => regs.r[0] = float::sinf(a),
-        Op::Asinf => regs.r[0] = float::asinf(a),
-        Op::Tanf => regs.r[0] = float::tanf(a),
-        Op::Sqrtf => regs.r[0] = float::sqrtf(a),
+        Op::Sinf => r[0] = float::sinf(a),
+        Op::Asinf => r[0] = float::asinf(a),
+        Op::Tanf => r[0] = float::tanf(a),
+        Op::Sqrtf => r[0] = float::sqrtf(a),
         // i32::MIN / -1 wraps, as Java's int division does; a divisor of 0 is `div_by_zero`'s.
         Op::I32Div => {
-            regs.r[0] = if b == 0 {
+            r[0] = if b == 0 {
                 i32_div_by_zero(a, 1).0
             } else {
                 (a as i32).wrapping_div(b as i32) as u32
             }
         }
         Op::U32Div => {
-            regs.r[0] = a
+            r[0] = a
                 .checked_div(b)
                 .unwrap_or(div_by_zero(u64::from(a)).0 as u32)
         }
         Op::I32Mod => {
-            regs.r[0] = if b == 0 {
+            r[0] = if b == 0 {
                 i32_div_by_zero(a, 1).1
             } else {
                 (a as i32).wrapping_rem(b as i32) as u32
             }
         }
         Op::U32Mod => {
-            regs.r[0] = a
+            r[0] = a
                 .checked_rem(b)
                 .unwrap_or(div_by_zero(u64::from(a)).1 as u32)
         }
         Op::I32Divmod => {
-            (regs.r[0], regs.r[1]) = if b == 0 {
+            (r[0], r[1]) = if b == 0 {
                 i32_div_by_zero(a, 0x8000_0000)
             } else {
                 let (x, y) = (a as i32, b as i32);
@@ -567,7 +532,7 @@ pub fn call_with(
             }
         }
         Op::U32Divmod => {
-            (regs.r[0], regs.r[1]) = match a.checked_div(b) {
+            (r[0], r[1]) = match a.checked_div(b) {
                 Some(q) => (q, a % b),
                 None => {
                     let (q, m) = div_by_zero(u64::from(a));
@@ -584,10 +549,10 @@ pub fn call_with(
             } else {
                 (0, 0)
             };
-            set64(regs, q as u64);
+            set64(&mut r, q as u64);
             if i64_div_remainder {
-                regs.r[2] = rm as u32;
-                regs.r[3] = (rm as u64 >> 32) as u32;
+                r[2] = rm as u32;
+                r[3] = (rm as u64 >> 32) as u32;
             }
         }
         Op::U64Divmod => {
@@ -596,10 +561,10 @@ pub fn call_with(
                 None if i64_div_remainder => div_by_zero(a64),
                 None => (0, 0),
             };
-            set64(regs, q);
+            set64(&mut r, q);
             if i64_div_remainder {
-                regs.r[2] = rm as u32;
-                regs.r[3] = (rm >> 32) as u32;
+                r[2] = rm as u32;
+                r[3] = (rm >> 32) as u32;
             }
         }
         Op::I64Lshift => {
@@ -611,18 +576,18 @@ pub fn call_with(
             } else {
                 a64 >> -sc
             };
-            set64(regs, q);
+            set64(&mut r, q);
         }
-        Op::I64Mul => set64(regs, a64.wrapping_mul(b64)),
+        Op::I64Mul => set64(&mut r, a64.wrapping_mul(b64)),
         Op::I32Recip => {
             let (m, s) = i32_recip(a);
-            regs.r[0] = m;
-            regs.r[1] = s;
+            r[0] = m;
+            r[1] = s;
         }
         Op::U32Recip => {
             let (m, l) = u32_recip(a);
-            regs.r[0] = m;
-            regs.r[1] = l;
+            r[0] = m;
+            r[1] = l;
         }
         Op::I64Ashift => {
             let sh = c as i32;
@@ -635,7 +600,107 @@ pub fn call_with(
             } else {
                 ((a64 as i64) >> (-(sh as i64)).min(63)) as u64
             };
-            set64(regs, q);
+            set64(&mut r, q);
+        }
+        _ => return None,
+    }
+    Some(r)
+}
+
+/// [`pure`] of one `op` as a function of its own, for the core to call itself.
+macro_rules! pure_services {
+    ($($op:ident)*) => {
+        fn pure_service(op: Op, i64_div_remainder: bool) -> Option<PureService> {
+            match op {
+                $(Op::$op => {
+                    extern "C" fn plain(r10: u64, r32: u64) -> Quad {
+                        quad(Op::$op, r10, r32, false)
+                    }
+                    extern "C" fn with_remainder(r10: u64, r32: u64) -> Quad {
+                        quad(Op::$op, r10, r32, true)
+                    }
+                    Some(if i64_div_remainder { with_remainder } else { plain })
+                })*
+                _ => None,
+            }
+        }
+    };
+}
+
+pure_services! {
+    F32Mul F32Div F32Add F32Sub I32ToF32 U32ToF32 U64ToF32 I64ToF32 F32ToI32 F32ToU32 F32ToFr32 F32ToFr16 Atan2f Atanf Cosf Expf Floorf Fmodf Log10f Logf F32ToF64 Sinf Asinf Tanf Sqrtf I32Div U32Div I32Mod U32Mod I32Divmod U32Divmod I64Divmod U64Divmod I64Lshift I64Mul I32Recip U32Recip I64Ashift
+}
+
+#[inline(always)]
+fn quad(op: Op, r10: u64, r32: u64, i64_div_remainder: bool) -> Quad {
+    let r = [
+        r10 as u32,
+        (r10 >> 32) as u32,
+        r32 as u32,
+        (r32 >> 32) as u32,
+    ];
+    let r = pure(op, r, i64_div_remainder).expect("an op `pure` has");
+    Quad {
+        r10: u64::from(r[1]) << 32 | u64::from(r[0]),
+        r32: u64::from(r[3]) << 32 | u64::from(r[2]),
+    }
+}
+
+/// The routines that only compute, by address (`Cpu::set_pure_services`).
+pub fn pure_table(i64_div_remainder: bool) -> Vec<(u32, PureService)> {
+    // By `find`, which decides for an address with two rows.
+    ROUTINES
+        .iter()
+        .filter_map(|r| find(r.addr))
+        .filter_map(|r| Some((r.addr, pure_service(r.op, i64_div_remainder)?)))
+        .collect()
+}
+
+/// [`call`] with the one modelling choice the oracles disagree on: whether the 64-bit divisions,
+/// `rom_i64_div` (`0x04020b22`) and `rom_u64_div` (`0x04020c02`), also write the remainder to
+/// R3:R2 (the default, and what a unit does) or leave them as the reference boot emulator's
+/// `i64_div` and `u64_div` do, whose quotient for a divisor of 0 is 0. The board's comparisons
+/// with the reference runs use `false`.
+pub fn call_with(
+    rt: &Routine,
+    regs: &mut Regs,
+    bus: &mut dyn Bus,
+    i64_div_remainder: bool,
+) -> Result<Next, StopReason> {
+    let op = rt.op;
+    let r = [regs.r[0], regs.r[1], regs.r[2], regs.r[3]];
+    if let Some(r) = pure(op, r, i64_div_remainder) {
+        regs.r[..4].copy_from_slice(&r);
+        return Ok(Next::Return);
+    }
+    let [a, b, c, _] = r;
+    match op {
+        Op::F32Lt => set_cc(regs, float::lt(a, b)),
+        Op::F32Ge => set_cc(regs, float::ge(a, b)),
+        Op::Frexpf => {
+            let (m, e) = float::frexpf(a);
+            bus.write(b, Width::B4, u64::from(e as u32))
+                .map_err(StopReason::Bus)?;
+            regs.r[0] = m;
+        }
+        Op::Modff => {
+            let (frac, ip) = float::modff(a);
+            bus.write(b, Width::B4, u64::from(ip))
+                .map_err(StopReason::Bus)?;
+            regs.r[0] = frac;
+        }
+        Op::FDtest => regs.r[0] = float::fdtest(rd32(bus, a)?) as u32,
+        Op::FDnorm => {
+            let (v, xchar) = float::fdnorm(rd32(bus, a)?);
+            bus.write(a, Width::B4, u64::from(v))
+                .map_err(StopReason::Bus)?;
+            regs.r[0] = xchar as u32;
+        }
+        Op::FDscale => {
+            let (v, class) = float::fdscale(rd32(bus, a)?, b as i32);
+            bus.write(a, Width::B4, u64::from(v))
+                .map_err(StopReason::Bus)?;
+            regs.r[0] = class as u32;
         }
         Op::Memcpy | Op::Memmove => copy(bus, a, b, c)?,
         Op::Memset => {
@@ -815,6 +880,7 @@ pub fn call_with(
         Op::BootKernel | Op::OtpGet | Op::OtpAdiGet | Op::OtpCfg | Op::Unmodelled => {
             return Err(StopReason::Unmodelled { name: rt.name })
         }
+        _ => unreachable!("`pure` has served the rest"),
     }
     Ok(Next::Return)
 }
@@ -836,6 +902,41 @@ mod find_tests {
             // By content, not pointer: each use of the `const` table may be its own copy.
             let key = |r: &Routine| (r.addr, r.name, r.tsv_line);
             assert_eq!(find(a).map(key), linear(a).map(key), "{a:#x}");
+        }
+    }
+
+    /// `pure_table` has every routine `pure` has, and each function leaves what `pure` leaves.
+    #[test]
+    fn the_pure_table_is_what_pure_does() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for remainder in [false, true] {
+            let table = pure_table(remainder);
+            for r in ROUTINES {
+                let op = find(r.addr).expect("a row").op;
+                let f = table.iter().find(|t| t.0 == r.addr).map(|t| t.1);
+                assert_eq!(f.is_some(), pure(op, [1; 4], remainder).is_some(), "{r:?}");
+                let Some(f) = f else { continue };
+                for k in 0..2000 {
+                    // Whole words, small ones (a shift count, a divisor of 0) and floats near 1.
+                    let v: [u32; 4] = std::array::from_fn(|_| match (next() >> 40) % 3 {
+                        0 => next() as u32,
+                        1 => ((next() >> 32) as i32 >> 25) as u32,
+                        _ => 0x3f80_0000 ^ (next() as u32 & 0x87ff_ffff),
+                    });
+                    let q = f(
+                        u64::from(v[1]) << 32 | u64::from(v[0]),
+                        u64::from(v[3]) << 32 | u64::from(v[2]),
+                    );
+                    let got = [q.r10, q.r10 >> 32, q.r32, q.r32 >> 32].map(|w| w as u32);
+                    assert_eq!(Some(got), pure(op, v, remainder), "{r:?} {k} {v:x?}");
+                }
+            }
         }
     }
 }

@@ -46,6 +46,18 @@ pub enum ServiceOutcome {
 /// run the core on, and must then continue exactly as a fresh run would.
 pub type TrapService = Box<dyn FnMut(&mut crate::Regs, &mut dyn crate::Bus) -> ServiceOutcome>;
 
+/// The values of R1:R0 and R3:R2, the higher number in the high half.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quad {
+    pub r10: u64,
+    pub r32: u64,
+}
+
+/// A routine at a trapped address that only computes: R0 to R3 from R0 to R3, then a return to
+/// RETS. Nothing else of the core or the bus is read or changed, and it cannot stop.
+pub type PureService = extern "C" fn(r10: u64, r32: u64) -> Quad;
+
 /// Addresses that trap: before executing an instruction at any of them the core stops with
 /// `Exit::Breakpoint(pc)`, the instruction not executed and no state changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

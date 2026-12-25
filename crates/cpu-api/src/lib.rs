@@ -38,7 +38,7 @@ pub use hooks::{AccessKind, Hooks, MemAccess, MemHook, MmrEvent, MmrHook, PcHook
 pub use irq::Ivg;
 pub use regs::Regs;
 pub use step::{OwnRam, StepAction, StepController, StepInfo, StepKind};
-pub use trap::{ServiceOutcome, TrapService, TrapSlot, Traps};
+pub use trap::{PureService, Quad, ServiceOutcome, TrapService, TrapSlot, Traps};
 pub use watch::{WatchHit, WatchRange, Watches};
 
 use std::io::{Read, Write};
@@ -446,6 +446,19 @@ pub trait Cpu {
     fn set_trap_service(&mut self, service: Option<TrapService>) -> bool {
         let _ = service;
         false
+    }
+
+    /// The addresses of the `Rom` slot whose [`TrapService`] is a [`PureService`]: a core that has
+    /// its trap service may call these instead, where it would have run that and gone on. It
+    /// counts the calls ([`Cpu::take_pure_calls`]). The slot holds the addresses as long as the
+    /// list is installed. An empty list removes it. The default ignores it.
+    fn set_pure_services(&mut self, services: Vec<(u32, PureService)>) {
+        let _ = services;
+    }
+
+    /// How many [`PureService`]s the core has called since this was last asked.
+    fn take_pure_calls(&mut self) -> u64 {
+        0
     }
 
     /// The core's own RAM, for a core that does not execute from the bus's buffers;

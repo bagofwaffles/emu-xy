@@ -1461,7 +1461,10 @@ impl E<'_> {
             return;
         }
         if self.b.rom == Some(pc) {
-            self.rom_call(pc);
+            match (self.b.pure, self.b.plans.last()) {
+                (Some(f), Some(Plan::Call { .. })) if !self.b.bottom => self.pure_call(pc, f),
+                _ => self.rom_call(pc),
+            }
             return;
         }
         if pc == self.b.start {
@@ -1497,6 +1500,37 @@ impl E<'_> {
         self.a.bind(leave);
         self.a.logic_imm(true, 0, 1, 0, 0xff);
         self.a.b_abs(self.stubs.thunk_mem);
+        self.a.cold(was);
+    }
+
+    /// A `CALL` of a routine at `pc` that only computes (`BlockIn::pure`; the stop check done): from
+    /// here, and on to the next block as after any call. What [`super::p_rom`] does besides the
+    /// service would find nothing to do. No access of the core's can have come since its last look
+    /// at the interrupt lines, at an event or a yield: each is looked at where the access is made.
+    /// The routine makes none, and what else `Translator::serve_trap` asks holds for the entry
+    /// (`Ctx::pure`; the pinned tier runs only with the `Debug` and `Step` slots empty).
+    fn pure_call(&mut self, pc: u32, f: cpu_api::PureService) {
+        const COUNT: usize = offset_of!(Ctx, pure);
+        let other = self.a.label();
+        self.a.mem_imm(Mem::LdrX, T0, SP, Frame::CTX);
+        self.a.mem_imm(Mem::LdrX, T1, T0, off(COUNT));
+        self.a.cb(false, true, T1, other);
+        self.a.add_imm(true, T1, T1, 1);
+        self.a.mem_imm(Mem::StrX, T1, T0, off(COUNT));
+        for k in 0..2 {
+            self.a.mov_w(k, RMAP[2 * k as usize]);
+            self.a.bfi(true, k, RMAP[2 * k as usize + 1], 32, 32);
+        }
+        self.a.mov_imm_x(T0, f as *const () as u64);
+        self.a.bl_abs(self.stubs.pure);
+        for k in 0..2 {
+            self.a.mov_w(RMAP[2 * k as usize], k);
+            self.a.lsr_imm(true, RMAP[2 * k as usize + 1], k, 32);
+        }
+        self.go_static(self.b.insns[self.len() - 1].next);
+        let was = self.a.cold(true);
+        self.a.bind(other);
+        self.rom_call(pc);
         self.a.cold(was);
     }
 

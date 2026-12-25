@@ -5,7 +5,8 @@
 //! the bus's log with its times and what the call observer saw are the same, and at the end the
 //! memory and the snapshot. The runs differ in length and overrun, begin turns of their own, meet
 //! interrupts (one raised by a routine's own store too), accesses that end the run or its turns, a
-//! debugger's trap at a routine and single steps.
+//! debugger's trap at a routine and single steps. Half the programs have no observer: pinned code
+//! then calls the routines that only compute by itself (`Cpu::set_pure_services`).
 mod harness;
 
 use cpu_api::{Budget, Bus, BusFault, Cpu, Exit, IrqLines, Ivg, RamWindow, Regs};
@@ -70,7 +71,7 @@ impl Bus for World {
         self.ram.elapse(cycles);
     }
     fn turns_over(&mut self) -> bool {
-        self.ram.turns_over()
+        self.yielding || self.ram.turns_over()
     }
     fn yield_requested(&mut self) -> bool {
         self.yielding
@@ -180,6 +181,7 @@ struct Kind {
     pinned: bool,
     /// Cacheable L2: priced accesses.
     cached: bool,
+    observed: bool,
 }
 
 fn side(code: &[u16], kind: Kind, tier_after: u32, served: bool, seed: u64) -> Side {
@@ -225,10 +227,12 @@ fn side(code: &[u16], kind: Kind, tier_after: u32, served: bool, seed: u64) -> S
     }
     let calls = Log::default();
     let l = calls.clone();
-    core.set_call_observer(Some(Box::new(move |pc, r: &Regs| {
-        let seen = (pc, r.r[0], r.r[1], r.cycles64(), r.ilat, r.rets);
-        l.borrow_mut().push(seen);
-    })));
+    if kind.observed {
+        core.set_call_observer(Some(Box::new(move |pc, r: &Regs| {
+            let seen = (pc, r.r[0], r.r[1], r.cycles64(), r.ilat, r.rets);
+            l.borrow_mut().push(seen);
+        })));
+    }
     Side {
         core,
         bus: World {
@@ -289,6 +293,7 @@ fn act(s: &mut Side, what: Do) -> (u64, Exit, Turns) {
 struct Met {
     calls: u64,
     inline: u64,
+    pure: u64,
     interrupts: u64,
     breakpoints: u64,
     begun: u64,
@@ -361,6 +366,9 @@ fn compare(seed: u64, kind: Kind, met: &mut Met) {
     assert!(snap(&a) == snap(&b), "seed {seed} {kind:?}: the snapshots");
     met.calls += a.calls.borrow().len() as u64;
     met.inline += inner(&a).stats.rom_inline;
+    let pure = inner(&a).stats.rom_pure;
+    assert!(pure == 0 || !kind.observed, "calls no observer saw");
+    met.pure += pure;
     assert_eq!(inner(&b).stats.rom_inline, 0);
     met.interrupts += u64::from(a.core.regs().r[7]);
 }
@@ -375,6 +383,7 @@ fn services_in_the_run_leave_what_services_that_end_it_leave() {
                 timed,
                 pinned,
                 cached: seed % 2 == 0,
+                observed: seed % 4 < 2,
             };
             compare(seed, kind, &mut met);
         }
@@ -385,6 +394,8 @@ fn services_in_the_run_leave_what_services_that_end_it_leave() {
             assert_eq!(met.inline, 0);
         } else {
             assert!(met.inline > met.calls / 2, "{met:?}");
+            let has = cfg!(all(target_os = "macos", target_arch = "aarch64")) && pinned;
+            assert_eq!(met.pure > 1000, has, "{met:?}");
         }
         assert!(met.interrupts > 100 && met.breakpoints > 100 && met.yields > 100);
         assert!(met.begun > 1000 || !timed || exact, "{met:?}");

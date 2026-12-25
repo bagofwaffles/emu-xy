@@ -614,7 +614,12 @@ These stay in pinned code rather than leave it or run on the interpreter:
   first (end the run, take an event, step a wait-loop witness, compile, enter the precise form)
   the code leaves for it at that point with the loop's state there (`tests/rom_in_run.rs`,
   `tests/rom_in_run_random.rs`). The timed translator's runs do this too, but for the builds with
-  exact prices ([rom.md](rom.md), "Services without an exit").
+  exact prices ([rom.md](rom.md), "Services without an exit"). A static `CALL` of a routine that only
+  computes (`Cpu::set_pure_services`) does not need that loop: the code calls the function through a
+  leaf thunk with R1:R0 and R3:R2 as its arguments and results, and goes on over a link to the block
+  at the return address (`pure_call`). It does so while `ctx.pure` is set, at the entry, by the
+  conditions of `serve_trap`, and counts the calls there. A call at a loop bottom, whose return
+  address is not static, goes the long way.
 - **Light call-outs.** Calls that read and write none of the pinned state go through a leaf thunk
   that keeps only the caller-saved pinned registers, NZCV and x30 on the host stack: the
   `func_entry` hook (`p_entry`), `RTI`/`RAISE`'s `h_sys` (`p_sys`), and a lone plain load or store

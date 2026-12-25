@@ -291,7 +291,8 @@ fn an_interrupt_latched_between_turns_is_taken() {
 }
 
 /// A loop that calls a ROM routine (a division) and reads an MMR now and then, on the core as the
-/// board builds it: the model's routines run in `RomCore`'s loop, outside the inner run.
+/// board builds it: the model's routines run in the inner core's run (in `RomCore`'s loop, outside
+/// it, with exact prices).
 fn rom_loop(pinned: bool) -> (RomCore, RamBus) {
     let (mut t, mut bus) = mmr_loop(pinned);
     // R0 = R4; R1 = R5; CALL (P1); R3 = [P0]; NOP; JUMP.S -10

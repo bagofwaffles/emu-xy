@@ -630,6 +630,7 @@ impl Translator {
                     func_entry: s.func_entry,
                     flat: self.interp.flat,
                     rom: None,
+                    pure: None,
                     charge: job.charge.as_ref(),
                     fetch: None,
                 };

@@ -202,6 +202,10 @@ impl RomCore {
                 shared.clone(),
                 model.i64_div_remainder(),
             )));
+            let sh = shared.borrow();
+            if sh.by_pc.is_none() && sh.prof.is_none() {
+                inner.set_pure_services(routines::pure_table(model.i64_div_remainder()));
+            }
         }
         RomCore {
             inner,
@@ -215,19 +219,23 @@ impl RomCore {
         }
     }
 
-    /// Install (or remove) the [`RomCallObserver`], called before each model service.
+    /// Install (or remove) the [`RomCallObserver`], called before each model service. The core
+    /// calls no routine by itself from then on ([`Cpu::set_pure_services`]): it would not be seen.
     pub fn set_call_observer(&mut self, observer: Option<RomCallObserver>) {
+        self.inner.set_pure_services(Vec::new());
         self.shared.borrow_mut().observer = observer;
     }
 
-    /// The trap service's counts into the model's and this adaptor's (before `run` returns).
+    /// The trap service's counts, and the core's of the routines it called itself, into the model's
+    /// and this adaptor's (before `run` returns).
     fn fold(&mut self) {
+        let pure = self.inner.take_pure_calls();
         let mut sh = self.shared.borrow_mut();
         let (calls, continues) = (sh.calls, sh.continues);
         (sh.calls, sh.continues) = (0, 0);
         drop(sh);
-        self.model.add_services(calls);
-        self.services += continues;
+        self.model.add_services(calls + pure);
+        self.services += continues + pure;
     }
 
     /// The wrapped core.

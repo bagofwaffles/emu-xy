@@ -167,6 +167,9 @@ pub struct Ctx {
     pub turns_used: u64,
     pub turns_begun: u64,
     pub late: [u64; 3],
+    /// Pinned code may call the `Rom` slot's routines that only compute itself
+    /// (`Cpu::set_pure_services`): 0, or 1 and the calls it has made since the entry.
+    pub pure: u64,
 }
 
 impl Ctx {

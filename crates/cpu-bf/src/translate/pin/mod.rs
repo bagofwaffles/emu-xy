@@ -123,6 +123,8 @@ pub struct BlockIn<'a> {
     /// The last instruction's static successor when the `Rom` trap slot holds it (a call of a
     /// ROM routine): the fast form serves it in the run ([`p_rom`]) instead of leaving.
     pub rom: Option<u32>,
+    /// The routine there, if it only computes (`Cpu::set_pure_services`).
+    pub pure: Option<cpu_api::PureService>,
     /// The timed translator's costs for the block (`translate::timed`): the budget counts
     /// cycles and instructions together; `None` one per instruction.
     pub charge: Option<&'a crate::timing::Timeline>,
@@ -163,6 +165,7 @@ pub struct PinTier {
     thunk_mem: u64,
     callout: u64,
     leaf: u64,
+    pure: u64,
     turn: u64,
     turn_hard: u64,
     line: [u64; LINE_STUBS],
@@ -212,6 +215,8 @@ pub struct Stubs {
     /// function that reads and writes none of the pinned state ([`p_entry`], [`p_mem`]). It keeps
     /// the caller-saved pinned registers, NZCV and x30 on the host stack around the call.
     pub leaf: u64,
+    /// The same for a `PureService` in x16, its arguments and results in x0 and x1.
+    pub pure: u64,
     /// [`PinTier::callouts_only`].
     pub callouts_only: bool,
     /// The next turn's start ([`PinTier::turn_stub`]), and the same where the running one is at
@@ -232,7 +237,8 @@ pub fn line_stub_index(width: u32, write: bool, fixed: bool) -> usize {
 impl PinTier {
     pub fn new() -> Option<PinTier> {
         let mut code = code::Code::new(256 << 20)?;
-        let (tramp, thunk, mem_at, callout, leaf) = Self::stubs();
+        let (tramp, thunk, mem_at, callout) = Self::stubs();
+        let (leaf, pure) = (Self::leaf_stub(true), Self::leaf_stub(false));
         let lines: Vec<Vec<u32>> = (0..LINE_STUBS)
             .map(|k| Self::line_stub(1 << (k % 3), k / 3 % 2 == 1, k >= 6))
             .collect();
@@ -242,6 +248,7 @@ impl PinTier {
             + thunk.len()
             + callout.len()
             + leaf.len()
+            + pure.len()
             + 2
             + lines.iter().map(Vec::len).sum::<usize>();
         let base = code.reserve(total)?;
@@ -265,6 +272,8 @@ impl PinTier {
         }
         let turn_at = base + 4 * all.len() as u64;
         all.extend(turn);
+        let pure_at = base + 4 * all.len() as u64;
+        all.extend(pure);
         code.write(base, &all);
         let table = (0..1usize << TABLE_BITS)
             .map(|_| Entry {
@@ -280,6 +289,7 @@ impl PinTier {
             thunk_mem: thunk_at + 4 * mem_at as u64,
             callout: callout_at,
             leaf: leaf_at,
+            pure: pure_at,
             turn: turn_at + 4 * hard as u64,
             turn_hard: turn_at,
             line,
@@ -308,6 +318,7 @@ impl PinTier {
             p_mem: p_mem as *const () as u64,
             p_sys: p_sys as *const () as u64,
             leaf: self.leaf,
+            pure: self.pure,
             turn: self.turn,
             turn_hard: self.turn_hard,
             line: self.line,
@@ -368,9 +379,9 @@ impl PinTier {
 
     /// The entry trampoline (C ABI: `ctx` x0, `regs` x1, entry x2, mode x3, table x4), the
     /// exit thunk (pc in w0, exit code in x1; its memory-state tail at the returned word
-    /// offset), the call-out thunk and the leaf call-out thunk.
+    /// offset) and the call-out thunk.
     #[allow(clippy::type_complexity)]
-    fn stubs() -> (Vec<u32>, Vec<u32>, usize, Vec<u32>, Vec<u32>) {
+    fn stubs() -> (Vec<u32>, Vec<u32>, usize, Vec<u32>) {
         use emit::{ARENA, AST, BUD, MAP, REGS};
         let r = |o: usize| o as u32;
         let mut a = Asm::new();
@@ -473,11 +484,15 @@ impl PinTier {
         c.mem_imm(Mem::LdrX, 30, SP, Frame::RET);
         c.ret();
         let (callout, _) = c.finish().expect("callout");
+        (tramp, thunk, mem_at, callout)
+    }
 
-        // The leaf call-out thunk (`bl` from pinned code): the Rust function in x16, its
-        // arguments after `ctx` in x0-x2 (and `p_mem`'s last in x4). The function touches no pinned state, so only what the
-        // C ABI lets it clobber is kept: x5-x15 (the arena, map, budget, ASTAT, P2-P5, SP, FP
-        // and `Regs` registers), NZCV and the return address, below the frame.
+    /// The leaf call-out thunk (`bl` from pinned code): the Rust function in x16, with `ctx` its
+    /// arguments after `ctx` in x0-x2 (and `p_mem`'s last in x4), else its arguments as they are. The
+    /// function touches no pinned state, so only what the C ABI lets it clobber is kept: x5-x15
+    /// (the arena, map, budget, ASTAT, P2-P5, SP, FP and `Regs` registers), NZCV and the return
+    /// address, below the frame.
+    fn leaf_stub(ctx: bool) -> Vec<u32> {
         const LEAF: i32 = 112;
         let mut l = Asm::new();
         l.pair(false, 30, 5, SP, -LEAF, true, false);
@@ -489,10 +504,12 @@ impl PinTier {
         }
         l.mrs_nzcv(17);
         l.mem_imm(Mem::StrX, 17, SP, 96);
-        l.mov_x(3, 2);
-        l.mov_x(2, 1);
-        l.mov_x(1, 0);
-        l.mem_imm(Mem::LdrX, 0, SP, LEAF as u32 + Frame::CTX);
+        if ctx {
+            l.mov_x(3, 2);
+            l.mov_x(2, 1);
+            l.mov_x(1, 0);
+            l.mem_imm(Mem::LdrX, 0, SP, LEAF as u32 + Frame::CTX);
+        }
         l.blr(16);
         l.mem_imm(Mem::LdrX, 17, SP, 96);
         l.msr_nzcv(17);
@@ -504,8 +521,7 @@ impl PinTier {
         }
         l.pair(true, 30, 5, SP, LEAF, false, true);
         l.ret();
-        let (leaf, _) = l.finish().expect("leaf");
-        (tramp, thunk, mem_at, callout, leaf)
+        l.finish().expect("leaf").0
     }
 
     /// The cold path of `emit`'s `line_probe` (`bl` from pinned code): the line map's byte for the
@@ -924,6 +940,7 @@ impl PinTier {
             func_entry,
             flat,
             rom,
+            pure: None,
             charge: c.charge.as_ref(),
             fetch: None,
         };
@@ -1958,7 +1975,7 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
     };
     // The loop's top after that exit (`stop` false: `ctx.stop` is 0 and the soft budget is not
     // used up, so `turn_end` does not matter).
-    if !tr.pin_rom || n >= soft || stop != 0 || tr.jit.bytes > super::CODE_LIMIT {
+    if !tr.serves || n >= soft || stop != 0 || tr.jit.bytes > super::CODE_LIMIT {
         return before(tr);
     }
     if tr.interp.mmr_seen {
