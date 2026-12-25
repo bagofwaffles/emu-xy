@@ -1,7 +1,8 @@
 //! A small JSON reader for the run configuration of the reference boot emulator (`<run>.json`,
 //! `patches.json`): objects, arrays, strings, numbers, booleans, null. Enough for `boot_run.py`'s
-//! output; not a general parser. It began as the test helper in
-//! `crates/devices/tests/support/json.rs`.
+//! output, and for a release as the GitHub API describes it (`cli::release`), so a malformed or
+//! hostile document is an error, never a panic; not a general parser. It began as the test helper
+//! in `crates/devices/tests/support/json.rs`.
 use std::collections::BTreeMap;
 
 /// A JSON value.
@@ -15,12 +16,16 @@ pub enum Json {
     Obj(BTreeMap<String, Json>),
 }
 
+/// How deep arrays and objects may nest: the parser calls itself for each level.
+const MAX_DEPTH: usize = 128;
+
 impl Json {
     /// Parse a document.
     pub fn parse(text: &str) -> Result<Json, String> {
         let mut p = Parser {
             s: text.as_bytes(),
             i: 0,
+            depth: 0,
         };
         let v = p.value()?;
         p.ws();
@@ -91,6 +96,7 @@ impl Json {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -114,6 +120,16 @@ impl Parser<'_> {
     }
 
     fn value(&mut self) -> Result<Json, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(format!("nested too deep at {}", self.i));
+        }
+        self.depth += 1;
+        let v = self.any();
+        self.depth -= 1;
+        v
+    }
+
+    fn any(&mut self) -> Result<Json, String> {
         self.ws();
         match self.peek() {
             Some(b'{') => {
@@ -214,8 +230,8 @@ impl Parser<'_> {
                         b'b' => out.push(8),
                         b'f' => out.push(12),
                         b'u' => {
-                            let h = std::str::from_utf8(&self.s[self.i..self.i + 4])
-                                .map_err(|e| e.to_string())?;
+                            let h = self.s.get(self.i..self.i + 4).ok_or("bad escape")?;
+                            let h = std::str::from_utf8(h).map_err(|e| e.to_string())?;
                             let cp = u32::from_str_radix(h, 16).map_err(|e| e.to_string())?;
                             self.i += 4;
                             let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
@@ -237,4 +253,35 @@ pub fn parse_hex_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2)
         .filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_document_is_an_error() {
+        for t in [
+            "",
+            "{",
+            "[1,",
+            "{\"a\"",
+            "{\"a\":}",
+            "\"",
+            "\"\\",
+            "\"\\u",
+            "\"\\u12",
+            "\"\\u12\"",
+            "tru",
+            "-",
+            "{} x",
+        ] {
+            assert!(Json::parse(t).is_err(), "{t}");
+        }
+        // nested deeper than any real document: an error, not the end of the stack
+        assert!(Json::parse(&"[".repeat(1_000_000)).is_err());
+        assert!(Json::parse(&"{\"a\":".repeat(1_000_000)).is_err());
+        let ok = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(Json::parse(&ok).is_ok());
+    }
 }
