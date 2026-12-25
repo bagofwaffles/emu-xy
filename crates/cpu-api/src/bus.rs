@@ -157,6 +157,15 @@ pub struct IrqLines {
     pub rose: u16,
 }
 
+/// What [`Bus::mmr_word`] gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MmrWord {
+    /// The word read; 0 for a store.
+    pub value: u32,
+    /// [`Bus::poll_irq`] after the access.
+    pub lines: Option<IrqLines>,
+}
+
 /// What a core needs from the outside world. The bus crate's `SystemBus` implements it; tests
 /// may implement it directly.
 ///
@@ -189,6 +198,39 @@ pub trait Bus {
     /// it (`cpu-bf`, `rom::RomCore` and `NullCpu` do).
     fn yield_requested(&mut self) -> bool {
         false
+    }
+
+    /// Whether a core that runs ahead of the machine's time ([`crate::Cpu::run_ahead`]) may load
+    /// from `addr` now, not RAM: the read acts on nothing, does not read the time, and gives what
+    /// it will give when that time comes. The answer holds for the next access.
+    fn reads_ahead(&mut self, addr: u32) -> bool {
+        let _ = addr;
+        false
+    }
+
+    /// The access an instruction makes to the aligned MMR word at `addr`, a store of `store` or a
+    /// load, with what a core does around one: [`Bus::elapse`] by `elapsed`, the access, and (but
+    /// for a fault) [`Bus::poll_irq`]. The default makes these calls; a bus may do them at once.
+    fn mmr_word(
+        &mut self,
+        elapsed: u64,
+        addr: u32,
+        store: Option<u32>,
+    ) -> Result<MmrWord, BusFault> {
+        if elapsed > 0 {
+            self.elapse(elapsed);
+        }
+        let value = match store {
+            Some(v) => {
+                self.write(addr, Width::B4, u64::from(v))?;
+                0
+            }
+            None => self.read(addr, Width::B4)? as u32,
+        };
+        Ok(MmrWord {
+            value,
+            lines: self.poll_irq(),
+        })
     }
 
     /// Whether a run of several turns ([`crate::Cpu::run_turns`]) must end with the turn it is in:

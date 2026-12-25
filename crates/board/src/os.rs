@@ -406,6 +406,22 @@ fn receives_from_peer(k: usize, ev: &MmrEvent<'_>) -> u8 {
     }
 }
 
+/// Whether PINT lets one of `pins` (block, bit) through to the SEC: its mask, read from the PINT
+/// model's snapshot, its only outside view.
+fn pins_unmasked(bus: &SystemBus, pins: &[(usize, u32)]) -> bool {
+    let Some(id) = bus.claimant(devices::pint::PINT_BASE) else {
+        return true;
+    };
+    let mut buf = Vec::with_capacity(96);
+    if bus.device(id).snapshot(&mut buf).is_err() || buf.get(..4) != Some(b"PINT") {
+        return true;
+    }
+    pins.iter().any(|&(block, bit)| {
+        buf.get(4 + 4 * block..8 + 4 * block)
+            .is_none_or(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & (1 << bit) != 0)
+    })
+}
+
 /// Which of `core`'s interrupt paths from PINT0/1 pins to the core are open (`schedsens:`),
 /// for each `(block, bit, flag)` of `pins`: the PINT mask bit (read from the PINT model's
 /// snapshot, its only outside view), the SEC source's `SCTL` SEN and IEN, `GCTL.EN`, `CCTL0.EN`
@@ -1561,6 +1577,9 @@ pub struct OsBoard {
     /// Whether fine quanta run together ([`OsBoard::joint_quanta`]; `EMU_XY_TURNS=off`: each by
     /// itself, for comparisons). Not state: the guest is the same either way.
     join_quanta: bool,
+    /// Of each core, whether PINT masks the bridge's wires, and the MMR writes
+    /// (`SystemBus::mmr_writes`) this was asked at.
+    pins_shut: [(u64, bool); 2],
     /// Whether each bus's backing-store audit is on (from the core's `ram_boot` on).
     pub(crate) audit_on: [bool; 2],
     /// What a snapshot's header says of the configuration (`os_snap::config_hash`).
@@ -2308,6 +2327,7 @@ impl OsBoard {
             obs,
             hooked: mmrs || obs.entries(),
             window_log: None,
+            pins_shut: [(u64::MAX, false); 2],
             join_quanta: !std::env::var("EMU_XY_TURNS").is_ok_and(|v| v == "off"),
             audit_on: [false; 2],
             config_ident,
@@ -2444,22 +2464,25 @@ impl OsBoard {
             let (st, joins) = (self.m.stats(), self.m.join_stats());
             eprintln!(
                 "schedule: {} quanta ({} fine, {} ns of guest time in them, {} with both cores \
-                 marked), {} joined in {} runs, {} core runs, {} skips, {} solo ({} yields), executed {:?}, {} overruns \
-                 ({} cycles, max {})",
+                 marked), {} joined in {} runs, {} runs ahead ({} cycles, {} vain), {} core runs, \
+                 {} skips, {} solo ({} yields), executed {:?}, {} overruns ({} cycles, max {})",
                 st.quanta,
                 self.policy.fine_quanta,
                 self.policy.fine_guest_ns,
                 self.policy.both_marked,
                 joins.quanta,
                 joins.runs,
-                st.core_runs,
+                joins.leads,
+                joins.lead_cycles,
+                joins.vain,
+                joins.core_runs,
                 st.skips,
                 st.solo_quanta,
                 st.solo_yields,
                 st.executed,
-                st.overruns,
-                st.overrun_cycles,
-                st.overrun_max
+                joins.overruns,
+                joins.overrun_cycles,
+                joins.overrun_max
             );
             eprintln!(
                 "windows: {} policy, {} opened, {} fine quanta, {} ns of guest time in them, {} \
@@ -2512,6 +2535,8 @@ impl OsBoard {
         stall_ns: u64,
         until: &mut impl FnMut(&[std::cell::Ref<'_, Marks>; 2]) -> bool,
     ) -> End {
+        // `until` has said so, and the run goes on to where no core is ahead of the time.
+        let mut reached = false;
         loop {
             let t = self.m.now_ns();
             self.now.set(t);
@@ -2526,6 +2551,9 @@ impl OsBoard {
             // a two-core quantum always did, so where a run stops (a snapshot, a send, a chunk)
             // does not split a turn and move the fine window's end.
             self.m.set_solo_ns(self.policy.coarse_ns);
+            if self.join_quanta && q == self.policy.fine_ns && !reached && self.m.may_run_ahead() {
+                self.run_ahead(limit_ns);
+            }
             let turns = if self.join_quanta && self.m.follower_parked() {
                 self.joint_quanta(t, q, limit_ns)
             } else {
@@ -2712,7 +2740,8 @@ impl OsBoard {
                 }
             }
             let ms = [self.marks[0].borrow(), self.marks[1].borrow()];
-            if until(&ms) {
+            reached = reached || until(&ms);
+            if reached && !self.m.is_ahead() {
                 return End::Reached;
             }
             let last = ms[0].last_new_ns.max(ms[1].last_new_ns);
@@ -2722,19 +2751,65 @@ impl OsBoard {
         }
     }
 
-    /// How many quanta the machine may run together with the one that starts at `t`
-    /// (`Machine::set_turns`): the fine ones for which everything `run_inner` does between two
-    /// quanta changes nothing. None while an observer, the gate, the cache checker, a profile or
-    /// a log looks at each; the last one starts before `limit_ns`, as the run's last one does.
-    fn joint_quanta(&self, t: u64, q: u64, limit_ns: u64) -> u64 {
-        if q != self.policy.fine_ns
-            || self.hooked
+    /// Let the cores that nothing can act on run ahead (`Machine::run_ahead`), as long as every
+    /// end of a run comes after the place where they stop.
+    fn run_ahead(&mut self, limit_ns: u64) {
+        if self.looks_at_each_quantum() {
+            return;
+        }
+        let closed = [self.is_closed(MASTER), self.is_closed(SLAVE)];
+        self.m
+            .run_ahead(limit_ns, self.policy.fine_until_ns, &closed);
+    }
+
+    /// Whether nothing the other chip does can reach `core` before the next due event, until it
+    /// accesses a device itself. The other chip acts on it only through events of its devices
+    /// (`devices::bridge`): a wire's edge, which interrupts it unless PINT masks the pin, and
+    /// which starts or stops the master's bridge SPI under flow control; and the end of a master's
+    /// burst, which is on the timeline from its start.
+    fn is_closed(&mut self, core: CoreId) -> bool {
+        use devices::spi::{CTL, CTL_FCEN, SPI0_BASE, SPI2_BASE};
+        let bus = self.m.bus(core);
+        let on = |base: u32, bits: u32| {
+            bus.backing(base + CTL, cpu_api::Width::B4) as u32 & bits == bits
+        };
+        let (burst, waits) = {
+            let l = self.bridge.link.borrow();
+            (l.burst_pending(), l.master_waits())
+        };
+        let open = if core == MASTER {
+            (burst || waits) && on(SPI0_BASE, 1 | CTL_FCEN)
+        } else {
+            !burst && on(SPI2_BASE, 1)
+        };
+        if open {
+            return false;
+        }
+        let k = usize::from(core.0);
+        let writes = bus.mmr_writes();
+        if self.pins_shut[k].0 != writes {
+            let pins: &[_] = [&[(0, 22), (1, 5)][..], &[(0, 15)]][k];
+            self.pins_shut[k] = (writes, !pins_unmasked(bus, pins));
+        }
+        self.pins_shut[k].1
+    }
+
+    /// Whether something here looks at every quantum: none are run together then, nor a core ahead.
+    fn looks_at_each_quantum(&self) -> bool {
+        self.hooked
             || self.obs.stall
             || self.only.is_some()
             || self.dcache_stop
             || self.prof.is_some()
             || self.window_log.is_some()
-        {
+    }
+
+    /// How many quanta the machine may run together with the one that starts at `t`
+    /// (`Machine::set_turns`): the fine ones for which everything `run_inner` does between two
+    /// quanta changes nothing. None while an observer, the gate, the cache checker, a profile or
+    /// a log looks at each; the last one starts before `limit_ns`, as the run's last one does.
+    fn joint_quanta(&self, t: u64, q: u64, limit_ns: u64) -> u64 {
+        if q != self.policy.fine_ns || self.looks_at_each_quantum() {
             return 0;
         }
         let steady = self.policy.steady_quanta(t, self.bridge.now());
@@ -3449,6 +3524,56 @@ mod tests {
         assert!(together > 10);
     }
 
+    /// What can reach a core through the bridge before the next due event leaves it open to the
+    /// other core, one by one.
+    #[test]
+    fn a_core_is_closed_when_nothing_of_the_bridge_reaches_it() {
+        use cpu_api::{Bus, Width::B4};
+        use devices::pint::{reg, MSK_CLR, MSK_SET};
+        use devices::spi::{CTL, CTL_FCEN, SPI0_BASE, SPI2_BASE};
+        let f = BoardFile::parse("[os]\n", Path::new("/")).unwrap();
+        let mut b = OsBoard::new(
+            &f,
+            Box::new(cpu_bf::interp::Interp::new()),
+            Box::new(cpu_bf::interp::Interp::new()),
+            crate::os_reset::tests::flash(&[0x00, 0x20]),
+            EmmcImage::new(images::emmc::Geometry::opxy(1)),
+            Observers::NONE,
+        )
+        .unwrap();
+        let shut = |b: &mut OsBoard| [b.is_closed(MASTER), b.is_closed(SLAVE)];
+        let put = |b: &mut OsBoard, core: CoreId, addr: u32, v: u32| {
+            b.m.bus_mut(core).write(addr, B4, u64::from(v)).unwrap();
+        };
+        assert_eq!(shut(&mut b), [true, true], "at reset");
+        // The wires' edges.
+        for (core, block, bit) in [(MASTER, 0, 22), (MASTER, 1, 5), (SLAVE, 0, 15)] {
+            put(&mut b, core, reg(block, MSK_SET), 1 << bit);
+            let open = [core != MASTER, core != SLAVE];
+            assert_eq!(shut(&mut b), open, "PINT{block} bit {bit} of {core:?}");
+            put(&mut b, core, reg(block, MSK_CLR), 1 << bit);
+            assert_eq!(shut(&mut b), [true, true]);
+            put(&mut b, core, reg(block, MSK_SET), 1 << (bit ^ 1));
+            assert_eq!(shut(&mut b), [true, true], "another pin");
+        }
+        // The slave's SPI: a burst of the master's may begin at any time, and one that goes on ends
+        // with an event.
+        put(&mut b, SLAVE, SPI2_BASE + CTL, 1);
+        assert_eq!(shut(&mut b), [true, false], "SPI2 on");
+        b.bridge.link.borrow_mut().set_burst_pending(true);
+        assert_eq!(shut(&mut b), [true, true], "a burst under way");
+        // The master's, which the slave's flow control stops and lets go on.
+        put(&mut b, MASTER, SPI0_BASE + CTL, 1);
+        assert_eq!(shut(&mut b), [true, true], "no flow control");
+        put(&mut b, MASTER, SPI0_BASE + CTL, 1 | CTL_FCEN);
+        assert_eq!(shut(&mut b), [false, true], "a burst under flow control");
+        b.bridge.link.borrow_mut().set_burst_pending(false);
+        put(&mut b, SLAVE, SPI2_BASE + CTL, 0);
+        assert_eq!(shut(&mut b), [true, true]);
+        b.bridge.link.borrow_mut().set_master_waits(true);
+        assert_eq!(shut(&mut b), [false, true], "a transfer held back");
+    }
+
     /// Nothing that looks at each quantum lets them run together, and none starts at or after the
     /// limit of the run.
     #[test]
@@ -3489,6 +3614,7 @@ mod tests {
         for (what, set) in looks {
             set(&mut b, true);
             assert_eq!(b.joint_quanta(0, 50, 100_000), 0, "{what}");
+            assert!(b.looks_at_each_quantum(), "no core runs ahead either");
             set(&mut b, false);
             assert_eq!(b.joint_quanta(0, 50, 100_000), all, "{what} off again");
         }

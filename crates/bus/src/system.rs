@@ -9,7 +9,7 @@ use crate::ram::RamBuf;
 use crate::timeline::Timeline;
 use crate::CoreId;
 use cpu_api::snap::{invalid, SnapRead, SnapWrite};
-use cpu_api::{Bus, BusFault, Cpu, IrqLines, MmrEvent, MmrHook, RamWindow, Width};
+use cpu_api::{Bus, BusFault, Cpu, IrqLines, MmrEvent, MmrHook, MmrWord, RamWindow, Width};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
@@ -379,6 +379,8 @@ pub(crate) struct Shared {
     backing: Backing,
     read_or: BTreeMap<u32, u64>,
     read_and: BTreeMap<u32, u64>,
+    /// The addresses in either: bit `(addr >> 2) % 256` set for each ([`Shared::masked`]).
+    masked: [u64; 4],
     /// The running core's turn while a [`crate::Machine`] runs it (`begin_turn`), else `None`.
     /// Transient: set and cleared around one `Cpu::run`, never in a snapshot.
     turn: Option<Turn>,
@@ -413,25 +415,77 @@ impl Shared {
         }
     }
 
+    #[inline]
     pub(crate) fn backing_read(&self, addr: u32, width: Width) -> u64 {
-        let v = self.backing.read_le(addr, usize::from(width.bytes()));
-        let and = if self.read_and.is_empty() {
-            u64::MAX
-        } else {
-            self.read_and.get(&addr).copied().unwrap_or(u64::MAX)
+        let v = match width {
+            Width::B4 => u64::from(self.backing.read_u32(addr)),
+            _ => self.backing.read_le(addr, usize::from(width.bytes())),
         };
-        let or = if self.read_or.is_empty() {
-            0
-        } else {
-            self.read_or.get(&addr).copied().unwrap_or(0)
-        };
+        let (word, bit) = Self::mask_bit(addr);
+        if self.masked[word] & bit == 0 {
+            return v & width.mask();
+        }
+        self.backing_masked(addr, width, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn backing_masked(&self, addr: u32, width: Width, v: u64) -> u64 {
+        let and = self.read_and.get(&addr).copied().unwrap_or(u64::MAX);
+        let or = self.read_or.get(&addr).copied().unwrap_or(0);
         ((v & and) | or) & width.mask()
     }
 
-    pub(crate) fn backing_write(&mut self, addr: u32, width: Width, value: u64) {
-        self.backing
-            .write_le(addr, usize::from(width.bytes()), value);
+    #[inline]
+    fn mask_bit(addr: u32) -> (usize, u64) {
+        let k = (addr >> 2) & 0xff;
+        ((k >> 6) as usize, 1 << (k & 63))
     }
+
+    /// Work `masked` out again.
+    fn note_masks(&mut self) {
+        self.masked = [0; 4];
+        for &a in self.read_or.keys().chain(self.read_and.keys()) {
+            let (word, bit) = Self::mask_bit(a);
+            self.masked[word] |= bit;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn backing_write(&mut self, addr: u32, width: Width, value: u64) {
+        match width {
+            Width::B4 => self.backing.write_u32(addr, value as u32),
+            _ => self
+                .backing
+                .write_le(addr, usize::from(width.bytes()), value),
+        }
+    }
+}
+
+/// The registers [`SystemBus::reg_info`] keeps, direct-mapped by word address.
+const REG_INFOS: usize = 256;
+
+/// What the bus's configuration says of the word at `word` ([`SystemBus::reg_info`]).
+#[derive(Clone, Copy)]
+struct RegInfo {
+    /// The word's address with bit 0 set (an entry not filled: 0).
+    word: u32,
+    claim: Option<DeviceId>,
+    measured: MeasuredRead,
+    /// The block whose address error status this is.
+    status: Option<&'static AddrError>,
+    /// The bits a write keeps ([`WriteMasks::kept`]).
+    kept: Option<u32>,
+}
+
+impl RegInfo {
+    const EMPTY: RegInfo = RegInfo {
+        word: 0,
+        claim: None,
+        measured: MeasuredRead::Plain,
+        status: None,
+        kept: None,
+    };
 }
 
 /// The bus of one core.
@@ -452,6 +506,9 @@ pub struct SystemBus {
     /// The bits a backing-store write keeps of the registers listed
     /// ([`SystemBus::set_write_masks`]); `None`: all. Configuration, not state.
     write_masks: Option<&'static WriteMasks>,
+    /// What the claims and the tables above say of a register, by its address: a cache of them,
+    /// emptied when one changes ([`SystemBus::reg_info`]).
+    regs: Box<[RegInfo; REG_INFOS]>,
     shared: Shared,
     /// The backing-store audit ([`SystemBus::set_backing_audit`]): address -> (reads,
     /// writes) that took the backing path; `None` when off.
@@ -476,9 +533,24 @@ pub struct SystemBus {
     turns: Option<TurnsWatch>,
     /// Whether a device has had a callback since [`Bus::turns_over`] last looked.
     acted: bool,
+    /// The core runs ahead of the machine's time ([`SystemBus::set_ahead`]).
+    ahead: Option<Ahead>,
+    /// The MMR writes so far ([`SystemBus::mmr_writes`]).
+    mmr_writes: u64,
     /// What the board acts on between turns, as a number that changes with it
     /// ([`crate::Machine::set_turn_mark`]).
     turn_mark: Option<TurnMark>,
+}
+
+/// A run ahead in progress ([`SystemBus::set_ahead`]).
+#[derive(Clone, Copy, Debug)]
+struct Ahead {
+    /// It knows its turns: it may make a steady read.
+    known: bool,
+    /// The next access may reach a device ([`Bus::reads_ahead`]).
+    read: bool,
+    /// The last read was refused only because it does not.
+    refused: bool,
 }
 
 /// The type of [`crate::Machine::set_turn_mark`]'s function.
@@ -515,6 +587,7 @@ impl SystemBus {
             measured: None,
             addr_errors: None,
             write_masks: None,
+            regs: Box::new([RegInfo::EMPTY; REG_INFOS]),
             audit: None,
             yield_before: None,
             yield_edge: None,
@@ -524,6 +597,8 @@ impl SystemBus {
             steady_verify: steady::verify_from_env(),
             turns: None,
             acted: false,
+            ahead: None,
+            mmr_writes: 0,
             turn_mark: None,
             shared: Shared {
                 timeline: Box::default(),
@@ -543,6 +618,7 @@ impl SystemBus {
                 backing: Backing::new(),
                 read_or: BTreeMap::new(),
                 read_and: BTreeMap::new(),
+                masked: [0; 4],
                 turn: None,
             },
         }
@@ -604,6 +680,7 @@ impl SystemBus {
         }
         self.claims.extend(new);
         self.claims.sort_by_key(|c| c.0);
+        self.forget_regs();
         self.devices.push(dev);
         self.names.push(name);
         Ok(id)
@@ -678,6 +755,7 @@ impl SystemBus {
     /// it (`docs/devices/measured.md`); `None`: no such reads. Writes are not affected.
     pub fn set_measured_reads(&mut self, table: Option<&'static MeasuredReads>) {
         self.measured = table;
+        self.forget_regs();
     }
 
     /// What a refused read leaves in the block it was refused in (`docs/devices/measured.md`,
@@ -688,6 +766,7 @@ impl SystemBus {
     /// register, so snapshots keep them. `None`: nothing is left.
     pub fn set_addr_errors(&mut self, table: Option<&'static AddrErrors>) {
         self.addr_errors = table;
+        self.forget_regs();
     }
 
     /// Store only the bits the table keeps of a write to a listed register that falls to the
@@ -696,6 +775,7 @@ impl SystemBus {
     /// Reads and the MMR trace see what was written as before.
     pub fn set_write_masks(&mut self, table: Option<&'static WriteMasks>) {
         self.write_masks = table;
+        self.forget_regs();
     }
 
     /// The table [`SystemBus::set_measured_reads`] gave, if any.
@@ -712,12 +792,14 @@ impl SystemBus {
     /// e.g. a clock-generator lock bit).
     pub fn read_or(&mut self, addr: u32, mask: u64) {
         self.shared.read_or.insert(addr, mask);
+        self.shared.note_masks();
     }
 
     /// Bits a read of the backing store at `addr` always returns clear (the reference's
     /// `read_and`).
     pub fn read_and(&mut self, addr: u32, mask: u64) {
         self.shared.read_and.insert(addr, mask);
+        self.shared.note_masks();
     }
 
     /// The backing store's value at `addr` (what an unmodelled read returns).
@@ -1002,6 +1084,24 @@ impl SystemBus {
         self.acted = false;
     }
 
+    /// A number that changes with every MMR write of the core. Not state.
+    pub fn mmr_writes(&self) -> u64 {
+        self.mmr_writes
+    }
+
+    /// While the core runs ahead no access may reach a device but by leave of
+    /// [`Bus::reads_ahead`]: the time is not its turn's. `Some`: it runs ahead from now on, and
+    /// knows its turns or not (then it makes no read). `None`: it has stopped; whether at a read it
+    /// could have made had it known them.
+    pub(crate) fn set_ahead(&mut self, on: Option<bool>) -> bool {
+        let new = on.map(|known| Ahead {
+            known,
+            read: false,
+            refused: false,
+        });
+        std::mem::replace(&mut self.ahead, new).is_some_and(|a| a.refused)
+    }
+
     /// The run of several turns has ended.
     pub(crate) fn end_turns(&mut self) {
         self.turns = None;
@@ -1085,6 +1185,12 @@ impl SystemBus {
         id: DeviceId,
         f: impl FnOnce(&mut dyn Device, &mut DeviceCtx<'_>) -> R,
     ) -> R {
+        if let Some(a) = self.ahead.as_mut() {
+            assert!(
+                std::mem::take(&mut a.read),
+                "a core that runs ahead reached a device"
+            );
+        }
         self.acted = true;
         let r = {
             let d = &mut *self.devices[id.0 as usize];
@@ -1144,6 +1250,44 @@ impl SystemBus {
         (addr >= s && u64::from(addr) < e).then_some(id)
     }
 
+    /// The claim and the tables' entries for the register at `addr`. The tables go by words, and a
+    /// claim's bounds are taken as whole words too: a word two claims share is looked up each time.
+    #[inline]
+    fn reg_info(&mut self, addr: u32) -> RegInfo {
+        let word = addr & !3;
+        let r = self.regs[Self::reg_slot(addr)];
+        if r.word == word | 1 {
+            return r;
+        }
+        self.reg_info_miss(addr)
+    }
+
+    #[inline]
+    fn reg_slot(addr: u32) -> usize {
+        (addr >> 2) as usize % REG_INFOS
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reg_info_miss(&mut self, addr: u32) -> RegInfo {
+        let word = addr & !3;
+        let r = RegInfo {
+            word: word | 1,
+            claim: self.claim_for(addr),
+            measured: self.measured.map_or(MeasuredRead::Plain, |m| m.check(addr)),
+            status: self.addr_errors.and_then(|t| t.status(addr)),
+            kept: self.write_masks.and_then(|t| t.kept(addr)),
+        };
+        if (0..4).all(|k| self.claim_for(word | k) == r.claim) {
+            self.regs[(addr >> 2) as usize % REG_INFOS] = r;
+        }
+        r
+    }
+
+    fn forget_regs(&mut self) {
+        self.regs.fill(RegInfo::EMPTY);
+    }
+
     fn emit(&mut self, ev: MmrEvent<'_>) {
         if let Some(h) = self.shared.hook.as_mut() {
             h(&ev);
@@ -1200,20 +1344,19 @@ impl SystemBus {
     /// [`SystemBus::mmr_read_quiet`], and whether the value came from the backing store (a
     /// read the audit counted).
     fn mmr_read_inner(&mut self, addr: u32, width: Width) -> Result<(u64, bool), BusFault> {
-        if let Some(m) = self.measured {
-            match m.check(addr) {
-                MeasuredRead::Plain => {}
-                MeasuredRead::Refused => return Err(BusFault::ReadRefused { addr }),
-                MeasuredRead::Constant(v) => {
-                    return Ok((u64::from(v >> (8 * (addr & 3))) & width.mask(), false));
-                }
+        let info = self.reg_info(addr);
+        match info.measured {
+            MeasuredRead::Plain => {}
+            MeasuredRead::Refused => return Err(BusFault::ReadRefused { addr }),
+            MeasuredRead::Constant(v) => {
+                return Ok((u64::from(v >> (8 * (addr & 3))) & width.mask(), false));
             }
         }
-        let value = match self.claim_for(addr) {
+        let value = match info.claim {
             Some(id) => match self.with_device(id, |d, ctx| d.read(ctx, addr, width)) {
                 MmrRead::Value(v) => {
                     let mut v = v & width.mask();
-                    if let Some(b) = self.addr_errors.and_then(|t| t.status(addr)) {
+                    if let Some(b) = info.status {
                         v |= self.kept(b, addr, width);
                     }
                     (v, false)
@@ -1281,8 +1424,10 @@ impl SystemBus {
         trace: bool,
     ) -> Result<(), BusFault> {
         self.steady_spoil();
+        self.mmr_writes += 1;
         let value = value & width.mask();
-        let claim = self.claim_for(addr);
+        let info = self.reg_info(addr);
+        let claim = info.claim;
         if claim.is_none() && self.policy == UnmappedMmr::Fault {
             return Err(BusFault::UnmappedMmr { addr });
         }
@@ -1290,13 +1435,12 @@ impl SystemBus {
             self.emit(MmrEvent::Write { addr, width, value });
         }
         let mut stored = value & !Self::action_bits(addr, width);
-        if let Some(k) = self.write_masks.and_then(|t| t.kept(addr)) {
+        if let Some(k) = info.kept {
             stored &= u64::from(k) >> (8 * (addr & 3));
         }
         // the kept address error bits: write-one-to-clear, never set by a write
-        let kept = self
-            .addr_errors
-            .and_then(|t| t.status(addr))
+        let kept = info
+            .status
             .map(|b| (*b, self.shared.backing.read_le(b.status, 4) as u32 & b.w1c));
         match claim {
             Some(id) => {
@@ -1568,6 +1712,7 @@ impl SystemBus {
                 self.shared.read_and = m;
             }
         }
+        self.shared.note_masks();
         self.shared.irq_lines = r.get_u16()?;
         self.shared.irq_rose = r.get_u16()?;
         self.shared.irq_dirty = r.get_u8()? != 0;
@@ -1667,6 +1812,35 @@ impl Bus for SystemBus {
             RegionKind::SystemMmr | RegionKind::CoreMmr => self.mmr_write(addr, width, value, true),
             RegionKind::Window => self.window_write(addr, width, value),
         }
+    }
+
+    fn mmr_word(
+        &mut self,
+        elapsed: u64,
+        addr: u32,
+        store: Option<u32>,
+    ) -> Result<MmrWord, BusFault> {
+        if let Some(t) = self.shared.turn.as_mut() {
+            t.cycles = t.cycles.saturating_add(elapsed);
+        }
+        // A word the cache of `reg_info` holds is an aligned one of an MMR region.
+        let known = self.regs[Self::reg_slot(addr)].word == addr | 1;
+        let value = match store {
+            Some(v) if known => {
+                self.mmr_write(addr, Width::B4, u64::from(v), true)?;
+                0
+            }
+            Some(v) => {
+                self.write(addr, Width::B4, u64::from(v))?;
+                0
+            }
+            None if known => self.mmr_read(addr, Width::B4)? as u32,
+            None => self.read(addr, Width::B4)? as u32,
+        };
+        Ok(MmrWord {
+            value,
+            lines: self.poll_irq(),
+        })
     }
 
     /// RAM or ROM reads have no effect but the bytes.
@@ -1813,9 +1987,35 @@ impl Bus for SystemBus {
             || (self.yield_edge_armed && self.yield_edge.as_ref().is_some_and(|f| f.get()))
     }
 
-    /// Over once an access has scheduled an event (one cancelled needs nothing), moved bytes by DMA, written RAM
-    /// behind the core's back, or changed the board's mark: each is acted on at a turn's end or
-    /// at the start of the next one. (Its interrupt lines the core samples itself there.)
+    /// A register no device claims, or one of a device that declares the read steady
+    /// (`Device::steady_read`): only a write of the core or an event of a device changes what it
+    /// gives, and a core that knows its turns runs past no due event and no access of another core.
+    /// (Whether an MMR read ends a turn is a matter of the turn's cycles.)
+    fn reads_ahead(&mut self, addr: u32) -> bool {
+        let Some(mut a) = self.ahead else {
+            return false;
+        };
+        (a.read, a.refused) = (false, false);
+        let plain = matches!(self.region_kind(addr, Width::B1), Ok(RegionKind::SystemMmr))
+            && self
+                .measured
+                .is_none_or(|m| m.check(addr) != MeasuredRead::Refused);
+        let id = self.claim_for(addr);
+        let steady = plain
+            && match id {
+                None => self.policy == UnmappedMmr::Backing,
+                Some(id) => self.devices[id.0 as usize].steady_read(addr, Width::B4),
+            };
+        a.refused = steady && !a.known;
+        a.read = steady && a.known && id.is_some();
+        self.ahead = Some(a);
+        steady && a.known
+    }
+
+    /// Over once an access has scheduled an event (one cancelled needs nothing), moved bytes by
+    /// DMA, written RAM behind the core's back, or changed the board's mark: each is acted on at a
+    /// turn's end or at the start of the next one. (Its interrupt lines the core samples itself
+    /// there.)
     #[inline]
     fn turns_over(&mut self) -> bool {
         match self.turns {
@@ -2090,6 +2290,231 @@ mod tests {
         b.set_write_masks(None);
         b.write(0x2004_D024, Width::B4, 0x3ff).unwrap();
         assert_eq!(b.read(0x2004_D024, Width::B4).unwrap(), 0x3ff);
+    }
+
+    /// The bus keeps what the claims and tables say of a register it has accessed
+    /// (`SystemBus::reg_info`): each change of them holds for the next access all the same.
+    #[test]
+    fn a_register_accessed_before_follows_each_change_of_the_tables() {
+        const REG: u32 = 0x2004_3000;
+        // (another register of the same entry of the cache, and of the same mask bit)
+        const TWIN: u32 = REG + 4 * REG_INFOS as u32;
+        let (mut b, _) = bus();
+        let get = |b: &mut SystemBus, a: u32| b.read(a, Width::B4);
+        for a in [REG, TWIN, REG, TWIN] {
+            b.write(a, Width::B4, u64::from(a)).unwrap();
+            assert_eq!(get(&mut b, a), Ok(u64::from(a)));
+        }
+        let masks: &'static WriteMasks = Box::leak(Box::new(
+            WriteMasks::parse("addr\tkept\tname\tfrom\tsource\n20043000\tff\tE\tmanual\ts\n")
+                .unwrap(),
+        ));
+        b.set_write_masks(Some(masks));
+        b.write(REG, Width::B4, 0x1234).unwrap();
+        assert_eq!(get(&mut b, REG), Ok(0x34));
+        b.set_write_masks(None);
+        b.write(REG, Width::B4, 0x1234).unwrap();
+        assert_eq!(get(&mut b, REG), Ok(0x1234));
+        b.read_or(REG, 0x1_0000);
+        assert_eq!(get(&mut b, REG), Ok(0x1_1234));
+        b.read_and(REG, 0xff0f);
+        assert_eq!(get(&mut b, REG), Ok(0x1_1204));
+        assert_eq!(b.read(REG, Width::B2), Ok(0x1204));
+        assert_eq!(get(&mut b, TWIN), Ok(u64::from(TWIN)));
+        let errors: &'static AddrErrors = Box::leak(Box::new(
+            AddrErrors::parse("a\t20043000\t20043fff\t20043000\t2\t2\t-\tmanual\ts\n").unwrap(),
+        ));
+        b.set_addr_errors(Some(errors));
+        b.write(REG, Width::B4, 0x1236).unwrap();
+        assert_eq!(
+            get(&mut b, REG),
+            Ok(0x1_1204),
+            "no write sets the error bit"
+        );
+        b.set_addr_errors(None);
+        b.write(REG, Width::B4, 0x1236).unwrap();
+        assert_eq!(get(&mut b, REG), Ok(0x1_1206));
+        b.write(REG, Width::B4, 0x1234).unwrap();
+        let faults: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::parse("start\tend\n20043000\t20043003\n").unwrap(),
+        ));
+        b.set_measured_reads(Some(faults));
+        let refused = Err(BusFault::ReadRefused { addr: REG });
+        assert_eq!(get(&mut b, REG), refused);
+        b.set_measured_reads(None);
+        assert_eq!(get(&mut b, REG), Ok(0x1_1204));
+        b.add_device(Box::new(Echo { base: REG, last: 6 })).unwrap();
+        assert_eq!(get(&mut b, REG), Ok(7), "the device's");
+        // The masks of reads are in a snapshot.
+        let mut snap = Vec::new();
+        b.snapshot(&mut snap).unwrap();
+        let (mut c, _) = bus();
+        c.add_device(Box::new(Echo {
+            base: 0x2004_4000,
+            last: 0,
+        }))
+        .unwrap();
+        c.write(TWIN, Width::B4, 5).unwrap();
+        assert_eq!(get(&mut c, TWIN), Ok(5));
+        c.restore(&mut snap.as_slice()).unwrap();
+        assert_eq!(get(&mut c, REG), Ok(0x1_1204));
+        // A word that two claims share is not kept.
+        struct Half(u32);
+        impl Device for Half {
+            fn name(&self) -> &str {
+                "half"
+            }
+            fn claims(&self) -> Vec<Range> {
+                vec![Range::new(self.0, 2)]
+            }
+            fn read(&mut self, _: &mut DeviceCtx<'_>, a: u32, _: Width) -> MmrRead {
+                MmrRead::Value(u64::from(a & 3) + 0x10)
+            }
+            fn write(&mut self, _: &mut DeviceCtx<'_>, _: u32, _: Width, _: u64) -> MmrWrite {
+                MmrWrite::Handled
+            }
+            fn snapshot(&self, _: &mut dyn Write) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn restore(&mut self, _: &mut dyn Read) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut d, _) = bus();
+        d.add_device(Box::new(Half(REG + 2))).unwrap();
+        for _ in 0..2 {
+            assert_eq!(d.read(REG, Width::B2), Ok(0));
+            assert_eq!(d.read(REG + 2, Width::B2), Ok(0x12));
+        }
+    }
+
+    /// `Bus::mmr_word` is the calls its default makes: the values, the faults, the lines, the turn's
+    /// time and the trace, for a device's register and the store's, seen before or not, for an
+    /// address that is no register's.
+    #[test]
+    fn an_mmr_word_is_the_calls_it_stands_for() {
+        /// The bus with the trait's own `mmr_word`.
+        struct Plain<'a>(&'a mut SystemBus);
+        impl Bus for Plain<'_> {
+            fn read(&mut self, a: u32, w: Width) -> Result<u64, BusFault> {
+                self.0.read(a, w)
+            }
+            fn write(&mut self, a: u32, w: Width, v: u64) -> Result<(), BusFault> {
+                self.0.write(a, w, v)
+            }
+            fn fetch(&mut self, a: u32, w: Width) -> Result<u64, BusFault> {
+                self.0.fetch(a, w)
+            }
+            fn poll_irq(&mut self) -> Option<IrqLines> {
+                self.0.poll_irq()
+            }
+            fn elapse(&mut self, n: u64) {
+                self.0.elapse(n);
+            }
+        }
+        let faults: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::parse("start\tend\n20044000\t20044003\n").unwrap(),
+        ));
+        let make = || {
+            let (mut b, log) = bus();
+            b.add_device(Box::new(Echo {
+                base: 0x2004_3000,
+                last: 0,
+            }))
+            .unwrap();
+            b.set_measured_reads(Some(faults));
+            b.begin_turn(1000, 400_000_000, 0);
+            (b, log)
+        };
+        let ((mut x, lx), (mut y, ly)) = (make(), make());
+        let at = [
+            0x2004_3000,
+            0x2004_3004,
+            0x2004_4000,
+            0x2004_4004,
+            0x1100_0000,
+            0x0400_0000,
+        ];
+        let mut seen = [0; 2];
+        for k in 0..240u32 {
+            let a = at[(k * 7 % 11 % 6) as usize];
+            let store = (k % 3 == 0).then_some(k * 0x0101);
+            let n = u64::from(k % 4);
+            let (p, q) = (x.mmr_word(n, a, store), Plain(&mut y).mmr_word(n, a, store));
+            assert_eq!(p, q, "{k}: {a:#x}, {store:?}");
+            assert_eq!(x.shared.now(), y.shared.now(), "{k}");
+            seen[usize::from(p.is_ok())] += 1;
+            if k % 5 == 0 {
+                for b in [&mut x, &mut y] {
+                    (b.shared.irq_lines, b.shared.irq_dirty) = (0, true);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 20), "{seen:?}");
+        assert_eq!(*lx.borrow(), *ly.borrow());
+    }
+
+    /// Which reads a core that runs ahead may make (`Bus::reads_ahead`), and that no other access
+    /// reaches a device then.
+    #[test]
+    fn a_core_ahead_reads_what_stays() {
+        /// +0: steady; +8: not.
+        struct Regs;
+        impl Device for Regs {
+            fn name(&self) -> &str {
+                "regs"
+            }
+            fn claims(&self) -> Vec<Range> {
+                vec![Range::new(0x2004_3000, 0x10)]
+            }
+            fn read(&mut self, _: &mut DeviceCtx<'_>, _: u32, _: Width) -> MmrRead {
+                MmrRead::Value(1)
+            }
+            fn write(&mut self, _: &mut DeviceCtx<'_>, _: u32, _: Width, _: u64) -> MmrWrite {
+                MmrWrite::Handled
+            }
+            fn steady_read(&self, addr: u32, _: Width) -> bool {
+                addr & 0xf < 8
+            }
+            fn snapshot(&self, _: &mut dyn Write) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn restore(&mut self, _: &mut dyn Read) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let faults: &'static MeasuredReads = Box::leak(Box::new(
+            MeasuredReads::parse("start\tend\n20044000\t20044003\n").unwrap(),
+        ));
+        let (mut b, _) = bus();
+        b.add_device(Box::new(Regs)).unwrap();
+        b.set_measured_reads(Some(faults));
+        let regs = [
+            (0x2004_3000, true),
+            (0x2004_3008, false),
+            (0x2004_4000, false),
+            (0x2004_4004, true),
+            (0x1100_0000, false),
+        ];
+        for (addr, steady) in regs {
+            assert!(!b.reads_ahead(addr), "{addr:#x}: in its turn");
+            b.set_ahead(Some(true));
+            assert_eq!(b.reads_ahead(addr), steady, "{addr:#x}");
+            assert!(!b.set_ahead(None));
+            b.set_ahead(Some(false));
+            assert!(!b.reads_ahead(addr), "{addr:#x}: its turns not known");
+            assert_eq!(b.set_ahead(None), steady, "{addr:#x}: could be made");
+        }
+        b.policy = UnmappedMmr::Fault;
+        b.set_ahead(Some(true));
+        assert!(!b.reads_ahead(0x2004_4004), "a fault");
+        assert!(b.reads_ahead(0x2004_3000));
+        assert_eq!(b.read(0x2004_3000, Width::B4), Ok(1));
+        let second = std::panic::AssertUnwindSafe(|| b.read(0x2004_3000, Width::B4));
+        assert!(
+            std::panic::catch_unwind(second).is_err(),
+            "leave is for one"
+        );
     }
 
     /// A measured constant reads its value at every width before the device or the backing

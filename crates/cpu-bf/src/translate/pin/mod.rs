@@ -164,6 +164,7 @@ pub struct PinTier {
     callout: u64,
     leaf: u64,
     turn: u64,
+    turn_hard: u64,
     line: [u64; LINE_STUBS],
     miss: u64,
     table: Box<[Entry]>,
@@ -213,8 +214,10 @@ pub struct Stubs {
     pub leaf: u64,
     /// [`PinTier::callouts_only`].
     pub callouts_only: bool,
-    /// The next turn's start ([`PinTier::turn_stub`]).
+    /// The next turn's start ([`PinTier::turn_stub`]), and the same where the running one is at
+    /// its hard budget.
     pub turn: u64,
+    pub turn_hard: u64,
     /// The line map's cold paths ([`PinTier::line_stub`]), by [`line_stub_index`].
     pub line: [u64; LINE_STUBS],
 }
@@ -233,7 +236,7 @@ impl PinTier {
         let lines: Vec<Vec<u32>> = (0..LINE_STUBS)
             .map(|k| Self::line_stub(1 << (k % 3), k / 3 % 2 == 1, k >= 6))
             .collect();
-        let turn = Self::turn_stub();
+        let (turn, hard) = Self::turn_stub();
         let total = tramp.len()
             + turn.len()
             + thunk.len()
@@ -277,7 +280,8 @@ impl PinTier {
             thunk_mem: thunk_at + 4 * mem_at as u64,
             callout: callout_at,
             leaf: leaf_at,
-            turn: turn_at,
+            turn: turn_at + 4 * hard as u64,
+            turn_hard: turn_at,
             line,
             miss,
             table,
@@ -305,6 +309,7 @@ impl PinTier {
             p_sys: p_sys as *const () as u64,
             leaf: self.leaf,
             turn: self.turn,
+            turn_hard: self.turn_hard,
             line: self.line,
             callouts_only: self.callouts_only,
         }
@@ -470,7 +475,7 @@ impl PinTier {
         let (callout, _) = c.finish().expect("callout");
 
         // The leaf call-out thunk (`bl` from pinned code): the Rust function in x16, its
-        // arguments after `ctx` in x0-x2. The function touches no pinned state, so only what the
+        // arguments after `ctx` in x0-x2 (and `p_mem`'s last in x4). The function touches no pinned state, so only what the
         // C ABI lets it clobber is kept: x5-x15 (the arena, map, budget, ASTAT, P2-P5, SP, FP
         // and `Regs` registers), NZCV and the return address, below the frame.
         const LEAF: i32 = 112;
@@ -618,13 +623,18 @@ impl PinTier {
     /// cycles to the budget, the run's budget and the soft budget alike. x16 is 0 on return when
     /// one began, else nothing has changed and the code leaves as at the end of a single run.
     /// Clobbers x1-x3, x16, x17 and x30; keeps w0 and NZCV.
-    fn turn_stub() -> Vec<u32> {
+    fn turn_stub() -> (Vec<u32>, usize) {
         use super::timed::UNIT;
         use emit::BUD;
         let r = |o: usize| o as u32;
         let unit = UNIT.trailing_zeros();
         let mut a = Asm::new();
-        let [none, more, fail, done] = std::array::from_fn(|_| a.label());
+        let [none, more, fail, done, turns, noted] = std::array::from_fn(|_| a.label());
+        // The entry at the hard budget: a run ahead ends there.
+        a.mem_imm(Mem::LdrX, 16, SP, Frame::CTX);
+        a.mem_imm(Mem::LdrX, 1, 16, r(offset_of!(Ctx, ahead)));
+        a.cb(true, true, 1, none);
+        let hard = 3;
         a.mem_imm(Mem::LdrX, 16, SP, Frame::CTX);
         a.mem_imm(Mem::LdrX, 1, 16, r(offset_of!(Ctx, turns)));
         a.cb(false, true, 1, none);
@@ -632,6 +642,25 @@ impl PinTier {
         // x7 = UNIT * (soft - n - 1) + the ticks and instructions: how far past the end, from 0.
         a.asr_imm(true, 2, BUD, unit);
         a.mvn_w(2, 2);
+        // A run ahead has turns of one cycle, and counts none that ran late.
+        a.mem_imm(Mem::LdrX, 3, 16, r(offset_of!(Ctx, ahead)));
+        a.cb(false, true, 3, turns);
+        a.add_imm(true, 3, 2, 1);
+        a.sub(true, 1, 1, 3);
+        a.tb(true, 1, 63, none);
+        a.addsub_sh(true, false, false, BUD, BUD, 3, Sh::Lsl, unit);
+        a.mem_imm(Mem::StrX, 1, 16, r(offset_of!(Ctx, turns)));
+        for (o, sh) in [
+            (offset_of!(Ctx, turns_used), 0),
+            (offset_of!(Ctx, soft), 0),
+            (offset_of!(Ctx, run_budget), unit),
+        ] {
+            a.mem_imm(Mem::LdrX, 1, 16, r(o));
+            a.addsub_sh(true, false, false, 1, 1, 3, Sh::Lsl, sh);
+            a.mem_imm(Mem::StrX, 1, 16, r(o));
+        }
+        a.b(noted);
+        a.bind(turns);
         // x3: the cycles of the turns gone by; x1: the turns left.
         a.mov_x(3, ZR);
         a.bind(more);
@@ -668,13 +697,14 @@ impl PinTier {
         a.tb(false, 1, 63, done);
         a.mem_imm(Mem::StrX, 2, 16, r(late + 16));
         a.bind(done);
+        a.bind(noted);
         a.mov_x(16, ZR);
         a.ret();
         a.bind(fail);
         a.addsub_sh(true, true, false, BUD, BUD, 3, Sh::Lsl, unit);
         a.bind(none);
         a.ret();
-        a.finish().expect("turn stub").0
+        (a.finish().expect("turn stub").0, hard)
     }
 
     fn epilogue(a: &mut Asm) {
@@ -1142,6 +1172,17 @@ pub unsafe extern "C" fn p_insn(ctx: *mut Ctx, block: u64, idx: u64) -> u64 {
     let miss = idx & PI_MISS != 0;
     tr.interp.timed_priced = (idx >> PI_PRICED) as u32;
     let idx = (idx & 0xffff_ffff) as usize;
+    if tr.ahead.on && leaves_ram(tr, bus, block as u32, idx) {
+        let priced = std::mem::take(&mut tr.interp.timed_priced);
+        tr.ahead.rest = Some(super::ahead::Rest {
+            block: block as u32,
+            at: idx,
+            compiled: true,
+            priced,
+        });
+        tr.interp.regs.pc = tr.blocks[block as usize].as_ref().unwrap().insns[idx].pc;
+        return PL_LEAVE | EXIT_EXC as u64;
+    }
     let b = tr.blocks[block as usize]
         .as_ref()
         .expect("call-out of a live block");
@@ -1216,6 +1257,35 @@ pub unsafe extern "C" fn p_insn(ctx: *mut Ctx, block: u64, idx: u64) -> u64 {
         (idx, nins, bottom),
         (done, count),
     )
+}
+
+/// Whether instruction `idx` of block `block` may reach anything but RAM, for a run ahead: by its
+/// addresses where the plan gives them all.
+#[cold]
+#[inline(never)]
+fn leaves_ram(
+    tr: &mut super::Translator,
+    bus: &mut dyn cpu_api::Bus,
+    block: u32,
+    idx: usize,
+) -> bool {
+    let d = &tr.blocks[block as usize]
+        .as_ref()
+        .expect("call-out of a live block")
+        .insns[idx];
+    let plan = tr
+        .pin
+        .as_ref()
+        .and_then(|p| p.blocks.get(block as usize)?.as_ref())
+        .map(|c| c.plans[idx])
+        .filter(|_| !d.slow);
+    if let Some(p) = plan {
+        let a = accesses(&p, d.par, &tr.interp.regs);
+        if a.len() >= d.insn.mem().count() {
+            return a.iter().any(|&(a, w)| tr.leaves(bus, (a, 4, w)));
+        }
+    }
+    tr.may_leave(&d.insn)
 }
 
 /// [`p_insn`]'s run of instruction `idx` of block `block` on the interpreter, with the
@@ -1580,8 +1650,25 @@ pub unsafe extern "C" fn p_entry(ctx: *mut Ctx, target: u64) -> u64 {
 /// As [`p_insn`], called through the leaf call-out thunk with `ctx.budget` the budget before
 /// the instruction.
 #[allow(unsafe_code)]
-pub unsafe extern "C" fn p_mem(ctx: *mut Ctx, addr: u64, desc: u64, val: u64) -> u64 {
+pub unsafe extern "C" fn p_mem(ctx: *mut Ctx, addr: u64, desc: u64, val: u64, site: u64) -> u64 {
     // SAFETY: as in `p_insn`.
+    let (tr, bus) = unsafe { ((*ctx).tr.as_mut().unwrap(), &mut *(*ctx).bus) };
+    let (width, store) = ((desc >> 32) as u32 & 7, (desc >> 35) & 1 != 0);
+    let at = ((site >> 8) as u32, (site & 0xff) as usize);
+    if tr.ahead.on && tr.leaves(bus, (addr as u32, width, store)) {
+        tr.ahead.rest = Some(super::ahead::Rest {
+            block: at.0,
+            at: at.1,
+            compiled: true,
+            priced: 0,
+        });
+        return 1 << 63;
+    }
+    // SAFETY: `ctx` is the live context this call was made with; no reference is held into it.
+    if let Some(r) = unsafe { sys_mmr(ctx, addr, desc, val, site) } {
+        return r;
+    }
+    // SAFETY: as above.
     let tr = unsafe { (*ctx).tr.as_mut().unwrap() };
     // SAFETY: plain fields of the live context (the code stored `budget`).
     let (done, ccen) = unsafe { (super::timed::cycles_done(&*ctx), (*ctx).ccen) };
@@ -1601,6 +1688,7 @@ pub unsafe extern "C" fn p_mem(ctx: *mut Ctx, addr: u64, desc: u64, val: u64) ->
     // The instruction's static cost (`Ctx::own`), for the model's access time.
     // SAFETY: a plain field of the live context.
     unsafe { (*ctx).own = (desc >> 40) & 0xffff };
+    let mark = tr.mmr_mark();
     let (st, v) = if store {
         // SAFETY: `ctx` is the live context this call was made with.
         (
@@ -1628,6 +1716,12 @@ pub unsafe extern "C" fn p_mem(ctx: *mut Ctx, addr: u64, desc: u64, val: u64) ->
         return 1 << 63;
     }
     uncount(tr, done + 1);
+    if st == ST_EXIT && Interp::is_mmr(addr as u32) {
+        // SAFETY: `ctx` is live, and no reference is into it or into the bus it lends.
+        if let Some(on) = unsafe { turn_after_mmr(ctx, tr, mark, desc, site) } {
+            return 1 << 63 | on | u64::from(v);
+        }
+    }
     if st & ST_EXIT != 0 {
         // SAFETY: `ctx` is live; no reference aliases it here.
         unsafe { (*ctx).stop = (st & ST_MMR) >> 2 };
@@ -1637,6 +1731,153 @@ pub unsafe extern "C" fn p_mem(ctx: *mut Ctx, addr: u64, desc: u64, val: u64) ->
         return 1 << 63 | 1 << 62 | u64::from(v);
     }
     u64::from(v)
+}
+
+/// The rest of [`p_mem`] for the access that nearly all of its calls make in a boot: a word of a
+/// system MMR, by a timed core in supervisor mode. The same steps, but for those that such an
+/// access cannot need: it changes neither the core's own registers (the maps stay as they are) nor
+/// translated code. `None`: the access is another; nothing has changed.
+///
+/// # Safety
+/// As [`p_mem`].
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn sys_mmr(ctx: *mut Ctx, addr: u64, desc: u64, val: u64, site: u64) -> Option<u64> {
+    use super::timed::UNIT;
+    // SAFETY: by the contract: plain fields, and what the context lends, no reference into it.
+    let (tr, bus, run_n, run_budget, budget, unit, ccen) = unsafe {
+        let c = &*ctx;
+        (
+            c.tr.as_mut().unwrap(),
+            &mut *c.bus,
+            c.run_n,
+            c.run_budget,
+            c.budget,
+            c.unit,
+            c.ccen,
+        )
+    };
+    let (addr, pc, store) = (addr as u32, desc as u32, (desc >> 35) & 1 != 0);
+    if (desc >> 32) & 7 != 4 || unit != UNIT {
+        return None;
+    }
+    let own = (desc >> 40) & 0xffff;
+    let mark = tr.mmr_mark();
+    let shift = UNIT.trailing_zeros();
+    let done = ((run_budget >> shift) - (budget >> shift)).max(0) as u64;
+    let was = (tr.interp.progress, tr.interp.timed_own);
+    tr.interp.progress = run_n + done;
+    tr.interp.timed_own = own;
+    let Some(r) = tr
+        .interp
+        .sys_mmr_word(bus, pc, addr, store.then_some(val as u32))
+    else {
+        (tr.interp.progress, tr.interp.timed_own) = was;
+        return None;
+    };
+    // SAFETY: a plain field of the live context.
+    unsafe { (*ctx).own = own };
+    tr.stats.mem_calls[usize::from(store)] += 1;
+    if let Some(p) = tr.pin.as_mut() {
+        p.stats.callouts += 1;
+        p.stats.callouts_miss += 1;
+        p.stats.mem_lean += 1;
+    }
+    // SAFETY: as above.
+    unsafe { tr.drain_timed(ctx) };
+    let v = match r {
+        Ok(v) => v,
+        Err(e) => {
+            // The instruction is counted, as the slow path leaves it.
+            if ccen != 0 {
+                let n = tr.interp.regs.cycles64().wrapping_add(1);
+                tr.interp.regs.set_cycles64(n);
+            }
+            tr.exc = Some(e);
+            if let Some(p) = tr.pin.as_mut() {
+                p.stats.callout_leaves += 1;
+            }
+            return Some(1 << 63);
+        }
+    };
+    if tr.mmr_status(bus, pc, mark) == ST_MMR {
+        return Some(u64::from(v));
+    }
+    // SAFETY: as in `p_mem`.
+    if let Some(on) = unsafe { turn_after_mmr(ctx, tr, mark, desc, site) } {
+        return Some(1 << 63 | on | u64::from(v));
+    }
+    // SAFETY: `ctx` is live.
+    unsafe { (*ctx).stop = 0 };
+    if let Some(p) = tr.pin.as_mut() {
+        p.stats.callout_leaves += 1;
+    }
+    Some(1 << 63 | 1 << 62 | u64::from(v))
+}
+
+/// After an MMR access of [`p_mem`] that ends the running turn: begin the next turn of the run
+/// (`Ctx::turns`) here, as the dispatcher's visit would, with the poll a turn starts with. `None`:
+/// the visit has something else to do, and nothing has changed. Otherwise what `p_mem` returns
+/// with bit 63: bit 61, go on at the next instruction, a block's start as after that visit; or
+/// bit 62, leave there for a pending event, in the new turn.
+///
+/// # Safety
+/// `ctx` is the live context of the current entry into pinned code, with no reference into it, and
+/// none into the bus it lends.
+#[allow(unsafe_code)]
+unsafe fn turn_after_mmr(
+    ctx: *mut Ctx,
+    tr: &mut super::Translator,
+    mark: super::MmrMark,
+    desc: u64,
+    site: u64,
+) -> Option<u64> {
+    use super::timed::{TICK, UNIT};
+    // SAFETY: by the contract.
+    let (c, bus) = unsafe { (&mut *ctx, &mut *(*ctx).bus) };
+    let own = (desc >> 40) & 0xffff;
+    if c.turns == 0
+        || own == 0xffff
+        || mark.turn_end
+        || mark.epoch != tr.interp.mmu.memo_epoch()
+        || mark.gen != tr.interp.ram.gen()
+    {
+        return None;
+    }
+    // The budget after the instruction, and the cycles run.
+    let units = UNIT * own as i64 + TICK * (site >> 40) as i64 + 1;
+    let after = c.budget - units;
+    let n = c.run_n + (c.run_budget.div_euclid(UNIT) - after.div_euclid(UNIT)).max(0) as u64;
+    let late = n.checked_sub(c.soft)?;
+    let used = late / c.turn_step + 1;
+    if used > c.turns {
+        return None;
+    }
+    if !tr.ahead.on {
+        c.turns_begun += 1;
+        c.late[0] += u64::from(late > 0);
+        c.late[1] += late;
+        c.late[2] = c.late[2].max(late);
+    }
+    let gone = used * c.turn_step;
+    c.turns -= used;
+    c.turns_used += used;
+    c.soft += gone;
+    c.run_budget += UNIT * gone as i64;
+    c.budget += UNIT * gone as i64;
+    c.stop = 0;
+    tr.interp.poll(bus);
+    tr.interp.mmr_seen = false;
+    tr.interp.turn_end = false;
+    tr.interp.sync_mode();
+    if let Some(p) = tr.pin.as_mut() {
+        p.stats.mmr_turns += 1;
+    }
+    Some(if tr.interp.pending_event().is_some() {
+        1 << 62
+    } else {
+        1 << 61
+    })
 }
 
 /// A compiled `RTI` (`op` `SYS_RTI`) or `RAISE n` (`SYS_RAISE`): Cranelift's `h_sys` (IPEND or

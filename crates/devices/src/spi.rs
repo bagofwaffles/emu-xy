@@ -404,6 +404,9 @@ pub struct Spi {
     /// running when it arrived (`rx held`); they do not count toward the slave's RX flow-control
     /// watermark (`slave_fc`).
     dma_held: usize,
+    /// The words of the burst in hand, out and in: empty between callbacks, kept for their room.
+    out: Vec<u32>,
+    back: Vec<u32>,
 }
 
 impl Spi {
@@ -441,6 +444,8 @@ impl Spi {
             rdy_fer: false,
             rdy_gpio: None,
             dma_held: 0,
+            out: Vec::new(),
+            back: Vec::new(),
         }
     }
 
@@ -854,6 +859,7 @@ impl Spi {
         if self.burst.is_some() {
             return;
         }
+        self.link.borrow_mut().set_master_waits(false);
         let ctl = ctx.backing_u32(self.reg(CTL));
         let txctl = ctx.backing_u32(self.reg(TXCTL));
         let rxctl = ctx.backing_u32(self.reg(RXCTL));
@@ -862,6 +868,9 @@ impl Spi {
         }
         // flow control: no new transfer while the slave holds SPI_RDY deasserted (p. 29-9)
         if self.rdy_deasserted(ctx) {
+            let tx = txctl & 5 == 5 && (self.tx.running() || !self.txq.is_empty());
+            let waits = tx || rxctl & 5 == 5;
+            self.link.borrow_mut().set_master_waits(waits);
             return;
         }
         let immediate = !self.tx.running() && !self.rx.running();
@@ -911,6 +920,7 @@ impl Spi {
                 Some(0) => {
                     let me = (ctx.core(), ctx.device_id());
                     self.link.borrow_mut().set_fc_waiter(Some(me));
+                    self.link.borrow_mut().set_master_waits(true);
                     return;
                 }
                 Some(c) => n = n.min(c as usize),
@@ -933,7 +943,10 @@ impl Spi {
         self.link.borrow_mut().set_burst_pending(false);
         let bytes = self.word_bytes(ctx);
         let txctl = ctx.backing_u32(self.reg(TXCTL));
-        let mut out = Vec::with_capacity(n as usize);
+        let (mut out, mut back) = (
+            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.back),
+        );
         let mut sent = 0u32;
         for _ in 0..n {
             match self.txq.pop_front() {
@@ -950,12 +963,15 @@ impl Spi {
                 c.extend_from_slice(&w.to_le_bytes()[..usize::from(bytes)]);
             }
         }
-        let (back, taken) = {
+        let taken = {
             let mut l = self.link.borrow_mut();
             l.push_m2s(&out, bytes);
-            l.take_s2m(n as usize)
+            l.take_s2m_into(n as usize, &mut back)
         };
         self.receive(ctx, &back);
+        out.clear();
+        back.clear();
+        (self.out, self.back) = (out, back);
         if txctl & 1 != 0 {
             self.count_tx(if self.twc != 0 { sent } else { n });
         }
@@ -1019,9 +1035,8 @@ impl Spi {
             return;
         }
         let k = limit.min(self.txq.len());
-        let words: Vec<u32> = self.txq.drain(..k).collect();
-        if !words.is_empty() {
-            self.link.borrow_mut().supply_s2m(&words);
+        if k > 0 {
+            self.link.borrow_mut().supply_s2m(self.txq.drain(..k));
         }
     }
 
@@ -1048,7 +1063,8 @@ impl Spi {
     }
 
     fn slave_clocked(&mut self, ctx: &mut DeviceCtx<'_>, n: u32, taken: u32) {
-        let words = self.link.borrow_mut().take_m2s(n as usize);
+        let mut words = std::mem::take(&mut self.back);
+        self.link.borrow_mut().take_m2s_into(n as usize, &mut words);
         let ctl = ctx.backing_u32(self.reg(CTL));
         if ctl & 1 != 0 {
             self.receive(ctx, &words);
@@ -1065,6 +1081,8 @@ impl Spi {
                 ctx.log_fmt(format_args!("{} tx underrun {}", self.cfg.name, n - taken));
             }
         }
+        words.clear();
+        self.back = words;
         let was_enabled = self.link.borrow().slave_enabled();
         self.slave_update(ctx);
         self.publish_fc(ctx, was_enabled);
@@ -1309,6 +1327,7 @@ impl Device for Spi {
             self.link
                 .borrow_mut()
                 .set_burst_pending(self.burst.is_some());
+            self.link.borrow_mut().set_master_waits(true);
         }
         Ok(())
     }

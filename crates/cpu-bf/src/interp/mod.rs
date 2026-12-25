@@ -500,12 +500,16 @@ impl Interp {
 
     pub(crate) fn poll(&mut self, bus: &mut dyn Bus) {
         if let Some(lines) = bus.poll_irq() {
-            let rose = lines.rose | (lines.level & !self.lines);
-            let fell = self.lines & !lines.level;
-            self.lines = lines.level;
-            self.regs.ilat |= u32::from(rose);
-            self.regs.ilat &= !u32::from(fell);
+            self.take_lines(lines);
         }
+    }
+
+    fn take_lines(&mut self, lines: cpu_api::IrqLines) {
+        let rose = lines.rose | (lines.level & !self.lines);
+        let fell = self.lines & !lines.level;
+        self.lines = lines.level;
+        self.regs.ilat |= u32::from(rose);
+        self.regs.ilat &= !u32::from(fell);
     }
 
     pub(crate) fn tick(&mut self) {
@@ -1174,6 +1178,63 @@ impl Interp {
         }
     }
 
+    /// The load or store (of `store`) of the word of a system MMR at `addr` by the instruction at
+    /// `pc`, as [`Self::load`] and [`Self::store_as`] make it. `None`: something is on that this
+    /// leaves to them, or an exception is to be raised before the access; nothing has changed.
+    #[inline]
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn sys_mmr_word(
+        &mut self,
+        bus: &mut dyn Bus,
+        pc: u32,
+        addr: u32,
+        store: Option<u32>,
+    ) -> Option<Result<u32, Exception>> {
+        if self.flat
+            || addr & 3 != 0
+            || self.wit.is_some()
+            || !self.static_timing
+            || self.timed_priced != 0
+            || crate::timing::mem::region(addr) != crate::timing::mem::Region::SysMmr
+            || !self.supervisor()
+        {
+            return None;
+        }
+        let write = store.is_some();
+        let t = self.timing.as_deref_mut()?;
+        t.note_access(addr, 4, write);
+        let at = self.timed_base + self.progress + self.timed_own + self.timed_extra;
+        let mpwen = self.regs.syscfg & 0x200 != 0;
+        self.timed_extra += t.access_sys_mmr(pc, at, addr, write, mpwen);
+        self.last_mem = (pc, 4);
+        self.probe_mmr = true;
+        self.mmr_seen = true;
+        self.turn_end = true;
+        let elapsed = self.progress.saturating_sub(self.reported);
+        self.reported += elapsed;
+        Some(match bus.mmr_word(elapsed, addr, store) {
+            Ok(w) => {
+                if let Some(l) = w.lines {
+                    self.take_lines(l);
+                }
+                Ok(w.value)
+            }
+            Err(f) => {
+                if let (false, cpu_api::BusFault::ReadRefused { .. }) = (write, f) {
+                    self.mmu.note_refused_read(addr);
+                }
+                Err(Exception {
+                    cause: f.excause(false),
+                    pc,
+                    addr: Some(addr),
+                })
+            }
+        })
+    }
+
     /// Start a run's progress count at zero.
     pub(crate) fn begin_progress(&mut self) {
         self.progress = 0;
@@ -1794,6 +1855,10 @@ impl Cpu for Interp {
     fn invalidate(&mut self, start: u32, end: u32) {
         // nothing cached to drop; the written-page statistic notes it
         self.note_written(start, end);
+    }
+
+    fn counts_ddr_dma(&self) -> bool {
+        crate::timing::DDR_DMA && self.timing.is_some()
     }
 
     fn note_ddr_dma(&mut self, bytes: u64, now_ns: u64) {

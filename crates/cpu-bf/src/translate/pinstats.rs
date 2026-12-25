@@ -40,6 +40,8 @@ pub struct PinStats {
     /// Map misses of lone plain accesses served by `pin::p_mem` (counted in `callouts` and
     /// `callouts_miss` too, as the call-out counted them before).
     pub mem_lean: u64,
+    /// Of them, MMR accesses that ended a turn, with the next one begun there.
+    pub mmr_turns: u64,
     /// `pin::p_sys` calls (a compiled `RTI` or `RAISE`).
     pub sys_calls: u64,
     /// `pin::p_rom`: calls; of them those that left before the service (the dispatcher's loop

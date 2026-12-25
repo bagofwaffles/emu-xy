@@ -14,6 +14,7 @@
 //! `cycles()` may differ, by the amount the timing model documents (`docs/timing_model.md`). In
 //! the default one-cycle-per-instruction mode it counts as the interpreter counts it.
 
+mod ahead;
 mod block;
 pub mod codecache;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -237,6 +238,8 @@ pub struct Translator {
     cycles_total: u64,
     /// The turns the run in progress may go on with (`Cpu::run_turns`; none in a `run`).
     turns: cpu_api::Turns,
+    /// The state of a run ahead, and what it left for the next run (`ahead.rs`).
+    ahead: ahead::State,
     /// The timed translator's sixteenths of a cycle not yet whole (`charge_ticks`).
     tick_carry: u64,
     /// The memory-protection epoch the fetch checks' counts last followed (`fetch_sync`).
@@ -828,6 +831,15 @@ impl Translator {
         }
     }
 
+    /// Whether something looks at each instruction or block, so that a run is the interpreter's.
+    fn steps_only(&self) -> bool {
+        self.interp.hooks.insn.is_some()
+            || self.interp.hooks.block.is_some()
+            || self.interp.has_step_controller()
+            || self.interp.watching()
+            || self.interp.zero_skip_pending()
+    }
+
     /// What [`Self::mmr_status`] compares after an access: taken by a helper before it.
     pub(crate) fn mmr_mark(&self) -> MmrMark {
         MmrMark {
@@ -947,12 +959,14 @@ impl Translator {
                 lines: 0,
                 est: [0; 2],
                 turns: 0,
+                ahead: 0,
                 turn_step: 0,
                 turns_used: 0,
                 turns_begun: 0,
                 late: [0; 3],
             }),
             turns: cpu_api::Turns::default(),
+            ahead: ahead::State::default(),
             map: map::Map::default(),
             lines_used: false,
             neg_nodrop: std::env::var("EMU_XY_MAP_NEG").is_ok_and(|v| v == "nodrop"),
@@ -2022,6 +2036,12 @@ impl Translator {
     /// `Some` ends the run.
     fn run_tier0(&mut self, bus: &mut dyn Bus, id: u32, n: &mut u64) -> Option<(u64, Exit)> {
         self.stats.tier0_runs += 1;
+        self.enter_block(id, n);
+        self.run_insns(bus, id, 0, false, n)
+    }
+
+    /// The charges at block `id`'s entry, for the interpreter's run of it.
+    fn enter_block(&mut self, id: u32, n: &mut u64) {
         // The timed translator's fetch price, as translated code's entry check charges it.
         if self.timed.is_some() {
             self.fetch_sync();
@@ -2036,10 +2056,32 @@ impl Translator {
                 self.charge_ticks(t, n, true);
             }
         }
+    }
+
+    /// Block `id` from instruction `from` on, one by one on the interpreter, at the block's price:
+    /// tier 0's body, and with `compiled` what translated code does from there (`ahead.rs`): after
+    /// an MMR access it goes on in the block where `mmr_status` lets it.
+    fn run_insns(
+        &mut self,
+        bus: &mut dyn Bus,
+        id: u32,
+        from: usize,
+        compiled: bool,
+        n: &mut u64,
+    ) -> Option<(u64, Exit)> {
         let len = self.blocks[id as usize]
             .as_ref()
             .map_or(0, |b| b.insns.len());
-        for k in 0..len {
+        for k in from..len {
+            if self.ahead.on && self.insn_leaves(id, k) {
+                self.ahead.rest = Some(ahead::Rest {
+                    block: id,
+                    at: k,
+                    compiled,
+                    priced: 0,
+                });
+                return Some((*n, Exit::Budget));
+            }
             let b = self.blocks[id as usize].as_ref()?;
             // The timed translator's price of instruction `k` (`timed.rs`), before it runs, as
             // translated code counts CYCLES; its exit cost after.
@@ -2059,7 +2101,8 @@ impl Translator {
                 None => (0, None),
             };
             let d = &b.insns[k];
-            let (pc, next, native) = (d.pc, d.next, !d.slow);
+            let (pc, next, native, event) = (d.pc, d.next, !d.slow, d.event);
+            let start = *n;
             if cost != 0 {
                 charge_to(&mut self.interp, cost, n);
             }
@@ -2070,13 +2113,31 @@ impl Translator {
             self.interp.probe_store = None;
             self.interp.checked_stores = native;
             self.interp.progress = *n;
+            let mark = self.mmr_mark();
+            if compiled {
+                // As the helpers see it: the time before the instruction, and its cost.
+                self.interp.progress = start;
+                self.interp.timed_own = cost;
+            }
             self.interp.tick();
-            let r = self.interp.step_insn(bus, pc, &d.insn);
+            let r =
+                self.interp
+                    .step_insn(bus, pc, &self.blocks[id as usize].as_ref()?.insns[k].insn);
+            self.interp.timed_priced = 0;
             // Taken: the instruction's change of flow branched (a conditional branch not taken
             // at a loop bottom that loops back fell through).
             let taken = matches!(r, Ok(Ctl::Branch(_)));
             self.interp.checked_stores = false;
             self.take_priced(n);
+            if compiled {
+                self.as_compiled(
+                    bus,
+                    (pc, start, cost),
+                    (mark, event && k + 1 == len),
+                    r.is_err(),
+                    n,
+                );
+            }
             if let Some(exit) = self.finish_step(r, n) {
                 return Some(exit);
             }
@@ -2085,8 +2146,11 @@ impl Translator {
             // An MMR access (`turn_end`, slow or native) is a stop point of the turn-end rule;
             // the dispatcher must see it right after the instruction, as translated code does.
             let mut leave = self.interp.regs.pc != next || self.interp.turn_end;
+            if compiled {
+                leave |= self.flags_split();
+            }
             if native {
-                leave |= self.interp.probe_mmr && !self.interp.flat;
+                leave |= self.interp.probe_mmr && !self.interp.flat && !compiled;
                 if let Some((lo, hi)) = self.interp.probe_store.take() {
                     leave |= self.code_written(lo, hi.wrapping_sub(lo));
                 }
@@ -2559,7 +2623,10 @@ impl Translator {
 
     /// The running turn ended `n` cycles into the run: begin the next one (`Cpu::run_turns`),
     /// unless there is none or the bus wants the run to end here.
-    fn next_turn(&mut self, bus: &mut dyn Bus, n: u64) -> bool {
+    fn next_turn(&mut self, bus: &mut dyn Bus, n: u64, stop: bool) -> bool {
+        if self.ahead.on {
+            return self.next_stop(n, stop);
+        }
         if self.turns.left == 0 || bus.turns_over() || !self.turns.next(n) {
             return false;
         }
@@ -2578,7 +2645,7 @@ impl Translator {
             .timing
             .as_deref()
             .is_some_and(|t| t.ddr_dma_quiet());
-        if quiet && !bus.turns_over() {
+        if self.ahead.on || (quiet && !bus.turns_over()) {
             let room = timed::CAP.saturating_sub(remaining) / self.turns.step.max(1);
             self.ctx.turns = self.turns.left.min(room);
             self.ctx.turn_step = self.turns.step;
@@ -2591,7 +2658,9 @@ impl Translator {
         self.turns.advance(c.turns_used, c.turns_begun);
         self.turns.overran(c.late[0], c.late[1], c.late[2]);
         (c.turns_used, c.turns_begun, c.late) = (0, 0, [0; 3]);
-        self.interp.note_ddr_dma(0, self.turns.start_ns);
+        if !self.ahead.on {
+            self.interp.note_ddr_dma(0, self.turns.start_ns);
+        }
     }
 
     fn run_blocks(&mut self, bus: &mut dyn Bus, budget: Budget) -> (u64, Exit) {
@@ -2634,8 +2703,15 @@ impl Translator {
         let mut prev = 0usize;
         // The wait-loop fast-forward (`wait.rs`): looked at on a run's first dispatch, at
         // a block holding a proof, and on every dispatch while a witness runs.
-        self.wl.on = self.wl_enabled();
+        self.wl.on = self.wl_enabled() && !self.ahead.on;
         self.wl.retried = false;
+        if let Some(rest) = self.take_rest() {
+            if let Some(exit) = self.run_rest(bus, rest, &mut n) {
+                return exit;
+            }
+            stop = self.interp.turn_end;
+            prev = 2;
+        }
         loop {
             self.graveyard.clear();
             if self.jit.bytes > CODE_LIMIT || self.pin_full() {
@@ -2645,7 +2721,7 @@ impl Translator {
                 if !stop && self.slow_ops.is_some() {
                     self.stats.hard_ends += 1;
                 }
-                if !self.next_turn(bus, n) {
+                if !self.next_turn(bus, n, stop) {
                     return (n, Exit::Budget);
                 }
                 // The next turn, as a fresh run starts it.
@@ -2696,7 +2772,7 @@ impl Translator {
                         if self.slow_ops.is_some() {
                             self.stats.hard_ends += 1;
                         }
-                        if self.next_turn(bus, n) {
+                        if self.next_turn(bus, n, false) {
                             (soft, hard) = (self.turns.end, self.turns.end + over);
                             self.ctx.soft = soft;
                             self.interp.poll(bus);
@@ -2814,6 +2890,9 @@ impl Translator {
                 }
             }
             let Some(id) = id else {
+                if self.ahead.on && self.step_leaves(tail_of) {
+                    return (n, Exit::Budget);
+                }
                 if let Some(exit) = self.step_one(bus, pc, tail_of, &mut n) {
                     return exit;
                 }
@@ -2855,6 +2934,15 @@ impl Translator {
                     }
                     self.promote(id, false);
                 }
+            }
+            if self.ahead.on && pin_entry.is_none() {
+                // Compiled, but not in the pinned tier: its code cannot stop before an access.
+                if let Some(exit) = self.run_block_ahead(bus, id, &mut n) {
+                    return exit;
+                }
+                stop = self.interp.turn_end;
+                prev = 2;
+                continue;
             }
             let func = self.blocks[id as usize].as_ref().map_or(0, |b| b.func);
             // Translated code left on a dynamic target its table did not hold: put this block
@@ -2963,7 +3051,11 @@ impl Translator {
                     if s == pin::EXIT_DECLINE {
                         // A block in the pinned tier alone has no Cranelift function:
                         // the next dispatch runs it in tier 0 (and promotes it there in time).
-                        if self.interp.regs.pc == pc && mode == pin::MODE_FAST && func != 0 {
+                        if self.interp.regs.pc == pc
+                            && mode == pin::MODE_FAST
+                            && func != 0
+                            && !self.ahead.on
+                        {
                             // Run the block's Cranelift function from here, as if dispatched;
                             // the budget continues from the pinned code's.
                             self.lines_forget();
@@ -3034,6 +3126,7 @@ impl Translator {
                     }
                 }
                 EXIT_BUDGET | EXIT_EVENT | EXIT_STOP => {}
+                EXIT_EXC if self.ahead.rest.is_some() => return (n, Exit::Budget),
                 EXIT_EXC => {
                     if let Some(exit) = self.exc_exit(&mut n) {
                         return exit;
@@ -3136,6 +3229,7 @@ impl Cpu for Translator {
 
     fn reset(&mut self, entry: u32) {
         self.interp.reset(entry);
+        self.ahead = ahead::State::default();
         self.exc = None;
         self.halt = None;
         self.flush();
@@ -3149,13 +3243,7 @@ impl Cpu for Translator {
         // Per-instruction and per-block observation, a step controller (which acts before every
         // instruction) and data watchpoints (which stop after the instruction that touched one)
         // need the interpreter's step loop.
-        if self.interp.hooks.insn.is_some()
-            || self.interp.hooks.block.is_some()
-            || self.interp.has_step_controller()
-            || self.interp.watching()
-            || self.interp.zero_skip_pending()
-            || (self.interp.timing.is_some() && budget.instructions != u64::MAX)
-        {
+        if self.steps_only() || (self.interp.timing.is_some() && budget.instructions != u64::MAX) {
             self.stats.runs_interp += 1;
             // The interpreter's own pricing (the timed translator's static costs are its
             // dispatcher's).
@@ -3196,6 +3284,20 @@ impl Cpu for Translator {
         let r = self.run(bus, budget);
         *turns = std::mem::take(&mut self.turns);
         r
+    }
+
+    fn run_ahead(
+        &mut self,
+        bus: &mut dyn Bus,
+        cycles: u64,
+        overrun: u64,
+        turns: Option<cpu_api::Turns>,
+    ) -> Option<cpu_api::Ahead> {
+        self.lead(bus, cycles, overrun, turns)
+    }
+
+    fn leads(&self) -> bool {
+        self.may_lead()
     }
 
     fn joins_turns(&self) -> bool {
@@ -3321,6 +3423,10 @@ impl Cpu for Translator {
     fn invalidate(&mut self, start: u32, end: u32) {
         self.interp.note_written(start, end);
         self.invalidate_range(start, end);
+    }
+
+    fn counts_ddr_dma(&self) -> bool {
+        self.interp.counts_ddr_dma()
     }
 
     fn note_ddr_dma(&mut self, bytes: u64, now_ns: u64) {

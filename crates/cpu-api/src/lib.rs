@@ -31,7 +31,7 @@ pub mod step;
 pub mod trap;
 pub mod watch;
 
-pub use bus::{Bus, BusFault, IrqLines, RamWindow, Width};
+pub use bus::{Bus, BusFault, IrqLines, MmrWord, RamWindow, Width};
 pub use dcache::{CachedBus, DcacheAnswer, DcacheMode, DcacheModes, DcacheOp};
 pub use exc::{ExcCause, Exception};
 pub use hooks::{AccessKind, Hooks, MemAccess, MemHook, MmrEvent, MmrHook, PcHook, RepeatHook};
@@ -150,6 +150,25 @@ impl Turns {
     }
 }
 
+/// The entries of [`Ahead::cuts`].
+pub const AHEAD_CUTS: usize = 8;
+
+/// Where a core stopped that ran ahead of the others ([`Cpu::run_ahead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ahead {
+    /// The cycles it ran.
+    pub used: u64,
+    /// The cycles up to the last stop point of the turn-end rule it passed ([`Budget::overrun`]):
+    /// a turn whose budget ends there or before is over.
+    pub stop: u64,
+    /// The ends of blocks of code after that, in order, that are no stop points: a turn ends there
+    /// that has used up its overrun too. One that ended at none of them goes on from `used`.
+    pub cuts: [Option<u64>; AHEAD_CUTS],
+    /// [`Exit::Budget`] where it stopped by itself; otherwise how the turn that comes to `used`
+    /// ends.
+    pub exit: Exit,
+}
+
 /// Why the core stopped executing before its budget, or that it did not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -241,6 +260,32 @@ pub trait Cpu {
     /// machine does not work out what it could lend otherwise. The default is false.
     fn joins_turns(&self) -> bool {
         false
+    }
+
+    /// Whether [`Cpu::run_ahead`] may run anything: nothing outside the core looks at it between two
+    /// instructions (a debugger's trap, a hook). No core of a machine runs ahead beside one that
+    /// says no. The default is false.
+    fn leads(&self) -> bool {
+        false
+    }
+
+    /// Run up to `cycles` ahead of the machine's time, within the core and its RAM: the core stops
+    /// before the first instruction that needs anything else (a device, a service of the boot
+    /// ROM), or at the first stop point `cycles` or more on. Its next [`Cpu::run`] goes on from
+    /// there. The stop points on the way are reported as `overrun` has them, so that the caller can
+    /// tell which turn the core stands in, wherever the turns end (`docs/interfaces.md`, "A core
+    /// that runs ahead"). With `turns` the caller knows where they end up to `cycles`: the first at
+    /// `Turns::end`, and each `Turns::step` after the one before; `overrun` is their cap then.
+    /// `None`, with nothing run: it cannot now. The default never can.
+    fn run_ahead(
+        &mut self,
+        bus: &mut dyn Bus,
+        cycles: u64,
+        overrun: u64,
+        turns: Option<Turns>,
+    ) -> Option<Ahead> {
+        let _ = (bus, cycles, overrun, turns);
+        None
     }
 
     /// Whether every turn of this core only passes time until another core acts on what it waits
@@ -351,6 +396,13 @@ pub trait Cpu {
     /// does nothing.
     fn note_ddr_dma(&mut self, bytes: u64, now_ns: u64) {
         let _ = (bytes, now_ns);
+    }
+
+    /// Whether [`Cpu::note_ddr_dma`] does anything. A core that says no is spared the calls where
+    /// the machine passes many turns at once, and runs ahead of bytes not told yet. The default
+    /// is true.
+    fn counts_ddr_dma(&self) -> bool {
+        true
     }
 
     /// Whether the core keeps exact time on its data accesses (a timing model with the data

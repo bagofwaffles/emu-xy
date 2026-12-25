@@ -145,6 +145,8 @@ pub const CDETECT: u32 = 0x50;
 pub const BUSMODE: u32 = 0x80;
 pub const DBADDR: u32 = 0x88;
 pub const IDSTS: u32 = 0x8c;
+/// The bytes moved to or from the card (not modelled: reads as last written).
+pub const TCBCNT: u32 = 0x5c;
 pub const IDINTEN: u32 = 0x90;
 /// `BUSMODE.SWR`, the IDMAC software reset (self-clearing).
 pub const BUSMODE_SWR: u32 = 1 << 0;
@@ -1822,9 +1824,11 @@ impl Device for Rsi {
     /// A read of `ISTAT` is steady (W1, `docs/wait-loops.md`): HRM Table 33-38 (p. 1810, "Raw
     /// Interrupt Status Register") makes every field R/W1C, so a read clears nothing; the value
     /// changes only by a write of ones and by the controller's own completions, which this model
-    /// raises from its events and writes. The read touches no other state.
+    /// raises from its events and writes. The read touches no other state. The same holds of
+    /// `IDSTS` (Table 33-36: W1C bits and read-only ones) and of `TCBCNT` (a read-only count), which
+    /// the backing store serves.
     fn steady_read(&self, addr: u32, _width: Width) -> bool {
-        addr == MSI0_BASE + ISTAT
+        matches!(addr.wrapping_sub(MSI0_BASE), ISTAT | IDSTS | TCBCNT)
     }
 
     fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
@@ -2072,6 +2076,15 @@ mod tests {
         w32(&mut b, sec::GCTL, 1);
         w32(&mut b, sec::SCTL0 + 8 * SID, SCTL_SEN_IEN);
         (b, log, card)
+    }
+
+    #[test]
+    fn a_read_of_a_steady_register_changes_nothing() {
+        let (mut b, _log, _card) = setup(RsiConfig::default());
+        cmd(&mut b, 0, 0);
+        w32(&mut b, MSI0_BASE + TCBCNT, 0x200);
+        let regs = steady_regs(&mut b, DeviceId(1), MSI0_BASE, MSI0_BASE + 0x200);
+        assert_eq!(regs, [ISTAT, TCBCNT, IDSTS].map(|o| MSI0_BASE + o));
     }
 
     /// `adi_rsi_send_command` + the command-done poll; returns `(ISTAT, RESP0)`.

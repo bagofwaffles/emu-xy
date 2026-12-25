@@ -36,6 +36,7 @@ impl Default for Backing {
     }
 }
 
+#[inline]
 fn split(addr: u32) -> (usize, usize, usize) {
     (
         (addr >> (PAGE_BITS + DIR_BITS)) as usize,
@@ -64,11 +65,13 @@ impl Backing {
         self.len = 0;
     }
 
+    #[inline]
     fn page(&self, addr: u32) -> Option<&Page> {
         let (t, d, _) = split(addr);
         self.top[t].as_ref()?[d].as_deref()
     }
 
+    #[inline]
     fn page_mut(&mut self, addr: u32) -> &mut Page {
         let (t, d, _) = split(addr);
         let dir = self.top[t].get_or_insert_with(|| Box::new([const { None }; DIR]));
@@ -110,6 +113,40 @@ impl Backing {
             v = (v << 8) | u64::from(self.get(addr.wrapping_add(k as u32)));
         }
         v
+    }
+
+    /// [`Backing::read_le`] of four bytes: a register's word.
+    #[inline]
+    pub(crate) fn read_u32(&self, addr: u32) -> u32 {
+        let off = split(addr).2;
+        if !off.is_multiple_of(4) {
+            return self.read_le(addr, 4) as u32;
+        }
+        let Some(p) = self.page(addr) else {
+            return 0;
+        };
+        u32::from_le_bytes([
+            p.data[off],
+            p.data[off + 1],
+            p.data[off + 2],
+            p.data[off + 3],
+        ])
+    }
+
+    /// [`Backing::write_le`] of four bytes: a register's word.
+    #[inline]
+    pub(crate) fn write_u32(&mut self, addr: u32, value: u32) {
+        let off = split(addr).2;
+        if !off.is_multiple_of(4) {
+            return self.write_le(addr, 4, u64::from(value));
+        }
+        let p = self.page_mut(addr);
+        p.data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        let mask = 0xf << (off % 64);
+        let w = &mut p.present[off / 64];
+        let new = (mask & !*w).count_ones() as usize;
+        *w |= mask;
+        self.len += new;
     }
 
     /// Store the byte `b` at `addr`.
@@ -221,9 +258,16 @@ mod tests {
             let n = [1usize, 2, 4, 8][(next() % 4) as usize];
             if next() % 3 == 0 {
                 let v = next();
-                s.write_le(a, n, v);
+                if n == 4 && v & 1 != 0 {
+                    s.write_u32(a, v as u32);
+                } else {
+                    s.write_le(a, n, v);
+                }
                 r.write(a, n, v);
             } else {
+                if n == 4 {
+                    assert_eq!(u64::from(s.read_u32(a)), r.read(a, 4), "word {a:#x}");
+                }
                 assert_eq!(s.read_le(a, n), r.read(a, n), "read {a:#x}/{n}");
             }
         }

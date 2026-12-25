@@ -42,8 +42,8 @@ use crate::routines::{self, Next, Op};
 use crate::{in_rom, Outcome, RomStop, ENTRY_BOOT, ENTRY_RESET, RESUME, ROM_BASE, ROM_END};
 use cpu_api::snap::{SnapRead, SnapWrite};
 use cpu_api::{
-    Budget, Bus, Cpu, Exit, Hooks, Ivg, OwnRam, Regs, ServiceOutcome, StepController, TrapService,
-    TrapSlot, Traps, Turns, WatchHit, Watches,
+    Ahead, Budget, Bus, Cpu, Exit, Hooks, Ivg, OwnRam, Regs, ServiceOutcome, StepController,
+    TrapService, TrapSlot, Traps, Turns, WatchHit, Watches,
 };
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -290,8 +290,10 @@ impl RomCore {
         if let Some((_, open)) = self.shared.borrow_mut().prof.as_mut() {
             *open = None;
         }
+        // What a run ahead left begun is the inner core's to end, with no cycle left too.
+        let mut begun = self.trap && end == 0 && !in_rom(self.inner.regs().pc);
         loop {
-            if cycles >= end || insns >= budget.instructions {
+            if !std::mem::take(&mut begun) && cycles >= end || insns >= budget.instructions {
                 // (a turn that ends in a service is the run's last: only with exact timing does
                 // one take cycles)
                 return (cycles, Exit::Budget);
@@ -462,6 +464,34 @@ impl Cpu for RomCore {
         r
     }
 
+    /// Outside the ROM only: a service is not the core's own.
+    fn run_ahead(
+        &mut self,
+        bus: &mut dyn Bus,
+        cycles: u64,
+        overrun: u64,
+        turns: Option<Turns>,
+    ) -> Option<Ahead> {
+        if !self.trap || in_rom(self.inner.regs().pc) {
+            return None;
+        }
+        self.stop = None;
+        self.waiting = false;
+        let a = self.inner.run_ahead(bus, cycles, overrun, turns);
+        self.fold();
+        a.map(|a| match a.exit {
+            Exit::Breakpoint(pc) if in_rom(pc) => Ahead {
+                exit: Exit::Budget,
+                ..a
+            },
+            _ => a,
+        })
+    }
+
+    fn leads(&self) -> bool {
+        self.trap && self.inner.leads()
+    }
+
     fn joins_turns(&self) -> bool {
         self.trap && self.inner.joins_turns()
     }
@@ -475,8 +505,10 @@ impl Cpu for RomCore {
     fn skip_parked(&mut self, turns: u64, cycles: u64, start_ns: u64, step_ns: u64) {
         debug_assert!(self.waiting);
         self.model.add_services(turns);
-        for k in 0..turns {
-            self.inner.note_ddr_dma(0, start_ns + k * step_ns);
+        if self.inner.counts_ddr_dma() {
+            for k in 0..turns {
+                self.inner.note_ddr_dma(0, start_ns + k * step_ns);
+            }
         }
         self.inner.advance_idle(cycles);
     }
@@ -557,6 +589,10 @@ impl Cpu for RomCore {
 
     fn invalidate(&mut self, start: u32, end: u32) {
         self.inner.invalidate(start, end);
+    }
+
+    fn counts_ddr_dma(&self) -> bool {
+        self.inner.counts_ddr_dma()
     }
 
     fn note_ddr_dma(&mut self, bytes: u64, now_ns: u64) {

@@ -1261,16 +1261,7 @@ impl TimingModel {
         mpwen: bool,
         mmu: &Mmu,
     ) -> u64 {
-        let (apc, base, sum, end) = self.acc;
-        let (base, sum) = if apc == pc && at == end {
-            (base, sum)
-        } else {
-            (self.pipe.now.max(at), 0)
-        };
-        self.pipe.now = base;
-        self.cur.issue_at = base;
-        self.cur.mpwen = mpwen;
-        self.cur.load_data = None;
+        let (base, sum) = self.begin_access(pc, at, mpwen);
         let mut extra = self.access_cost(Access { addr, width, write }, false, mmu);
         if let Some(d) = self.cur.load_data.take() {
             // The load's result is first needed `slack` cycles after its issue (the block's
@@ -1282,6 +1273,28 @@ impl TimingModel {
             self.stats.charge(RuleId::DataCacheMiss, w);
             extra += w;
         }
+        self.end_access(pc, at, base, sum, extra);
+        extra
+    }
+
+    /// The issue time of the access at `pc`, and what the instruction's accesses before it cost.
+    #[inline]
+    fn begin_access(&mut self, pc: u32, at: u64, mpwen: bool) -> (u64, u64) {
+        let (apc, base, sum, end) = self.acc;
+        let (base, sum) = if apc == pc && at == end {
+            (base, sum)
+        } else {
+            (self.pipe.now.max(at), 0)
+        };
+        self.pipe.now = base;
+        self.cur.issue_at = base;
+        self.cur.mpwen = mpwen;
+        self.cur.load_data = None;
+        (base, sum)
+    }
+
+    #[inline]
+    fn end_access(&mut self, pc: u32, at: u64, base: u64, sum: u64, extra: u64) {
         self.pipe.now = self.pipe.now.max(base + sum + extra);
         self.acc = (pc, base, sum + extra, at + extra);
         self.stats.cycles += extra;
@@ -1291,7 +1304,6 @@ impl TimingModel {
         // `post` prices every access at the instruction's time.
         self.pipe.fills.retain(|f| f.end() > base);
         *self.fill_line = self.pipe.fills.last().map_or(u32::MAX, |f| f.line);
-        extra
     }
 
     /// The timed translator's estimate of a data access (`translate::timed`, without the data
@@ -1647,33 +1659,7 @@ impl TimingModel {
                         }
                     }
                 }
-                Region::SysMmr => {
-                    self.cur.mmr = true;
-                    if a.write {
-                        self.stats.mem.mmr_sys_writes += 1;
-                        self.pipe.mmr_write = Some(self.cur.issue_at);
-                        if self.cur.mpwen {
-                            let dma = (0x2007_c000..0x2008_e000).contains(&a.addr)
-                                || (0x200a_0000..0x200a_4000).contains(&a.addr);
-                            extra += self.charge(if dma {
-                                RuleId::MmrDmaWrite
-                            } else {
-                                RuleId::MmrSysWrite
-                            });
-                            self.pipe.last_mmr_write =
-                                Some((self.pipe.now + extra).saturating_sub(1));
-                        } else {
-                            extra += self.charge(RuleId::MmrSysWriteWait);
-                        }
-                    } else {
-                        self.stats.mem.mmr_sys_reads += 1;
-                        extra += self.charge(if (0x2000_4000..0x2000_5000).contains(&a.addr) {
-                            RuleId::MmrSecRead
-                        } else {
-                            RuleId::MmrSysRead
-                        });
-                    }
-                }
+                Region::SysMmr => extra += self.sys_mmr_cost(a.addr, a.write),
                 _ => {
                     #[cfg(feature = "timing-data")]
                     if !testset {
@@ -1684,6 +1670,54 @@ impl TimingModel {
                 }
             }
         }
+        extra
+    }
+
+    /// What an access to a system MMR adds ([`Self::access_cost`]).
+    #[inline]
+    fn sys_mmr_cost(&mut self, addr: u32, write: bool) -> u64 {
+        self.cur.mmr = true;
+        if !write {
+            self.stats.mem.mmr_sys_reads += 1;
+            return self.charge(if (0x2000_4000..0x2000_5000).contains(&addr) {
+                RuleId::MmrSecRead
+            } else {
+                RuleId::MmrSysRead
+            });
+        }
+        self.stats.mem.mmr_sys_writes += 1;
+        self.pipe.mmr_write = Some(self.cur.issue_at);
+        if !self.cur.mpwen {
+            return self.charge(RuleId::MmrSysWriteWait);
+        }
+        let dma = (0x2007_c000..0x2008_e000).contains(&addr)
+            || (0x200a_0000..0x200a_4000).contains(&addr);
+        let extra = self.charge(if dma {
+            RuleId::MmrDmaWrite
+        } else {
+            RuleId::MmrSysWrite
+        });
+        self.pipe.last_mmr_write = Some((self.pipe.now + extra).saturating_sub(1));
+        extra
+    }
+
+    /// [`Self::access`] of a word of a system MMR (`mem::Region::SysMmr`).
+    #[inline]
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn access_sys_mmr(
+        &mut self,
+        pc: u32,
+        at: u64,
+        addr: u32,
+        write: bool,
+        mpwen: bool,
+    ) -> u64 {
+        let (base, sum) = self.begin_access(pc, at, mpwen);
+        let extra = self.sys_mmr_cost(addr, write);
+        self.end_access(pc, at, base, sum, extra);
         extra
     }
 

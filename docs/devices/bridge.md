@@ -224,6 +224,8 @@ each race resolves as it does with 50 ns turns:
 While the slave waits in its boot ROM for the master's bytes the turn stays 50 ns, but the master
 runs many of them at once (`docs/interfaces.md`, "Turns run together"): the slave's turns do
 nothing until a byte arrives, and the quantum that sends one is the last of the run.
+With both cores at work each runs ahead on its own between its device accesses ("A core that runs
+ahead" there); what may reach a core through the bridge is in `OsBoard::is_closed`.
 
 ### Turn ends past the budget
 

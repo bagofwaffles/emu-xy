@@ -899,6 +899,13 @@ impl E<'_> {
             | u64::from(len) << 36
             | own.min(0xffff) << 40;
         self.a.mov_imm_x(1, desc);
+        // The sixteenths in the instruction's cost, past its whole cycles (in `desc`).
+        let ticks = match self.b.charge {
+            Some(t) if i == 0 => t.entry_ticks % 16,
+            _ => 0,
+        };
+        self.a
+            .mov_imm_x(4, u64::from(self.b.id) << 8 | i as u64 | ticks << 40);
         self.a.mov_imm_x(T0, self.stubs.p_mem);
         self.a.bl_abs(self.stubs.leaf);
         // A store may have changed the map (a CPLB register): its pointer from the context.
@@ -923,6 +930,18 @@ impl E<'_> {
         let after = self.after;
         self.a.b(after);
         self.a.bind(leave);
+        if self.b.charge.is_some() {
+            // The access ended the turn, and the next one of the run has begun
+            // (`turn_after_mmr`): on at the next instruction as a block's start.
+            let ended = self.a.label();
+            self.a.tb(false, 0, 61, ended);
+            self.lean_rest(m, ptr)?;
+            let a = self.refund(i, false);
+            self.bud_add(a);
+            self.go_static(d.next);
+            self.a.set_tag(cat::PROBE);
+            self.a.bind(ended);
+        }
         let exc = self.a.label();
         self.a.tb(false, 0, 62, exc);
         // After the instruction: complete it, then the event exit at the next instruction (the
@@ -1315,8 +1334,12 @@ impl E<'_> {
     /// exit has it): begin the next turn of the run ([`super::PinTier::turn_stub`]) and go on at
     /// `on`, if there is one. An untimed run has no turns to go on with.
     fn next_turn(&mut self, on: Label) {
+        self.next_turn_at(self.stubs.turn, on);
+    }
+
+    fn next_turn_at(&mut self, stub: u64, on: Label) {
         if self.b.charge.is_some() {
-            self.a.bl_abs(self.stubs.turn);
+            self.a.bl_abs(stub);
             self.a.cb(false, true, T0, on);
         }
     }
@@ -1343,7 +1366,7 @@ impl E<'_> {
         self.a.tb(false, T0, 63, body);
         self.bud_add(n);
         let entry = self.entry;
-        self.next_turn(entry);
+        self.next_turn_at(self.stubs.turn_hard, entry);
         self.leave(self.b.start, EXIT_BUDGET);
         self.a.cold(was);
     }
@@ -1368,7 +1391,7 @@ impl E<'_> {
         self.a
             .mem_imm(Mem::StrW, LCREG, REGS, rgo(offset_of!(Regs, lc), u));
         let entry = self.entry;
-        self.next_turn(entry);
+        self.next_turn_at(self.stubs.turn_hard, entry);
         self.leave(self.b.start, EXIT_BUDGET);
         self.a.cold(was);
     }

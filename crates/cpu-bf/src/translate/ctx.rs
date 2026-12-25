@@ -159,6 +159,8 @@ pub struct Ctx {
     /// it leaves there, as in a single run), and one turn's cycles ([`Self::turn_step`]). A
     /// helper whose access ends the run of turns clears it.
     pub turns: u64,
+    /// The core runs ahead (`Cpu::run_ahead`): a turn that ends at the hard budget ends the run.
+    pub ahead: u64,
     pub turn_step: u64,
     /// What it did with them since the entry: the turns gone by, those it began, and those that
     /// ran past their end: how many, by how many cycles in all, and the most (`pin::turn_stub`).

@@ -418,6 +418,12 @@ impl Device for Gpio {
         }
     }
 
+    /// `PORT_DATA` (W1, `docs/wait-loops.md`): HRM Table 20-8 gives the pins' state and no side
+    /// effect of a read; the value changes by a write to the port or an input event only.
+    fn steady_read(&self, addr: u32, _width: Width) -> bool {
+        addr & (PORT_STRIDE - 1) == DATA
+    }
+
     fn read(&mut self, ctx: &mut DeviceCtx<'_>, addr: u32, _width: Width) -> MmrRead {
         let p = ((addr - PORT_BASE) / PORT_STRIDE) as usize;
         let v = match addr & (PORT_STRIDE - 1) {
@@ -625,6 +631,9 @@ mod tests {
         b.fire(gpio, Gpio::input_token(PORT_A, 0x40, false, l));
         assert_eq!(r32(&mut b, reg(PORT_A, DATA)), 0x4);
         assert_eq!(model_lines(&log), ["bridge pa6 high", "bridge pa6 low"]);
+        let ports = [PORT_A, PORT_A + 1, PORT_C].map(|p| reg(p, DATA));
+        let end = reg(PORT_C, 0) + PORT_STRIDE;
+        assert_eq!(steady_regs(&mut b, gpio, reg(PORT_A, 0), end), ports);
         let mut s = Vec::new();
         b.device(gpio).snapshot(&mut s).unwrap();
         let mut g2 = Gpio::new([0; 3]);

@@ -236,3 +236,5 @@ the `schedule:` and report md5s are the test.
 | Device | Register | HRM | Why the read is steady |
 | --- | --- | --- | --- |
 | `devices::rsi` (MSI0) | `ISTAT` | Table 33-38, p. 1810, "Raw Interrupt Status Register" | every field R/W1C: a read clears nothing; the value moves only on a write of ones and on the controller's completions (events) |
+| `devices::rsi` (MSI0) | `IDSTS`, `TCBCNT` | Table 33-36; the card byte count | W1C and read-only bits, a read-only count: a read clears nothing |
+| `devices::gpio` | `PORT_DATA` | Table 20-8 | the pins' state: it changes by a write to the port or an input event only |

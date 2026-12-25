@@ -89,3 +89,25 @@ pub fn run_events(b: &mut SystemBus, until_ns: u64) {
     }
     b.timeline_mut().set_now(until_ns);
 }
+
+/// The word registers of `id` from `base` up to `end` whose reads it calls steady
+/// (`Device::steady_read`). Panics unless each reads the same twice and leaves the bus and its
+/// devices as they were.
+pub fn steady_regs(b: &mut SystemBus, id: DeviceId, base: u32, end: u32) -> Vec<u32> {
+    let state = |b: &SystemBus| {
+        let mut v = Vec::new();
+        b.snapshot(&mut v).expect("snapshot");
+        v
+    };
+    let steady: Vec<u32> = (base..end)
+        .step_by(4)
+        .filter(|&a| b.device(id).steady_read(a, Width::B4))
+        .collect();
+    for &a in &steady {
+        let before = state(b);
+        let v = r32(b, a);
+        assert!(state(b) == before, "{a:#x}: a read changed something");
+        assert_eq!(r32(b, a), v, "{a:#x}");
+    }
+    steady
+}

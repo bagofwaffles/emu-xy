@@ -58,6 +58,9 @@ pub struct SpiLink {
     /// fine-window policy reads it). Not in the link's snapshot: the master's restore sets it
     /// from its own `burst`, which is.
     burst_pending: bool,
+    /// Whether the master controller holds back a transfer it would start as soon as the slave's
+    /// flow control lets it. Not state: a restore takes it to.
+    master_waits: bool,
     /// The slave controller's `SPI_RDY` output while it drives one (EN, slave, `CTL.FCEN`),
     /// published by the slave after every change of its FIFOs or control. Snapshotted by the slave
     /// controller after the link (`snapshot_fc`), not in `SPIL`.
@@ -147,6 +150,12 @@ impl SpiLink {
     /// Returns the words and how many came from the slave.
     pub fn take_s2m(&mut self, n: usize) -> (Vec<u32>, usize) {
         let mut v = Vec::with_capacity(n);
+        let taken = self.take_s2m_into(n, &mut v);
+        (v, taken)
+    }
+
+    /// [`SpiLink::take_s2m`], the words added to `v`.
+    pub fn take_s2m_into(&mut self, n: usize, v: &mut Vec<u32>) -> usize {
         let mut taken = 0;
         for _ in 0..n {
             match self.s2m.pop_front() {
@@ -158,7 +167,7 @@ impl SpiLink {
             }
         }
         self.words_s2m += taken as u64;
-        (v, taken)
+        taken
     }
 
     /// Words the slave supplied that are still queued.
@@ -167,7 +176,7 @@ impl SpiLink {
     }
 
     /// The slave queues words for the master's clocks.
-    pub fn supply_s2m(&mut self, words: &[u32]) {
+    pub fn supply_s2m(&mut self, words: impl IntoIterator<Item = u32>) {
         self.s2m.extend(words);
     }
 
@@ -178,8 +187,15 @@ impl SpiLink {
 
     /// The slave takes up to `n` of the master's words.
     pub fn take_m2s(&mut self, n: usize) -> Vec<u32> {
+        let mut v = Vec::new();
+        self.take_m2s_into(n, &mut v);
+        v
+    }
+
+    /// [`SpiLink::take_m2s`], the words added to `v`.
+    pub fn take_m2s_into(&mut self, n: usize, v: &mut Vec<u32>) {
         let k = n.min(self.m2s.len());
-        self.m2s.drain(..k).collect()
+        v.extend(self.m2s.drain(..k));
     }
 
     /// Whether the master controller has a burst in flight (scheduled, not yet complete).
@@ -190,6 +206,16 @@ impl SpiLink {
     /// The master controller's burst started (`true`) or completed.
     pub fn set_burst_pending(&mut self, on: bool) {
         self.burst_pending = on;
+    }
+
+    /// Whether the slave's flow control letting the master go on would start a transfer.
+    pub fn master_waits(&self) -> bool {
+        self.master_waits
+    }
+
+    /// The master controller's flow control holds a transfer back (`true`), or none.
+    pub fn set_master_waits(&mut self, on: bool) {
+        self.master_waits = on;
     }
 
     /// Words the master clocked that the slave controller has not taken yet.

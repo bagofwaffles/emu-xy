@@ -995,8 +995,10 @@ fn dma_burst_stops_after_the_word_in_flight() {
     assert_eq!(t0 % 1_000, 0, "on a quantum boundary");
     m.run_until(t0 + 1_000);
     slave_ready(&mut m, false);
+    assert!(!link.borrow().master_waits(), "a word in flight");
     m.run_until(t0 + 20_000);
     assert!(!link.borrow().burst_pending(), "the cut burst ended");
+    assert!(link.borrow().master_waits(), "the rest is held back");
     assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 2, "one done, one in flight");
     assert_eq!(r(&mut m, S, SPI2 + spi::RWCR), 2);
     assert_eq!(ram(&mut m, S, HDR_RX, 2), sent[..2]);
@@ -1008,6 +1010,7 @@ fn dma_burst_stops_after_the_word_in_flight() {
     step(&mut m, &log, "ready again");
     assert_eq!(r(&mut m, M, SPI0 + spi::TWCR), 8);
     assert_eq!(ram(&mut m, S, HDR_RX, 8), sent);
+    assert!(!link.borrow().master_waits(), "all sent");
     assert_eq!(r(&mut m, S, dma::reg(9, dma::STAT)), dma::STAT_IRQDONE);
     let bursts: Vec<String> = log
         .borrow()

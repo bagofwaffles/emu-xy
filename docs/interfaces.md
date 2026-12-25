@@ -165,6 +165,11 @@ pub trait Bus {
   recorded reads again for the trace hook and the backing-store audit, not for the devices.
   `SystemBus` implements them (`bus/src/steady.rs`); `EMU_XY_WAITLOOPS_VERIFY=1` makes it check
   every declared read against the device's snapshot.
+- `mmr_word(elapsed, addr, store) -> Result<MmrWord, BusFault>`: a load or store of an aligned MMR
+  word with what a core does around it (`elapse` before, `poll_irq` after). The default makes these
+  calls; `SystemBus` does them at once, with what its claims and tables say of the register kept
+  from the last access (`SystemBus::reg_info`, a cache emptied when one of them changes).
+- `reads_ahead(addr) -> bool` (default `false`): "A core that runs ahead", below.
 - Notifications (`DeviceCtx::notify`) are delivered depth-first: a notification posted while one
   is being delivered is delivered before the rest of the queue, the order nested calls would log
   things in (a DMA completion's handlers before its interrupt line).
@@ -353,11 +358,59 @@ it. The guest cannot tell: the turns are the same turns, with the same ends.
   a number only inside a fine window whose end does not move (`QuantumPolicy::steady_quanta`),
   up to the run's limit, and none while a hook, a report, a profile, the cache checker or a log
   looks at each quantum. A step, a breakpoint's resumed quantum and a solo quantum are never
-  joined. `EMU_XY_TURNS=off` turns it off, for comparisons.
+  joined. `EMU_XY_TURNS=off` turns it off, and the runs ahead below, for comparisons.
 
 Tests: `bus/tests/join_turns.rs` (random programs and each kind of access, together against one by
 one), `cpu-bf/tests/run_turns.rs` (the timed translator and the ROM core, snapshots compared), the
 board's `steady_quanta...` and `quanta_run_together...`.
+
+### A core that runs ahead
+
+With both cores at work no quanta can be run together, and most of a fine window is then the entry
+and exit of 20-cycle turns in which a core does nothing but compute in its own RAM. Before a fine
+quantum the board may let the cores run ahead of the machine's time (`Machine::run_ahead(until,
+same, closed)`): each up to the first thing that reaches outside it. The guest cannot tell: nothing
+outside a core sees what it does in its RAM, and what it does next is done in the turn that comes to
+that place, as without.
+
+- `Cpu::run_ahead(bus, cycles, overrun, turns)` runs within the core and its RAM. It stops before
+  the first instruction that may reach anything else (a store to a device, a read the bus does not
+  allow, a service of the boot ROM), with nothing of the instruction done or charged; the next
+  `Cpu::run` goes on from there. `Cpu::leads()` says whether a core can now: not with a debugger's
+  trap, a hook on instructions or a data watchpoint. No core runs ahead beside one that cannot.
+- How far is safe: no further than the next due event, less three quanta. Up to there only another
+  core's access can act on this one. So a core runs up to the time that the other running cores have
+  come to without doing anything (they may be ahead themselves), or, if `closed` says that no access
+  of another core can reach it before the next due event, on alone. The OS board works that out
+  from the bridge (`OsBoard::is_closed`): the wires' edges masked in the core's PINT, no flow
+  control that a wire would release, no burst to or from its SPI. A core closes and opens itself by
+  its own device accesses only, and it stops before those.
+- `Bus::reads_ahead(addr)` allows a read of an MMR ahead of time to a core that was given its turns
+  (below): a register no device claims, or one whose read is steady (`Device::steady_read`). A core
+  that runs on alone stops before every access: another core's access can change a pin by then, and
+  whether the read ends its turn is not known. A device reached without that leave is a panic.
+- The turns are still the schedule: where each ends decides when the next access is made. The core
+  passes many turns' ends in one run and reports them (`cpu_api::Ahead`): the last stop point of the
+  turn-end rule (a turn whose budget ends there or before is over), and the places after it where
+  only a turn at its cap ends (`Ahead::cuts`): a block's end that is no stop point.
+  `Machine::quantum` compares each turn's budget with them: the turn is over there, or it is the
+  one that goes on from where the core stands. Where the turns up to the limit are known (no other
+  core did anything) they are given to the core and it ends them itself; that is only up to
+  `same`, the end of the fine window, because the quantum changes there without any access.
+- While every running core is ahead or parked, quanta pass with nothing run (`turns_room`).
+- A run that ends by its own condition (`until` of `OsBoard::run`) goes on, with no new run ahead,
+  to the first quantum end at which no core is ahead; one that ends at a time ends there: no core
+  runs ahead of it. A snapshot is taken at such an end.
+
+Two limits. If one core halts or stops at a fault for good, the run is over, and the other core may
+be found up to a run ahead later than it would be. If the master asks for a reset of the chip
+(`RCU0_CTL.SYSRST`), RAM that the reset keeps may hold what the slave did ahead, at most up to the
+next due event. `EMU_XY_TURNS=off` turns runs ahead off with the joined turns, and both are then as
+the turns have them.
+
+Tests: `bus/tests/run_ahead.rs` (random programs and each kind of access, ahead against in turns),
+`cpu-bf/tests/run_ahead.rs` (random code on the timed translator, with interrupts and RAM written by
+events), the board's `a_core_is_closed_when_nothing_of_the_bridge_reaches_it`.
 
 ## Determinism rules, all layers
 

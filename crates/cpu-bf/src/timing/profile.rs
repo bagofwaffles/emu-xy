@@ -77,6 +77,7 @@ impl Default for Stats {
 }
 
 impl Stats {
+    #[inline]
     pub fn charge(&mut self, rule: RuleId, cycles: u64) {
         self.rule_hits[rule as usize] += 1;
         self.rule_cycles[rule as usize] += cycles;

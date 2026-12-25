@@ -490,6 +490,44 @@ holds) and accounts them after it. It lends none when the bus says the run is ov
 (`Bus::turns_over`) or while the timing model has DMA traffic to decay at each turn's start; a
 helper whose access ends the run takes back what is left (`drain_timed`).
 
+An MMR access that ends the turn does the same in its helper (`pin::turn_after_mmr`): it begins the
+next turn, polls the interrupt lines as a turn's start does, and the code goes on at the next
+instruction as at a block's start. The access itself, when it is a word of a system MMR in
+supervisor mode, takes a short path (`pin::sys_mmr`, `Interp::sys_mmr_word`, `Bus::mmr_word`): the
+steps of the general one without those such an access cannot need.
+
+### Running ahead
+
+`Translator::lead` (`translate/ahead.rs`) is `Cpu::run_ahead` ([interfaces.md](interfaces.md), "A
+core that runs ahead"). The run is an ordinary one in the pinned tier. When the caller does not give
+the turns it has turns of one cycle, so that each place where a turn could end is seen; the pinned
+code's turn stub passes them all at once (`Ctx::ahead`).
+
+- **Where it stops.** A plain access that is not to RAM leaves pinned code for `p_mem` anyway: there
+  the run asks `leaves`, and stops before the access unless the bus allows it. The call-outs ask by
+  the plan's addresses or, where it does not give them, by the pointer registers. Other blocks run
+  instruction by instruction.
+- **The rest of a block.** The stop can be inside a block, whose price is one for the whole. What is
+  left (`Rest`) runs first in the next run, instruction by instruction, at the block's price and with
+  the exits its compiled code has. A turn that goes on from there may have no cycle left; the rest is
+  still its own.
+- **An MMR read inside a block** ends a turn whose cycles were used up before it, and the dispatcher
+  then begins a block after it; another turn goes on in the block, and the two can cost different
+  cycles ("Static costs"). So only a run that knows its turns makes one.
+- **Events.** A turn that begins where the last one ended takes a pending event first; one that goes
+  on in a block does not see it. A `Rest` that begins where a turn may have ended gives way to a
+  pending event (`take_rest`): none was there when the turn that goes on began.
+- **Known limit: one instruction with two outside accesses.** A wide instruction can access cacheable
+  DDR or L2 with one slot and an MMR or a window with the other. Pinned code prices the first access
+  before it leaves for the second, and the second's time includes that price. When the run stops
+  between the two, the interpreter makes the second in the next run, and its time does not include
+  the first's price: the device sees it earlier by up to that price (71 cycles for a miss). The
+  cycles charged are the same. The same happens without a run ahead when the page of the first access
+  is not in the map yet.
+- **Known limit: the exit of a slow branch.** Pinned code does not charge the exit of a branch it
+  leaves to the interpreter (`RTX`, or a loop setup that skips its loop), the other tiers do. So
+  which tier runs it shows in the cycles, in turns too.
+
 ## Wait loops
 
 The dispatcher fast-forwards guest loops in a proven steady state: at a run's first dispatch it

@@ -335,6 +335,7 @@ impl DeviceCtx<'_> {
 
     /// [`DeviceCtx::log`] of a formatted line, formatted only when a hook is installed and
     /// into a buffer the bus keeps, so that a line costs no allocation.
+    #[inline]
     pub fn log_fmt(&mut self, args: std::fmt::Arguments<'_>) {
         self.shared.touch();
         let sh = &mut *self.shared;
@@ -347,11 +348,13 @@ impl DeviceCtx<'_> {
 
     /// Read a word from the MMR backing store (another register's last-written value, as
     /// the reference's `memWord` does for registers it does not model).
+    #[inline]
     pub fn backing_u32(&self, addr: u32) -> u32 {
         self.shared.backing_read(addr, Width::B4) as u32
     }
 
     /// Write a word to the MMR backing store.
+    #[inline]
     pub fn set_backing_u32(&mut self, addr: u32, value: u32) {
         self.shared.touch();
         self.shared.backing_write(addr, Width::B4, u64::from(value));

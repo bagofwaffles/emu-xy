@@ -120,7 +120,6 @@ impl RamView {
 
     /// Whether one window (a writable one for `write`) holds `addr..addr + n` entirely: an
     /// access there takes the host pointer, not the bus.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn holds(&self, addr: u32, n: u32, write: bool) -> bool {
         self.wins[..self.live].iter().any(|w| {
             addr >= w.base()
