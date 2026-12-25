@@ -376,7 +376,8 @@ function (HRM 36-64, 36-97), so it has no such check.
   copies the bytes and advances `pSource`.
   - Every 16-byte header goes to `pHeader`.
   - Every payload goes to its block's address.
-- **FILL blocks** are filled by the kernel itself.
+- **FILL blocks** are filled by the kernel itself, RAM in runs of up to 64 KiB
+  (`Bus::write_plain_run`), other addresses word by word, with the same result (`kernel.rs`).
 - **IGNORE blocks with a payload**: the kernel advances `pSource` past it.
 - **After FINAL**:
   - `RCU0_SVECT0` = the FINAL address;

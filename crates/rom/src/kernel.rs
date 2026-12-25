@@ -510,14 +510,24 @@ impl Kernel {
 
 /// Fill `count` bytes at `addr` with the bytes of `word` (little-endian) in order.
 fn fill(bus: &mut dyn Bus, addr: u32, count: u32, word: u32) -> Result<(), StopReason> {
+    /// The most bytes given to the bus at once, a whole number of words: a fill can be megabytes.
+    const PART: usize = 1 << 16;
     let w = word.to_le_bytes();
-    // RAM in one step where the bus can (`Bus::write_plain_run`): the loop's bytes, the word
-    // repeated, the first write a word when there is one.
-    let run: Vec<u8> = (0..count as usize).map(|j| w[j & 3]).collect();
-    if bus.write_plain_run(addr, &run, if count >= 4 { 4 } else { 1 }) {
-        return Ok(());
-    }
+    // RAM in runs where the bus can (`Bus::write_plain_run`): the loop's bytes, the word
+    // repeated, the first write a word when there is one. Each run goes on where the last ended.
+    let mut run = w.repeat((count as usize).min(PART).div_ceil(4));
     let mut k = 0u32;
+    while k < count {
+        run.truncate((count - k) as usize);
+        if !bus.write_plain_run(
+            addr.wrapping_add(k),
+            &run,
+            if run.len() >= 4 { 4 } else { 1 },
+        ) {
+            break;
+        }
+        k += run.len() as u32;
+    }
     while k < count {
         let a = addr.wrapping_add(k);
         if count - k >= 4 {
@@ -574,4 +584,55 @@ fn copy_mem(bus: &mut dyn Bus, dst: u32, src: u32, n: u32) -> Result<(), StopRea
         write_bytes(bus, at, &chunk)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bus::{CoreId, MemoryMap, SystemBus};
+
+    /// A fill gives RAM the word's bytes, and leaves the bus as the writes it stands for, over the
+    /// parts it is made in too; past the end of RAM it stops at the first write that fails.
+    #[test]
+    fn a_fill_is_the_words_writes() {
+        let base = 0x8000_0000;
+        let bus = || SystemBus::new(CoreId(0), MemoryMap::bf703_with_ddr(0x3_0000));
+        for (at, count) in [
+            (0u32, 0u32),
+            (4, 3),
+            (0, 4),
+            (3, 9),
+            (8, 0x1_0000),
+            (0, 0x1_0001),
+            (2, 0x2_0007),
+            (0x2_fff0, 0x10),
+            (0x2_0000, 0x1_0001),
+            (0x1_0000, 0x2_0010),
+        ] {
+            let word = 0x4433_2211u32;
+            let (mut x, mut y) = (bus(), bus());
+            let made = fill(&mut x, base + at, count, word);
+            let mut k = 0;
+            let mut want = Ok(());
+            while k < count && want.is_ok() {
+                let (w, n) = if count - k >= 4 {
+                    (Width::B4, 4)
+                } else {
+                    (Width::B1, 1)
+                };
+                let v = u64::from(word >> (8 * (k & 3)));
+                want = y.write(base + at + k, w, v & w.mask()).map_err(bus_err);
+                k += n;
+            }
+            assert_eq!(
+                format!("{made:?}"),
+                format!("{want:?}"),
+                "{at:#x}, {count:#x}"
+            );
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            x.snapshot(&mut a).unwrap();
+            y.snapshot(&mut b).unwrap();
+            assert!(a == b, "{at:#x}, {count:#x}");
+        }
+    }
 }
