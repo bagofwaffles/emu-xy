@@ -38,6 +38,20 @@
 //!
 //! An empty is not a 8 MiB write: each fill that makes a byte non-zero appends its index to a
 //! dirty list, and a clear zeroes the listed bytes.
+//!
+//! **The line map** ([`Lines`]) is the same map one byte per 32-byte line, for the pinned tier's
+//! code under the timed translator's estimate. A line's byte has `R` or `W` only while its
+//! page's byte allows that access and, on a priced page ([`E`]), while the model's recent-line
+//! table holds the line: so one load answers both questions on the hit path (an access allowed,
+//! at the hit price). It is a cache of the two: a zero byte is always right, and the code's cold
+//! path (`pin::PinTier::line_stub`) asks the page map and the table and fills it. Whatever takes
+//! a grant from the page map ([`Map::flush`], [`Map::drop_stores`]) or a line from the table
+//! (`TimingModel::estimate_line`, the cold path itself, Cranelift's code) takes the line's bits
+//! too; a table that starts empty is attached again, which empties the map
+//! (`Translator::lines_sync`).
+
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::Arc;
 
 use super::ctx::Ctx;
 
@@ -65,7 +79,62 @@ pub const B: u8 = 32;
 /// tests and updates on its hit path.
 pub const E: u8 = 16;
 
+/// A guest line, as the recent-line table's: 32 bytes.
+pub const LINE_SHIFT: u32 = 5;
+/// Lines per page, and per mode.
+const PAGE_LINES: usize = 1 << (PAGE_SHIFT - LINE_SHIFT);
+const LINES: usize = 1 << (32 - LINE_SHIFT);
+
+/// The line map (module comment): supervisor lines, then user lines. Shared by the page map and
+/// the timing model, which each clear what they take back; translated code reaches it through
+/// `Ctx::lines` and `Ctx::pin_map`.
+pub struct Lines(Box<[AtomicU8]>);
+
+impl Lines {
+    fn new() -> Lines {
+        // Zeroed by the allocator, so only the host pages a fill touched are ever backed.
+        let b = vec![0u8; 2 * LINES].into_boxed_slice();
+        // SAFETY: `AtomicU8` has the size, alignment and bit validity of `u8`; the box's
+        // ownership passes through the pointer once.
+        #[allow(unsafe_code)]
+        let b = unsafe { Box::from_raw(Box::into_raw(b) as *mut [AtomicU8]) };
+        Lines(b)
+    }
+
+    fn table(&self, sup: bool) -> usize {
+        self.0.as_ptr() as usize + if sup { 0 } else { LINES }
+    }
+
+    /// The recent-line table no longer holds `line` (`u32::MAX`: it held none).
+    #[inline]
+    pub fn forget(&self, line: u32) {
+        let i = line as usize;
+        if i < LINES {
+            self.0[i].store(0, Relaxed);
+            self.0[LINES + i].store(0, Relaxed);
+        }
+    }
+
+    /// Take `bits` from the lines of page `i` (an index into [`Map`]'s bytes).
+    fn clear(&self, i: usize, bits: u8) {
+        for b in &self.0[i * PAGE_LINES..(i + 1) * PAGE_LINES] {
+            let v = b.load(Relaxed);
+            if v & bits != 0 {
+                b.store(v & !bits, Relaxed);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Lines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lines")
+    }
+}
+
 pub struct Map {
+    /// The line map, while the pinned tier's code reads it (`Translator::lines_sync`).
+    lines: Option<Arc<Lines>>,
     /// Supervisor pages then user pages. Never resized: translated code reaches it through
     /// `Ctx::map`. Zero-initialised by the allocator, so only the host pages a fill touched
     /// are ever backed.
@@ -83,6 +152,7 @@ pub struct Map {
 impl Default for Map {
     fn default() -> Self {
         Map {
+            lines: None,
             bytes: vec![0; 2 * PAGES].into_boxed_slice(),
             dirty: Vec::new(),
             mmu_epoch: 0,
@@ -107,9 +177,84 @@ impl Map {
         self.bytes.as_ptr() as usize + Self::base(sup)
     }
 
-    /// Point `ctx` at the mode's map.
+    /// The address of the map the pinned tier's code reads in the mode, for `Ctx::pin_map`: the
+    /// line map when there is one.
+    pub fn pin_table(&self, sup: bool) -> usize {
+        self.lines
+            .as_ref()
+            .map_or_else(|| self.table(sup), |l| l.table(sup))
+    }
+
+    /// Point `ctx` at the mode's maps.
     pub fn select(&self, ctx: &mut Ctx, sup: bool) {
         ctx.map = self.table(sup);
+        ctx.pin_map = self.pin_table(sup);
+    }
+
+    /// The line map, made and empty.
+    pub fn attach_lines(&mut self) -> Arc<Lines> {
+        self.flush();
+        Arc::clone(self.lines.get_or_insert_with(|| Arc::new(Lines::new())))
+    }
+
+    /// Drop the line map: pinned code reads the page map again.
+    pub fn detach_lines(&mut self) {
+        self.flush();
+        self.lines = None;
+    }
+
+    /// Whether `lines` is this map's line map.
+    pub fn attached(&self, lines: Option<&Arc<Lines>>) -> bool {
+        matches!((&self.lines, lines), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// The line map's address, for `Ctx::lines`.
+    pub fn lines_base(&self) -> usize {
+        self.lines.as_ref().map_or(0, |l| l.table(true))
+    }
+
+    /// Tests: every bit of the line map is one the page map and the recent-line table (`held`)
+    /// allow. The number of lines with a bit, or the first that is wrong. Reads the pages
+    /// granted since the last clear, with `all` the whole map.
+    pub fn check_lines(&self, all: bool, held: &dyn Fn(u32) -> bool) -> Result<usize, String> {
+        let Some(l) = self.lines.as_ref() else {
+            return Ok(0);
+        };
+        let mut n = 0;
+        let mut pages: Vec<usize> = if all {
+            (0..self.bytes.len()).collect()
+        } else {
+            self.dirty.iter().map(|&i| i as usize).collect()
+        };
+        pages.sort_unstable();
+        pages.dedup();
+        for i in pages
+            .iter()
+            .flat_map(|p| p * PAGE_LINES..(p + 1) * PAGE_LINES)
+        {
+            let b = l.0[i].load(Relaxed);
+            if b == 0 {
+                continue;
+            }
+            n += 1;
+            let page = self.bytes[i / PAGE_LINES];
+            let last = i % PAGE_LINES == PAGE_LINES - 1;
+            let inside = if last { 0 } else { (page >> 2) & (R | W) };
+            let line = (i % LINES) as u32;
+            let bits = b & (R | W);
+            if bits & !(page & (R | W) | inside) != 0
+                || (b ^ page) & E != 0
+                || (page & E != 0 && !held(line))
+            {
+                return Err(format!(
+                    "line {:#010x} ({}): {b:#x}, its page {page:#x}, in the table {}",
+                    line << LINE_SHIFT,
+                    if i < LINES { "supervisor" } else { "user" },
+                    held(line)
+                ));
+            }
+        }
+        Ok(n)
     }
 
     /// Whether any bit may be set.
@@ -120,6 +265,9 @@ impl Map {
     pub fn flush(&mut self) {
         for i in self.dirty.drain(..) {
             self.bytes[i as usize] = 0;
+            if let Some(l) = self.lines.as_ref() {
+                l.clear(i as usize, !0);
+            }
         }
     }
 
@@ -166,7 +314,13 @@ impl Map {
         let hi = (last << 2) | 3;
         for p in lo..=hi {
             for sup in [true, false] {
-                self.bytes[Self::base(sup) + p as usize] &= !(W | W_IN);
+                let i = Self::base(sup) + p as usize;
+                if self.bytes[i] & (W | W_IN) != 0 {
+                    self.bytes[i] &= !(W | W_IN);
+                    if let Some(l) = self.lines.as_ref() {
+                        l.clear(i, W);
+                    }
+                }
             }
         }
     }

@@ -325,7 +325,8 @@ impl Interp {
     }
 
     /// Install a configured timing model (`TimingMode::Model`).
-    pub fn set_timing_model(&mut self, model: TimingModel) {
+    pub fn set_timing_model(&mut self, mut model: TimingModel) {
+        model.drop_line_map();
         self.timing = Some(Box::new(model));
     }
 

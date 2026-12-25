@@ -40,7 +40,7 @@ use std::mem::offset_of;
 
 use cpu_api::{HaltReason, Regs};
 
-use self::asm::{Asm, Mem, SP, ZR};
+use self::asm::{Asm, Mem, Sh, SP, ZR};
 use super::ctx::{
     Ctx, Decoded, EXIT_EVENT, EXIT_EXC, EXIT_HALT, EXIT_IDLE, ST_BRANCH, ST_EXC, ST_EXIT, ST_HALT,
     ST_IDLE, ST_MMR, ST_OK,
@@ -88,9 +88,11 @@ impl Frame {
     pub const TABLE: u32 = 120;
     /// The call-out thunk's return address.
     pub const RET: u32 = 128;
-    /// `ctx.ltab`: the timed translator's recent-line table (`emit::line_estimate`).
+    /// `ctx.ltab`: the timed translator's recent-line table ([`PinTier::line_stub`]).
     pub const LTAB: u32 = 136;
-    pub const SIZE: i32 = 144;
+    /// x0-x3 across [`PinTier::line_stub`].
+    pub const LINE: i32 = 144;
+    pub const SIZE: i32 = 176;
 }
 
 /// A table entry: the guest pc (1, odd, when empty) and the fast entry.
@@ -161,6 +163,7 @@ pub struct PinTier {
     thunk_mem: u64,
     callout: u64,
     leaf: u64,
+    line: [u64; LINE_STUBS],
     miss: u64,
     table: Box<[Entry]>,
     /// By translator block id.
@@ -209,13 +212,30 @@ pub struct Stubs {
     pub leaf: u64,
     /// [`PinTier::callouts_only`].
     pub callouts_only: bool,
+    /// The line map's cold paths ([`PinTier::line_stub`]), by [`line_stub_index`].
+    pub line: [u64; LINE_STUBS],
+}
+
+/// The cold paths of an access under the timed translator's estimate: by width, load or store,
+/// and whether the site charges the miss price without the table (`emit::Out::est_fixed`).
+pub const LINE_STUBS: usize = 12;
+pub fn line_stub_index(width: u32, write: bool, fixed: bool) -> usize {
+    width.trailing_zeros() as usize + 3 * usize::from(write) + 6 * usize::from(fixed)
 }
 
 impl PinTier {
     pub fn new() -> Option<PinTier> {
         let mut code = code::Code::new(256 << 20)?;
         let (tramp, thunk, mem_at, callout, leaf) = Self::stubs();
-        let total = tramp.len() + thunk.len() + callout.len() + leaf.len() + 2;
+        let lines: Vec<Vec<u32>> = (0..LINE_STUBS)
+            .map(|k| Self::line_stub(1 << (k % 3), k / 3 % 2 == 1, k >= 6))
+            .collect();
+        let total = tramp.len()
+            + thunk.len()
+            + callout.len()
+            + leaf.len()
+            + 2
+            + lines.iter().map(Vec::len).sum::<usize>();
         let base = code.reserve(total)?;
         let trampoline = base;
         let thunk_at = base + 4 * tramp.len() as u64;
@@ -230,6 +250,11 @@ impl PinTier {
         all.extend(leaf);
         all.push(0xd280_0001); // movz x1, #0
         all.push(Asm::branch_word(miss + 4, thunk_at)?);
+        let mut line = [0; LINE_STUBS];
+        for (at, s) in line.iter_mut().zip(lines) {
+            *at = base + 4 * all.len() as u64;
+            all.extend(s);
+        }
         code.write(base, &all);
         let table = (0..1usize << TABLE_BITS)
             .map(|_| Entry {
@@ -245,6 +270,7 @@ impl PinTier {
             thunk_mem: thunk_at + 4 * mem_at as u64,
             callout: callout_at,
             leaf: leaf_at,
+            line,
             miss,
             table,
             blocks: Vec::new(),
@@ -270,6 +296,7 @@ impl PinTier {
             p_mem: p_mem as *const () as u64,
             p_sys: p_sys as *const () as u64,
             leaf: self.leaf,
+            line: self.line,
             callouts_only: self.callouts_only,
         }
     }
@@ -361,7 +388,7 @@ impl PinTier {
         a.bind(common);
         a.mov_x(REGS, 1);
         a.mem_imm(Mem::LdrX, ARENA, 0, r(offset_of!(Ctx, arena)));
-        a.mem_imm(Mem::LdrX, MAP, 0, r(offset_of!(Ctx, map)));
+        a.mem_imm(Mem::LdrX, MAP, 0, r(offset_of!(Ctx, pin_map)));
         a.mov_x(16, 2);
         Self::pinned_io(&mut a, true);
         a.mem_imm(Mem::LdrW, AST, REGS, r(offset_of!(Regs, astat)));
@@ -422,7 +449,7 @@ impl PinTier {
         c.mem_imm(Mem::LdrX, 9, SP, Frame::CTX);
         c.mem_imm(Mem::LdrX, REGS, 9, r(offset_of!(Ctx, regs)));
         c.mem_imm(Mem::LdrX, ARENA, 9, r(offset_of!(Ctx, arena)));
-        c.mem_imm(Mem::LdrX, MAP, 9, r(offset_of!(Ctx, map)));
+        c.mem_imm(Mem::LdrX, MAP, 9, r(offset_of!(Ctx, pin_map)));
         c.mem_imm(Mem::LdrX, BUD, 9, r(offset_of!(Ctx, budget)));
         c.mem_imm(Mem::LdrX, 10, SP, Frame::BADJ);
         c.sub(true, BUD, BUD, 10);
@@ -465,6 +492,115 @@ impl PinTier {
         l.ret();
         let (leaf, _) = l.finish().expect("leaf");
         (tramp, thunk, mem_at, callout, leaf)
+    }
+
+    /// The cold path of `emit`'s `line_probe` (`bl` from pinned code): the line map's byte for the
+    /// line does not allow the access, so the page map (`Ctx::map`) and, on a priced page, the
+    /// recent-line table decide, the access is charged, and the line map takes the answer. The
+    /// address is in w17, 0 there on return when the access may go on and 1 when it leaves
+    /// before the instruction. Keeps every register but x17 and x30, and NZCV.
+    fn line_stub(width: u32, write: bool, fixed: bool) -> Vec<u32> {
+        use super::map;
+        use emit::{BUD, MAP};
+        const ADDR: u32 = 17;
+        let r = |o: usize| o as u32;
+        let est = r(offset_of!(Ctx, est));
+        let mut a = Asm::new();
+        let keep = |a: &mut Asm, load: bool| {
+            a.pair(load, 0, 1, SP, Frame::LINE, false, false);
+            a.pair(load, 2, 3, SP, Frame::LINE + 16, false, false);
+        };
+        let bit = if write { map::W } else { map::R }.trailing_zeros();
+        let bit_in = if write { map::W_IN } else { map::R_IN }.trailing_zeros();
+        let [part, whole, plain, done, out] = std::array::from_fn(|_| a.label());
+        keep(&mut a, false);
+        // The page's flags in w2.
+        a.mem_imm(Mem::LdrX, 0, SP, Frame::CTX);
+        a.mem_imm(Mem::LdrX, 1, 0, r(offset_of!(Ctx, map)));
+        a.lsr_imm(false, 2, ADDR, map::PAGE_SHIFT);
+        a.mem_reg(Mem::Ldrb, 2, 1, 2);
+        a.tb(false, 2, bit, part);
+        a.bind(whole);
+        a.tb(false, 2, map::E.trailing_zeros(), plain);
+        if fixed {
+            // The miss price, the table left alone.
+            a.mem_imm(Mem::LdrX, 1, 0, est + 8);
+            a.sub(true, BUD, BUD, 1);
+            a.b(done);
+        } else {
+            let [hit, none, charge] = std::array::from_fn(|_| a.label());
+            let slots = crate::timing::LINES;
+            a.lsr_imm(false, ADDR, ADDR, map::LINE_SHIFT);
+            a.ubfx(false, 1, ADDR, 0, slots.trailing_zeros());
+            a.mem_imm(Mem::LdrX, 3, SP, Frame::LTAB);
+            a.addsub_sh(true, false, false, 1, 3, 1, Sh::Lsl, 2);
+            a.mem_imm(Mem::LdrW, 3, 1, 0);
+            a.sub(false, 3, 3, ADDR);
+            a.cb(false, false, 3, hit);
+            // A miss takes the slot; the line that held it leaves the line map in both modes
+            // (`Lines::forget`; a line number is under 2^27, an empty slot all ones).
+            a.mem_imm(Mem::LdrW, 3, 1, 0);
+            a.mem_imm(Mem::StrW, ADDR, 1, 0);
+            a.tb(true, 3, 31, none);
+            a.mem_imm(Mem::LdrX, 1, 0, r(offset_of!(Ctx, lines)));
+            a.mem_reg(Mem::Strb, ZR, 1, 3);
+            a.logic_imm(true, 1, 3, 3, 1 << (32 - map::LINE_SHIFT));
+            a.mem_reg(Mem::Strb, ZR, 1, 3);
+            a.bind(none);
+            a.mem_imm(Mem::LdrX, 1, 0, est + 8);
+            a.b(charge);
+            a.bind(hit);
+            a.mem_imm(Mem::LdrX, 1, 0, est);
+            a.bind(charge);
+            a.sub(true, BUD, BUD, 1);
+            // A priced page is granted whole or not at all (`Translator::map_fill`).
+            a.mem_reg(Mem::Strb, 2, MAP, ADDR);
+            a.b(done);
+        }
+        // A page outside the estimate: R and W, and in every line but its page's last also R_IN
+        // and W_IN (an access starting there lies in the page).
+        a.bind(plain);
+        let last = a.label();
+        a.logic_imm(false, 0, 1, 2, u64::from(map::R | map::W));
+        a.ubfx(
+            false,
+            3,
+            ADDR,
+            map::LINE_SHIFT,
+            map::PAGE_SHIFT - map::LINE_SHIFT,
+        );
+        a.logic_imm(
+            false,
+            2,
+            3,
+            3,
+            (1 << (map::PAGE_SHIFT - map::LINE_SHIFT)) - 1,
+        );
+        a.cb(false, false, 3, last);
+        a.ubfx(false, 3, 2, map::R_IN.trailing_zeros(), 2);
+        a.orr(false, 1, 1, 3);
+        a.bind(last);
+        a.lsr_imm(false, ADDR, ADDR, map::LINE_SHIFT);
+        a.mem_reg(Mem::Strb, 1, MAP, ADDR);
+        a.bind(done);
+        a.mov_w(ADDR, ZR);
+        keep(&mut a, true);
+        a.ret();
+        // The second chance: the access wholly in its page.
+        a.bind(part);
+        a.tb(false, 2, bit_in, out);
+        if width > 1 {
+            a.ubfx(false, 1, ADDR, 0, map::PAGE_SHIFT);
+            a.add_imm(false, 1, 1, width - 1);
+            a.lsr_imm(false, 1, 1, map::PAGE_SHIFT);
+            a.cb(true, false, 1, out);
+        }
+        a.b(whole);
+        a.bind(out);
+        a.mov_imm_w(ADDR, 1);
+        keep(&mut a, true);
+        a.ret();
+        a.finish().expect("line stub").0
     }
 
     fn epilogue(a: &mut Asm) {
@@ -1044,10 +1180,10 @@ fn exec(
     tr.interp.checked_stores = false;
     let mmr = tr.interp.turn_end;
     tr.interp.turn_end |= before;
-    let table = tr.map_resync();
+    let maps = tr.map_resync();
     // SAFETY: `ctx` is live (as in `p_insn`); `tr` does not reach the `Ctx` here, so this
     // write aliases no reference.
-    unsafe { (*ctx).map = table };
+    unsafe { ((*ctx).map, (*ctx).pin_map) = maps };
     let mut st = match r {
         Ok(Ctl::Fall) if mmr => tr.mmr_status(bus, pc, mark),
         Ok(Ctl::Fall) => ST_OK,
@@ -1603,7 +1739,7 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
     // count go on from this entry's), the map of the mode.
     tr.stats.dispatches += 1;
     tr.interp.turn_end = false;
-    let table = tr.map_resync();
+    let maps = tr.map_resync();
     if let Some(p) = tr.pin.as_mut() {
         p.stats.rom_on += 1;
         p.stats.entries_fast += 1;
@@ -1613,7 +1749,7 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
         (*ctx).stop = 0;
         (*ctx).miss_cell = 0;
         (*ctx).exc_code = 0;
-        (*ctx).map = table;
+        ((*ctx).map, (*ctx).pin_map) = maps;
         (*ctx).pin_next = entry;
     }
     0

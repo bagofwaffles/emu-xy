@@ -474,6 +474,10 @@ pub struct TimingModel {
     acc: (u32, u64, u64, u64),
     /// The timed translator's recent-line table ([`TimingModel::line_table`]).
     lines: Box<[u32]>,
+    /// The pinned tier's map of the lines the table holds (`translate::map::Lines`), told of a
+    /// line the table drops. `None` in a new model, one with a table that starts empty: the
+    /// translator attaches its map again, emptied (`Translator::lines_sync`).
+    line_map: Option<std::sync::Arc<crate::translate::map::Lines>>,
     /// The line of the data-cache fill in flight (`PipeState::fill`), `u32::MAX` for none:
     /// the timed translator's inline hit test reads it here ([`TimingModel::data_view`]).
     fill_line: Box<u32>,
@@ -532,6 +536,7 @@ impl TimingModel {
             page_memo: Box::default(),
             acc: (u32::MAX, 0, 0, u64::MAX),
             lines: vec![u32::MAX; LINES].into_boxed_slice(),
+            line_map: None,
             slack: std::collections::HashMap::new(),
             waits: None,
             assume: None,
@@ -1293,6 +1298,11 @@ impl TimingModel {
                     let k = (line as usize) & (LINES - 1);
                     let before = self.lines[k];
                     self.lines[k] = line;
+                    if before != line {
+                        if let Some(m) = self.line_map.as_ref() {
+                            m.forget(before);
+                        }
+                    }
                     let (h, m) = self.est_data();
                     (
                         0,
@@ -1333,6 +1343,32 @@ impl TimingModel {
     /// code tests and updates it inline. Not state (a restore empties it).
     pub fn line_table(&mut self) -> *mut u32 {
         self.lines.as_mut_ptr()
+    }
+
+    pub(crate) fn line_map(&self) -> Option<&std::sync::Arc<crate::translate::map::Lines>> {
+        self.line_map.as_ref()
+    }
+
+    pub(crate) fn set_line_map(&mut self, m: std::sync::Arc<crate::translate::map::Lines>) {
+        self.line_map = Some(m);
+    }
+
+    /// A model that comes from elsewhere (a clone of a core's, whose table has gone its own way)
+    /// has no line map until the translator attaches one, emptied.
+    pub(crate) fn drop_line_map(&mut self) {
+        self.line_map = None;
+    }
+
+    /// Before code that takes the table's slots without telling the line map (Cranelift's): it
+    /// forgets every line the table holds.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn forget_lines(&self) {
+        if let Some(m) = self.line_map.as_ref() {
+            self.lines.iter().for_each(|&l| m.forget(l));
+        }
     }
 
     /// What the timed translator's inline hit test reads (valid while this model lives): the
@@ -2315,6 +2351,7 @@ impl TimingModel {
         // A cache of the CPLBs, which the restore changes; the line table starts empty.
         *self.page_memo = PageMemo::default();
         self.lines.iter_mut().for_each(|l| *l = u32::MAX);
+        self.line_map = None;
         r.expect_tag(b"BFTM6", "cpu-bf timing")?;
         let mask = r.get_u8()?;
         if mask != features_mask() {

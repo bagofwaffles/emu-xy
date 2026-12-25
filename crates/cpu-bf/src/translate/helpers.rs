@@ -74,10 +74,10 @@ pub unsafe extern "C" fn h_store(ctx: *mut Ctx, pc: u32, addr: u32, width: u32, 
         Ok(()) => {
             let mut st = if !tr.interp.flat && Interp::is_mmr(addr) {
                 // A CPLB register write forgets the map's grants before the next access.
-                let table = tr.map_resync();
+                let maps = tr.map_resync();
                 // SAFETY: as in `h_slow`; the table of the mode in force (a store does not
                 // change the mode, so this is the pointer already there).
-                unsafe { (*ctx).map = table };
+                unsafe { ((*ctx).map, (*ctx).pin_map) = maps };
                 tr.mmr_status(bus, pc, mark)
             } else {
                 ST_OK
@@ -132,10 +132,10 @@ pub unsafe extern "C" fn h_slow(ctx: *mut Ctx, block: u64, idx: u32) -> i64 {
     let mmr = tr.interp.turn_end;
     tr.interp.turn_end |= before;
     // The instruction may have written a CPLB register or SYSCFG (the mode).
-    let table = tr.map_resync();
+    let maps = tr.map_resync();
     // SAFETY: `ctx` is live (as above); `tr` does not reach the `Ctx` (the dispatcher's
     // `Box<Ctx>` is not touched through it here), so this write aliases no reference.
-    unsafe { (*ctx).map = table };
+    unsafe { ((*ctx).map, (*ctx).pin_map) = maps };
     match r {
         Ok(Ctl::Fall) if mmr => tr.mmr_status(bus, pc, mark),
         Ok(Ctl::Fall) => ST_OK,

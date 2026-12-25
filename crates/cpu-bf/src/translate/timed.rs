@@ -44,6 +44,17 @@ pub(crate) struct Timed {
 }
 
 impl Timed {
+    /// EST-DATA-HIT and EST-DATA-MISS for this core, sixteenths of a cycle (`Timeline::data_ticks`).
+    pub fn data_ticks(&self) -> [u64; 2] {
+        use crate::timing::RuleId;
+        let (hit, miss) = if self.cfg.slave {
+            (RuleId::EstHitSlave, RuleId::EstMissSlave)
+        } else {
+            (RuleId::EstHit, RuleId::EstMiss)
+        };
+        [self.cfg.value(hit), self.cfg.value(miss)]
+    }
+
     /// The costs of a block of `insns`: its timeline (`wrap`: the block is a loop of its own,
     /// `timing::timeline_loop`; `complete`: it ends at a terminator or a loop bottom), and
     /// without the fetch model, the fetch estimate (EST-FETCH) of code outside L1 instruction
@@ -67,17 +78,7 @@ impl Timed {
             t.entry_ticks = (insns.len() as u64 * per + 8) / 16;
         }
         if !EXACT_DATA {
-            t.data_ticks = if self.cfg.slave {
-                [
-                    self.cfg.value(RuleId::EstHitSlave),
-                    self.cfg.value(RuleId::EstMissSlave),
-                ]
-            } else {
-                [
-                    self.cfg.value(RuleId::EstHit),
-                    self.cfg.value(RuleId::EstMiss),
-                ]
-            };
+            t.data_ticks = self.data_ticks();
         }
         t
     }

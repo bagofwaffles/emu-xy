@@ -125,7 +125,7 @@ pub struct Out {
     /// Instructions compiled as a call-out.
     pub callouts: usize,
     /// Some data estimate charges the miss price without the recent-line table
-    /// (`line_estimate` with no scratch register free).
+    /// (`line_probe` with no scratch register free).
     pub est_fixed: bool,
 }
 
@@ -367,7 +367,7 @@ struct E<'a> {
     /// The instruction whose emission failed (it becomes a call-out).
     failed: Option<usize>,
     /// A data estimate charged the miss price without the recent-line table (no scratch
-    /// register free, `line_estimate`): this block's estimates are not the table's.
+    /// register free, `line_probe`): this block's estimates are not the table's.
     est_fixed: bool,
 }
 
@@ -901,7 +901,7 @@ impl E<'_> {
         // A store may have changed the map (a CPLB register): its pointer from the context.
         self.a.mem_imm(Mem::LdrX, T0, SP, Frame::CTX);
         self.a
-            .mem_imm(Mem::LdrX, MAP, T0, off(offset_of!(Ctx, map)));
+            .mem_imm(Mem::LdrX, MAP, T0, off(offset_of!(Ctx, pin_map)));
         // The timed translator's access cost came off `ctx.budget` (`drain_timed`): x7 from it.
         if self.b.charge.is_some() {
             self.a
@@ -2168,6 +2168,9 @@ impl E<'_> {
     /// second chance (`R_IN`/`W_IN`, the access wholly in its page) or leaves before the
     /// instruction.
     fn probe(&mut self, addr: R, width: u32, write: bool, exit: Label) {
+        if self.b.charge.is_some() && !crate::translate::timed::EXACT_DATA {
+            return self.line_probe(addr, width, write, exit);
+        }
         let old = self.a.set_tag(cat::PROBE);
         let bit = if write { map::W } else { map::R }.trailing_zeros();
         let bit_in = if write { map::W_IN } else { map::R_IN }.trailing_zeros();
@@ -2183,13 +2186,6 @@ impl E<'_> {
             self.a.tb(true, T0, map::T.trailing_zeros(), t);
         }
         self.a.bind(back);
-        if let Some(t) = self
-            .b
-            .charge
-            .filter(|_| !crate::translate::timed::EXACT_DATA)
-        {
-            self.line_estimate(addr, t.data_ticks);
-        }
         let was = self.a.cold(true);
         if let Some(t) = tag {
             self.a.bind(t);
@@ -2208,40 +2204,43 @@ impl E<'_> {
         self.a.set_tag(old);
     }
 
-    /// The timed translator's data estimate of an access to a priced page (`map::E`, flags in
-    /// T0; `timed.rs`): the recent-line table's slot for the line (`Frame::LTAB`) tested and,
-    /// on a miss, set, and EST-DATA-HIT or EST-DATA-MISS off x7. Takes a value scratch register
-    /// for its length (with none free, the miss price); no flags.
-    fn line_estimate(&mut self, addr: R, [hit, miss]: [u64; 2]) {
-        use crate::timing::LINES;
-        let old = self.a.set_tag(cat::ACCOUNT);
-        let skip = self.a.label();
-        self.a.tb(false, T0, map::E.trailing_zeros(), skip);
+    /// [`Self::probe`] under the timed translator's estimate: the line map's byte (`map::Lines`)
+    /// allows the access only when the recent-line table holds its line, so the hot path tests
+    /// one bit and takes EST-DATA-HIT off x7 on a priced page (`map::E`); the rest is
+    /// `PinTier::line_stub`'s. Where no value scratch register is free, a priced access costs
+    /// EST-DATA-MISS and leaves the table alone. No flags.
+    fn line_probe(&mut self, addr: R, width: u32, write: bool, exit: Label) {
+        let [hit, miss] = self.b.charge.expect("priced").data_ticks;
+        let old = self.a.set_tag(cat::PROBE);
         let saved = self.free;
-        match self.alloc() {
-            Some(r) => {
-                // The slot from the address's bits 5 up, its line compared; the table
-                // written on a miss only (a hit leaves it as it is).
-                let found = self.a.label();
-                self.a.mem_imm(Mem::LdrX, T0, SP, Frame::LTAB);
-                self.a.ubfx(false, r, addr, 5, LINES.trailing_zeros());
-                self.a.addsub_sh(true, false, false, T0, T0, r, Sh::Lsl, 2);
-                self.a.lsr_imm(false, T1, addr, 5);
-                self.a.mem_imm(Mem::LdrW, r, T0, 0);
-                self.a.eor(false, r, r, T1);
-                self.a.cb(false, false, r, found);
-                self.a.mem_imm(Mem::StrW, T1, T0, 0);
-                self.add_any(BUD, BUD, -TICK * (miss as i64 - hit as i64), T1);
-                self.a.bind(found);
-                self.add_any(BUD, BUD, -TICK * hit as i64, T1);
-            }
-            None => {
-                self.est_fixed = true;
-                self.add_any(BUD, BUD, -TICK * miss as i64, T1);
-            }
-        }
+        let fixed = self.alloc().is_none();
         self.free = saved;
-        self.a.bind(skip);
+        self.est_fixed |= fixed;
+        let bit = if write { map::W } else { map::R }.trailing_zeros();
+        self.a.lsr_imm(false, T0, addr, map::LINE_SHIFT);
+        self.a.mem_reg(Mem::Ldrb, T0, MAP, T0);
+        let cold = self.a.label();
+        let back = self.a.label();
+        self.a.tb(false, T0, bit, cold);
+        let price = if fixed { miss } else { hit };
+        if price != 0 {
+            self.a.set_tag(cat::ACCOUNT);
+            self.a.tb(false, T0, map::E.trailing_zeros(), back);
+            self.add_any(BUD, BUD, -TICK * price as i64, T1);
+            self.a.set_tag(cat::PROBE);
+        }
+        self.a.bind(back);
+        let was = self.a.cold(true);
+        self.a.bind(cold);
+        self.a.mov_w(T1, addr);
+        // x30 may be a value scratch register.
+        self.a.mov_x(T0, 30);
+        let stub = self.stubs.line[super::line_stub_index(width, write, fixed)];
+        self.a.bl_abs(stub);
+        self.a.mov_x(30, T0);
+        self.a.cb(true, false, T1, exit);
+        self.a.b(back);
+        self.a.cold(was);
         self.a.set_tag(old);
     }
 

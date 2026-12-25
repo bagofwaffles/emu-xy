@@ -18,6 +18,7 @@ The translator compiles basic blocks of Blackfin+ code to host machine code with
 | `fixture.rs` | the `FixtureCpu` adapter for the oracle corpus (feature `oracle`) |
 | `tests/translate_parity.rs` | every program under `tests/asm/interp/` on both tiers, identical results and hook traces |
 | `tests/translate_corpus.rs` | the whole oracle fixture corpus (`docs/fixtures.md`) on the translator |
+| `tests/line_map.rs` | the pinned tier's line map: the prices with it are the interpreter's, and it never says more than the page-flag map and the table |
 | `tests/translate_boot.rs` | the real boot chain on both tiers, MMR traces byte-identical |
 | `tests/translate_smc.rs` | self-modifying code, DMA invalidation with its negative control, restore; the code cache across a store into code and a changed guest byte |
 | `tests/translate_bench.rs` | instructions/s on the benchmark programs and on the boot path (ignored) |
@@ -353,12 +354,14 @@ entry's cost (it started with a cycle left, so every run makes progress), and th
 at the handler (`timed_translator.rs`, `an_interrupt_entry_past_the_runs_end_ends_the_run`).
 
 **The estimate's memory costs.** A cacheable page outside L1 is granted to translated code with
-`map::E`, and the access's path looks its 32-byte line up in the model's table of recent lines
-(`TimingModel::line_table`, 1024 slots, direct-mapped; the pinned tier keeps its address in the
-frame): a hit costs `EST-DATA-HIT`, a miss `EST-DATA-MISS` and takes the slot, off the budget in
-sixteenths of a cycle (`timed::TICK`; the budget's bits between the instructions and the cycles;
-the dispatcher carries the remainder, `charge_ticks`). About eight host instructions an access
-on a hit. An access through the interpreter (a helper, tier 0, a call-out) pays the same through
+`map::E`, and the access's 32-byte line is looked up in the model's table of recent lines
+(`TimingModel::line_table`, 1024 slots, direct-mapped): a hit costs `EST-DATA-HIT`, a miss
+`EST-DATA-MISS` and takes the slot, off the budget in sixteenths of a cycle (`timed::TICK`; the
+budget's bits between the instructions and the cycles; the dispatcher carries the remainder,
+`charge_ticks`). Cranelift's code reads the page-flag map and then the table. The pinned tier's
+reads one byte of the line map (next paragraph), which answers for both. A pinned access that finds
+no value scratch register free costs `EST-DATA-MISS` and leaves the table alone
+(`emit::Out::est_fixed`). An access through the interpreter (a helper, tier 0, a call-out) pays the same through
 the same table (`TimingModel::estimate`), an uncached page its region's read latency, an MMR its
 own rules. Pinned code charges an access as its probe passes, before the instruction does anything;
 when a later access of the same instruction misses the map (or `ASTAT = [SP++]` finds a word NZCV
@@ -369,6 +372,32 @@ instruction so costs the same compiled, handed over and always called out
 instruction at its entry (`Timeline::entry_ticks`). Cranelift's CYCLES leaves the estimates out
 between the dispatcher's entries (the pinned tier, the default on Apple silicon, does not); the
 firmware reads CYCLES, so its scheduling, and the cycles a run takes, can differ on that tier.
+
+**The line map** (`map::Lines`; the pinned tier under the estimate, not in a `timing-data` build). One
+byte per 32-byte guest line and mode, 256 MiB of address space of which only the host pages touched
+are backed. A line's byte has `R` or `W` only while its page's byte allows the access and, on a
+priced page, while the table of recent lines holds the line. An access on the hit path
+(`emit::line_probe`) loads the byte, tests one bit, and on a priced page takes `EST-DATA-HIT` off the
+budget. The line map is a cache: a zero byte is always right. When the bit is clear, a shared cold
+path (`PinTier::line_stub`) asks the page-flag map and the table, charges the access, takes the slot
+on a miss, and writes the byte. A page granted only for accesses that lie in it (`R_IN`, `W_IN`)
+gives its lines `R` and `W` except in its last line, where the cold path tests each access.
+
+What takes a grant or a line away takes the bits too:
+
+| What | Where |
+|---|---|
+| the page-flag map is emptied (a CPLB write, a RAM window change, hooks, timing on or off) | `Map::flush`, the lines of the pages it held |
+| a block registers on a page | `Map::drop_stores`, `W` in the lines of the pages it covers |
+| an access the interpreter prices takes a slot | `TimingModel::estimate_line`, the line that held it |
+| the cold path takes a slot | `PinTier::line_stub`, the line that held it |
+| Cranelift's code runs after pinned code (it takes slots without telling the map) | `Translator::lines_forget`, every line the table holds |
+| the model is reset, restored or replaced (its table starts empty) | `Translator::lines_sync` finds the map not attached, and empties it |
+
+`Ctx::pin_map` is the address pinned code reads: the line map, or the page-flag map when there is no
+line map. It is set wherever `Ctx::map` is. `tests/line_map.rs` runs these cases, compares the
+prices with the interpreter's, and checks the line map against the page-flag map and the table
+(`Translator::check_line_map`).
 
 **Data accesses (exact pricing).** Every data access outside L1 data memory is priced by the model
 (`TimingModel::access`: the MMR rules, the data caches' tags, line fills in flight, DDR rows,
@@ -439,8 +468,9 @@ board boots on the timed tier (`docs/devices/bridge.md`, "The quantum near the b
 raises the master's figures a little and is not yet remeasured.
 
 Within 4 % on every core of every scenario. Speed, by host instructions over four guest seconds of
-machine: 18 % more than untimed (a fixed average per access instead of the table: 9.5 %), about
-0.85 of untimed in wall time. The exact pricing matched block mode to 0.1 % on machine
+machine: 18 % more than untimed with the table looked up at every access (a fixed average per
+access instead: 9.5 %), about 0.85 of untimed in wall time; the line map takes about a tenth off the
+timed tier's host instructions there. The exact pricing matched block mode to 0.1 % on machine
 (81.1 / 80.6) at 0.54x.
 
 The wait-loop fast-forward (below) runs under the estimate, on the pinned tier, exactly: the same
@@ -473,7 +503,9 @@ state: a run with `EMU_XY_WAITLOOPS=off` is the same run (`tests/wait_loops.rs`)
 | `interp::ram::RamView::read`, `write` | read or write guest RAM through a `RamWindow`'s host pointer | the window came from the bus at the start of the run in progress and is dropped before it returns; the access lies inside it; no bus method (and so no reference to the bytes) is running (`docs/interfaces.md`, "Host pointers into RAM") |
 | `bus::ram::RamBuf`, `GuestArena` (crate `bus`) | reserve the 32-bit guest space once (`mmap(PROT_NONE)` on unix; `VirtualAlloc(MEM_RESERVE)` under `cfg(windows)`, type-checked but not yet run, `docs/building.md`) and commit each region at `arena + base`, or own a region's bytes through a raw pointer from `Box::into_raw` where no reservation can be made; hand out `&`/`&mut` slices and the base | the reservation lives (`Rc`) until the last region of it is dropped, a region is never resized or moved; slices borrow the `RamBuf`; the base keeps the root's provenance |
 | `SystemBus::ram_windows` (crate `bus`), `cpu_api::RamWindow::new` | build windows from the region buffers | `RamWindow::new`'s contract: valid for its length until the run that asked returns, writable only where `write_checked` is the bytes |
-| `helpers::h_slow` | store the mode's map address in `ctx.map` after the instruction | as the other `ctx` dereferences; the map is a `Box<[u8]>` the translator owns and never resizes |
+| `helpers::h_slow` | store the mode's map addresses in `ctx.map` and `ctx.pin_map` after the instruction | as the other `ctx` dereferences; the maps are boxed slices the translator owns and never resizes |
+| `map::Lines::new` | turn a zeroed `Box<[u8]>` into a `Box<[AtomicU8]>` | the two have the same size, alignment and valid values, and the box's ownership passes through the pointer once |
+| the pinned tier's line map (`emit::line_probe`, `PinTier::line_stub`, no Rust `unsafe` but host memory access) | read and write the line map's bytes and the table of recent lines | an index is a 32-bit guest address shifted right by 5, under the map's 2^27 bytes a mode, or a line number from the table, tested against the empty slot's; both live as long as the translator, and are used only on the thread that runs the code |
 | translated loads and stores (`emit::map_probe`, `in_page`, no Rust `unsafe` but host memory access) | read or write guest RAM at `ctx.arena + addr` when the page's byte in `ctx.map` has `R` (`W` for stores), or `R_IN`/`W_IN` and the access lies wholly in its 1 KiB page | a bit is set by `h_load`/`h_store` only (`Translator::map_fill`) after the helper's own access to page `p` succeeded with no hook, no timing model, outside the MMR space, granted by the CPLBs, in a window at `arena + base` (writable, for stores) and, for stores, outside every 4 KiB page holding a block; `R`/`W` also need `p + 1` in the same window (and, for `W`, outside a code page), so an access of up to 4 bytes starting in `p` stays where the interpreter would have accessed it; otherwise the page gets only `R_IN`/`W_IN`; the map is emptied when the CPLB registers, the window set, the hooks or timing change and on `flush`, and `W`/`W_IN` are cleared on a block's code pages and the page before when the block is registered (`translate/map.rs`; `docs/interfaces.md`, "Host pointers into RAM") |
 | `Translator::link_cell` | read a `Cell` through the address translated code stored | cells live in a `Box<[Cell]>` that never moves; the owning block is alive or in the graveyard, which is emptied only at the next dispatcher iteration |
 

@@ -147,6 +147,14 @@ pub struct Ctx {
     pub own: u64,
     /// The timing model's recent-line table (`TimingModel::line_table`), set at every entry.
     pub ltab: usize,
+    /// The map the pinned tier's code reads in the mode in force (`Map::pin_table`): the line map
+    /// (`map::Lines`) under the timed translator's estimate, else the page map. Set with
+    /// [`Self::map`].
+    pub pin_map: usize,
+    /// The line map (`Map::lines_base`), and EST-DATA-HIT and EST-DATA-MISS as budget units
+    /// (`timed::TICK` a sixteenth): the pinned tier's cold path (`pin::PinTier::line_stub`).
+    pub lines: usize,
+    pub est: [i64; 2],
 }
 
 impl Ctx {

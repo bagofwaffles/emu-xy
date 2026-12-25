@@ -25,7 +25,7 @@ pub mod fixture;
 mod helpers;
 mod irstats;
 mod jit;
-mod map;
+pub(crate) mod map;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod pin;
 mod pinstats;
@@ -133,6 +133,10 @@ const TIER_AFTER: u32 = 128;
 /// totals within 8 % of each other, 2 the lowest (it spares the compile of a block that runs once,
 /// about a quarter of them, at the cost of one tier-0 dispatch of every other).
 const PIN_AFTER: u32 = 2;
+/// The pinned tier's code reads the line map under the timed translator (`map::Lines`): hosts
+/// with the tier, without the data model.
+const LINE_MAP: bool =
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && !timed::EXACT_DATA;
 const PAGE_SHIFT: u32 = 12;
 
 /// The translator tier.
@@ -183,6 +187,8 @@ pub struct Translator {
     ctx: Box<Ctx>,
     /// The page-flag map translated code reads (`map.rs`); `ctx.map` points into it.
     map: map::Map,
+    /// Pinned code ran since the line map last forgot the table's lines (`lines_forget`).
+    lines_used: bool,
     /// `EMU_XY_MAP_NEG=nodrop`: block registration skips the map's `W` clear (the negative
     /// control of `translate_smc`; never set in a real run).
     neg_nodrop: bool,
@@ -935,8 +941,12 @@ impl Translator {
                 pin_save: [0; 6],
                 own: 0,
                 ltab: 0,
+                pin_map: 0,
+                lines: 0,
+                est: [0; 2],
             }),
             map: map::Map::default(),
+            lines_used: false,
             neg_nodrop: std::env::var("EMU_XY_MAP_NEG").is_ok_and(|v| v == "nodrop"),
             graveyard: Vec::new(),
             exc: None,
@@ -1260,10 +1270,57 @@ impl Translator {
     }
 
     /// After a helper that may have changed the CPLBs (a core MMR store) or the mode (the slow
-    /// path): forget stale bits; the map for the mode now in force, for `Ctx::map`.
-    pub(crate) fn map_resync(&mut self) -> usize {
+    /// path): forget stale bits; the maps for the mode now in force, for `Ctx::map` and
+    /// `Ctx::pin_map`.
+    pub(crate) fn map_resync(&mut self) -> (usize, usize) {
         self.map_sync();
-        self.map.table(self.interp.supervisor())
+        let sup = self.interp.supervisor();
+        (self.map.table(sup), self.map.pin_table(sup))
+    }
+
+    /// Before an entry into translated code: the line map (`map::Lines`) is there while the
+    /// timed translator's estimate prices the pinned tier's accesses, and the timing model
+    /// tells it of the lines its table drops. A model without it has an empty table, so the
+    /// map starts empty too.
+    fn lines_sync(&mut self) {
+        if !LINE_MAP {
+            return;
+        }
+        let Some(t) = self.interp.timing.as_deref_mut() else {
+            return;
+        };
+        if !self.map.attached(t.line_map()) {
+            t.set_line_map(self.map.attach_lines());
+            self.ctx.lines = self.map.lines_base();
+            self.lines_used = false;
+        }
+    }
+
+    /// Before Cranelift's code, which takes slots of the recent-line table itself
+    /// (`emit::Emitter::est_charge`): the line map forgets the lines the table holds.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn lines_forget(&mut self) {
+        if std::mem::take(&mut self.lines_used) {
+            if let Some(t) = self.interp.timing.as_deref() {
+                t.forget_lines();
+            }
+        }
+    }
+
+    /// Tests: whether the line map says only what the page map and the recent-line table do; the
+    /// lines it has a bit for (`Map::check_lines`).
+    #[doc(hidden)]
+    pub fn check_line_map(&self, all: bool) -> Result<usize, String> {
+        let t = self.interp.timing.as_deref();
+        if t.is_none_or(|t| !self.map.attached(t.line_map())) {
+            // Attached again, empty, at the next entry.
+            return Ok(0);
+        }
+        self.map
+            .check_lines(all, &|l| t.is_some_and(|t| t.line_at(l) == l))
     }
 
     /// The map's clear counters reach `stats.map_flushes` at the end of each run
@@ -2171,6 +2228,11 @@ impl Translator {
             })
         });
         self.interp.static_timing = self.timed.is_some();
+        self.map.detach_lines();
+        self.ctx.est = self
+            .timed
+            .as_deref()
+            .map_or([0; 2], |t| t.data_ticks().map(|k| timed::TICK * k as i64));
     }
 
     /// The timed translator's charge of `c` cycles outside translated code (an interpreted
@@ -2757,6 +2819,7 @@ impl Translator {
             self.ctx.cyc_live = 1;
             if timed {
                 self.fetch_sync();
+                self.lines_sync();
             }
             self.map_sync();
             self.map.select(&mut self.ctx, sup);
@@ -2808,6 +2871,7 @@ impl Translator {
                     // SAFETY: as for `jit.run` below; `entry` is a live block of the tier and
                     // no reference into it is held across the call (`pin::enter`).
                     self.ctx.cyc_live = 0;
+                    self.lines_used = true;
                     #[allow(unsafe_code)]
                     let s = unsafe { pin::enter(door, ctx_ptr, regs_ptr, entry, mode) };
                     self.ctx.cyc_live = 1;
@@ -2832,6 +2896,7 @@ impl Translator {
                         if self.interp.regs.pc == pc && mode == pin::MODE_FAST && func != 0 {
                             // Run the block's Cranelift function from here, as if dispatched;
                             // the budget continues from the pinned code's.
+                            self.lines_forget();
                             #[allow(unsafe_code)]
                             let s2 = unsafe { self.jit.run(ctx_ptr, regs_ptr, func) };
                             s2
@@ -2843,8 +2908,13 @@ impl Translator {
                         s
                     }
                 }
-                #[allow(unsafe_code)]
-                None => unsafe { self.jit.run(ctx_ptr, regs_ptr, func) },
+                None => {
+                    self.lines_forget();
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        self.jit.run(ctx_ptr, regs_ptr, func)
+                    }
+                }
             };
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             #[allow(unsafe_code)]
