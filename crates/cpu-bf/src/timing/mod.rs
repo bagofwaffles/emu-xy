@@ -215,6 +215,7 @@ impl TimingConfig {
                     1 => CalibrationStatus::MeasuredMatches,
                     2 => CalibrationStatus::MeasuredCorrected,
                     3 => CalibrationStatus::Unknown,
+                    4 => CalibrationStatus::Estimated,
                     _ => return Err(invalid(format!("timing snapshot: bad status {t}"))),
                 };
                 c.overrides[k] = Some(Override {
@@ -2346,7 +2347,8 @@ impl TimingModel {
         Ok(())
     }
 
-    /// The inverse of [`TimingModel::write_to`]; the profile switch is kept from `self`.
+    /// The inverse of [`TimingModel::write_to`]; the profile switch and which core it
+    /// prices are kept from `self`.
     pub fn read_from(&mut self, r: &mut dyn Read) -> std::io::Result<()> {
         // A cache of the CPLBs, which the restore changes; the line table starts empty.
         *self.page_memo = PageMemo::default();
@@ -2360,7 +2362,9 @@ impl TimingModel {
                 features_mask()
             )));
         }
-        let cfg = TimingConfig::read_from(r)?;
+        let mut cfg = TimingConfig::read_from(r)?;
+        // Which core this is belongs to the machine; the snapshot does not say it.
+        cfg.slave = self.cfg.slave;
         let prof = self.profile.is_some();
         let slack = std::mem::take(&mut self.slack);
         let (waits, assume) = (self.waits.take(), self.assume.take());

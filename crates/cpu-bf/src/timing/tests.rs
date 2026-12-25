@@ -1719,3 +1719,20 @@ mod waits_recorded {
         );
     }
 }
+
+/// The core a model prices is the machine's, not the snapshot's: a slave's model still prices
+/// data as the slave after a restore. An override of any status comes back.
+#[test]
+fn a_restore_keeps_the_core_and_every_override() {
+    let mut cfg = TimingConfig::new();
+    cfg.set_override(RuleId::EstMissSlave, 77, CalibrationStatus::Estimated);
+    cfg.slave = true;
+    let mut m = TimingModel::new(cfg.clone());
+    let before = m.est_data();
+    let mut snap = Vec::new();
+    m.write_to(&mut snap).unwrap();
+    m.read_from(&mut snap.as_slice()).unwrap();
+    assert_eq!(m.est_data(), before);
+    assert_eq!(before.1, 77);
+    assert_eq!(m.cfg, cfg);
+}
