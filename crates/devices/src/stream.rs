@@ -73,6 +73,10 @@ impl Program {
     fn wnr(&self) -> bool {
         self.cfg & 2 != 0
     }
+    /// Elements to the end of the row (an `XCNT` of 0 counts down from 2^32).
+    fn row_left(&self) -> usize {
+        self.xcnt.wrapping_sub(1) as usize + 1
+    }
 }
 
 /// What one `read`/`write` call did, for the peripheral's bookkeeping.
@@ -95,6 +99,9 @@ pub struct PacedChannel {
     /// peripheral delivers the rest (HRM p. 19-14: `MSIZE / PSIZE` peripheral transfers per
     /// memory transfer).
     carry: Vec<u8>,
+    /// Tests: one element at a time.
+    #[cfg(test)]
+    single: bool,
 }
 
 impl PacedChannel {
@@ -105,6 +112,8 @@ impl PacedChannel {
             dma,
             prog: None,
             carry: Vec::new(),
+            #[cfg(test)]
+            single: false,
         }
     }
 
@@ -234,7 +243,9 @@ impl PacedChannel {
         p.xcnt_full = p.xcnt_cfg;
         p.ycnt = if p.twod() { p.ycnt_cfg } else { 1 };
         p.start = p.addr;
-        let bytes = u64::from(p.xcnt) * u64::from(p.ycnt.max(1)) * p.msize() as u64;
+        // for the log line only; a descriptor may hold anything
+        let rows = u64::from(p.ycnt.max(1));
+        let bytes = (u64::from(p.xcnt) * rows).wrapping_mul(p.msize() as u64);
         ctx.log_fmt(format_args!(
             "dma{} {}{:08x}+{:x}",
             self.ch,
@@ -253,18 +264,31 @@ impl PacedChannel {
         }
     }
 
-    /// Move the position past one element; returns `(irq, finished)`.
-    fn advance(&mut self, ctx: &mut DeviceCtx<'_>) -> (bool, bool) {
-        let Some(mut p) = self.prog else {
+    /// How many of the next `most` elements to move at once: what is left of the row, whose last
+    /// element alone does more than move on ([`PacedChannel::advance`]).
+    fn at_once(&self, p: &Program, most: usize) -> usize {
+        #[cfg(test)]
+        if self.single {
+            return most.min(1);
+        }
+        most.min(p.row_left())
+    }
+
+    /// Move the position past `n` elements, at most what is left of the row
+    /// ([`Program::row_left`]); returns `(irq, finished)`.
+    fn advance(&mut self, ctx: &mut DeviceCtx<'_>, n: usize) -> (bool, bool) {
+        let Some(p) = self.prog.as_mut() else {
             return (false, true);
         };
-        let mut irq = false;
-        p.xcnt = p.xcnt.wrapping_sub(1);
+        let n = n as u32;
+        p.xcnt = p.xcnt.wrapping_sub(n);
         if p.xcnt != 0 {
-            p.addr = p.addr.wrapping_add(p.xmod as u32);
-            self.prog = Some(p);
+            p.addr = p.addr.wrapping_add(n.wrapping_mul(p.xmod as u32));
             return (false, false);
         }
+        p.addr = p.addr.wrapping_add((n - 1).wrapping_mul(p.xmod as u32));
+        let mut p = *p;
+        let mut irq = false;
         // a row is done
         if p.int() == 1 {
             irq = true;
@@ -308,9 +332,9 @@ impl PacedChannel {
     pub fn read(&mut self, ctx: &mut DeviceCtx<'_>, max_elems: usize, out: &mut Vec<u8>) -> Moved {
         ctx.set_dma_channel(u32::from(self.ch));
         let mut m = Moved::default();
-        let max = max_elems.min(MAX_ELEMS_PER_CALL);
-        for _ in 0..max {
-            let Some(p) = self.prog else {
+        let mut left = max_elems.min(MAX_ELEMS_PER_CALL);
+        while left > 0 {
+            let Some(p) = &self.prog else {
                 m.finished = true;
                 break;
             };
@@ -318,13 +342,13 @@ impl PacedChannel {
                 break;
             }
             let n = p.msize();
+            let k = self.at_once(p, left);
             let start = out.len();
-            out.resize(start + n, 0);
-            if ctx.ram_read(p.addr, &mut out[start..]).is_err() {
-                out[start..].fill(0);
-            }
-            m.bytes += n;
-            let (irq, fin) = self.advance(ctx);
+            out.resize(start + k * n, 0);
+            ctx.ram_read_row(p.addr, p.xmod as u32, n, &mut out[start..]);
+            left -= k;
+            m.bytes += k * n;
+            let (irq, fin) = self.advance(ctx, k);
             if irq {
                 m.irqs += 1;
             }
@@ -352,10 +376,10 @@ impl PacedChannel {
         let data = if from_held { &held[..] } else { input };
         let mut m = Moved::default();
         let mut off = 0usize;
-        let mut elems = 0usize;
+        let mut left = MAX_ELEMS_PER_CALL;
         let mut rest = None;
-        while off < data.len() && elems < MAX_ELEMS_PER_CALL {
-            let Some(p) = self.prog else {
+        while off < data.len() && left > 0 {
+            let Some(p) = &self.prog else {
                 m.finished = true;
                 break;
             };
@@ -363,15 +387,16 @@ impl PacedChannel {
                 break;
             }
             let n = p.msize();
-            if off + n > data.len() {
+            let k = self.at_once(p, left.min((data.len() - off) / n));
+            if k == 0 {
                 rest = Some(off);
                 break;
             }
-            let _ = ctx.ram_write(p.addr, &data[off..off + n]);
-            off += n;
-            elems += 1;
-            m.bytes += n;
-            let (irq, fin) = self.advance(ctx);
+            ctx.ram_write_row(p.addr, p.xmod as u32, n, &data[off..off + k * n]);
+            off += k * n;
+            left -= k;
+            m.bytes += k * n;
+            let (irq, fin) = self.advance(ctx, k);
             if irq {
                 m.irqs += 1;
             }
@@ -493,8 +518,10 @@ mod tests {
         fn read(&mut self, _c: &mut DeviceCtx<'_>, _a: u32, _w: Width) -> MmrRead {
             MmrRead::Value(u64::from(self.ch.running()))
         }
-        fn write(&mut self, ctx: &mut DeviceCtx<'_>, a: u32, _w: Width, v: u64) -> MmrWrite {
-            if a == PULL {
+        fn write(&mut self, ctx: &mut DeviceCtx<'_>, a: u32, w: Width, v: u64) -> MmrWrite {
+            if w == Width::B1 {
+                self.ch.single = v != 0;
+            } else if a == PULL {
                 let mut buf = Vec::new();
                 self.ch.read(ctx, v as usize, &mut buf);
                 self.out.borrow_mut().extend(buf);
@@ -684,5 +711,146 @@ mod tests {
         );
         assert_eq!(r32(&mut b, dma::reg(9, STAT)), STAT_RUN | STAT_IRQDONE);
         let _ = model_lines(&log);
+    }
+
+    /// Rows at once against one element at a time: random programs (every FLOW, 1-D and 2-D,
+    /// element sizes, packed, strided and backward steps, addresses that run out of their
+    /// region, descriptors the channel itself overwrites), calls of every length, so that they
+    /// stop at every point of a row, stops and new starts in the middle, and a snapshot taken there
+    /// into the other build. Bytes, memory, registers, interrupts and log lines are the same.
+    #[test]
+    fn rows_equal_elements() {
+        let mut s = 0x3c6e_f372_fe94_f82bu64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        const DATA: u32 = 0x1190_0000;
+        const DESC: u32 = 0x11b0_0000;
+        let (mut mid_row, mut ends) = (0, 0);
+        for round in 0..1500 {
+            let mk = |single: bool| {
+                let (b, log, out) = setup(1);
+                (b, log, out, single)
+            };
+            let mut pair = [mk(false), mk(true)];
+            for (b, _, _, single) in &mut pair {
+                b.write(PULL, Width::B1, u64::from(*single)).unwrap();
+            }
+            let wnr = rnd() & 1 != 0;
+            let msize = (rnd() % 6) as u32;
+            let elem = 1u32 << msize;
+            let mut step = || match rnd() % 6 {
+                0..=2 => elem,
+                3 => elem.wrapping_neg(),
+                4 => 0x100,
+                _ => rnd() as u32 % 80,
+            };
+            let (xmod, ymod) = (step(), step());
+            let flow = [0u32, 1, 4, 5][(rnd() % 4) as usize];
+            // the descriptors' words, and the data around them or by a region's end
+            let nd = 1 + rnd() as u32 % if flow == 4 { 7 } else { 6 };
+            let cfg = 1
+                | u32::from(wnr) << 1
+                | msize << 8
+                | flow << 12
+                | (nd - 1) << 16
+                | (rnd() as u32 % 3) << 20
+                | (rnd() as u32 & 1) << 26;
+            let xcnt = 1 + rnd() as u32 % 12;
+            let ycnt = rnd() as u32 % 4;
+            let start = match rnd() % 4 {
+                0 => DESC + rnd() as u32 % 0x100,
+                1 => DATA + 0x8000 - rnd() as u32 % 0x100,
+                2 => 0x8000_0000 + rnd() as u32 % 0x100,
+                _ => DATA + 0x1000 + rnd() as u32 % 0x100,
+            };
+            let mut words = Vec::new();
+            for k in 0..8u32 {
+                let at = DESC + 4 * nd * k;
+                let all = [start ^ (k & 1) << 6, cfg, xcnt, xmod, ycnt, ymod];
+                let next = DESC + 4 * nd * (rnd() as u32 % 4);
+                let d = (flow == 4).then_some(next).into_iter().chain(all);
+                for (j, w) in d.take(nd as usize).enumerate() {
+                    words.push((at + 4 * j as u32, w));
+                }
+            }
+            let begin = |b: &mut bus::SystemBus| {
+                for (off, v) in [
+                    (ADDRSTART, start),
+                    (XCNT, xcnt),
+                    (XMOD, xmod),
+                    (YCNT, ycnt),
+                    (YMOD, ymod),
+                    (DSCPTR_NXT, DESC),
+                    (DSCPTR_CUR, DESC),
+                    (CFG, cfg),
+                ] {
+                    w32(b, dma::reg(1, off), v);
+                }
+            };
+            for (b, ..) in &mut pair {
+                let fill: Vec<u8> = (0..0x400u32).map(|i| (i * 89 + round) as u8).collect();
+                for a in [DATA + 0x1000, DATA + 0x7c00, 0x8000_0000, DESC] {
+                    b.load(a, &fill).unwrap();
+                }
+                for &(a, w) in &words {
+                    b.write(a, Width::B4, u64::from(w)).unwrap();
+                }
+                begin(b);
+            }
+            for _ in 0..12 {
+                let n = 1 + rnd() as u32 % if rnd() & 1 == 0 { 9 } else { 60 };
+                let act = rnd() % 16;
+                for (b, ..) in &mut pair {
+                    match act {
+                        0 => w32(b, dma::reg(1, CFG), 0),
+                        1 => begin(b),
+                        _ => w32(b, if wnr { PUSH } else { PULL }, n),
+                    }
+                }
+                if act == 2 {
+                    // a snapshot of each goes on in the other
+                    let [x, y] = &mut pair;
+                    let state = |b: &bus::SystemBus| {
+                        let mut v = Vec::new();
+                        b.snapshot(&mut v).unwrap();
+                        v
+                    };
+                    let (p, q) = (state(&x.0), state(&y.0));
+                    assert!(p == q, "round {round}: snapshots");
+                    x.0.restore(&mut q.as_slice()).unwrap();
+                    y.0.restore(&mut p.as_slice()).unwrap();
+                }
+                let [x, y] = &mut pair;
+                let lines = all_lines(&x.1);
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|l| !l.contains("/1="))
+                        .collect::<Vec<_>>(),
+                    all_lines(&y.1)
+                        .iter()
+                        .filter(|l| !l.contains("/1="))
+                        .collect::<Vec<_>>(),
+                    "round {round} cfg {cfg:08x}"
+                );
+                ends += lines.iter().filter(|l| l.contains("done")).count();
+                assert_eq!(*x.2.borrow(), *y.2.borrow(), "round {round} cfg {cfg:08x}");
+                assert_eq!(x.0.take_ddr_dma_bytes(), y.0.take_ddr_dma_bytes());
+                for off in (0..0x40).step_by(4) {
+                    let v = r32(&mut x.0, dma::reg(1, off));
+                    assert_eq!(v, r32(&mut y.0, dma::reg(1, off)), "round {round} +{off:x}");
+                    mid_row += u32::from(off == dma::XCNT_CUR && v != 0 && v != xcnt);
+                }
+                for a in [DATA + 0x1000, DATA + 0x7c00, 0x8000_0000, DESC] {
+                    let (p, q) = (x.0.memory(a, 0x400), y.0.memory(a, 0x400));
+                    assert!(p == q, "round {round} cfg {cfg:08x}: memory at {a:08x}");
+                }
+            }
+        }
+        assert!(mid_row > 1000 && ends > 1000, "{mid_row} {ends}");
     }
 }

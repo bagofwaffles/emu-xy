@@ -244,7 +244,7 @@ impl Memories {
     /// the last, so one range for them all does the same). `false` when the run is not RAM in
     /// one region, or ends at the top of the address space (where a write's range wraps):
     /// nothing stored.
-    fn write_run(&mut self, addr: u32, data: &[u8], first: usize) -> bool {
+    pub(crate) fn write_run(&mut self, addr: u32, data: &[u8], first: usize) -> bool {
         let Ok((i, r)) = self.locate(addr, data.len()) else {
             return false;
         };
@@ -261,6 +261,39 @@ impl Memories {
         self.record(addr, addr + first);
         if addr + first < end {
             self.record(addr + first, end);
+        }
+        true
+    }
+
+    /// `buf` filled with elements of `elem` bytes, `step` bytes apart from `addr` on. `false` when
+    /// one lies outside the first's RAM or ROM region: nothing read.
+    pub(crate) fn read_row(&self, addr: u32, step: u32, elem: usize, buf: &mut [u8]) -> bool {
+        let Ok((i, r)) = self.locate(addr, elem) else {
+            return false;
+        };
+        let step = step as i32 as i64;
+        let off = i64::from(addr - r.base);
+        // the elements between the first and the last lie between them in memory too
+        let last = off + step * (buf.len() / elem) as i64 - step;
+        if !matches!(r.kind, RegionKind::Ram | RegionKind::Rom)
+            || last < 0
+            || last + elem as i64 > i64::from(r.size)
+        {
+            return false;
+        }
+        let mem = self.data[i].bytes();
+        let mut at = off;
+        if elem == 4 {
+            // an audio word: a load and a store each, no `memmove` call
+            for w in buf.as_chunks_mut::<4>().0 {
+                w.copy_from_slice(&mem[at as usize..at as usize + 4]);
+                at += step;
+            }
+        } else {
+            for e in buf.chunks_exact_mut(elem) {
+                e.copy_from_slice(&mem[at as usize..at as usize + elem]);
+                at += step;
+            }
         }
         true
     }
@@ -2804,6 +2837,130 @@ mod tests {
             b.read(0x4000_0000, Width::B4),
             Err(BusFault::Unmapped { addr: 0x4000_0000 })
         );
+    }
+
+    /// [`DeviceCtx::ram_read_row`] and [`DeviceCtx::ram_write_row`] against one `ram_read` or
+    /// `ram_write` for each element: random element sizes, steps (packed, strided, backward,
+    /// zero, wrapping) and lengths, near the ends of the regions, in ROM, MMR space and holes;
+    /// plain, with the data cache model and with the DMA record. The bytes, the memory, the
+    /// record for the core, the DDR count and what each watcher saw are the same.
+    #[test]
+    fn rows_equal_single_elements() {
+        let mut s = 0xbb67_ae85_84ca_a73bu64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let fill: Vec<u8> = (0..0x1000u32).map(|i| (i * 167 + 13) as u8).collect();
+        let edges = [
+            0x0400_0000u32,
+            0x0408_0000,
+            0x0800_0000,
+            0x1180_0000,
+            0x1180_8000,
+            0x1190_0000,
+            0x11a1_0000,
+            0x2000_0000,
+            0x8000_0000,
+            0x8000_1000,
+            0,
+        ];
+        for watch in 0..3 {
+            let mk = || {
+                let (mut b, _) = bus();
+                b.add_device(Box::new(Echo {
+                    base: 0x2004_3000,
+                    last: 0,
+                }))
+                .unwrap();
+                for a in [0x0400_0000, 0x1180_0000, 0x1180_7000, 0x8000_0000] {
+                    b.load(a, &fill).unwrap();
+                }
+                match watch {
+                    1 => b.set_dcache(crate::dcache::DcacheConfig {
+                        contents: true,
+                        check: true,
+                        ..Default::default()
+                    }),
+                    2 => b.record_dma(true),
+                    _ => {}
+                }
+                b
+            };
+            let (mut rows, mut single) = (mk(), mk());
+            let mut whole = 0;
+            for round in 0..8000 {
+                let elem = 1usize << (rnd() % 6);
+                let n = 1 + (rnd() % 20) as usize;
+                let step = match rnd() % 8 {
+                    0..=2 => elem as u32,
+                    3 => (elem as u32).wrapping_neg(),
+                    4 => 0,
+                    5 => 0x100,
+                    6 => rnd() as u32 % 64,
+                    _ => rnd() as u32,
+                };
+                let addr = edges[(rnd() % edges.len() as u64) as usize]
+                    .wrapping_add(rnd() as u32 % 0x400)
+                    .wrapping_sub(0x200);
+                let what =
+                    format!("watch {watch} round {round}: {n} of {elem} at {addr:08x} by {step:x}");
+                if rnd() & 1 == 0 {
+                    // what the buffer held must not show through
+                    let mut x = vec![0xa5; n * elem];
+                    let mut y = x.clone();
+                    rows.with_device(DeviceId(0), |_, ctx| {
+                        ctx.ram_read_row(addr, step, elem, &mut x)
+                    });
+                    single.with_device(DeviceId(0), |_, ctx| {
+                        for (k, e) in y.chunks_mut(elem).enumerate() {
+                            let a = addr.wrapping_add((k as u32).wrapping_mul(step));
+                            if ctx.ram_read(a, e).is_err() {
+                                e.fill(0);
+                            }
+                        }
+                    });
+                    assert_eq!(x, y, "{what}");
+                    whole += u32::from(rows.shared.mem.read_row(addr, step, elem, &mut x));
+                } else {
+                    let data: Vec<u8> = (0..n * elem).map(|_| rnd() as u8).collect();
+                    let touched = rows.shared.touched.get();
+                    rows.with_device(DeviceId(0), |_, ctx| {
+                        ctx.ram_write_row(addr, step, elem, &data)
+                    });
+                    assert_ne!(rows.shared.touched.get(), touched, "{what}");
+                    single.with_device(DeviceId(0), |_, ctx| {
+                        for (k, e) in data.chunks(elem).enumerate() {
+                            let a = addr.wrapping_add((k as u32).wrapping_mul(step));
+                            let _ = ctx.ram_write(a, e);
+                        }
+                    });
+                }
+                assert_eq!(
+                    rows.shared.mem.ram_writes, single.shared.mem.ram_writes,
+                    "{what}"
+                );
+                if rnd() % 4 == 0 {
+                    assert_eq!(rows.take_ddr_dma_bytes(), single.take_ddr_dma_bytes());
+                    rows.shared.mem.ram_writes.clear();
+                    single.shared.mem.ram_writes.clear();
+                }
+                if round % 500 == 499 {
+                    let state = |b: &SystemBus| {
+                        let mut v = Vec::new();
+                        b.snapshot(&mut v).unwrap();
+                        v
+                    };
+                    assert!(state(&rows) == state(&single), "{what}");
+                    assert_eq!(rows.dma_ranges(), single.dma_ranges(), "{what}");
+                    let seen = |b: &SystemBus| b.dcache_model().map(|d| d.stats());
+                    assert_eq!(seen(&rows), seen(&single), "{what}");
+                }
+            }
+            assert!(whole > 1000, "{whole} rows inside one region");
+        }
     }
 
     #[test]

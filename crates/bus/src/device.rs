@@ -247,6 +247,30 @@ impl DeviceCtx<'_> {
         self.shared.mem.read_bytes(addr, buf)
     }
 
+    /// A row of a DMA source: the same as [`DeviceCtx::ram_read`] for each `elem` bytes of `buf`
+    /// (a whole number of them, at least one), `step` bytes apart from `addr` on, an element that
+    /// cannot be read as zeros. In one step where nothing watches the single reads (the data
+    /// cache model, [`crate::SystemBus::record_dma`]) and the row lies in one region, so in DDR
+    /// whole or not at all.
+    pub fn ram_read_row(&self, addr: u32, step: u32, elem: usize, buf: &mut [u8]) {
+        if !self.watched() && self.shared.mem.read_row(addr, step, elem, buf) {
+            self.count_ddr(addr, buf.len());
+            return;
+        }
+        let mut a = addr;
+        for e in buf.chunks_exact_mut(elem) {
+            if self.ram_read(a, e).is_err() {
+                e.fill(0);
+            }
+            a = a.wrapping_add(step);
+        }
+    }
+
+    /// Something follows the devices' single reads and writes of memory.
+    fn watched(&self) -> bool {
+        self.shared.dcache.is_some() || self.shared.dma_ranges.borrow().is_some()
+    }
+
     /// The DDR bytes counted so far (`SystemBus::take_ddr_dma_bytes`), to give back to
     /// [`DeviceCtx::ddr_uncount`].
     pub fn ddr_mark(&self) -> u64 {
@@ -322,6 +346,23 @@ impl DeviceCtx<'_> {
                 .dma_write(&mut self.shared.mem, addr, data, now, src);
         }
         self.shared.mem.write_bytes(addr, data)
+    }
+
+    /// A row of a DMA destination: the same as [`DeviceCtx::ram_write`] for each `elem` bytes of
+    /// `data` (a whole number of them, at least one), `step` bytes apart from `addr` on, an
+    /// element that cannot be written dropped. One copy for packed elements, as
+    /// [`DeviceCtx::ram_read_row`].
+    pub fn ram_write_row(&mut self, addr: u32, step: u32, elem: usize, data: &[u8]) {
+        if step as usize == elem && !self.watched() && self.shared.mem.write_run(addr, data, elem) {
+            self.shared.touch();
+            self.count_ddr(addr, data.len());
+            return;
+        }
+        let mut a = addr;
+        for e in data.chunks_exact(elem) {
+            let _ = self.ram_write(a, e);
+            a = a.wrapping_add(step);
+        }
     }
 
     /// A model line on the MMR trace (`dma3 done`, `timer0 tick`, ...), in the reference's words so

@@ -289,7 +289,7 @@ pub trait Device {
 | schedule and cancel its own events | `schedule(delay_ns, token)`, `schedule_at(due, token)`, `cancel(handle)`; events fire by (due, registration order) |
 | drive its core's interrupt lines | `set_irq(line, asserted)`; a pulse is set then clear; the rising edge is kept until the core polls |
 | talk to another device on the same bus | `notify(to, token)`, delivered after the current callback returns, in posting order, through the target's `notify` |
-| move data to and from RAM (DMA) | `ram_read`, `ram_write` on RAM/ROM regions; not through MMR space, not across regions |
+| move data to and from RAM (DMA) | `ram_read`, `ram_write` on RAM/ROM regions; not through MMR space, not across regions. `ram_read_row`, `ram_write_row`: a row of elements a step apart, the same as one call each (an element that cannot be read gives zeros, one that cannot be written is dropped), in one step where nothing watches the single calls |
 | write to the trace | `log(line)`, a model line of `mmr.log` ([trace_formats.md](trace_formats.md)) |
 | read or write the backing store | `backing_u32`, `set_backing_u32` |
 
