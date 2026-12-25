@@ -55,7 +55,7 @@ Set one of these keys in `[images]`:
 | `model` | Slow | The most accurate cost of each instruction |
 | `interp` | Slow | A check of the other tiers |
 
-> Set the tier in each board file. Without the key, the unit runs in the slow `interp` tier.
+> Without the key, the unit runs in the `timed` tier.
 
 ## Pictures and sound
 

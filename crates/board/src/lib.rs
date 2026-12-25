@@ -141,7 +141,6 @@ pub enum CoreImpl {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tier {
     /// The accurate interpreter (`cpu_bf::interp`).
-    #[default]
     Interp,
     /// The translator (`cpu_bf::translate`).
     Translator,
@@ -151,7 +150,8 @@ pub enum Tier {
     Model,
     /// The translator with the timing model (`docs/translator.md`, "Timed translation"):
     /// translated code charged with the model's static block costs, so a core's load is the
-    /// model's at translated speed.
+    /// model's at translated speed. What a board file without `[cpu] tier` runs on.
+    #[default]
     Timed,
 }
 
@@ -187,7 +187,7 @@ pub struct CpuSection {
     pub master: CoreImpl,
     /// `slave = "cpu-bf"`: a second core ([`Board::with_slave`]); absent, one core.
     pub slave: Option<CoreImpl>,
-    /// `tier = "interp" | "translator" | "model"` (default `interp`; `emu-xy run --core`
+    /// `tier = "timed" | "translator" | "model" | "interp"` (default `timed`; `emu-xy run --core`
     /// overrides it).
     pub tier: Tier,
     /// `hz`: the core clock of a program run (default `devices::bootloader`'s CCLK).

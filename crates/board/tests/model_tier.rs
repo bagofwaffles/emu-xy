@@ -25,6 +25,14 @@ fn an_unknown_tier_names_the_four() {
 }
 
 #[test]
+fn a_file_that_names_no_tier_runs_on_the_timed_one() {
+    for text in ["", "[cpu]\nhz = 400000000\n", "[os]\n"] {
+        let f = BoardFile::parse(text, Path::new("/")).unwrap();
+        assert_eq!(f.cpu.tier, Tier::Timed, "{text:?}");
+    }
+}
+
+#[test]
 fn the_timed_tier_parses() {
     let f = BoardFile::parse("[cpu]\ntier = \"timed\"\n", Path::new("/")).unwrap();
     assert_eq!(f.cpu.tier, board::Tier::Timed);

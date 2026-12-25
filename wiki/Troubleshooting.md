@@ -40,7 +40,7 @@ Look at **speed** in the **Monitors** tab. It must be near `1.00x`.
 1. Close other programs that use the processor.
 2. Increase **Settings > Audio and MIDI > Audio delay**.
 3. Delete all watchpoints, and start without `--history`.
-4. If you use your own board file, make sure that it has `tier = "timed"`.
+4. If you use your own board file, make sure that it does not set a slow [tier](Board-Files#tiers).
 
 On an Apple M1 Pro, the unit runs at about real time with little margin. A large project can run slower than real time.
 
