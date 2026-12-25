@@ -410,8 +410,9 @@ impl OsBoard {
     pub fn snapshot(&self, w: &mut dyn Write) -> std::io::Result<()> {
         w.write_all(MAGIC)?;
         w.put_u32(VERSION)?;
-        w.put_u64(self.ident.0)?;
-        w.put_u64(self.ident.1)?;
+        let (config, images) = self.snapshot_ident();
+        w.put_u64(config)?;
+        w.put_u64(images)?;
         w.put_u64(self.m.now_ns())?;
         w.put_u64(self.sent)?;
         self.write_state(w)?;
@@ -467,19 +468,20 @@ impl OsBoard {
     /// images (the header's hashes must match). Returns the header.
     pub fn restore(&mut self, r: &mut dyn Read) -> std::io::Result<Header> {
         let h = read_header(r)?;
-        if h.config != self.ident.0 {
+        let ident = self.snapshot_ident();
+        if h.config != ident.0 {
             let former = self.ident_former.iter().find(|f| f.0 == h.config);
             return Err(bad(format!(
                 "snapshot taken with another board configuration ({:016x}, this board {:016x}){}",
                 h.config,
-                self.ident.0,
+                ident.0,
                 former.map_or(String::new(), |(_, how)| format!(": {how}"))
             )));
         }
-        if h.images != self.ident.1 {
+        if h.images != ident.1 {
             return Err(bad(format!(
                 "snapshot taken with other images ({:016x}, this board {:016x})",
-                h.images, self.ident.1
+                h.images, ident.1
             )));
         }
         let fine_until = r.get_u64()?;
@@ -647,9 +649,13 @@ impl OsBoard {
     }
 
     /// What [`OsBoard::restore`] checks a snapshot's header against: this board's
-    /// [`config_hash`] and [`image_hash`].
+    /// [`config_hash`] and [`image_hash`]. The images are hashed at the first call, as they were
+    /// loaded: what the guest writes to either is kept beside them.
     pub fn snapshot_ident(&self) -> (u64, u64) {
-        self.ident
+        let images = self
+            .images_ident
+            .get_or_init(|| image_hash(&self.resets.flash, self.card.borrow().image()));
+        (self.config_ident, *images)
     }
 }
 

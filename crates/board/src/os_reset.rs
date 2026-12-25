@@ -546,6 +546,31 @@ pub(crate) mod tests {
         assert_eq!(b.card.borrow().changed_sectors(), 1);
     }
 
+    /// A snapshot names the images the board was built with, though they are hashed when one is
+    /// first taken: writes to either and a power cycle before that change nothing.
+    #[test]
+    fn a_snapshot_names_the_images_as_they_were_loaded() {
+        let early = board(true, "");
+        let ident = early.snapshot_ident();
+        let mut late = board(true, "");
+        late.flash
+            .set_changes([(0xf_0000, 0x42)].into_iter().collect());
+        late.card
+            .borrow_mut()
+            .write(Partition::User, 5, &[0x55; 512]);
+        late.send(500_000, Input::Reset(ResetKind::PowerCycle));
+        late.run(1_000_000, u64::MAX, |_| false);
+        assert_eq!(late.resets().len(), 1);
+        assert_eq!(late.snapshot_ident(), ident);
+        let written =
+            crate::os_snap::image_hash(&late.flash.contents(), late.card.borrow().image());
+        assert_ne!(written, ident.1, "the flash as it is now");
+        let bytes = late.snapshot_bytes();
+        let mut to = board(true, "");
+        to.restore(&mut bytes.as_slice()).unwrap();
+        assert_eq!(to.state_hash(), late.state_hash());
+    }
+
     /// With `[os] emmc_cache` the card's volatile cache is lost at a power cycle, a
     /// hardware reset and a system reset (the card is reset with the board), logged in
     /// `emmc.log`; what was committed survives, and so does the log.

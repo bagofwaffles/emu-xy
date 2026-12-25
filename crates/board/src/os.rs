@@ -1563,9 +1563,12 @@ pub struct OsBoard {
     join_quanta: bool,
     /// Whether each bus's backing-store audit is on (from the core's `ram_boot` on).
     pub(crate) audit_on: [bool; 2],
-    /// What the snapshot header checks: the configuration's and the images' hashes
-    /// (`os_snap::config_hash`, `os_snap::image_hash`).
-    pub(crate) ident: (u64, u64),
+    /// What a snapshot's header says of the configuration (`os_snap::config_hash`).
+    pub(crate) config_ident: u64,
+    /// What it says of the images (`os_snap::image_hash`), once something asked: hashing a card
+    /// of 136 MB takes a fifth of a second of the start, and only snapshots use it
+    /// ([`OsBoard::snapshot_ident`]).
+    pub(crate) images_ident: std::cell::OnceCell<u64>,
     /// The configuration hashes the same board file had under earlier defaults, with what the
     /// restore says of a snapshot that has one (`os_snap::former_config_hashes`).
     pub(crate) ident_former: Vec<(u64, &'static str)>,
@@ -1716,12 +1719,9 @@ impl OsBoard {
         origin: Option<(u64, u64)>,
     ) -> Result<OsBoard, String> {
         obs.stats |= std::env::var_os("EMU_XY_STATS").is_some() && origin.is_none();
-        let ident = match origin {
-            None => (
-                crate::os_snap::config_hash(file),
-                crate::os_snap::image_hash(&flash, &card),
-            ),
-            Some(_) => (0, 0),
+        let config_ident = match origin {
+            None => crate::os_snap::config_hash(file),
+            Some(_) => 0,
         };
         let ident_former = match origin {
             None => crate::os_snap::former_config_hashes(file),
@@ -2310,7 +2310,8 @@ impl OsBoard {
             window_log: None,
             join_quanta: !std::env::var("EMU_XY_TURNS").is_ok_and(|v| v == "off"),
             audit_on: [false; 2],
-            ident,
+            config_ident,
+            images_ident: std::cell::OnceCell::new(),
             ident_former,
             sent: 0,
             from_machine: None,
