@@ -205,6 +205,9 @@ fn flags_of(p: &Plan) -> Option<(u8, u8)> {
         Plan::Mac { word, kind } if mac16_ok(word, kind) => {
             (if mac16_writes(word) { FV } else { 0 }, 0)
         }
+        // AV0 and AV1 are in x8.
+        Plan::AccShift { .. } => (FN | FZ, 0),
+        Plan::AccAdd => (FN | FZ | FC, 0),
         Plan::Cmp { flags, .. } => (if flags { FN | FZ | FC } else { 0 }, 0),
         Plan::CcStat { bit, .. } => {
             let u = match u32::from(bit) {
@@ -3470,6 +3473,71 @@ impl E<'_> {
                 self.a.mem_imm(Mem::LdrX, T0, REGS, acc_off(src));
                 self.a.mem_imm(Mem::StrX, T0, REGS, acc_off(dst));
             }
+            Plan::AccShift { acc, n } => {
+                // The image in T0, its bit 39 at bit 63 for the flags.
+                let k = u32::from(n.unsigned_abs());
+                self.a.mem_imm(Mem::LdrX, T0, REGS, acc_off(acc));
+                if n >= 0 {
+                    self.a.lsl_imm(true, T0, T0, k);
+                    self.a.ubfx(true, T0, T0, 0, 40);
+                } else {
+                    self.a.ubfx(true, T0, T0, k, 40 - k);
+                }
+                self.a.mem_imm(Mem::StrX, T0, REGS, acc_off(acc));
+                let av = if acc == 0 { B_AV0 } else { B_AV1 };
+                self.a.logic_imm(true, 0, AST, AST, !(1u64 << av));
+                if la & (FN | FZ) != 0 {
+                    let t = self.alloc()?;
+                    self.a.mrs_nzcv(t);
+                    self.a.lsr_imm(true, T1, T0, 39);
+                    self.a.bfi(true, t, T1, 31, 1);
+                    self.a.clz(true, T1, T0);
+                    self.a.lsr_imm(true, T1, T1, 6);
+                    self.a.bfi(true, t, T1, 30, 1);
+                    self.a.msr_nzcv(t);
+                }
+            }
+            Plan::AccAdd => {
+                // Both images with bit 39 at bit 63, so that the sum's own flags are the 40-bit
+                // sum's: N, Z and C the guest's (but where it saturates), V the overflow.
+                let live = la & (FN | FZ | FC | FV) != 0;
+                let t = self.alloc()?;
+                if live {
+                    self.a.mrs_nzcv(t);
+                }
+                self.a.mem_imm(Mem::LdrX, T0, REGS, acc_off(0));
+                self.a.mem_imm(Mem::LdrX, T1, REGS, acc_off(1));
+                self.a.lsl_imm(true, T0, T0, 24);
+                self.a.lsl_imm(true, T1, T1, 24);
+                self.a.adds(true, T0, T0, T1);
+                if live {
+                    self.a.mrs_nzcv(T1);
+                }
+                let (cold, back) = (self.a.label(), self.a.label());
+                self.a.bcond(Cond::Vs, cold);
+                self.a.logic_imm(true, 0, AST, AST, !(1u64 << B_AV0));
+                self.a.bind(back);
+                self.a.lsr_imm(true, T0, T0, 24);
+                self.a.mem_imm(Mem::StrX, T0, REGS, acc_off(0));
+                if live {
+                    self.a.lsr_imm(true, T1, T1, 29);
+                    self.a.bfi(true, t, T1, 29, 3);
+                    self.a.msr_nzcv(t);
+                }
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                // The sum's sign is the wrong one: the most positive value or the most negative.
+                self.a.asr_imm(true, T0, T0, 63);
+                self.a.logic_imm(true, 2, T0, T0, 1 << 63);
+                if live {
+                    self.a.logic_imm(true, 2, T1, T1, N_N);
+                    self.a.logic_imm(true, 0, T1, T1, !N_Z);
+                }
+                self.a
+                    .logic_imm(true, 1, AST, AST, 1 << B_AV0 | 1 << B_AV0S);
+                self.a.b(back);
+                self.a.cold(was);
+            }
             Plan::AqFromCc { op } => {
                 self.a.ubfx(true, T0, AST, B_CC, 1);
                 if op != 0 {
@@ -4430,6 +4498,8 @@ fn op_sets(p: &Plan) -> Option<(u64, u64)> {
         Plan::AccZero { n: 2 } => (0, rid(acc_off(0)) | rid(acc_off(1))),
         Plan::AccZero { n } => (0, rid(acc_off(n))),
         Plan::AccMov { dst, src } => (rid(acc_off(src)), rid(acc_off(dst))),
+        Plan::AccShift { acc, .. } => (rid(acc_off(acc)), rid(acc_off(acc))),
+        Plan::AccAdd => (rid(acc_off(0)) | rid(acc_off(1)), rid(acc_off(0))),
         Plan::RdCycles { dst, .. } => (half_reads(dst)?, w(dst)?),
         Plan::MinMax16V { dst, a, b, .. } | Plan::AddSubVec16 { dst, a, b, .. } => {
             (r(a)? | r(b)? | half_reads(dst)?, w(dst)?)

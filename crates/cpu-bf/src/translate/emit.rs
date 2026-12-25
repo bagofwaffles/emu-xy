@@ -165,6 +165,8 @@ const F_AV0S: usize = 9;
 const F_AV1: usize = 10;
 const F_AV1S: usize = 11;
 const F_BIT: [u32; NF] = [0, 1, 12, 13, 24, 5, 25, 6, 16, 17, 18, 19];
+/// An accumulator's 40 bits.
+const ACC_BITS: i64 = 0xff_ffff_ffff;
 const F_MASK: [u32; NF] = [
     AZ,
     AN,
@@ -973,6 +975,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let z = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
         self.set_flag_bool(F_AZ, z);
         let n = self.b.ins().ushr_imm_s(r, 31);
+        self.set_flag(F_AN, n);
+    }
+
+    /// AZ and AN of the 40-bit image `r`.
+    fn set_zn40(&mut self, r: Value) {
+        let z = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+        self.set_flag_bool(F_AZ, z);
+        let n = self.b.ins().ushr_imm_s(r, 39);
+        let n = self.b.ins().ireduce(I32, n);
         self.set_flag(F_AN, n);
     }
 
@@ -2839,6 +2850,45 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Plan::AccMov { dst, src } => {
                 let v = self.load_acc(src);
                 self.st(v, Self::acc_off(dst));
+            }
+            Plan::AccShift { acc, n } => {
+                let v = self.load_acc(acc);
+                let v = self.b.ins().band_imm_u(v, ACC_BITS);
+                let k = i64::from(n.unsigned_abs());
+                let r = if n >= 0 {
+                    let r = self.b.ins().ishl_imm_u(v, k);
+                    self.b.ins().band_imm_u(r, ACC_BITS)
+                } else {
+                    self.b.ins().ushr_imm_u(v, k)
+                };
+                self.st(r, Self::acc_off(acc));
+                self.set_zn40(r);
+                self.set_flag_const(if acc == 0 { F_AV0 } else { F_AV1 }, false);
+            }
+            Plan::AccAdd => {
+                // Bit 39 of each at bit 63, so that a 64-bit sum overflows where the 40-bit one
+                // does.
+                let (a, b) = (self.load_acc(0), self.load_acc(1));
+                let a = self.b.ins().ishl_imm_u(a, 24);
+                let b = self.b.ins().ishl_imm_u(b, 24);
+                let s = self.b.ins().iadd(a, b);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, s, a);
+                let p = self.b.ins().bxor(a, s);
+                let q = self.b.ins().bxor(b, s);
+                let m = self.b.ins().band(p, q);
+                let ov = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, m, 0);
+                let sign = self.b.ins().sshr_imm_u(a, 63);
+                let lim = self.b.ins().bxor_imm_s(sign, i64::MAX);
+                let r = self.b.ins().select(ov, lim, s);
+                let r = self.b.ins().ushr_imm_u(r, 24);
+                self.st(r, Self::acc_off(0));
+                self.set_zn40(r);
+                self.set_flag_bool(F_AC0, carry);
+                let ov = self.bool32(ov);
+                self.set_flag(F_AV0, ov);
+                let was = self.flag(F_AV0S);
+                let sticky = self.b.ins().bor(was, ov);
+                self.set_flag(F_AV0S, sticky);
             }
             Plan::PushMulti { d, p } => {
                 let r = offset_of!(Regs, r) as u32;

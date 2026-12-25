@@ -428,6 +428,16 @@ pub enum Plan {
         dst: u8,
         src: u8,
     },
+    /// `A0 = A0 << imm6` / `>>`, and of A1 (LShiftA by an immediate, PRM p. 8-121): the 40-bit
+    /// image, `n` positive to the left. AZ/AN of the result, the accumulator's AV cleared (AVS
+    /// kept); AC0 and V untouched (`exec_slot`).
+    AccShift {
+        acc: u8,
+        n: i8,
+    },
+    /// `A0 += A1` (AddSubAcc, PRM p. 8-12): saturated to 40 bits. AZ/AN of the result, AC0 the
+    /// carry out of bit 39, AV0 the overflow (AV0S sticky); V untouched (`exec_slot`).
+    AccAdd,
     /// `CLI Dreg` (`dst = IMASK; IMASK = 0`, p. 8-142), planned in supervisor mode only.
     Cli {
         dst: Opnd,
@@ -1173,6 +1183,19 @@ fn plan_inner(s: &Slot, pc: u32, sup: bool) -> Option<Plan> {
                 src: acc(1)?,
             }
         }
+        Op::LShiftA if !s.has(F::HasBy) => {
+            let (Some(Operand::Acc(acc)), Some(Operand::Text(dir)), Some(Operand::Imm(m))) =
+                (o(0), o(1), o(2))
+            else {
+                return None;
+            };
+            let m = i8::try_from(m).ok().filter(|m| (0..40).contains(m))?;
+            Plan::AccShift {
+                acc: Some(acc).filter(|&a| a < 2)?,
+                n: if dir.starts_with(">>") { -m } else { m },
+            }
+        }
+        Op::AddSubAcc if s.has(F::HasPlusEq) && !s.has(F::OptW32) => Plan::AccAdd,
         Op::Linkage => {
             if t.starts_with("link") {
                 match v(0)? {
