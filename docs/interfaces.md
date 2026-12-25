@@ -322,6 +322,43 @@ is embedded.
   interrupt lines, the device snapshots) and each CPU. `restore` into a machine built the same
   way is the identity on the next snapshot; the determinism tests check it.
 
+### Turns run together
+
+While one core waits in the boot ROM for the other one's bytes, every fine quantum is a turn of
+the running core and an empty turn of the waiting one, and entering and leaving the running core
+costs far more than its 20 cycles. `Machine::set_turns(n)` lets a quantum run up to `n` more with
+it. The guest cannot tell: the turns are the same turns, with the same ends.
+
+- The machine joins quanta when all running cores but the first are parked (`Cpu::parked`: a turn
+  only passes time until another core acts on what it waits for; `rom::RomCore` says so while its
+  kernel waits and the link is empty), a quantum is a whole number of each core's cycles, and
+  none but the first has DMA traffic to be told of. The run stops short of the next due event and
+  of the next change of the DDR streams' rate.
+- The first core runs them in one `Cpu::run_turns(bus, budget, &mut Turns)`. `Turns` holds the
+  cycles from one turn's end to the next one's, how many may follow, and where the running one
+  ends. At each end the core applies the turn-end rule as in a single turn, asks
+  `Bus::turns_over`, and begins the next turn that has a cycle left, doing what the machine does
+  before a turn (`note_ddr_dma` with no bytes) and what a run does at its start (the interrupt
+  lines). The default runs one turn. The timed translator goes on in its dispatcher, and pinned
+  code without leaving ([translator.md](translator.md), "Turns in pinned code").
+- `Bus::turns_over` is true from the first access on that did something acted on between turns:
+  an event scheduled, bytes moved by DMA, a DDR stream begun, RAM written behind the core's back,
+  or the board's mark changed (`Machine::set_turn_mark`: a number that changes with whatever the
+  board looks at between quanta; the OS board's holds the bridge's changes, a burst pending and a
+  reset asked for). The access's own turn is then the last of the run. The answer stands to the
+  end of the run, and a core that enters code which cannot ask must ask before it does.
+- The waiting cores' turns up to there are passed at once (`Cpu::skip_parked`), and the quantum the
+  run ended in goes on as an ordinary one: their turns in it, the clock, the events.
+- The caller allows none (`0`, the default) that it would do something between: the OS board gives
+  a number only inside a fine window whose end does not move (`QuantumPolicy::steady_quanta`),
+  up to the run's limit, and none while a hook, a report, a profile, the cache checker or a log
+  looks at each quantum. A step, a breakpoint's resumed quantum and a solo quantum are never
+  joined. `EMU_XY_TURNS=off` turns it off, for comparisons.
+
+Tests: `bus/tests/join_turns.rs` (random programs and each kind of access, together against one by
+one), `cpu-bf/tests/run_turns.rs` (the timed translator and the ROM core, snapshots compared), the
+board's `steady_quanta...` and `quanta_run_together...`.
+
 ## Determinism rules, all layers
 
 1. Every order is derived from the inputs: events by (due, sequence), cores by index, devices by

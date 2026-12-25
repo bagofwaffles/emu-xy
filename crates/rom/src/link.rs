@@ -37,6 +37,12 @@ pub trait SlaveLink {
     /// has arrived yet: the kernel waits.
     fn recv(&mut self, bus: &mut dyn Bus, buf: &mut [u8]) -> usize;
 
+    /// Whether `recv` would give nothing now. The default is false: not known, so the core is
+    /// never taken to be parked (`cpu_api::Cpu::parked`).
+    fn empty(&self) -> bool {
+        false
+    }
+
     /// The core was reset: forget what the link remembers of the pins it drove (a reset
     /// returns them to their power-on state). The default does nothing.
     fn reset(&mut self) {}
@@ -113,6 +119,10 @@ impl SlaveLink for QueueLink {
         }
         n
     }
+
+    fn empty(&self) -> bool {
+        self.queue.is_empty()
+    }
 }
 
 /// A shared handle, so a test or board keeps access to a link the model owns.
@@ -123,5 +133,9 @@ impl<T: SlaveLink> SlaveLink for std::rc::Rc<std::cell::RefCell<T>> {
 
     fn recv(&mut self, bus: &mut dyn Bus, buf: &mut [u8]) -> usize {
         self.borrow_mut().recv(bus, buf)
+    }
+
+    fn empty(&self) -> bool {
+        self.borrow().empty()
     }
 }

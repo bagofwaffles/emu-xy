@@ -43,7 +43,7 @@ use crate::{in_rom, Outcome, RomStop, ENTRY_BOOT, ENTRY_RESET, RESUME, ROM_BASE,
 use cpu_api::snap::{SnapRead, SnapWrite};
 use cpu_api::{
     Budget, Bus, Cpu, Exit, Hooks, Ivg, OwnRam, Regs, ServiceOutcome, StepController, TrapService,
-    TrapSlot, Traps, WatchHit, Watches,
+    TrapSlot, Traps, Turns, WatchHit, Watches,
 };
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -64,6 +64,10 @@ pub struct RomCore {
     /// Model services (each counts as one instruction).
     services: u64,
     stop: Option<RomStop>,
+    /// The last run ended in the kernel waiting for the link's bytes ([`Outcome::Wait`]) and
+    /// nothing has touched the core since: with the link still empty the next one would do the
+    /// same ([`Cpu::parked`]).
+    waiting: bool,
     /// What this loop and the inner core's trap service share.
     shared: Rc<RefCell<Shared>>,
 }
@@ -206,6 +210,7 @@ impl RomCore {
             reported: None,
             services: 0,
             stop: None,
+            waiting: false,
             shared,
         }
     }
@@ -232,6 +237,7 @@ impl RomCore {
 
     /// The wrapped core, mutably.
     pub fn inner_mut(&mut self) -> &mut dyn Cpu {
+        self.waiting = false;
         &mut *self.inner
     }
 
@@ -242,6 +248,7 @@ impl RomCore {
 
     /// The model, mutably.
     pub fn model_mut(&mut self) -> &mut RomModel {
+        self.waiting = false;
         &mut self.model
     }
 
@@ -265,16 +272,28 @@ fn sub_budget(total: u64, used: u64) -> u64 {
 }
 
 impl RomCore {
-    /// `run`'s loop (the trap service's counts are added after it).
-    fn run_loop(&mut self, bus: &mut dyn Bus, budget: Budget) -> (u64, Exit) {
+    /// `run`'s loop (the trap service's counts are added after it); `MORE`: with turns to go on
+    /// with (`Cpu::run_turns`, `turns`), compiled apart so that a single turn does not pay for
+    /// them.
+    fn run_loop<const MORE: bool>(
+        &mut self,
+        bus: &mut dyn Bus,
+        budget: Budget,
+        mut turns: Option<&mut Turns>,
+    ) -> (u64, Exit) {
         let mut cycles = 0u64;
         let mut insns = 0u64;
+        // The running turn's cycle budget (`turns.end`, or the only one's).
+        let mut end = budget.cycles;
         self.stop = None;
+        self.waiting = false;
         if let Some((_, open)) = self.shared.borrow_mut().prof.as_mut() {
             *open = None;
         }
         loop {
-            if cycles >= budget.cycles || insns >= budget.instructions {
+            if cycles >= end || insns >= budget.instructions {
+                // (a turn that ends in a service is the run's last: only with exact timing does
+                // one take cycles)
                 return (cycles, Exit::Budget);
             }
             let pc = self.inner.regs().pc;
@@ -340,12 +359,9 @@ impl RomCore {
                         continue;
                     }
                     Outcome::Wait => {
-                        let spin = if budget.cycles == u64::MAX {
-                            1
-                        } else {
-                            budget.cycles - cycles
-                        };
+                        let spin = if end == u64::MAX { 1 } else { end - cycles };
                         self.inner.advance_idle(spin);
+                        self.waiting = true;
                         return (cycles + spin, Exit::Budget);
                     }
                     Outcome::Stop(s) => {
@@ -355,7 +371,7 @@ impl RomCore {
                 }
             }
             let rest = Budget {
-                cycles: sub_budget(budget.cycles, cycles),
+                cycles: sub_budget(end, cycles),
                 instructions: if self.trap {
                     sub_budget(budget.instructions, insns)
                 } else {
@@ -376,7 +392,17 @@ impl RomCore {
                     }
                 }
             }
-            let (used, exit) = self.inner.run(bus, rest);
+            let (used, exit) = match turns.as_deref_mut().filter(|t| MORE && t.left > 0) {
+                Some(t) => {
+                    // The inner run counts from here.
+                    t.end = rest.cycles;
+                    let r = self.inner.run_turns(bus, rest, t);
+                    t.end += cycles;
+                    end = t.end;
+                    r
+                }
+                None => self.inner.run(bus, rest),
+            };
             cycles += used;
             match exit {
                 Exit::Breakpoint(bp) if in_rom(bp) => {
@@ -398,6 +424,7 @@ impl RomCore {
                         return (cycles, Exit::Budget);
                     }
                 }
+                // The inner core stopped at a turn's end with none left to begin, or it yielded.
                 Exit::Budget => return (cycles, Exit::Budget),
                 other => return (cycles, other),
             }
@@ -415,12 +442,43 @@ impl Cpu for RomCore {
         self.model.reset();
         self.stop = None;
         self.reported = None;
+        self.waiting = false;
     }
 
     fn run(&mut self, bus: &mut dyn Bus, budget: Budget) -> (u64, Exit) {
-        let r = self.run_loop(bus, budget);
+        let r = self.run_loop::<false>(bus, budget, None);
         self.fold();
         r
+    }
+
+    /// The turns end in this loop (a service) or in the inner core's, whichever holds the core
+    /// then. Without traps the inner core is single-stepped: one turn at a time.
+    fn run_turns(&mut self, bus: &mut dyn Bus, budget: Budget, turns: &mut Turns) -> (u64, Exit) {
+        if !self.trap || budget.instructions != u64::MAX {
+            return self.run(bus, budget);
+        }
+        let r = self.run_loop::<true>(bus, budget, Some(turns));
+        self.fold();
+        r
+    }
+
+    fn joins_turns(&self) -> bool {
+        self.trap && self.inner.joins_turns()
+    }
+
+    fn parked(&self) -> bool {
+        self.waiting && self.model.link_empty()
+    }
+
+    /// A waiting turn is one model service that moves nothing, and the budget spun
+    /// (`run_loop`'s [`Outcome::Wait`]).
+    fn skip_parked(&mut self, turns: u64, cycles: u64, start_ns: u64, step_ns: u64) {
+        debug_assert!(self.waiting);
+        self.model.add_services(turns);
+        for k in 0..turns {
+            self.inner.note_ddr_dma(0, start_ns + k * step_ns);
+        }
+        self.inner.advance_idle(cycles);
     }
 
     fn raise(&mut self, ivg: Ivg) {
@@ -436,6 +494,7 @@ impl Cpu for RomCore {
     }
 
     fn regs_mut(&mut self) -> &mut Regs {
+        self.waiting = false;
         self.inner.regs_mut()
     }
 
@@ -459,6 +518,7 @@ impl Cpu for RomCore {
         self.inner.restore(&mut inner.as_slice())?;
         self.model.restore(r)?;
         self.stop = None;
+        self.waiting = false;
         Ok(())
     }
 

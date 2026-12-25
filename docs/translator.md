@@ -476,6 +476,20 @@ timed tier's host instructions there. The exact pricing matched block mode to 0.
 The wait-loop fast-forward (below) runs under the estimate, on the pinned tier, exactly: the same
 run as with it off (`docs/wait-loops.md`, "Under timing"); it stays off under the exact pricing.
 
+### Turns in pinned code
+
+A run may be given many turns (`Cpu::run_turns`, [interfaces.md](interfaces.md), "Turns run
+together"). `run_blocks` goes on with the next one where a turn ends in it. Pinned code does so
+itself: where a timed block's stop check, its specialised loop's, or the entry's budget test would
+leave because the turn is over, the cold path first calls `pin::PinTier::turn_stub`. The stub finds
+the next turn with a cycle left at the count reached (a block may overrun several whole ones), adds
+its cycles to the budget register, `Ctx::run_budget` and `Ctx::soft`, counts it and the overrun, and
+the code goes on at the place it would have left; with none left, nothing has changed and it leaves
+as in a single turn. The dispatcher lends the turns at the entry (`Ctx::turns`, no more than `CAP`
+holds) and accounts them after it. It lends none when the bus says the run is over already
+(`Bus::turns_over`) or while the timing model has DMA traffic to decay at each turn's start; a
+helper whose access ends the run takes back what is left (`drain_timed`).
+
 ## Wait loops
 
 The dispatcher fast-forwards guest loops in a proven steady state: at a run's first dispatch it

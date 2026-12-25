@@ -404,6 +404,10 @@ impl rom::link::SlaveLink for RomLink {
         }
         n
     }
+
+    fn empty(&self) -> bool {
+        self.link.borrow().boot_rx.is_empty()
+    }
 }
 
 /// The link as the peer of the scripted `spi0` (the polled boot stream only): every byte the master

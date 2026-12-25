@@ -1112,6 +1112,16 @@ impl TimingModel {
         self.ddr_dma_avg = decayed + bytes;
     }
 
+    /// Whether [`Self::note_ddr_dma`] with no bytes has nothing to decay, now and until bytes are
+    /// noted: then only the time of the last call is left of any number of them.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn ddr_dma_quiet(&self) -> bool {
+        self.ddr_dma_avg == 0
+    }
+
     /// The DDR traffic of the paced DMA streams running now, bytes a microsecond
     /// (`Cpu::note_ddr_streams`): it adds to [`Self::note_ddr_dma`]'s average while it lasts.
     /// Set before each of the core's turns; not state.

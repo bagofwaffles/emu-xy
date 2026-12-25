@@ -92,6 +92,8 @@ finishes identically (tested).
 - While the slave's kernel waits for the master's bytes, the core spins: the rest of the cycle
   budget passes as idle time (`advance_idle`), much as the real ROM polls. The board feeds the
   link between quanta.
+  With nothing on the link the core says it is parked (`Cpu::parked`), and the machine may pass
+  many such turns at once ([interfaces.md](interfaces.md), "Turns run together").
 
 **Stops.** A model stop has three causes: an unmodelled routine, a bad block header, or an
 unsupported boot mode or command. It is reported as `Exit::Breakpoint(pc)` at the ROM

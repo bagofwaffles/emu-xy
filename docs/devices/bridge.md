@@ -221,6 +221,10 @@ each race resolves as it does with 50 ns turns:
   happen only inside the window, so this can only lengthen an open window, never shorten or
   delay its opening.
 
+While the slave waits in its boot ROM for the master's bytes the turn stays 50 ns, but the master
+runs many of them at once (`docs/interfaces.md`, "Turns run together"): the slave's turns do
+nothing until a byte arrives, and the quantum that sends one is the last of the run.
+
 ### Turn ends past the budget
 
 `Budget::overrun`, `Machine::set_overrun`, `[os] overrun`, default 20 instructions (50 ns at

@@ -290,6 +290,13 @@ impl super::Translator {
     /// `ctx` is the live context of the current entry into translated code (a helper's).
     #[allow(unsafe_code)]
     pub(crate) unsafe fn drain_timed(&mut self, ctx: *mut super::ctx::Ctx) {
+        // SAFETY: plain fields of the live context, and the bus it lends the helpers, which none
+        // of them is using now.
+        unsafe {
+            if (*ctx).turns != 0 && (*(*ctx).bus).turns_over() {
+                (*ctx).turns = 0;
+            }
+        }
         let c = std::mem::take(&mut self.interp.timed_extra);
         let t = std::mem::take(&mut self.interp.timed_ticks);
         if c == 0 && t == 0 {

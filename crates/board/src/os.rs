@@ -248,6 +248,24 @@ impl QuantumPolicy {
         self.fine_until_ns = end;
     }
 
+    /// How many quanta may follow the one that starts at `now_ns` and end like it for this policy,
+    /// the bridge staying as it is (`b`): all of them fine, the window's end not moving
+    /// ([`QuantumPolicy::bridge`] changes nothing).
+    pub fn steady_quanta(&self, now_ns: u64, b: BridgeNow) -> u64 {
+        let end = self.fine_until_ns;
+        let open = b.burst || (b.off_rest && self.idle_ns == 0);
+        let same = b.changes == self.seen_changes
+            && if open {
+                end == u64::MAX
+            } else {
+                b.off_rest && end != u64::MAX
+            };
+        if !self.events || !same || self.quantum(now_ns) != self.fine_ns {
+            return 0;
+        }
+        (end - now_ns - 1) / self.fine_ns
+    }
+
     /// Note bridge activity seen in the quantum that ended at `now_ns`: open (or extend) a
     /// window to `now_ns + window_ns`.
     pub fn activity(&mut self, now_ns: u64) {
@@ -1540,6 +1558,9 @@ pub struct OsBoard {
     /// Per turn: (the turn's end, the fine window's end after it), when a caller asked for it
     /// ([`OsBoard::log_windows`]); an observer, not state, never in a snapshot.
     window_log: Option<Vec<(u64, u64)>>,
+    /// Whether fine quanta run together ([`OsBoard::joint_quanta`]; `EMU_XY_TURNS=off`: each by
+    /// itself, for comparisons). Not state: the guest is the same either way.
+    join_quanta: bool,
     /// Whether each bus's backing-store audit is on (from the core's `ram_boot` on).
     pub(crate) audit_on: [bool; 2],
     /// What the snapshot header checks: the configuration's and the images' hashes
@@ -2189,6 +2210,21 @@ impl OsBoard {
             m.with_bus(core, |b| apply_preboot(b, 0));
         }
         m.set_event_hook(Some(bridge_event_hook(marks.clone())));
+        // What `run_inner` acts on between quanta that an access can change: the bridge as the
+        // policy sees it, and a reset asked for. The slave's boot stream counts in the bridge's
+        // changes, so the quantum that sends it a byte runs its turn.
+        m.set_turn_mark(Some(Rc::new({
+            let bridge = BridgeState {
+                watch: watch.clone(),
+                link: link.clone(),
+            };
+            let resets = [master_reset.0.clone(), slave_reset.0.clone()];
+            move || {
+                let b = bridge.now();
+                let asked = resets.iter().filter(|r| r.peek().is_some()).count() as u64;
+                b.changes << 3 | u64::from(b.burst) << 2 | asked
+            }
+        })));
         if policy.events && policy.fine_ns > 0 {
             m.set_edge_signal(Some(watch.edge_signal()));
         }
@@ -2272,6 +2308,7 @@ impl OsBoard {
             obs,
             hooked: mmrs || obs.entries(),
             window_log: None,
+            join_quanta: !std::env::var("EMU_XY_TURNS").is_ok_and(|v| v == "off"),
             audit_on: [false; 2],
             ident,
             ident_former,
@@ -2403,15 +2440,17 @@ impl OsBoard {
             None => end,
         };
         if self.obs.stats {
-            let st = self.m.stats();
+            let (st, joins) = (self.m.stats(), self.m.join_stats());
             eprintln!(
                 "schedule: {} quanta ({} fine, {} ns of guest time in them, {} with both cores \
-                 marked), {} core runs, {} skips, {} solo ({} yields), executed {:?}, {} overruns \
+                 marked), {} joined in {} runs, {} core runs, {} skips, {} solo ({} yields), executed {:?}, {} overruns \
                  ({} cycles, max {})",
                 st.quanta,
                 self.policy.fine_quanta,
                 self.policy.fine_guest_ns,
                 self.policy.both_marked,
+                joins.quanta,
+                joins.runs,
                 st.core_runs,
                 st.skips,
                 st.solo_quanta,
@@ -2486,6 +2525,13 @@ impl OsBoard {
             // a two-core quantum always did, so where a run stops (a snapshot, a send, a chunk)
             // does not split a turn and move the fine window's end.
             self.m.set_solo_ns(self.policy.coarse_ns);
+            let turns = if self.join_quanta && self.m.follower_parked() {
+                self.joint_quanta(t, q, limit_ns)
+            } else {
+                0
+            };
+            self.m.set_turns(turns);
+            let joined0 = (turns > 0).then(|| self.m.join_stats().quanta);
             // `schedsens:` (a fine quantum under the profile): the receiving paths at the start
             let sens0 = (q == self.policy.fine_ns)
                 .then_some(())
@@ -2537,6 +2583,9 @@ impl OsBoard {
             let fine = q == self.policy.fine_ns;
             if fine {
                 self.policy.fine_quanta += 1;
+                if let Some(j) = joined0 {
+                    self.policy.fine_quanta += self.m.join_stats().quanta - j;
+                }
                 self.policy.fine_guest_ns += self.m.now_ns() - t;
             }
             if let (Some((h0, e0, running, solo0, c0, mask)), Some(mut pr)) = (t0, self.prof.take())
@@ -2670,6 +2719,25 @@ impl OsBoard {
                 return End::Stall;
             }
         }
+    }
+
+    /// How many quanta the machine may run together with the one that starts at `t`
+    /// (`Machine::set_turns`): the fine ones for which everything `run_inner` does between two
+    /// quanta changes nothing. None while an observer, the gate, the cache checker, a profile or
+    /// a log looks at each; the last one starts before `limit_ns`, as the run's last one does.
+    fn joint_quanta(&self, t: u64, q: u64, limit_ns: u64) -> u64 {
+        if q != self.policy.fine_ns
+            || self.hooked
+            || self.obs.stall
+            || self.only.is_some()
+            || self.dcache_stop
+            || self.prof.is_some()
+            || self.window_log.is_some()
+        {
+            return 0;
+        }
+        let steady = self.policy.steady_quanta(t, self.bridge.now());
+        steady.min((limit_ns - t - 1) / q)
     }
 
     /// Shut both gates and arm their traps at the entry: a new board, a restored one, a reset one,
@@ -3340,6 +3408,89 @@ mod tests {
         assert_ne!(MASTER_INPUTS[0] & 1 << devices::display::PIN_RESET, 0);
         assert_ne!(MASTER_INPUTS[0] & crate::slave::STRAP_PA2, 0);
         assert_eq!(MASTER_INPUTS[0] & 1, 0, "PA0 low: revision 5");
+    }
+
+    /// The quanta `steady_quanta` lets run together: at the end of each of them, and of the one
+    /// before them, the policy with the bridge unchanged changes nothing and the next is fine.
+    #[test]
+    fn steady_quanta_are_those_the_policy_changes_nothing_after() {
+        let mut together = 0;
+        for idle in [0, 100, 1000, 20_000] {
+            for (burst, off_rest) in [(false, false), (false, true), (true, false), (true, true)] {
+                for until in [0, 60, 150, 1000, 1001, 20_000, u64::MAX] {
+                    for (changes, events) in [(5, true), (6, true), (5, false)] {
+                        let mut p = QuantumPolicy::events(10_000, 50);
+                        (p.events, p.idle_ns, p.fine_until_ns) = (events, idle, until);
+                        p.seen(5);
+                        let b = BridgeNow {
+                            off_rest,
+                            burst,
+                            changes,
+                        };
+                        let now = 100;
+                        let n = p.steady_quanta(now, b);
+                        if !events || changes != 5 {
+                            assert_eq!(n, 0, "a change the policy has not seen");
+                        }
+                        if n > 0 {
+                            together += 1;
+                            assert_eq!(p.quantum(now), 50);
+                        }
+                        for k in 0..n.min(1000) {
+                            p.bridge(now + 50 * (k + 1), b);
+                            assert_eq!(p.fine_until_ns, until, "the window's end stays");
+                            assert_eq!(p.quantum(now + 50 * (k + 1)), 50, "and the next is fine");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(together > 10);
+    }
+
+    /// Nothing that looks at each quantum lets them run together, and none starts at or after the
+    /// limit of the run.
+    #[test]
+    fn quanta_run_together_only_when_nothing_looks_at_each() {
+        let f = BoardFile::parse("[os]\n", Path::new("/")).unwrap();
+        let mut b = OsBoard::new(
+            &f,
+            Box::new(cpu_bf::interp::Interp::new()),
+            Box::new(cpu_bf::interp::Interp::new()),
+            crate::os_reset::tests::flash(&[0x00, 0x20]),
+            EmmcImage::new(images::emmc::Geometry::opxy(1)),
+            Observers::NONE,
+        )
+        .unwrap();
+        b.policy = QuantumPolicy::events(10_000, 50);
+        b.policy.idle_ns = 1_000_000;
+        b.policy.fine_until_ns = 500_000;
+        b.policy.seen(b.bridge.changes());
+        b.join_quanta = true;
+        assert_eq!(b.joint_quanta(0, 50, 100_000), 0, "every wire at rest");
+        b.policy.idle_ns = 0;
+        b.policy.fine_until_ns = u64::MAX;
+        b.bridge.link.borrow_mut().set_burst_pending(true);
+        let all = b.joint_quanta(0, 50, 100_000);
+        assert_eq!(all, 1999, "the run's quanta after this one");
+        assert_eq!(b.joint_quanta(40, 50, 100_000), 1999);
+        assert_eq!(b.joint_quanta(99_950, 50, 100_000), 0);
+        assert_eq!(b.joint_quanta(0, 10_000, 100_000), 0, "a coarse quantum");
+        type Set = fn(&mut OsBoard, bool);
+        let looks: [(&str, Set); 4] = [
+            ("hooks", |b, on| b.hooked = on),
+            ("the stall watch", |b, on| b.obs.stall = on),
+            ("the cache checker", |b, on| b.dcache_stop = on),
+            ("the window log", |b, on| {
+                b.window_log = on.then(Vec::new);
+            }),
+        ];
+        for (what, set) in looks {
+            set(&mut b, true);
+            assert_eq!(b.joint_quanta(0, 50, 100_000), 0, "{what}");
+            set(&mut b, false);
+            assert_eq!(b.joint_quanta(0, 50, 100_000), all, "{what} off again");
+        }
     }
 
     #[test]

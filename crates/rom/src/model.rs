@@ -183,6 +183,11 @@ impl RomModel {
         }
     }
 
+    /// Whether the kernel's receive would find nothing on the link now (`SlaveLink::empty`).
+    pub(crate) fn link_empty(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.empty())
+    }
+
     /// Whether a boot kernel is in progress.
     pub fn kernel_active(&self) -> bool {
         self.active.is_some()

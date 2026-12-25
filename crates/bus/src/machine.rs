@@ -9,11 +9,11 @@
 
 use crate::clock::{cycles_to_ns_ceil, ns_to_cycles_ceil, ns_to_cycles_floor};
 use crate::device::DeviceId;
-use crate::system::SystemBus;
+use crate::system::{SystemBus, TurnMark};
 use crate::timeline::Timeline;
 use crate::CoreId;
 use cpu_api::snap::{invalid, SnapRead, SnapWrite};
-use cpu_api::{Budget, Cpu, ExcCause, Exception, Exit, HaltReason, TrapSlot, Traps};
+use cpu_api::{Budget, Cpu, ExcCause, Exception, Exit, HaltReason, TrapSlot, Traps, Turns};
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::rc::Rc;
@@ -101,9 +101,16 @@ pub struct Machine {
     event_hook: Option<EventHook>,
     /// The flag whose raising ends the first running core's turn early ([`Machine::set_edge_signal`]).
     edge_signal: Option<Rc<Cell<bool>>>,
+    /// The quanta the next [`Machine::run_quantum`] may run together besides its own (0: none);
+    /// see [`Machine::set_turns`].
+    turns: u64,
+    /// Whether the last turn ended exactly where it should, as every turn of a parked core does
+    /// ([`Machine::follower_parked`] need not ask otherwise). Not state.
+    on_end: bool,
     /// Called around each core's turn (diagnostics only; not state, not in a snapshot).
     turn_probe: Option<TurnProbe>,
     stats: MachineStats,
+    join_stats: JoinStats,
     /// The quantum a breakpoint or a step suspended (not state: not in a snapshot).
     suspended: Option<Suspended>,
 }
@@ -143,9 +150,9 @@ struct Suspended {
 /// snapshot).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MachineStats {
-    /// `run_quantum` calls.
+    /// Quanta: `run_quantum` calls, and those run together with one ([`Machine::set_turns`]).
     pub quanta: u64,
-    /// `Cpu::run` calls, all cores.
+    /// Turns, all cores: `Cpu::run` calls, and the turns run together with one.
     pub core_runs: u64,
     /// Cycles each core executed (its clock's advance by `Cpu::run`, idle excluded).
     pub executed: Vec<u64>,
@@ -161,6 +168,17 @@ pub struct MachineStats {
     pub overruns: u64,
     pub overrun_cycles: u64,
     pub overrun_max: u64,
+}
+
+/// How often quanta were run together ([`Machine::set_turns`]). Apart from [`MachineStats`]: the
+/// schedule is the same however the quanta were run, and where a caller stops the machine changes
+/// how many could be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JoinStats {
+    /// `run_quantum` calls that ran quanta together.
+    pub runs: u64,
+    /// How many they ran besides their own.
+    pub quanta: u64,
 }
 
 /// Events fired per quantum before the machine assumes a zero-delay loop and panics.
@@ -179,8 +197,11 @@ impl Machine {
             overrun: 0,
             event_hook: None,
             edge_signal: None,
+            turns: 0,
+            on_end: false,
             turn_probe: None,
             stats: MachineStats::default(),
+            join_stats: JoinStats::default(),
             suspended: None,
         }
     }
@@ -261,6 +282,27 @@ impl Machine {
         self.edge_signal = flag;
     }
 
+    /// Let the next quantum run up to `turns` more with it when all but one of the running cores
+    /// are parked ([`Cpu::parked`]): that core runs them in one [`Cpu::run_turns`], and the parked
+    /// ones pass theirs at once. The machine ends the run in the quantum in which an access does
+    /// something acted on between turns ([`cpu_api::Bus::turns_over`]) and short of the next due
+    /// event, so every core, device and event is as after separate quanta
+    /// (`docs/interfaces.md`, "Turns run together"). The caller answers for what it does itself
+    /// between quanta: it allows none it would act on, and gives [`Machine::set_turn_mark`] what
+    /// an access may change of it. Not state; 0 (the default) turns it off.
+    pub fn set_turns(&mut self, turns: u64) {
+        self.turns = turns;
+    }
+
+    /// A number that changes whenever the running core's accesses change something the caller
+    /// of [`Machine::run_quantum`] acts on between quanta: quanta run together
+    /// ([`Machine::set_turns`]) end with the one it changed in.
+    pub fn set_turn_mark(&mut self, mark: Option<TurnMark>) {
+        for c in &mut self.cores {
+            c.bus.set_turn_mark(mark.clone());
+        }
+    }
+
     /// Observe each core's turn: the [`TurnProbe`] runs before and after `Cpu::run`.
     /// Diagnostics only (the board's `EMU_XY_SCHEDPROF` times the turns with it).
     pub fn set_turn_probe(&mut self, probe: Option<TurnProbe>) {
@@ -270,6 +312,11 @@ impl Machine {
     /// The scheduling counters.
     pub fn stats(&self) -> &MachineStats {
         &self.stats
+    }
+
+    /// How often quanta were run together.
+    pub fn join_stats(&self) -> JoinStats {
+        self.join_stats
     }
 
     /// Global time, ns.
@@ -412,12 +459,20 @@ impl Machine {
                 if solo {
                     self.stats.solo_quanta += 1;
                 }
-                Suspended {
+                let s = Suspended {
                     now,
                     q_end,
                     solo,
                     core: 0,
                     cap: None,
+                };
+                if self.turns > 0 && step.is_none() && !solo {
+                    match self.join_turns(s) {
+                        Ok(s) => s,
+                        Err(p) => return p,
+                    }
+                } else {
+                    s
                 }
             }
         };
@@ -573,6 +628,187 @@ impl Machine {
         Progress::Stuck
     }
 
+    /// Whether a core after the first running one is parked (`Cpu::parked`): without one no quanta
+    /// are ever run together, so a caller need not work out how many it would allow
+    /// ([`Machine::set_turns`]).
+    #[inline]
+    pub fn follower_parked(&self) -> bool {
+        self.on_end
+            && self
+                .cores
+                .iter()
+                .find(|c| c.running())
+                .is_some_and(|c| c.cpu.joins_turns())
+            && self
+                .cores
+                .iter()
+                .skip(1)
+                .any(|c| c.running() && c.cpu.parked())
+    }
+
+    /// The one running core that is not parked, when the others come after it in turn order, all
+    /// cores run a whole number of cycles a quantum, and none has DMA traffic to be told of
+    /// besides that one: (its index, its cycles a quantum, how many quanta may follow `s`).
+    fn turns_room(&self, s: &Suspended) -> Option<(usize, u64, u64)> {
+        let q = self.quantum_ns;
+        if self.turn_probe.is_some() {
+            return None;
+        }
+        let mut lead = None;
+        for (i, c) in self.cores.iter().enumerate() {
+            // (then every quantum's end is that many cycles after the last one's, wherever in a
+            // cycle the first one starts)
+            let whole = (u128::from(q) * u128::from(c.hz)) % crate::clock::NS_PER_S == 0;
+            match (c.running(), lead) {
+                (false, _) => {}
+                _ if !whole => return None,
+                (true, None) => lead = Some(i),
+                (true, Some(_)) if c.cpu.parked() && !c.bus.ddr_dma_pending() => {}
+                (true, Some(_)) => return None,
+            }
+        }
+        let lead = lead?;
+        let c = &self.cores[lead];
+        let step = ns_to_cycles_floor(q, c.hz);
+        if step == 0 || self.overrun > step || !c.cpu.joins_turns() {
+            return None;
+        }
+        // Each quantum run together ends at least one more (and the part of a cycle an event may
+        // be due in) before the next due event: the turn-end rule's cap is then never cut short,
+        // and the quantum that meets the event (this one, when it is cut short by it) is an
+        // ordinary one.
+        let mut room = self.turns;
+        if let Some(due) = self.timeline.peek_due() {
+            room = room.min((due.saturating_sub(s.now) / q).saturating_sub(3));
+        }
+        if let Some(edge) = c.bus.ddr_stream_edge(s.now) {
+            room = room.min((edge - s.now - 1) / q);
+        }
+        (room > 0).then_some((lead, step, room))
+    }
+
+    /// Run quanta together ([`Machine::set_turns`]) from the start of the quantum `s`: the quantum
+    /// the run ended in, for [`Machine::quantum`] to go on with after the lead core's turn; `s`
+    /// itself when none can be joined.
+    fn join_turns(&mut self, s: Suspended) -> Result<Suspended, Progress> {
+        let Some((lead, step, room)) = self.turns_room(&s) else {
+            return Ok(s);
+        };
+        let q = self.quantum_ns;
+        let hz = self.cores[lead].hz;
+        let have = self.cores[lead].cycles;
+        // The first quantum the core has a cycle to run in: it may stand past the ends of some.
+        let first = ns_to_cycles_ceil(s.q_end, hz);
+        let ahead = if have < first {
+            0
+        } else {
+            (have - first) / step + 1
+        };
+        if ahead >= room {
+            return Ok(s);
+        }
+        let mut turns = Turns {
+            step,
+            step_ns: q,
+            left: room - ahead,
+            end: first + ahead * step - have,
+            start_ns: s.now + ahead * q,
+            ..Turns::default()
+        };
+        let edge = self.edge_signal.is_some();
+        if let Some(f) = &self.edge_signal {
+            f.set(false);
+        }
+        let cap = self.overrun;
+        let core = &mut self.cores[lead];
+        debug_assert!(core.bus.timeline().is_empty());
+        core.bus.swap_timeline(&mut self.timeline);
+        let ddr = core.bus.take_ddr_dma_bytes();
+        core.cpu.note_ddr_dma(ddr, turns.start_ns);
+        let streams = core.bus.ddr_stream_rate(turns.start_ns);
+        core.cpu.note_ddr_streams(streams);
+        core.bus.begin_turn(turns.start_ns, hz, have);
+        core.bus.arm_yield_edge(edge);
+        core.bus.begin_turns();
+        let budget = Budget::cycles(turns.end).with_overrun(cap);
+        let (used, exit) = core.cpu.run_turns(&mut core.bus, budget, &mut turns);
+        core.bus.end_turns();
+        core.bus.end_turn();
+        let edged = edge && self.edge_signal.as_ref().is_some_and(|f| f.replace(false));
+        core.bus.arm_yield_edge(false);
+        core.bus.swap_timeline(&mut self.timeline);
+        core.cycles += used;
+        self.stats.executed[lead] += used;
+        self.stats.core_runs += turns.begun;
+        self.stats.overruns += turns.overruns;
+        self.stats.overrun_cycles += turns.overrun_cycles;
+        self.stats.overrun_max = self.stats.overrun_max.max(turns.overrun_max);
+        // The quantum the run ended in; the ones before it are over.
+        let done = (turns.start_ns - s.now) / q;
+        let now = turns.start_ns;
+        let mut q_end = now + q;
+        self.stats.quanta += done;
+        self.join_stats.quanta += done;
+        self.join_stats.runs += 1;
+        self.timeline.set_now(now);
+        self.pass_parked(lead, s, done);
+        let here = Suspended {
+            now,
+            q_end,
+            solo: false,
+            core: lead,
+            cap: Some(cap),
+        };
+        let target = first + done * step;
+        if matches!(exit, Exit::Breakpoint(_)) {
+            let step = Step {
+                on: false,
+                armed: false,
+                pc: 0,
+                before: None,
+            };
+            if let Some(p) = self.stop_in_turn(here, exit, step, target) {
+                return Err(p);
+            }
+        }
+        self.end_turn(lead, target, exit, false, edged, now, &mut q_end);
+        Ok(Suspended {
+            q_end,
+            core: lead + 1,
+            cap: None,
+            ..here
+        })
+    }
+
+    /// The parked cores' turns of the first `quanta` quanta from `s` on.
+    fn pass_parked(&mut self, lead: usize, s: Suspended, quanta: u64) {
+        if quanta == 0 {
+            return;
+        }
+        let q = self.quantum_ns;
+        for (i, c) in self.cores.iter_mut().enumerate().skip(lead + 1) {
+            if !c.running() {
+                continue;
+            }
+            let step = ns_to_cycles_floor(q, c.hz);
+            let first = ns_to_cycles_ceil(s.q_end, c.hz);
+            let last = first + (quanta - 1) * step;
+            if last <= c.cycles {
+                continue;
+            }
+            let skipped = if c.cycles < first {
+                0
+            } else {
+                (c.cycles - first) / step + 1
+            };
+            let (turns, cycles) = (quanta - skipped, last - c.cycles);
+            c.cpu.skip_parked(turns, cycles, s.now + skipped * q, q);
+            c.cycles = last;
+            self.stats.executed[i] += cycles;
+            self.stats.core_runs += turns;
+        }
+    }
+
     /// A turn that ended at a trap, or that ran a step: `Some` when the quantum is suspended
     /// inside it (`here`), at a breakpoint or after the step. Out of line: a plain turn never
     /// comes here.
@@ -623,6 +859,7 @@ impl Machine {
         q_end: &mut u64,
     ) {
         let core = &mut self.cores[i];
+        self.on_end = core.cycles == target;
         if core.cycles > target {
             let late = core.cycles - target;
             self.stats.overruns += 1;

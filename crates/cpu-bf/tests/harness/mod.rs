@@ -184,6 +184,9 @@ pub struct RamBus {
     pub steady: bool,
     pub counter_mmr: Option<u32>,
     pub counter: u64,
+    /// The number of logged MMR accesses from which a run of several turns is over
+    /// (`Bus::turns_over`); 0: always, as a bus that does not know says.
+    pub turns_until: usize,
     /// The record: open, every access stable so far, the reads.
     rec: Option<(bool, bool, Vec<SteadyRead>)>,
     lines: u16,
@@ -387,6 +390,10 @@ impl Bus for RamBus {
 
     fn elapse(&mut self, cycles: u64) {
         self.elapsed += cycles;
+    }
+
+    fn turns_over(&mut self) -> bool {
+        self.log.len() >= self.turns_until
     }
 
     fn steady_begin(&mut self) -> bool {

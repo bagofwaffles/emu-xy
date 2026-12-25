@@ -235,6 +235,8 @@ pub struct Translator {
     /// (`advance_idle`: served ROM routines, idle spins): the timed translator's clock for the
     /// model's access costs (`Interp::timed_base`).
     cycles_total: u64,
+    /// The turns the run in progress may go on with (`Cpu::run_turns`; none in a `run`).
+    turns: cpu_api::Turns,
     /// The timed translator's sixteenths of a cycle not yet whole (`charge_ticks`).
     tick_carry: u64,
     /// The memory-protection epoch the fetch checks' counts last followed (`fetch_sync`).
@@ -944,7 +946,13 @@ impl Translator {
                 pin_map: 0,
                 lines: 0,
                 est: [0; 2],
+                turns: 0,
+                turn_step: 0,
+                turns_used: 0,
+                turns_begun: 0,
+                late: [0; 3],
             }),
+            turns: cpu_api::Turns::default(),
             map: map::Map::default(),
             lines_used: false,
             neg_nodrop: std::env::var("EMU_XY_MAP_NEG").is_ok_and(|v| v == "nodrop"),
@@ -2549,6 +2557,43 @@ impl Translator {
         }
     }
 
+    /// The running turn ended `n` cycles into the run: begin the next one (`Cpu::run_turns`),
+    /// unless there is none or the bus wants the run to end here.
+    fn next_turn(&mut self, bus: &mut dyn Bus, n: u64) -> bool {
+        if self.turns.left == 0 || bus.turns_over() || !self.turns.next(n) {
+            return false;
+        }
+        self.interp.note_ddr_dma(0, self.turns.start_ns);
+        true
+    }
+
+    /// Let the pinned code about to be entered with `remaining` cycles begin turns itself: as many
+    /// as [`timed::CAP`] has cycles for, and none while the timing model has DMA traffic to decay
+    /// at each turn's start (`TimingModel::note_ddr_dma`), or once an access before this entry has
+    /// ended the run of turns (`Bus::turns_over`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn lend_turns(&mut self, bus: &mut dyn Bus, remaining: u64) {
+        let quiet = self
+            .interp
+            .timing
+            .as_deref()
+            .is_some_and(|t| t.ddr_dma_quiet());
+        if quiet && !bus.turns_over() {
+            let room = timed::CAP.saturating_sub(remaining) / self.turns.step.max(1);
+            self.ctx.turns = self.turns.left.min(room);
+            self.ctx.turn_step = self.turns.step;
+        }
+    }
+
+    /// Account the turns pinned code began itself.
+    fn take_turns(&mut self) {
+        let c = &mut *self.ctx;
+        self.turns.advance(c.turns_used, c.turns_begun);
+        self.turns.overran(c.late[0], c.late[1], c.late[2]);
+        (c.turns_used, c.turns_begun, c.late) = (0, 0, [0; 3]);
+        self.interp.note_ddr_dma(0, self.turns.start_ns);
+    }
+
     fn run_blocks(&mut self, bus: &mut dyn Bus, budget: Budget) -> (u64, Exit) {
         if self.walk_due {
             self.walk_if_due(bus);
@@ -2568,8 +2613,8 @@ impl Translator {
         } else {
             budget.overrun
         };
-        let soft = budget.cycles.min(budget.instructions);
-        let hard = budget.cycles.saturating_add(over).min(budget.instructions);
+        let mut soft = budget.cycles.min(budget.instructions);
+        let mut hard = budget.cycles.saturating_add(over).min(budget.instructions);
         // The context fields that hold for the whole run (the windows are the run's: `fill`).
         // `budget <= over` at a block's end: the soft budget is used up.
         self.ctx.over = if timed {
@@ -2600,7 +2645,17 @@ impl Translator {
                 if !stop && self.slow_ops.is_some() {
                     self.stats.hard_ends += 1;
                 }
-                return (n, Exit::Budget);
+                if !self.next_turn(bus, n) {
+                    return (n, Exit::Budget);
+                }
+                // The next turn, as a fresh run starts it.
+                (soft, hard) = (self.turns.end, self.turns.end + over);
+                self.ctx.soft = soft;
+                self.interp.poll(bus);
+                self.interp.mmr_seen = false;
+                stop = false;
+                prev = 0;
+                self.wl.retried = false;
             }
             // An MMR access ends a translated block (`ST_EXIT`), so this follows the instruction
             // that made it: the machine wants the quantum to end here (`Bus::yield_requested`).
@@ -2640,6 +2695,16 @@ impl Translator {
                     if n >= hard {
                         if self.slow_ops.is_some() {
                             self.stats.hard_ends += 1;
+                        }
+                        if self.next_turn(bus, n) {
+                            (soft, hard) = (self.turns.end, self.turns.end + over);
+                            self.ctx.soft = soft;
+                            self.interp.poll(bus);
+                            self.interp.mmr_seen = false;
+                            stop = false;
+                            prev = 0;
+                            self.wl.retried = false;
+                            continue;
                         }
                         return (n, Exit::Budget);
                     }
@@ -2808,6 +2873,11 @@ impl Translator {
                 remaining.min(i64::MAX as u64 / 2) as i64
             };
             self.ctx.run_budget = self.ctx.budget;
+            self.ctx.turns = 0;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self.turns.left > 0 && timed && pin_entry.is_some() {
+                self.lend_turns(bus, remaining);
+            }
             self.ctx.stop = 0;
             self.interp.turn_end = false;
             self.ctx.miss_cell = 0;
@@ -2921,6 +2991,12 @@ impl Translator {
             let status = unsafe { self.jit.run(ctx_ptr, regs_ptr, func) };
             if let Some(p) = self.runprof.as_deref_mut() {
                 p.last = Some(std::time::Instant::now());
+            }
+            // The turns pinned code began itself (`pin::PinTier::turn_stub`).
+            if self.ctx.turns_used != 0 {
+                self.take_turns();
+                (soft, hard) = (self.turns.end, self.turns.end + over);
+                debug_assert_eq!(self.ctx.soft, soft);
             }
             if timed {
                 let t = timed::ticks_run(self.ctx.run_budget, self.ctx.budget);
@@ -3101,6 +3177,29 @@ impl Cpu for Translator {
             p.note(&r.1, t0, t1);
         }
         r
+    }
+
+    /// The turns run in `run_blocks`, and in the pinned code where a turn ends in it. Only with
+    /// the timed translator's estimates: the exact rules price an access by the DMA traffic of
+    /// its turn, and without a timing model turns are not whole cycles.
+    fn run_turns(
+        &mut self,
+        bus: &mut dyn Bus,
+        budget: Budget,
+        turns: &mut cpu_api::Turns,
+    ) -> (u64, Exit) {
+        self.timed_sync();
+        if !self.joins_turns() {
+            return self.run(bus, budget);
+        }
+        self.turns = *turns;
+        let r = self.run(bus, budget);
+        *turns = std::mem::take(&mut self.turns);
+        r
+    }
+
+    fn joins_turns(&self) -> bool {
+        !timed::EXACT_DATA && !timed::EXACT_FETCH && self.timed.is_some()
     }
 
     fn raise(&mut self, ivg: Ivg) {

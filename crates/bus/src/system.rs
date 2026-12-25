@@ -472,6 +472,27 @@ pub struct SystemBus {
     steady: Option<Box<steady::Steady>>,
     /// `EMU_XY_WAITLOOPS_VERIFY` (`steady.rs`). Not state.
     steady_verify: bool,
+    /// The run of several turns in progress ([`SystemBus::begin_turns`]). Not state.
+    turns: Option<TurnsWatch>,
+    /// Whether a device has had a callback since [`Bus::turns_over`] last looked.
+    acted: bool,
+    /// What the board acts on between turns, as a number that changes with it
+    /// ([`crate::Machine::set_turn_mark`]).
+    turn_mark: Option<TurnMark>,
+}
+
+/// The type of [`crate::Machine::set_turn_mark`]'s function.
+pub type TurnMark = std::rc::Rc<dyn Fn() -> u64>;
+
+/// What a run of several turns compares after its accesses: the timeline's next sequence number,
+/// the paced DMA streams, and the board's mark as they were at its start, and
+/// whether one of them (or anything else `turns_over` looks for) has changed.
+#[derive(Clone, Copy, Debug)]
+struct TurnsWatch {
+    seq: u64,
+    streams: usize,
+    mark: u64,
+    over: bool,
 }
 
 /// Upper bound on notifications delivered per drain, against a device pair that ping-pong
@@ -501,6 +522,9 @@ impl SystemBus {
             queue: std::collections::VecDeque::new(),
             steady: None,
             steady_verify: steady::verify_from_env(),
+            turns: None,
+            acted: false,
+            turn_mark: None,
             shared: Shared {
                 timeline: Box::default(),
                 irq_lines: 0,
@@ -959,6 +983,44 @@ impl SystemBus {
         self.yield_edge_armed = on && self.yield_edge.is_some();
     }
 
+    /// The function [`crate::Machine::set_turn_mark`] gave.
+    pub(crate) fn set_turn_mark(&mut self, mark: Option<TurnMark>) {
+        self.turn_mark = mark;
+    }
+
+    /// The machine starts a run of several turns on this bus's core, the timeline lent and the
+    /// turn begun ([`SystemBus::begin_turn`]): until [`SystemBus::end_turns`],
+    /// [`Bus::turns_over`] says whether an access since has done what is acted on between turns.
+    pub(crate) fn begin_turns(&mut self) {
+        let t = &self.shared.timeline;
+        self.turns = Some(TurnsWatch {
+            seq: t.next_seq(),
+            streams: self.shared.ddr_streams.borrow().len(),
+            mark: self.turn_mark.as_ref().map_or(0, |f| f()),
+            over: false,
+        });
+        self.acted = false;
+    }
+
+    /// The run of several turns has ended.
+    pub(crate) fn end_turns(&mut self) {
+        self.turns = None;
+    }
+
+    /// The first time after `now_ns` at which [`SystemBus::ddr_stream_rate`] changes, if any.
+    pub(crate) fn ddr_stream_edge(&self, now_ns: u64) -> Option<u64> {
+        let s = self.shared.ddr_streams.borrow();
+        s.iter()
+            .flat_map(|&(start, end, _)| [start, end])
+            .filter(|&t| t > now_ns)
+            .min()
+    }
+
+    /// Whether devices have moved DDR bytes since [`SystemBus::take_ddr_dma_bytes`].
+    pub(crate) fn ddr_dma_pending(&self) -> bool {
+        self.shared.ddr_dma_bytes.get() != 0
+    }
+
     /// Whether the lines changed (or pulsed) since the core last polled them.
     pub fn irq_dirty(&self) -> bool {
         self.shared.irq_dirty
@@ -1023,6 +1085,7 @@ impl SystemBus {
         id: DeviceId,
         f: impl FnOnce(&mut dyn Device, &mut DeviceCtx<'_>) -> R,
     ) -> R {
+        self.acted = true;
         let r = {
             let d = &mut *self.devices[id.0 as usize];
             self.shared.dma_channel.set(u32::MAX);
@@ -1205,6 +1268,7 @@ impl SystemBus {
         let line = format!("bus error {addr:08x}");
         self.emit(MmrEvent::Line(&line));
         self.shared.touch();
+        self.acted = true;
         self.shared.outbox.push((sec, sec, token));
         self.drain_outbox();
     }
@@ -1747,6 +1811,29 @@ impl Bus for SystemBus {
         self.yield_before
             .is_some_and(|end| self.shared.timeline.peek_due().is_some_and(|d| d < end))
             || (self.yield_edge_armed && self.yield_edge.as_ref().is_some_and(|f| f.get()))
+    }
+
+    /// Over once an access has scheduled an event (one cancelled needs nothing), moved bytes by DMA, written RAM
+    /// behind the core's back, or changed the board's mark: each is acted on at a turn's end or
+    /// at the start of the next one. (Its interrupt lines the core samples itself there.)
+    #[inline]
+    fn turns_over(&mut self) -> bool {
+        match self.turns {
+            None => true,
+            Some(t) if t.over => true,
+            Some(_) if !self.acted => false,
+            Some(t) => {
+                self.acted = false;
+                let sh = &self.shared;
+                let over = sh.timeline.next_seq() != t.seq
+                    || sh.ddr_dma_bytes.get() != 0
+                    || sh.ddr_streams.borrow().len() != t.streams
+                    || !sh.mem.ram_writes.is_empty()
+                    || self.turn_mark.as_ref().map_or(0, |f| f()) != t.mark;
+                self.turns = Some(TurnsWatch { over, ..t });
+                over
+            }
+        }
     }
 
     fn poll_irq(&mut self) -> Option<IrqLines> {

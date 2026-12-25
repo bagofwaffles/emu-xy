@@ -1290,6 +1290,7 @@ impl E<'_> {
                 let was = self.a.cold(true);
                 self.a.bind(stop);
                 self.a.mem_imm(Mem::StrW, LCREG, REGS, lc);
+                self.next_turn(entry);
                 self.leave(self.b.start, EXIT_STOP);
                 self.a.cold(was);
                 self.a.bind(out);
@@ -1305,6 +1306,16 @@ impl E<'_> {
             }
         }
         Some(())
+    }
+
+    /// Where the running turn ends in timed code, before leaving for it (cold, the state as the
+    /// exit has it): begin the next turn of the run ([`super::PinTier::turn_stub`]) and go on at
+    /// `on`, if there is one. An untimed run has no turns to go on with.
+    fn next_turn(&mut self, on: Label) {
+        if self.b.charge.is_some() {
+            self.a.bl_abs(self.stubs.turn);
+            self.a.cb(false, true, T0, on);
+        }
     }
 
     /// The fast form's charge at the entry: x7 -= len; the hard fit in the cold path.
@@ -1328,6 +1339,8 @@ impl E<'_> {
         }
         self.a.tb(false, T0, 63, body);
         self.bud_add(n);
+        let entry = self.entry;
+        self.next_turn(entry);
         self.leave(self.b.start, EXIT_BUDGET);
         self.a.cold(was);
     }
@@ -1351,6 +1364,8 @@ impl E<'_> {
         self.bud_add(n);
         self.a
             .mem_imm(Mem::StrW, LCREG, REGS, rgo(offset_of!(Regs, lc), u));
+        let entry = self.entry;
+        self.next_turn(entry);
         self.leave(self.b.start, EXIT_BUDGET);
         self.a.cold(was);
     }
@@ -1472,8 +1487,13 @@ impl E<'_> {
                 self.a.tb(true, T0, 63, cold);
             }
         }
+        let on = self.a.label();
+        self.a.bind(on);
         let was = self.a.cold(true);
         self.a.bind(cold);
+        if self.form == Form::Fast {
+            self.next_turn(on);
+        }
         match pc {
             Some(p) => self.leave(p, EXIT_STOP),
             None => self.leave_w0(EXIT_STOP),
@@ -1708,8 +1728,13 @@ impl E<'_> {
                         self.a.tb(true, T0, 63, cold);
                     }
                 }
+                let on = self.a.label();
+                self.a.bind(on);
                 let was = self.a.cold(true);
                 self.a.bind(cold);
+                if self.form == Form::Fast {
+                    self.next_turn(on);
+                }
                 let taken = self.a.label();
                 self.a.tb(when, AST, B_CC, taken);
                 self.leave(d.next, EXIT_STOP);

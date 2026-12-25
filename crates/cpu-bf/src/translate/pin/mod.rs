@@ -163,6 +163,7 @@ pub struct PinTier {
     thunk_mem: u64,
     callout: u64,
     leaf: u64,
+    turn: u64,
     line: [u64; LINE_STUBS],
     miss: u64,
     table: Box<[Entry]>,
@@ -212,6 +213,8 @@ pub struct Stubs {
     pub leaf: u64,
     /// [`PinTier::callouts_only`].
     pub callouts_only: bool,
+    /// The next turn's start ([`PinTier::turn_stub`]).
+    pub turn: u64,
     /// The line map's cold paths ([`PinTier::line_stub`]), by [`line_stub_index`].
     pub line: [u64; LINE_STUBS],
 }
@@ -230,7 +233,9 @@ impl PinTier {
         let lines: Vec<Vec<u32>> = (0..LINE_STUBS)
             .map(|k| Self::line_stub(1 << (k % 3), k / 3 % 2 == 1, k >= 6))
             .collect();
+        let turn = Self::turn_stub();
         let total = tramp.len()
+            + turn.len()
             + thunk.len()
             + callout.len()
             + leaf.len()
@@ -255,6 +260,8 @@ impl PinTier {
             *at = base + 4 * all.len() as u64;
             all.extend(s);
         }
+        let turn_at = base + 4 * all.len() as u64;
+        all.extend(turn);
         code.write(base, &all);
         let table = (0..1usize << TABLE_BITS)
             .map(|_| Entry {
@@ -270,6 +277,7 @@ impl PinTier {
             thunk_mem: thunk_at + 4 * mem_at as u64,
             callout: callout_at,
             leaf: leaf_at,
+            turn: turn_at,
             line,
             miss,
             table,
@@ -296,6 +304,7 @@ impl PinTier {
             p_mem: p_mem as *const () as u64,
             p_sys: p_sys as *const () as u64,
             leaf: self.leaf,
+            turn: self.turn,
             line: self.line,
             callouts_only: self.callouts_only,
         }
@@ -601,6 +610,71 @@ impl PinTier {
         keep(&mut a, true);
         a.ret();
         a.finish().expect("line stub").0
+    }
+
+    /// Where a turn ends in timed pinned code (`bl` from a stop point, or from a block's entry
+    /// that no cycle of the hard budget is left for; x7 negative, the soft budget used up): begin
+    /// the next turn of the run that has a cycle left (`Turns::next`, `Ctx::turns`), adding its
+    /// cycles to the budget, the run's budget and the soft budget alike. x16 is 0 on return when
+    /// one began, else nothing has changed and the code leaves as at the end of a single run.
+    /// Clobbers x1-x3, x16, x17 and x30; keeps w0 and NZCV.
+    fn turn_stub() -> Vec<u32> {
+        use super::timed::UNIT;
+        use emit::BUD;
+        let r = |o: usize| o as u32;
+        let unit = UNIT.trailing_zeros();
+        let mut a = Asm::new();
+        let [none, more, fail, done] = std::array::from_fn(|_| a.label());
+        a.mem_imm(Mem::LdrX, 16, SP, Frame::CTX);
+        a.mem_imm(Mem::LdrX, 1, 16, r(offset_of!(Ctx, turns)));
+        a.cb(false, true, 1, none);
+        a.mem_imm(Mem::LdrX, 17, 16, r(offset_of!(Ctx, turn_step)));
+        // x7 = UNIT * (soft - n - 1) + the ticks and instructions: how far past the end, from 0.
+        a.asr_imm(true, 2, BUD, unit);
+        a.mvn_w(2, 2);
+        // x3: the cycles of the turns gone by; x1: the turns left.
+        a.mov_x(3, ZR);
+        a.bind(more);
+        a.sub_imm(true, 1, 1, 1);
+        a.tb(true, 1, 63, fail);
+        a.add(true, 3, 3, 17);
+        a.addsub_sh(true, false, false, BUD, BUD, 17, Sh::Lsl, unit);
+        a.tb(true, BUD, 63, more);
+        a.mem_imm(Mem::LdrX, 17, 16, r(offset_of!(Ctx, turns)));
+        a.sub(true, 17, 17, 1);
+        a.mem_imm(Mem::StrX, 1, 16, r(offset_of!(Ctx, turns)));
+        let late = offset_of!(Ctx, late);
+        for (o, by, sh) in [
+            (offset_of!(Ctx, turns_used), 17, 0),
+            (offset_of!(Ctx, soft), 3, 0),
+            (offset_of!(Ctx, run_budget), 3, unit),
+        ] {
+            a.mem_imm(Mem::LdrX, 1, 16, r(o));
+            a.addsub_sh(true, false, false, 1, 1, by, Sh::Lsl, sh);
+            a.mem_imm(Mem::StrX, 1, 16, r(o));
+        }
+        a.mem_imm(Mem::LdrX, 1, 16, r(offset_of!(Ctx, turns_begun)));
+        a.add_imm(true, 1, 1, 1);
+        a.mem_imm(Mem::StrX, 1, 16, r(offset_of!(Ctx, turns_begun)));
+        a.cb(false, true, 2, done);
+        a.mem_imm(Mem::LdrX, 1, 16, r(late));
+        a.add_imm(true, 1, 1, 1);
+        a.mem_imm(Mem::StrX, 1, 16, r(late));
+        a.mem_imm(Mem::LdrX, 1, 16, r(late + 8));
+        a.add(true, 1, 1, 2);
+        a.mem_imm(Mem::StrX, 1, 16, r(late + 8));
+        a.mem_imm(Mem::LdrX, 1, 16, r(late + 16));
+        a.sub(true, 1, 1, 2);
+        a.tb(false, 1, 63, done);
+        a.mem_imm(Mem::StrX, 2, 16, r(late + 16));
+        a.bind(done);
+        a.mov_x(16, ZR);
+        a.ret();
+        a.bind(fail);
+        a.addsub_sh(true, true, false, BUD, BUD, 3, Sh::Lsl, unit);
+        a.bind(none);
+        a.ret();
+        a.finish().expect("turn stub").0
     }
 
     fn epilogue(a: &mut Asm) {

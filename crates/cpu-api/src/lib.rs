@@ -92,6 +92,64 @@ impl Budget {
     pub const ONE_INSTRUCTION: Budget = Budget::instructions(1);
 }
 
+/// The turns a core may run in one [`Cpu::run_turns`]: a first one with its own [`Budget`],
+/// then up to `left` more, each ending `step` cycles after the one before it. The machine gives
+/// them when nothing it does between two turns could have an effect (`docs/interfaces.md`,
+/// "Turns run together"); the core keeps the count, so that the run ends where separate turns
+/// would have left it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turns {
+    /// From one turn's end to the next one's: the core's cycles, and ns.
+    pub step: u64,
+    pub step_ns: u64,
+    /// The turns that may still follow the running one.
+    pub left: u64,
+    /// Where the running turn ends (its cycle budget), in cycles from the start of the run.
+    pub end: u64,
+    /// The machine's time at the running turn's start.
+    pub start_ns: u64,
+    /// The turns begun after the first.
+    pub begun: u64,
+    /// The turns before the running one that ran past their end (the turn-end rule), the cycles
+    /// they did in all, and the most in one.
+    pub overruns: u64,
+    pub overrun_cycles: u64,
+    pub overrun_max: u64,
+}
+
+impl Turns {
+    /// The running turn ended `n` cycles into the run (`n >= end`): go on with the next turn that
+    /// has a cycle left at `n` (the turns before it, which the core overran whole, do not run).
+    /// `false`, and nothing changed, when there is none: the run ends.
+    pub fn next(&mut self, n: u64) -> bool {
+        let late = n.saturating_sub(self.end);
+        let used = late.checked_div(self.step).map_or(u64::MAX, |k| k + 1);
+        if used > self.left {
+            return false;
+        }
+        self.advance(used, 1);
+        if late > 0 {
+            self.overran(1, late, late);
+        }
+        true
+    }
+
+    /// Go on by `used` turns, `begun` of which ran or run now.
+    pub fn advance(&mut self, used: u64, begun: u64) {
+        self.left -= used;
+        self.end += used * self.step;
+        self.start_ns += used * self.step_ns;
+        self.begun += begun;
+    }
+
+    /// Count `turns` that ran past their end by `cycles` in all and `most` at the most.
+    pub fn overran(&mut self, turns: u64, cycles: u64, most: u64) {
+        self.overruns += turns;
+        self.overrun_cycles += cycles;
+        self.overrun_max = self.overrun_max.max(most);
+    }
+}
+
 /// Why the core stopped executing before its budget, or that it did not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -167,6 +225,38 @@ pub trait Cpu {
     /// the call ended. The core samples [`Bus::poll_irq`] at entry and after every MMR access at
     /// least; a core may sample more often.
     fn run(&mut self, bus: &mut dyn Bus, budget: Budget) -> (u64, Exit);
+
+    /// [`Cpu::run`] for `budget`, then on through the `turns` as separate calls would, while
+    /// [`Bus::turns_over`] stays false: the core asks it before it begins another turn. For each
+    /// turn it begins the core does what the machine does before a turn ([`Cpu::note_ddr_dma`]
+    /// with no bytes at `Turns::start_ns`) and what it does itself at the start of a
+    /// [`Cpu::run`] (the interrupt lines sampled). On return `turns` says which turn the run ended in;
+    /// any number of them is right, the machine runs the rest. The default runs the first alone.
+    fn run_turns(&mut self, bus: &mut dyn Bus, budget: Budget, turns: &mut Turns) -> (u64, Exit) {
+        let _ = turns;
+        self.run(bus, budget)
+    }
+
+    /// Whether [`Cpu::run_turns`] may run more than its first turn as the core stands now: the
+    /// machine does not work out what it could lend otherwise. The default is false.
+    fn joins_turns(&self) -> bool {
+        false
+    }
+
+    /// Whether every turn of this core only passes time until another core acts on what it waits
+    /// for (the boot ROM's receive with nothing received): such a turn uses its budget up
+    /// exactly, reaches no device and reads no interrupt line. The default is false.
+    fn parked(&self) -> bool {
+        false
+    }
+
+    /// Do at once what `turns` turns of a [`Cpu::parked`] core did, `cycles` in all, the first one
+    /// starting at `start_ns` and each `step_ns` after the one before it. The core was parked
+    /// through all of them; what it waits for may have come since, in the turn after them.
+    fn skip_parked(&mut self, turns: u64, cycles: u64, start_ns: u64, step_ns: u64) {
+        let _ = (turns, cycles, start_ns, step_ns);
+        unreachable!("only a parked core skips turns");
+    }
 
     /// Assert an interrupt line: the CEC latches it in `ILAT`. Levels 0–4 (`EMU`, `RST`, `NMI`,
     /// `EVX`, reserved) are not maskable by `IMASK`; the PRM's Events and Interrupts chapter

@@ -191,6 +191,13 @@ pub trait Bus {
         false
     }
 
+    /// Whether a run of several turns ([`crate::Cpu::run_turns`]) must end with the turn it is in:
+    /// the core's accesses did something the machine or another core acts on between turns
+    /// (`bus::SystemBus::begin_turns`). The default, for a bus that does not know, is true.
+    fn turns_over(&mut self) -> bool {
+        true
+    }
+
     /// A load performed by a functional model of hardware (the boot ROM's model, `crates/rom`)
     /// rather than by an instruction: dispatched exactly like [`Bus::read`] (devices see it and may
     /// act on it) but not reported to the MMR trace hook. The trace shows what such a model did

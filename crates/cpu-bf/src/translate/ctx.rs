@@ -155,6 +155,16 @@ pub struct Ctx {
     /// (`timed::TICK` a sixteenth): the pinned tier's cold path (`pin::PinTier::line_stub`).
     pub lines: usize,
     pub est: [i64; 2],
+    /// The turns pinned code may begin itself where the running one ends (`Cpu::run_turns`; 0:
+    /// it leaves there, as in a single run), and one turn's cycles ([`Self::turn_step`]). A
+    /// helper whose access ends the run of turns clears it.
+    pub turns: u64,
+    pub turn_step: u64,
+    /// What it did with them since the entry: the turns gone by, those it began, and those that
+    /// ran past their end: how many, by how many cycles in all, and the most (`pin::turn_stub`).
+    pub turns_used: u64,
+    pub turns_begun: u64,
+    pub late: [u64; 3],
 }
 
 impl Ctx {
