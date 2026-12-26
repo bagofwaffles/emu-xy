@@ -25,7 +25,7 @@ limit_ns = 20_000_000_000
 
 A path that is not absolute starts at the folder of the board file. `limit_ns` is the length of a run in the runner. The window ignores it.
 
-The runner also stops when the firmware runs no new function for `stall_ms`. The default is 200 ms of unit time, which is too short for a full boot.
+The runner also stops when the firmware runs no new function for `stall_ms`. The default is 2000 ms of unit time in the `timed` and `model` modes, and 200 ms in the other modes. Set a high value for a long run.
 
 Use the file with the window or with the runner:
 

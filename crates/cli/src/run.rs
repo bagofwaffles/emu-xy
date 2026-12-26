@@ -244,6 +244,8 @@ pub fn execute(args: &RunArgs) -> Result<Outcome, String> {
         }
     }
     let tier = args.tier.unwrap_or(file.cpu.tier);
+    // the default stall window goes by it (`board::os::default_stall_ms`)
+    file.cpu.tier = tier;
     let snap_args = !args.snapshot_at.is_empty()
         || args.restore.is_some()
         || args.record.is_some()

@@ -120,8 +120,8 @@ fn link_log_is_the_same_on_both_tiers_from_reset() {
 /// `[os] crc = "s06"` on the factory boot from reset, the same schedule with and without
 /// it: `link.log` and `screen.txt` equal, and every frame towards the core carries the computed
 /// check byte. The peers' state hash differing is the witness that the key reached them: a lookup
-/// peer's snapshot holds the table it found and a computing peer's holds none. Says pass or fail
-/// and prints no frame.
+/// peer's snapshot holds the table it found and a computing peer's holds none. On the translator,
+/// where the first exchanges are inside the default limit. Says pass or fail and prints no frame.
 #[test]
 #[ignore = "hundreds of ms of guest time from reset, twice; needs OPXY_IMAGES; release"]
 fn computing_the_check_byte_leaves_the_factory_link_unchanged() {
@@ -131,8 +131,8 @@ fn computing_the_check_byte_leaves_the_factory_link_unchanged() {
     };
     let run = |key: &str, name: &str| {
         let text = format!(
-            "[images]\nflash = {:?}\n[names]\nfunctions = {:?}\n[run]\nlimit_ns = {}\n\
-             [os]\nos = {:?}\nfunctions = {:?}\n{key}\n",
+            "[images]\nflash = {:?}\n[names]\nfunctions = {:?}\n[cpu]\ntier = \"translator\"\n\
+             [run]\nlimit_ns = {}\n[os]\nos = {:?}\nfunctions = {:?}\n{key}\n",
             images.join("opxy_flash.bin"),
             tools.join("bootloader/functions.tsv"),
             limit("OS_LINK_RESET_MS", 300),
@@ -224,4 +224,41 @@ fn link_log_is_the_same_on_both_tiers_while_playing() {
         .lines()
         .any(|l| l.contains(" tx uart0 ")
             && l.split(' ').next().unwrap().parse::<u64>().unwrap() > ns));
+}
+
+/// The binary with a report, on a board file that names neither a tier nor a stall window, runs past
+/// the bootloader's half second in one function to the OS's own exchanges.
+#[test]
+#[ignore = "0.8 s of guest time from reset; needs OPXY_IMAGES; release"]
+fn a_board_file_with_no_tier_boots_past_the_slaves_load() {
+    let Some((images, tools)) = inputs() else {
+        eprintln!("SKIPPED: needs OPXY_IMAGES");
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("os_link_no_tier");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let board = dir.join("board.toml");
+    let text = format!(
+        "[images]\nflash = {:?}\n[names]\nfunctions = {:?}\n[run]\nlimit_ns = 800000000\n\
+         [os]\nos = {:?}\nfunctions = {:?}\n",
+        images.join("opxy_flash.bin"),
+        tools.join("bootloader/functions.tsv"),
+        images.join("blackfin/bin/os.ldr"),
+        tools.join("names/functions.tsv"),
+    );
+    std::fs::write(&board, text).expect("board file");
+    let st = std::process::Command::new(env!("CARGO_BIN_EXE_emu-xy"))
+        .arg("run")
+        .arg(&board)
+        .arg("--out")
+        .arg(&dir)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("emu-xy");
+    assert!(st.success(), "emu-xy {st}");
+    let report = std::fs::read_to_string(dir.join("os_report.txt")).expect("report");
+    assert_eq!(report.lines().next(), Some("end Limit"));
+    let log = std::fs::read_to_string(dir.join("link.log")).expect("link.log");
+    assert!(has(&log, "tx", "uart0") && has(&log, "rx", "uart0"));
 }

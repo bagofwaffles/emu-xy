@@ -54,8 +54,15 @@ pub const MASTER: CoreId = CoreId(0);
 pub const SLAVE: CoreId = CoreId(1);
 /// The default quantum: 10 us of guest time per core turn.
 pub const DEFAULT_QUANTUM_NS: u64 = 10_000;
-/// The default stall window: 200 ms of guest time with no new function entry.
-pub const DEFAULT_STALL_MS: u64 = 200;
+/// The default stall window of a run on `tier`, in ms of guest time with no new function entry. The
+/// tiers with prices take a unit's time for what runs in one function: the factory bootloader sends
+/// the slave its program for about half a second.
+pub fn default_stall_ms(tier: crate::Tier) -> u64 {
+    match tier {
+        crate::Tier::Interp | crate::Tier::Translator => 200,
+        crate::Tier::Model | crate::Tier::Timed => 2000,
+    }
+}
 /// The default limit: 10 s of guest time.
 pub const DEFAULT_LIMIT_NS: u64 = 10_000_000_000;
 /// The default fine quantum, run for a window after bridge activity (`[os] fine_quantum_ns`).
@@ -3301,7 +3308,10 @@ fn run_board(
 ) -> Result<(End, OsBoard), String> {
     let os = file.os.clone().unwrap_or_default();
     let mut b = OsBoard::new(file, master, slave, flash, card, Observers::REPORT)?;
-    let stall = os.stall_ms.unwrap_or(DEFAULT_STALL_MS) * 1_000_000;
+    let stall = os
+        .stall_ms
+        .unwrap_or_else(|| default_stall_ms(file.cpu.tier))
+        * 1_000_000;
     let end = b.run(limit_ns, stall, until);
     Ok((end, b))
 }

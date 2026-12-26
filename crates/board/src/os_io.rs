@@ -992,7 +992,7 @@ pub fn run_file_with(
     out: Option<&Path>,
     hooks: &mut dyn RunHooks,
 ) -> Result<(crate::os::End, String, Collected), String> {
-    use crate::os::{End, Observers, DEFAULT_LIMIT_NS, DEFAULT_STALL_MS};
+    use crate::os::{default_stall_ms, End, Observers, DEFAULT_LIMIT_NS};
     let cfg = &file.io;
     let os = file.os.clone().unwrap_or_default();
     let limit = file.run.limit_ns.unwrap_or(DEFAULT_LIMIT_NS);
@@ -1010,7 +1010,10 @@ pub fn run_file_with(
     let mut b = crate::os::board_from_file(file, master, slave, Observers::REPORT)?;
     let io = b.io();
     hooks.start(&mut b, events)?;
-    let stall = os.stall_ms.unwrap_or(DEFAULT_STALL_MS) * 1_000_000;
+    let stall = os
+        .stall_ms
+        .unwrap_or_else(|| default_stall_ms(file.cpu.tier))
+        * 1_000_000;
     let chunk = cfg.chunk_ms * 1_000_000;
     let mut shots: Vec<u64> = cfg.screenshots.clone();
     if let Some(every) = cfg.screenshot_every_ms {

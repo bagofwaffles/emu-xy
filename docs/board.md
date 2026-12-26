@@ -291,7 +291,8 @@ unchanged), and the window saves the machine's snapshot alone ([frontend.md](fro
 without `stall` never ends with `End::Stall`; `run`'s `stall_ns` is not looked at.
 
 **The stall window of a plain run.** With the report on, the stall window is `[os] stall_ms` or
-its default (200 ms). A plain `emu-xy run` watches for a stall only when the board
+its default (`os::default_stall_ms`: 2000 ms on the `timed` and `model` tiers, whose time is a
+unit's, 200 ms on the others). A plain `emu-xy run` watches for a stall only when the board
 file sets `stall_ms` and the window can close before the run's limit (`stall_ns <= limit_ns`):
 a stall needs `now - last_new >= stall_ns` and `last_new >= 0`, so a run whose guest time stays
 below `stall_ns` cannot stall. Should a plain run without the stall observer still end at or

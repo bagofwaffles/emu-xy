@@ -59,7 +59,7 @@ schedule, the same machine state at every stop; `crates/cli/tests/os_observers.r
 `end: <End>` and `time <ns> ns, executed [<master>, <slave>]`, the guest time and the
 instructions each core executed (the `schedule:` line's `executed` of a run with
 `EMU_XY_STATS`). `--restore` and `--scenario` keep it plain. The stall window differs: a
-report run stalls after `[os] stall_ms` (default 200 ms) without a new function entry; a plain
+report run stalls after `[os] stall_ms` (default 2000 ms on the `timed` and `model` tiers, 200 ms on the others) without a new function entry; a plain
 run watches for a stall only when `stall_ms` is set and not past the run's limit, and with
 `stall_ms` unset it has no stall detector. A plain run that does reach a `stall_ms` it was not
 watching (a last quantum past the limit) stops with an error instead of an end that might differ
