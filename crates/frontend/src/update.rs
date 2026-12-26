@@ -578,7 +578,10 @@ fn new_file(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
             .open(&p)
         {
             Ok(f) => return Ok((f, p)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // Windows refuses the name of a folder with "access is denied"
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || std::fs::symlink_metadata(&p).is_ok() => {}
             Err(e) => return Err(format!("{}: {e}", p.display())),
         }
     }
