@@ -151,8 +151,8 @@ pub fn execute_with(
     let dir = file.cpu.code_cache_dir().ok_or(
         "precompile: no code cache directory ([cpu] code_cache or EMU_XY_CODE_CACHE)".to_string(),
     )?;
-    if !cfg!(target_arch = "aarch64") {
-        return Err("precompile: the code cache needs an AArch64 host".into());
+    if !codecache::HOST {
+        return Err("precompile: the code cache needs an AArch64 or x86-64 host".into());
     }
     let version = Translator::new().code_version();
     // `--prune`, only once both of this build's files are there: the line it adds, if any.

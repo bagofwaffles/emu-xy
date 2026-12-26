@@ -270,7 +270,7 @@ What a new user meets, and what the window does about it ([frontend.md](frontend
 - **The code cache.** It looked empty in every run (the monitor showed "0 hit, 0 missed"). It
   is not broken: the Settings tab's board turns it on (`code-cache/` in the per-user folder),
   but on Apple silicon the pinned-register tier runs nearly every block and its code is not
-  cached, and on x86-64 the cache is refused. The monitor now says `not used`. Second launches
+  cached. The monitor now says `not used`. Second launches
   are fast through the fast-start snapshot kept in the same folder (measured with a `release`
   build: restored in 0.7 s, the first frame 2.2 s after the start, at 10 s of guest time).
 - **Saves.** Ctrl+S and Ctrl+R wrote `emu-xy.snap` and `emu-xy.rec` into the working directory,

@@ -1014,19 +1014,21 @@ impl Translator {
         }
     }
 
-    /// Use the persistent code cache in directory `dir` for this core, `role` naming its file
-    /// there (`master`, `slave`); `docs/translator.md`, "The persistent code cache". The file is
-    /// read now and written back when the core is dropped. Not state: no guest-visible effect.
-    /// Refused on a host without the template path (not AArch64).
     /// Run timed (`timed.rs`): install a timing model of `cfg` in the interpreter, now and
     /// after every restore of a snapshot taken without one (`Interp::keep_timing_model`).
     pub fn keep_timing_model(&mut self, cfg: crate::timing::TimingConfig) {
         self.interp.keep_timing_model(cfg);
     }
 
+    /// Use the persistent code cache in directory `dir` for this core, `role` naming its file
+    /// there (`master`, `slave`); `docs/translator.md`, "The persistent code cache". The file is
+    /// read now and written back when the core is dropped. Not state: no guest-visible effect.
+    /// Refused on a host without the template path (`codecache::HOST`).
     pub fn set_code_cache(&mut self, dir: &std::path::Path, role: &str) -> Result<(), String> {
-        if !cfg!(target_arch = "aarch64") {
-            return Err("the code cache needs an AArch64 host; compiling every block".into());
+        if !codecache::HOST {
+            return Err(
+                "the code cache needs an AArch64 or x86-64 host; compiling every block".into(),
+            );
         }
         let store = codecache::Store::open(dir, role, self.jit.version())?;
         self.code_cache = Some(Box::new(store));

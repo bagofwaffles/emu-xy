@@ -14,6 +14,10 @@
 //! nothing else is accepted between them. A patch is the three instructions' immediates (ARM ARM
 //! C6.2.230, C6.2.232: MOVZ and MOVK carry `imm16` in bits 20:5 and the halfword in bits 22:21;
 //! C6.2.205 MOV (register) is ORR Xd, XZR, Xm).
+//!
+//! Its x86-64 backend has one form for a constant that neither a zero- nor a sign-extended 32-bit
+//! immediate gives, as no placeholder is: `movabs r64, imm64` (`Inst::imm`; SDM Vol. 2, MOV:
+//! REX.W + B8+rd io, REX.B for r8 to r15). A patch is its eight immediate bytes.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -51,6 +55,10 @@ const HW1: u32 = 0x0100;
 /// Halfword 2 of every placeholder.
 const MARKER: u32 = 0x7A5C;
 
+/// Whether this host's code can be scanned and patched: elsewhere there is no template path and no
+/// code cache.
+pub const HOST: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+
 /// The placeholder of `slot`.
 pub(crate) const fn placeholder(slot: usize) -> u64 {
     ((MARKER as u64) << 32) | ((HW1 as u64 + slot as u64) << 16) | HW0 as u64
@@ -66,8 +74,8 @@ pub(crate) fn hole(x: usize, slot: usize) -> usize {
     }
 }
 
-/// A placeholder's three instructions (byte offsets of the `MOVZ` and the two `MOVK`s) and its
-/// slot.
+/// A placeholder's place in the code and its slot: the byte offsets of the `MOVZ` and the two
+/// `MOVK`s; on x86-64 the offset of the immediate, and two zeros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Patch {
     pub at: [u32; 3],
@@ -180,11 +188,102 @@ fn chain_at(code: &[u8], at: usize) -> Option<Patch> {
     None
 }
 
-/// The patch list of a template's code, or `None` if the code cannot be patched safely: a
-/// move-wide instruction carries the marker outside a placeholder's chain (a value derived from
-/// a placeholder, or a chain with something other than moves inside), or the code is not whole
-/// instructions.
+/// The patch list of a template's code, or `None` if the code cannot be patched safely.
 pub(crate) fn scan(code: &[u8]) -> Option<Vec<Patch>> {
+    if cfg!(target_arch = "x86_64") {
+        x64::scan(code)
+    } else {
+        scan_a64(code)
+    }
+}
+
+/// Write each slot's value into its placeholders. `false` (the code is left partly patched and
+/// must not be used) if a patch does not point at its slot's placeholder or its value does not fit
+/// (AArch64: 48 bits).
+pub(crate) fn patch(code: &mut [u8], patches: &[Patch], vals: &[u64; NSLOTS]) -> bool {
+    if cfg!(target_arch = "x86_64") {
+        x64::patch(code, patches, vals)
+    } else {
+        patch_a64(code, patches, vals)
+    }
+}
+
+/// Whether patch `p` names a slot and lies inside `len` bytes of code.
+fn inside(p: &Patch, len: usize) -> bool {
+    let at = if cfg!(target_arch = "x86_64") {
+        x64::inside(p, len)
+    } else {
+        p.at.iter().all(|&a| a as usize + 4 <= len && a % 4 == 0)
+    };
+    at && usize::from(p.slot) < NSLOTS
+}
+
+/// The x86-64 scanner and patcher (compiled everywhere, so that its tests run everywhere).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+mod x64 {
+    use super::{placeholder, Patch, HW0, HW1, MARKER, NSLOTS};
+
+    fn le<const N: usize>(code: &[u8], at: usize) -> Option<[u8; N]> {
+        code.get(at..at + N)?.try_into().ok()
+    }
+
+    /// The slot of the placeholder that is the immediate at byte `at` of a `movabs`. The two bytes
+    /// before the immediate are the rest of the instruction.
+    fn slot_at(code: &[u8], at: usize) -> Option<usize> {
+        let [rex, op] = le(code, at.checked_sub(2)?)?;
+        if !matches!(rex, 0x48 | 0x49) || op & 0xf8 != 0xb8 {
+            return None;
+        }
+        let v = u64::from_le_bytes(le(code, at)?);
+        let slot = ((v >> 16) as usize & 0xffff).wrapping_sub(HW1 as usize);
+        (slot < NSLOTS && v == placeholder(slot)).then_some(slot)
+    }
+
+    /// `None` if either half of a placeholder is anywhere but in such a `movabs`: an address or a
+    /// value derived from one, one stored in two halves, a constant pool, an instruction this
+    /// scanner does not know. (Bytes that only look like a half refuse the template too: it is then
+    /// compiled with its real values, no more.)
+    pub(super) fn scan(code: &[u8]) -> Option<Vec<Patch>> {
+        if code.len() >= 1 << 24 {
+            return None;
+        }
+        let mut patches: Vec<Patch> = Vec::new();
+        for at in 0..code.len().saturating_sub(3) {
+            let half = u32::from_le_bytes(le(code, at)?);
+            let low = half & 0xffff == HW0 && (half >> 16).wrapping_sub(HW1) < NSLOTS as u32;
+            if low {
+                let slot = slot_at(code, at)? as u8;
+                patches.push(Patch {
+                    at: [at as u32, 0, 0],
+                    slot,
+                });
+            } else if half == MARKER && patches.last().is_none_or(|p| p.at[0] as usize + 4 != at) {
+                return None;
+            }
+        }
+        Some(patches)
+    }
+
+    pub(super) fn patch(code: &mut [u8], patches: &[Patch], vals: &[u64; NSLOTS]) -> bool {
+        for p in patches {
+            let (at, slot) = (p.at[0] as usize, usize::from(p.slot));
+            if !inside(p, code.len()) || slot_at(code, at) != Some(slot) {
+                return false;
+            }
+            code[at..at + 8].copy_from_slice(&vals[slot].to_le_bytes());
+        }
+        true
+    }
+
+    pub(super) fn inside(p: &Patch, len: usize) -> bool {
+        p.at[0] as usize + 8 <= len && p.at[1..] == [0, 0]
+    }
+}
+
+/// [`scan`] of AArch64 code: `None` if a move-wide instruction carries the marker outside a
+/// placeholder's chain (a value derived from a placeholder, or a chain with something other than
+/// moves inside), or the code is not whole instructions.
+fn scan_a64(code: &[u8]) -> Option<Vec<Patch>> {
     if !code.len().is_multiple_of(4) || code.len() >= 1 << 24 {
         return None;
     }
@@ -203,10 +302,8 @@ pub(crate) fn scan(code: &[u8]) -> Option<Vec<Patch>> {
     Some(patches)
 }
 
-/// Write each slot's value into its placeholders. `false` (the code is left partly patched and
-/// must not be used) if a patch does not point at its slot's placeholder instructions or a value
-/// does not fit in 48 bits.
-pub(crate) fn patch(code: &mut [u8], patches: &[Patch], vals: &[u64; NSLOTS]) -> bool {
+/// [`patch`] of AArch64 code.
+fn patch_a64(code: &mut [u8], patches: &[Patch], vals: &[u64; NSLOTS]) -> bool {
     for p in patches {
         let slot = usize::from(p.slot);
         if slot >= NSLOTS
@@ -378,10 +475,7 @@ fn decode(e: &[u8], key: u128, start: u32) -> Option<Template> {
             }
         })
         .collect();
-    let bad = |p: &Patch| {
-        usize::from(p.slot) >= NSLOTS || p.at.iter().any(|&a| a as usize + 4 > clen || a % 4 != 0)
-    };
-    if patches.iter().any(bad) {
+    if !patches.iter().all(|p| inside(p, clen)) {
         return None;
     }
     let code = e[ENTRY_FIXED + PATCH * np..body].to_vec();
@@ -879,7 +973,7 @@ mod tests {
         w.push(nop);
         w.extend(triple(17, SLOT_ID));
         let mut c = code(&w);
-        let p = scan(&c).expect("patchable");
+        let p = scan_a64(&c).expect("patchable");
         let at = |a: [u32; 3], slot: usize| Patch {
             at: a,
             slot: slot as u8,
@@ -888,7 +982,7 @@ mod tests {
         let mut vals = [0u64; NSLOTS];
         vals[SLOT_CTX] = 0x0000_6000_0012_3450;
         vals[SLOT_ID] = 7;
-        assert!(patch(&mut c, &p, &vals));
+        assert!(patch_a64(&mut c, &p, &vals));
         let got = words(&c);
         assert_eq!(
             &got[1..4],
@@ -899,7 +993,7 @@ mod tests {
             &[movz(17, 0, 7), movk(17, 1, 0), movk(17, 2, 0)]
         );
         // Patched code no longer carries the placeholders: a second patch is refused.
-        assert!(!patch(&mut c, &p, &vals));
+        assert!(!patch_a64(&mut c, &p, &vals));
     }
 
     #[test]
@@ -918,7 +1012,7 @@ mod tests {
             mov(11, 9),
         ];
         let mut c = code(&w);
-        let p = scan(&c).expect("patchable");
+        let p = scan_a64(&c).expect("patchable");
         assert_eq!(
             p,
             vec![Patch {
@@ -928,7 +1022,7 @@ mod tests {
         );
         let mut vals = [0u64; NSLOTS];
         vals[SLOT_CTX] = 0x0000_1234_5678_9abc;
-        assert!(patch(&mut c, &p, &vals));
+        assert!(patch_a64(&mut c, &p, &vals));
         let got = words(&c);
         assert_eq!(
             [got[0], got[2], got[6]],
@@ -938,22 +1032,22 @@ mod tests {
         // then outside any chain.
         let mut w2 = w;
         w2[6] = movk(7, 2, MARKER);
-        assert_eq!(scan(&code(&w2)), None);
+        assert_eq!(scan_a64(&code(&w2)), None);
         // A move that overwrites the only copy breaks the chain.
         let mut w3 = w;
         w3[5] = mov(9, 2);
-        assert_eq!(scan(&code(&w3)), None);
+        assert_eq!(scan_a64(&code(&w3)), None);
         // Spills (a store writes no register) are accepted; a reload clobbers its register;
         // anything else (here an add) is refused.
         let mut w4 = w;
         w4[4] = 0xf800_03e4; // stur x4, [sp] (in place of mov x12, x4)
         w4[7] = 0xf900_07e9; // str x9, [sp, #8]
-        assert_eq!(scan(&code(&w4)).map(|p| p.len()), Some(1));
+        assert_eq!(scan_a64(&code(&w4)).map(|p| p.len()), Some(1));
         w4[4] = 0xf940_07e8; // ldr x8, [sp, #8]: x9 = x8 then copies the reload
-        assert_eq!(scan(&code(&w4)), None);
+        assert_eq!(scan_a64(&code(&w4)), None);
         let mut w5 = w;
         w5[3] = 0x9100_0484; // add x4, x4, #1
-        assert_eq!(scan(&code(&w5)), None);
+        assert_eq!(scan_a64(&code(&w5)), None);
     }
 
     #[test]
@@ -965,22 +1059,120 @@ mod tests {
             movk(1, 1, ((p >> 16) & 0xffff) as u32),
             movk(1, 2, MARKER),
         ];
-        assert_eq!(scan(&code(&w)), None);
+        assert_eq!(scan_a64(&code(&w)), None);
     }
 
     #[test]
     fn a_value_beyond_48_bits_is_refused() {
         let mut c = code(&triple(0, SLOT_HEAT));
-        let p = scan(&c).unwrap();
+        let p = scan_a64(&c).unwrap();
         let mut vals = [0u64; NSLOTS];
         vals[SLOT_HEAT] = 1 << 48;
-        assert!(!patch(&mut c, &p, &vals));
+        assert!(!patch_a64(&mut c, &p, &vals));
     }
 
+    /// `movabs reg, imm`.
+    fn movabs(reg: u8, imm: u64) -> Vec<u8> {
+        let mut c = vec![0x48 | reg >> 3, 0xb8 | reg & 7];
+        c.extend_from_slice(&imm.to_le_bytes());
+        c
+    }
+
+    /// Random code around every slot's `movabs` in every register: each is found where it was
+    /// put, and patching writes the values, whole 64-bit ones too, and nothing else.
+    #[test]
+    fn x64_placeholders_are_found_and_patched() {
+        let mut x = 1u64;
+        let mut byte = || {
+            x = x
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 56) as u8
+        };
+        let mut vals = [0u64; NSLOTS];
+        for round in 0..200 {
+            let (mut c, mut want, mut put) = (Vec::new(), Vec::new(), Vec::new());
+            for slot in 0..NSLOTS {
+                for _ in 0..byte() % 24 {
+                    c.push(byte());
+                }
+                put.push(Patch {
+                    at: [c.len() as u32 + 2, 0, 0],
+                    slot: slot as u8,
+                });
+                c.extend(movabs(byte() & 15, placeholder(slot)));
+            }
+            for v in &mut vals {
+                *v = u64::from_le_bytes([(); 8].map(|_| byte())) >> (byte() % 64);
+            }
+            want.extend_from_slice(&c);
+            for (p, v) in put.iter().zip(vals) {
+                want[p.at[0] as usize..][..8].copy_from_slice(&v.to_le_bytes());
+            }
+            assert_eq!(x64::scan(&c).as_ref(), Some(&put), "round {round}");
+            assert!(x64::patch(&mut c, &put, &vals));
+            assert!(c == want, "round {round}");
+            // The placeholders are gone: a second patch is refused.
+            assert!(!x64::patch(&mut c, &put, &vals));
+        }
+    }
+
+    /// Anything of a placeholder outside its own `movabs` refuses the template.
+    #[test]
+    fn x64_code_not_understood_is_refused() {
+        let p = placeholder(SLOT_TABLE);
+        let good = movabs(9, p);
+        let with = |tail: &[u8]| [&good[..], tail].concat();
+        assert_eq!(x64::scan(&with(&[0x90])).map(|p| p.len()), Some(1));
+        let (low, high) = ((p as u32).to_le_bytes(), ((p >> 32) as u32).to_le_bytes());
+        let whole = p.to_le_bytes();
+        for (what, tail) in [
+            ("an address derived from it", movabs(1, p + 8)),
+            ("one below it", movabs(1, p - 0x4d2c)),
+            ("a slot there is not", movabs(1, placeholder(NSLOTS))),
+            (
+                "its low half, mov [rsp], imm32",
+                [&[0xc7, 4, 0x24], &low[..]].concat(),
+            ),
+            (
+                "its high half, mov eax, imm32",
+                [&[0xb8], &high[..]].concat(),
+            ),
+            ("a constant pool", whole.to_vec()),
+            ("no REX.W", [&[0x41, 0xb8], &whole[..]].concat()),
+            (
+                "a REX prefix no such movabs has",
+                [&[0x4a, 0xb8], &whole[..]].concat(),
+            ),
+            ("another opcode", [&[0x48, 0xc7], &whole[..]].concat()),
+            ("one cut short", movabs(1, p)[..8].to_vec()),
+        ] {
+            assert_eq!(x64::scan(&with(&tail)), None, "{what}");
+        }
+        // A patch list that is not this code's.
+        let vals = [0u64; NSLOTS];
+        for (at, slot) in [
+            ([3, 0, 0], SLOT_TABLE),
+            ([2, 0, 0], SLOT_CTX),
+            ([2, 6, 0], SLOT_TABLE),
+        ] {
+            let p = Patch {
+                at,
+                slot: slot as u8,
+            };
+            assert!(!x64::patch(&mut good.clone(), &[p], &vals), "{p:?}");
+        }
+    }
+
+    /// A template of this host.
     fn sample() -> Template {
         let mut w = vec![0xd503_201f];
         w.extend(triple(9, SLOT_CELL_NEXT));
-        let c = code(&w);
+        let c = if cfg!(target_arch = "x86_64") {
+            [vec![0x90; 3], movabs(9, placeholder(SLOT_CELL_NEXT))].concat()
+        } else {
+            code(&w)
+        };
         let patches = scan(&c).unwrap();
         Template {
             code: c,

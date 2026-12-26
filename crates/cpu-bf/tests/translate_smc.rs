@@ -69,8 +69,8 @@ fn smc_case(tier_after: u32) {
 /// installed from the cache).
 #[test]
 fn a_store_into_translated_code_drops_the_translation_with_the_code_cache() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     let dir = cache_dir("smc");
@@ -106,8 +106,8 @@ fn a_store_into_translated_code_drops_the_translation_with_the_code_cache() {
 /// misses and is compiled, the others hit, and the run is the interpreter's on the new bytes.
 #[test]
 fn a_changed_guest_byte_misses_the_code_cache() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     let dir = cache_dir("edit");
@@ -152,8 +152,8 @@ fn a_changed_guest_byte_misses_the_code_cache() {
 /// the cache, its key is not), the block stays in tier 0. Every run is the interpreter's.
 #[test]
 fn a_cached_block_is_installed_at_first_sight_and_an_uncached_one_is_not() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     let dir = cache_dir("first");

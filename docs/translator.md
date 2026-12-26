@@ -207,7 +207,9 @@ A placeholder is `0x0000_7A5C_01ss_2B4D` for slot `ss`: halfword 3 zero and the 
 
 The template is refused (compiled again with the real values, never cached, counted as `cache_unpatchable`) if Cranelift reported a relocation, if any move-wide instruction carries the marker outside a recognised triple (a value derived from a placeholder), or if a real value has halfword 3 set. No fixed base address is needed, so `DenseCode` places the code where it likes and nothing about the code region changes; a fixed-base design would have had to put `ctx`, the table, every block's cells and the helpers at fixed addresses as well.
 
-The scanner reads AArch64 encodings, so the template path and the cache exist on `aarch64` hosts only; elsewhere the translator compiles with the real values as before and `code_cache` is ignored with a note on stderr.
+**x86-64.** Cranelift has one instruction for a constant that no zero- or sign-extended 32-bit immediate gives: `movabs r64, imm64` (`Inst::imm`), so a placeholder is eight bytes behind `48/49 B8+r`. `codecache::x64` looks at every byte offset: the low half of a placeholder (`0x01ss2B4D`) must be the immediate of such an instruction with the high half behind it, and the high half (`0x00007A5C`) may be nowhere else. So a derived address, a value stored in two halves, one in a constant pool or an instruction form it does not know refuses the template. Bytes that only look like a half do so too, about one block in 200,000, which costs a compile. All 64 bits of a value fit. A patched block can be a few bytes longer than one compiled with its values, which may fit in 32 bits (block ids).
+
+The template path and the cache exist on AArch64 and x86-64 hosts (`codecache::HOST`); elsewhere the translator compiles with the real values and `code_cache` is ignored with a note on stderr. The target and the host's instruction-set flags are in the code version, so a cache copied to another kind of processor is not read.
 
 ### The key
 

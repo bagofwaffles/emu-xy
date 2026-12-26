@@ -49,8 +49,8 @@ fn precompile(name: &str, dir: &std::path::Path, threads: usize) -> PrecompileRe
 
 #[test]
 fn a_precompiled_program_compiles_nothing_and_runs_as_the_interpreter() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     if toolchain_bin().is_none() {
@@ -113,8 +113,8 @@ fn a_precompiled_program_compiles_nothing_and_runs_as_the_interpreter() {
 
 #[test]
 fn parallel_compiles_store_a_single_threaded_compiles_bytes() {
-    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
-        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+    if !cpu_bf::translate::codecache::HOST || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 or x86-64 host and the Blackfin toolchain");
         return;
     }
     for &name in &["bench_mixed", "loop_nested", "chain"] {
@@ -142,8 +142,8 @@ fn parallel_compiles_store_a_single_threaded_compiles_bytes() {
 
 #[test]
 fn a_second_pass_finds_everything_cached() {
-    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
-        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+    if !cpu_bf::translate::codecache::HOST || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 or x86-64 host and the Blackfin toolchain");
         return;
     }
     let dir = cache_dir("again");
@@ -206,8 +206,8 @@ fn precompile_cancel(name: &str, dir: &std::path::Path, set_at: Option<usize>) -
 
 #[test]
 fn a_cancelled_pass_stops_and_writes_no_cache_file() {
-    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
-        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+    if !cpu_bf::translate::codecache::HOST || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 or x86-64 host and the Blackfin toolchain");
         return;
     }
     let name = "bench_mixed";
@@ -245,8 +245,8 @@ fn a_cancelled_pass_stops_and_writes_no_cache_file() {
 
 #[test]
 fn a_cancel_flag_never_set_changes_nothing() {
-    if !cfg!(target_arch = "aarch64") || toolchain_bin().is_none() {
-        eprintln!("SKIPPED: needs an AArch64 host and the Blackfin toolchain");
+    if !cpu_bf::translate::codecache::HOST || toolchain_bin().is_none() {
+        eprintln!("SKIPPED: needs an AArch64 or x86-64 host and the Blackfin toolchain");
         return;
     }
     for &name in &["bench_mixed", "loop_nested", "chain"] {

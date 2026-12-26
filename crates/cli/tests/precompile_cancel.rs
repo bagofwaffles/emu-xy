@@ -54,8 +54,8 @@ fn cancelled_at(
         eprintln!("SKIPPED: set OPXY_IMAGES (opxy_flash.bin, blackfin/bin/os.ldr, ../tools)");
         return None;
     };
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return None;
     }
     let dir = scratch(name);

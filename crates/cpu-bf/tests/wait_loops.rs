@@ -401,8 +401,8 @@ fn a_loop_reading_cycles_is_not_skipped() {
 /// nothing at tier 1, with the fast-forward on as with it off, and runs as the interpreter.
 #[test]
 fn a_failed_witness_makes_no_block_pre_translation_did_not_find() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     let Some((mut i, mut bi, _)) = load("wl_cycles") else {

@@ -217,7 +217,7 @@ How it works and why it is exact: `docs/translator.md`, "The persistent code cac
   A second signal during the save ends the process at once. A kill with SIGKILL loses what was
   compiled since the last save. Two runs sharing a directory at once: the last to write wins;
   the other's new blocks are compiled again next time.
-- Only AArch64 hosts have it; elsewhere the run prints `code cache: ...` and compiles as
+- AArch64 and x86-64 hosts have it; elsewhere the run prints `code cache: ...` and compiles as
   before.
 - `EMU_XY_STATS` adds `cache_hits`, `cache_misses`, `cache_rejected`, `cache_unpatchable` to
   the `translator:` lines. Blocks compiled with `EMU_XY_STATS` on carry an execution counter and

@@ -125,8 +125,8 @@ holds depends on the host: on Apple silicon the pinned-register tier runs nearly
 its code is not cached ([translator.md](translator.md), "The pinned-register tier"; emitting it
 again costs about 5 us a block), so a normal window run writes no cache file there and the
 panel's Translator section says `code cache: not used`; the cache serves the Cranelift tier
-(`EMU_XY_PIN=0`, a debugger breakpoint or step). On x86-64 it is refused (it patches AArch64
-code). Either way the second launch is fast through the fast-start snapshot ("Fast start").
+(`EMU_XY_PIN=0`, a debugger breakpoint or step). On x86-64, which has no pinned tier, every
+compiled block goes into it. Either way the second launch is fast through the fast-start snapshot ("Fast start").
 `[io] audio_slots` picks the two DAC slots played as left and right. `[run] limit_ns` and
 `[os] stall_ms` are ignored: the window runs until it is closed. The window builds the board with
 no observers (`board::os::Observers::NONE`, [board.md](board.md), "Observers"): it reads the display,

@@ -61,8 +61,8 @@ impl Running {
 }
 
 fn interrupted(sig: &str, status: i32) {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     let d = dir(sig);

@@ -54,9 +54,10 @@ Screenshots go to `%USERPROFILE%\Pictures\emu-xy` and videos to `%USERPROFILE%\V
   22.4 s without (one measurement each; on the untimed `translator` tier, 7.4 s against 25.2 s to
   4 s of guest time). How an x86-64 machine compares depends on the machine and has not been
   measured.
-- **No code cache.** The persistent code cache patches AArch64 instructions, so on x86-64 it is
-  refused ("the code cache needs an AArch64 host") and every launch compiles its blocks again;
-  `emu-xy precompile` and the window's `--precompile` say the same.
+- **Code cache and code memory.** Both work as on a Mac with `EMU_XY_PIN=0`
+  ([translator.md](translator.md), "The persistent code cache"). They are tested with x86-64
+  code under Rosetta 2, which says nothing about speed on a PC. To measure that, both ways in turn in
+  one process: `cargo test --release -p cpu-bf --test code_memory -- --ignored --nocapture`.
 - **No virtual MIDI port.** WinMM has none, so `--usb-midi`'s virtual port is refused; real MIDI
   ports go through WinMM (untested).
 - **No native menu bar.** The menus are drawn in the window, as on Linux.

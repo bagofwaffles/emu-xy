@@ -299,7 +299,7 @@ impl Jit {
         flat: bool,
         dump: bool,
     ) -> Compiled {
-        if cfg!(target_arch = "aarch64") {
+        if codecache::HOST {
             if let Some(t) = self.template(info, flat, dump) {
                 if let Some(func) = self.install(&t, info, table, ctx) {
                     return Compiled {

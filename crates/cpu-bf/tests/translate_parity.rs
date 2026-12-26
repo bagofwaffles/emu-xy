@@ -273,8 +273,8 @@ fn an_undelivered_later_access_exception_leaves_the_pc_on_its_instruction() {
 /// blocks in tier 0 than the cold run.
 #[test]
 fn every_program_runs_identically_from_a_cold_and_a_warm_code_cache() {
-    if !cfg!(target_arch = "aarch64") {
-        eprintln!("SKIPPED: the code cache needs an AArch64 host");
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
         return;
     }
     for (windows, tier) in [(false, 1), (true, 1), (false, 3), (true, 3)] {
