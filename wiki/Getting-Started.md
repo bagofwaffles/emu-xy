@@ -81,3 +81,4 @@ The unit needs a bootloader. Select one under **Start the unit with**:
 
 - [Keys and Knobs](Keys-and-Knobs) shows how to play the unit.
 - [Storage](Storage) shows how to add your samples.
+- [Updates](Settings#updates) shows how to get a new release.

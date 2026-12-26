@@ -21,6 +21,12 @@ If you have a zip file, unpack it first.
 
 Check your internet connection and try again. You can also select **Firmware's own bootloader**, which needs no download.
 
+## The download of an update fails
+
+The bar below the unit shows the cause. Click **Try again**. If the download fails again, get the package from the [Releases](https://github.com/bagofwaffles/emu-xy/releases) page.
+
+If macOS asks for access to your Downloads folder, allow it. emu-xy puts the package there.
+
 ## The first start is slow
 
 This is normal. emu-xy translates the firmware and does a full boot at less than real time. The next start uses the [fast-start](Snapshots-and-Recording#fast-start) state.

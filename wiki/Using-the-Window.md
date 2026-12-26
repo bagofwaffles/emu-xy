@@ -24,6 +24,10 @@ Press Ctrl+D to hide or show the side panel. Click the header of a section to fo
 
 The status bar shows the state, the unit time and the speed. A speed of `1.00x` is real time. Messages also show here, for example the name of a file that emu-xy saved.
 
+## The update bar
+
+When a new release of emu-xy is available, a bar shows between the unit and the side panel. See [Updates](Settings#updates).
+
 ## Shortcuts
 
 The shortcuts use the Control key on all systems, also on a Mac. Each shortcut is also in the menus.

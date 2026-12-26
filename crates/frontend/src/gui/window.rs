@@ -53,6 +53,8 @@ pub enum UiEvent {
     Storage(super::storage::StorageEvent),
     /// The Settings tab.
     Settings(super::settings::SettingsEvent),
+    /// The notice of a newer release.
+    Update(super::update::UpdateEvent),
 }
 
 /// The view's switches the menus show checked.
@@ -103,6 +105,8 @@ pub struct Chrome<'a> {
     /// The menu bar drawn in the window (not on macOS: the menus are the system's,
     /// `crate::gui::native_menu`).
     pub menu_bar: bool,
+    /// The notice of a newer release, a strip under the column.
+    pub update: &'a super::update::NoticeView,
 }
 
 /// What [`draw`] gives back: the events, the column's rectangle (points: the face and the
@@ -431,13 +435,26 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
         egui::Panel::top("menu").show(ui, |ui| menus(ui, c, &mut d.events));
     }
     egui::Panel::bottom("status").show(ui, |ui| status_bar(ui, c));
+    let notice = super::update::height(ui, c.update);
     if c.panel {
         let room = ui.available_rect_before_wrap();
-        let col = column_h(room.width(), room.height()).min(room.height());
+        let h = (room.height() - notice).max(1.0);
+        let col = column_h(room.width(), h).min(h);
         egui::Panel::bottom("side")
             .resizable(false)
-            .exact_size((room.height() - col).max(1.0))
+            .exact_size((h - col).max(1.0))
             .show(ui, |ui| side(ui, c, &mut d));
+    }
+    if notice > 0.0 {
+        egui::Panel::bottom("update")
+            .resizable(false)
+            .frame(egui::Frame::NONE)
+            .exact_size(notice)
+            .show(ui, |ui| {
+                let mut ev = Vec::new();
+                super::update::show(ui, c.update, &mut ev);
+                d.events.extend(ev.into_iter().map(UiEvent::Update));
+            });
     }
     egui::CentralPanel::no_frame().show(ui, |ui| {
         d.column = ui.max_rect();
@@ -538,6 +555,7 @@ mod tests {
         focused: bool,
         events: Vec<UiEvent>,
         menu_bar: bool,
+        update: crate::gui::update::NoticeView,
         storage: super::super::storage::StorageView,
         /// The display column's width and height on the last frame.
         column: f32,
@@ -560,6 +578,7 @@ mod tests {
             focused: tab == Tab::Debugger,
             events: Vec::new(),
             menu_bar: true,
+            update: Default::default(),
             storage: Default::default(),
             column: 0.0,
             column_h: 0.0,
@@ -594,6 +613,7 @@ mod tests {
                         startup_elapsed: std::time::Duration::ZERO,
                         live: panel::Live::default(),
                         menu_bar: s.menu_bar,
+                        update: &s.update,
                     };
                     let d = draw(ui, &mut c);
                     s.column = d.column.width();
@@ -816,6 +836,67 @@ mod tests {
             );
         }
         assert!(h.query_by_label("Monitors").is_some(), "the tabs, under it");
+    }
+
+    /// The notice takes its strip from the side panel, not from the face, and says what a click
+    /// asks for; its buttons fit a narrow window.
+    #[test]
+    fn the_notice_of_a_release_is_a_strip_under_the_face() {
+        use crate::gui::update::UpdateEvent;
+        use crate::update::{Found, Notice, Version};
+        let mut h = harness(Tab::Monitors, Vec::new());
+        h.run();
+        let before = h.state().column_h;
+        assert!(h.query_by_label_contains("is available").is_none());
+        let found = Found::new(Version(9, 8, 7));
+        h.state_mut().update.notice = Notice::Found(found.clone());
+        h.run();
+        let text = h.get_by_label("emu-xy 9.8.7 is available").rect();
+        assert!((h.state().column_h - before).abs() < 0.5, "the face stays");
+        assert!(text.top() >= before, "{text:?}: over the face");
+        assert!(text.bottom() <= h.get_by_label("Monitors").rect().top());
+        // no package for this computer: the page
+        assert!(h.query_by_label_contains("Download").is_none());
+        for (label, e) in [
+            ("Release page", UpdateEvent::WhatsNew),
+            ("Skip this version", UpdateEvent::Skip),
+            ("Close the update notice", UpdateEvent::Close),
+        ] {
+            h.get_by_label(label).click();
+            h.run();
+            assert_eq!(h.state().events.last(), Some(&UiEvent::Update(e)));
+        }
+        h.state_mut().update.notice = Notice::Downloading {
+            found: found.clone(),
+            got: 3_100_000,
+            total: Some(8_700_000),
+        };
+        h.run();
+        h.get_by_label("3.1 of 8.7 MB");
+        h.get_by_label("35 %");
+        h.get_by_label("Cancel the download").click();
+        h.run();
+        assert_eq!(
+            h.state().events.last(),
+            Some(&UiEvent::Update(UpdateEvent::Cancel))
+        );
+        h.state_mut().update.notice = Notice::Failed {
+            found,
+            why: "no network, said at some length ".repeat(4),
+        };
+        for w in [1200.0, 420.0, 320.0] {
+            h.set_size(egui::vec2(w, 700.0));
+            h.run();
+            let last = h.get_by_label("Close the update notice").rect();
+            assert!(last.right() <= w, "{w}: {last:?}");
+            assert!(
+                last.bottom() <= h.get_by_label("Monitors").rect().top(),
+                "{w}: {last:?} is over the tabs"
+            );
+        }
+        h.state_mut().update.notice = Notice::None;
+        h.run();
+        assert!(h.query_by_label("Close the update notice").is_none());
     }
 
     #[test]

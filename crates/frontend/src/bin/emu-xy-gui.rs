@@ -39,6 +39,7 @@ use frontend::gui::panel::{self, PanelEvent};
 use frontend::gui::script::Script;
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
 use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
+use frontend::gui::update::{NoticeView, UpdateEvent};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
 use frontend::keyedit::{KeyEditor, KeyOutcome, VolumeSync};
@@ -56,6 +57,7 @@ use frontend::runner::{
 use frontend::settings::{self, Category, Change, Key, MidiIn, Prefs, Settings};
 use frontend::storage::StorageCommand;
 use frontend::ui::{self, Hotkey, PanelButton};
+use frontend::update::{self, Notice, Updater};
 use frontend::view::{self, Orientation, ViewOpts};
 
 const HELP: &str = "\
@@ -158,6 +160,9 @@ here wins for this run and is not remembered.
   --scenario FILE        apply an input script's events at their guest times from power-on, as
                          `emu-xy run --scenario` does (e.g. `0ms keystatus 0000000100000000`);
                          needs --board; boots from reset with fast start off
+  --no-update-check      do not ask GitHub for a newer release in this run (EMU_XY_NO_UPDATE_CHECK=1
+                         does the same); a run with --ui-script, --quit-after or
+                         --window-shot-after never does, nor does --listen
   --version              print the version and exit
 
 Keys: Ctrl+H shows which computer key is which OP-XY key, and the other hotkeys; Ctrl+K the key
@@ -402,6 +407,7 @@ fn parse_args() -> Result<Args, String> {
                 a.no_fast_start = true;
                 a.given.push(Change::FastStart(false));
             }
+            "--no-update-check" => a.given.push(Change::UpdateCheck(false)),
             "--no-save-storage" => a.no_save_storage = true,
             "--prepare-start" => a.prepare_start = true,
             "--precompile" => a.precompile = true,
@@ -479,6 +485,9 @@ fn parse_args() -> Result<Args, String> {
     // --no-midi opens nothing, whatever --midi-in names
     if a.no_midi {
         a.given.push(Change::MidiIn(MidiIn::Off));
+    }
+    if update::off_in_env(&|k| std::env::var_os(k)) {
+        a.given.push(Change::UpdateCheck(false));
     }
     Ok(a)
 }
@@ -871,6 +880,12 @@ fn run(t0: Instant) -> Result<(), String> {
         let _ = desk.prefs.set(&Change::Category(Category::Setup));
     }
     let outcome = script.as_ref().map(Script::outcome);
+    let scripted =
+        script.is_some() || args.quit_after.is_some() || args.window_shot_after.is_some();
+    let updates = update::Config::from_env(&|k| std::env::var_os(k), scripted);
+    if updates.api.is_none() && !scripted {
+        eprintln!("emu-xy-gui: EMU_XY_UPDATE_URL: https, or http on this computer; not used");
+    }
     let gui = Gui {
         ctx: None,
         args,
@@ -880,6 +895,7 @@ fn run(t0: Instant) -> Result<(), String> {
         emu: Some(emu),
         boot_source,
         downloader: Default::default(),
+        updater: Updater::new(updates),
         desk,
         desk_at: Instant::now(),
         page_keys: false,
@@ -1013,6 +1029,9 @@ fn run_window(
                 let mut gui = view.0.borrow_mut();
                 gui.ctx = Some(cc.egui_ctx.clone());
                 let _ = gui.midi_in.window.set(cc.egui_ctx.clone());
+                let ctx = cc.egui_ctx.clone();
+                gui.updater
+                    .wake_with(Arc::new(move || ctx.request_repaint()));
             }
             frontend::gui::install_fonts(&cc.egui_ctx);
             frontend::gui::style(&cc.egui_ctx, scale);
@@ -1180,6 +1199,8 @@ struct Gui {
     /// (`frontend::bootsrc`).
     boot_source: Option<board::boot::BootSource>,
     downloader: frontend::bootsrc::Downloader,
+    /// The check for a newer emu-xy, and its download (`frontend::update`).
+    updater: Updater,
     /// The Settings tab (`frontend::gui::settings`): the settings and the setup, which the
     /// menus and the hotkeys change too ([`Gui::change`]), when it last looked at the disk, the
     /// firmware import, whether the tab is shown.
@@ -1358,6 +1379,16 @@ impl Gui {
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if let Some(t) = self.updater.tick(self.desk.prefs.now().update_check) {
+            ctx.request_repaint_after(t);
+        }
+        let update = NoticeView {
+            notice: self.updater.notice(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        };
+        if matches!(update.notice, Notice::Downloading { .. }) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let mut chrome = window::Chrome {
             status: &self.snap.status,
             tab,
@@ -1391,6 +1422,7 @@ impl Gui {
                 now_s: Some(self.start.elapsed().as_secs_f64()),
             },
             menu_bar: self.native_menu.is_none(),
+            update: &update,
         };
         let tree = menu::tree(&window::menu_state(&chrome));
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1949,6 +1981,7 @@ impl Gui {
     ) {
         match e {
             UiEvent::Hotkey(h, shift) => self.hotkey(ctx, Some(h), shift, actions, quit),
+            UiEvent::Update(e) => self.update_event(e),
             UiEvent::Panel(PanelEvent::Button(b)) => actions.push(b),
             UiEvent::Panel(PanelEvent::AudioView(v)) => self.change(ctx, &Change::AudioView(v)),
             UiEvent::Panel(PanelEvent::Fold(t)) => {
@@ -2485,6 +2518,7 @@ impl Gui {
             cli: std::env::current_exe()
                 .ok()
                 .and_then(|e| settings::cli_beside(&e)),
+            update: self.updater.report(),
             ..SettingsView::new(self.desk.clone())
         }
     }
@@ -2561,6 +2595,10 @@ impl Gui {
                 }
                 String::new()
             }
+            SettingsEvent::CheckForUpdate => {
+                self.updater.check_now();
+                String::new()
+            }
             SettingsEvent::Legend => {
                 self.hotkey(ctx, Some(Hotkey::ToggleHelp), false, actions, quit);
                 String::new()
@@ -2571,6 +2609,48 @@ impl Gui {
             self.note = Some((msg, Instant::now()));
         }
         ctx.request_repaint();
+    }
+
+    /// What the notice of a newer release asked for. A script's run opens nothing outside the
+    /// window: it prints what it would open.
+    fn update_event(&mut self, e: UpdateEvent) {
+        let scripted = self.script.is_some();
+        let r = match (e, self.updater.notice()) {
+            (UpdateEvent::Download, _) => {
+                self.updater.download();
+                Ok(())
+            }
+            (UpdateEvent::Cancel, _) => {
+                self.updater.cancel();
+                Ok(())
+            }
+            (UpdateEvent::Skip, _) => self.updater.skip(),
+            (UpdateEvent::Close, _) => {
+                self.updater.close();
+                Ok(())
+            }
+            (UpdateEvent::WhatsNew, Notice::Found(f) | Notice::Failed { found: f, .. }) => {
+                let url = f.version.page();
+                if scripted {
+                    eprintln!("emu-xy-gui: would open {url}");
+                    return;
+                }
+                settings::open_url(&url)
+            }
+            (UpdateEvent::Show, Notice::Ready { file, .. }) => {
+                if scripted {
+                    eprintln!("emu-xy-gui: would show {}", file.display());
+                    return;
+                }
+                settings::show_file(&file)
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            eprintln!("emu-xy-gui: {e}");
+            self.note = Some((e, Instant::now()));
+        }
+        self.redraw = true;
     }
 
     /// The file dialog for a bootloader file or a flash dump; the file is then what the unit
@@ -2998,6 +3078,7 @@ impl Gui {
     /// Release whatever is held so a recording ends clean, then stop the emulator (or detach).
     fn finish(&mut self) {
         let Some(emu) = self.emu.take() else { return };
+        self.updater.cancel();
         self.stop_waker
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(Target::Key(k)) = self.captured {

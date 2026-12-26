@@ -542,6 +542,7 @@ fn main() {
                         now_s: None,
                     },
                     menu_bar,
+                    update: &Default::default(),
                 };
                 let (drawn, l) = window::frame(ui, &mut chrome, &mut view, &col, g, density as f32);
                 spare = drawn.spare;

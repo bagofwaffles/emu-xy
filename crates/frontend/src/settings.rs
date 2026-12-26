@@ -124,6 +124,8 @@ pub struct Settings {
     /// Paced to real time.
     pub real_time: bool,
     pub fast_start: bool,
+    /// GitHub is asked once a day for a newer release (`crate::update`).
+    pub update_check: bool,
     /// The Settings tab's category last viewed.
     pub category: Category,
 }
@@ -145,6 +147,7 @@ impl Default for Settings {
             videos_dir: None,
             real_time: true,
             fast_start: true,
+            update_check: true,
             category: Category::default(),
         }
     }
@@ -155,7 +158,7 @@ pub const MAX_TEXT_SIZE: u32 = 4;
 pub const MAX_AUDIO_DELAY_MS: u64 = 2000;
 
 /// The names of the settings file, in its order.
-pub const FILE_KEYS: [&str; 15] = [
+pub const FILE_KEYS: [&str; 16] = [
     "audio_view",
     "display_under",
     "display_direction",
@@ -170,6 +173,7 @@ pub const FILE_KEYS: [&str; 15] = [
     "videos_folder",
     "real_time",
     "fast_start",
+    "check_for_updates",
     "settings_page",
 ];
 
@@ -191,6 +195,7 @@ pub enum Change {
     Videos(Option<PathBuf>),
     RealTime(bool),
     FastStart(bool),
+    UpdateCheck(bool),
     Category(Category),
 }
 
@@ -211,6 +216,7 @@ pub enum Key {
     Videos,
     RealTime,
     FastStart,
+    UpdateCheck,
     Category,
 }
 
@@ -232,6 +238,7 @@ impl Change {
             Change::Videos(_) => Key::Videos,
             Change::RealTime(_) => Key::RealTime,
             Change::FastStart(_) => Key::FastStart,
+            Change::UpdateCheck(_) => Key::UpdateCheck,
             Change::Category(_) => Key::Category,
         }
     }
@@ -273,6 +280,7 @@ impl Settings {
             Change::Videos(d) => self.videos_dir = d,
             Change::RealTime(b) => self.real_time = b,
             Change::FastStart(b) => self.fast_start = b,
+            Change::UpdateCheck(b) => self.update_check = b,
             Change::Category(c) => self.category = c,
         }
     }
@@ -355,6 +363,7 @@ impl Settings {
             "videos_folder" => Change::Videos(Some(folder(v)?)),
             "real_time" => Change::RealTime(on_off(v)?),
             "fast_start" => Change::FastStart(on_off(v)?),
+            "check_for_updates" => Change::UpdateCheck(on_off(v)?),
             "settings_page" => Change::Category(
                 Category::ALL
                     .into_iter()
@@ -396,6 +405,7 @@ impl Settings {
             folder(&self.videos_dir),
             differs(self.real_time, d.real_time),
             differs(self.fast_start, d.fast_start),
+            differs(self.update_check, d.update_check),
             (self.category != d.category).then(|| self.category.name().into()),
         ];
         let mut t = String::from("# emu-xy window settings (written by the window)\n");
@@ -538,22 +548,50 @@ pub fn short_path(p: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// Open the folder `dir` in the system's file manager (Finder, Explorer, or `xdg-open`'s),
-/// making it first. The program runs on its own; its failure to start is the error.
+/// Start one of the system's programs, which runs on its own; its failure to start is the error.
+fn start(c: &mut std::process::Command) -> Result<(), String> {
+    let name = c.get_program().to_string_lossy().into_owned();
+    c.spawn().map(drop).map_err(|e| format!("{name}: {e}"))
+}
+
+/// The program that opens a folder or an address: Finder and the browser through `open`,
+/// Explorer, or `xdg-open`.
+const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else if cfg!(windows) {
+    "explorer"
+} else {
+    "xdg-open"
+};
+
+/// Open the folder `dir` in the system's file manager, making it first.
 pub fn open_folder(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(program)
-        .arg(dir)
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("{program} {}: {e}", dir.display()))
+    start(std::process::Command::new(OPENER).arg(dir))
+        .map_err(|e| format!("{e} ({})", dir.display()))
+}
+
+/// Open the address `url`, one this program made, in the user's browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    start(std::process::Command::new(OPENER).arg(url)).map_err(|e| format!("{e} ({url})"))
+}
+
+/// Show the file `p` in Finder or Explorer, selected in its folder (elsewhere: the folder).
+pub fn show_file(p: &Path) -> Result<(), String> {
+    let mut c = std::process::Command::new(OPENER);
+    #[cfg(target_os = "macos")]
+    c.arg("-R").arg(p);
+    // Explorer reads its own command line: the quotes go round the path alone
+    #[cfg(windows)]
+    {
+        let mut a = std::ffi::OsString::from("/select,\"");
+        a.push(p);
+        a.push("\"");
+        std::os::windows::process::CommandExt::raw_arg(&mut c, a);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    c.arg(p.parent().unwrap_or(p));
+    start(&mut c).map_err(|e| format!("{e} ({})", p.display()))
 }
 
 impl crate::ui::Hotkey {
@@ -598,6 +636,7 @@ mod tests {
             Change::Videos(Some(dir.join("v"))),
             Change::RealTime(false),
             Change::FastStart(false),
+            Change::UpdateCheck(false),
             Change::Category(Category::Folders),
         ]
     }
@@ -687,6 +726,7 @@ mod tests {
             ("videos_folder = \"\"", "a full folder path"),
             ("real_time = 0.5", "on or off"),
             ("fast_start = later", "on or off"),
+            ("check_for_updates = weekly", "on or off"),
             ("settings_page = 3", "a page"),
             ("unknown = 3", "unknown is not a setting"),
             ("what is this", "not a name = value line"),

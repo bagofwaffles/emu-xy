@@ -19,6 +19,7 @@
 //! - [`meter`]: the panel's audio meter (peak, RMS, clip, trace of what is played, with
 //!   ballistics); [`spectrum`]: its spectrum analyser's bands; [`settings`]: what the window
 //!   remembers (`settings.txt`: the audio view, the display's zoom).
+//! - [`update`]: the check for a newer release, and its download.
 //! - [`capture`]: screenshots, and videos of the display with the guest's audio.
 //! - [`metrics`]: the panel's monitors (filled on the emulation thread, rates and histories on
 //!   the window's); [`sampling`]: the "where" samples read from the machine.
@@ -74,6 +75,7 @@ pub mod storage;
 pub mod svg;
 pub mod text;
 pub mod ui;
+pub mod update;
 pub mod usb_midi;
 pub mod view;
 pub mod wire;

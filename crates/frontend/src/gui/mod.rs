@@ -15,6 +15,7 @@ pub mod settings;
 pub mod soft;
 pub mod startup;
 pub mod storage;
+pub mod update;
 pub mod window;
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, TextStyle};

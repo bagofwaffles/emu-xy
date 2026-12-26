@@ -47,7 +47,7 @@ category last looked at, and on Setup while nothing is set up.
 | Audio and MIDI | sound and its delay; the MIDI input; the USB MIDI port | `--no-audio`, `--audio-lead-ms`, `--no-midi`, `--midi-in`, `--usb-midi` |
 | Keys | the key map in use, with a button to the Keys tab; the key legend; the shortcuts (the menus' own list) | `--config` |
 | Folders | where screenshots and videos go; the saves; emu-xy's own folder | `--capture-dir`, `--snapshot` |
-| Advanced | real-time speed; fast start; where the command-line runner is | `--unthrottled`, `--no-fast-start`, `--boot-from-reset` |
+| Advanced | real-time speed; fast start; where the command-line runner is; the check for updates, and the version ("Updates") | `--unthrottled`, `--no-fast-start`, `--boot-from-reset`, `--no-update-check` |
 
 - **What acts when.** The bar says what is running. Most settings act at once. The firmware, what
   the unit starts with, the sound, its delay, the USB MIDI port and fast start need the emulator
@@ -147,7 +147,7 @@ display), `--swap-rb`,
 `--audio-lead-ms N` (the audio cushion, under "Speed" below; default 80), `--no-midi`, `--window-shot-after S` ("Screenshots and video"),
 `--midi-in NAME`, `--midi-out NAME`, `--list-ports`, `--unthrottled`, `--snapshot PATH`,
 `--record PATH`, `--usb-midi`, `--usb-audio`, `--boot-from-reset`, `--no-fast-start` (both
-under "Fast start" below), `--no-save-storage` ("Storage"), `--single-process`, `--quit-after S`, `--listen SOCKET` and `--attach SOCKET` (under "Two
+under "Fast start" below), `--no-save-storage` ("Storage"), `--no-update-check` ("Updates"), `--single-process`, `--quit-after S`, `--listen SOCKET` and `--attach SOCKET` (under "Two
 processes" below), `--break CORE:ADDR` (under "The debugger" below), `--gdb PORT` (under "GDB in
 the window" below), `--watch-images` (under "Reload and reboot" below), `--rewind`,
 `--rewind-every-ms N`, `--rewind-keep N`, `--rewind-mb N` (under "Rewind" below), `--history N`
@@ -176,6 +176,66 @@ host has enumerated and started the stream. It is the same content as the tap
 ([devices/usb.md](devices/usb.md), "Audio class"). Host-to-device audio (a computer playing into the OP-XY)
 is not wired to a host input device yet. A board file that already has `[usb] audio = true`
 plays the USB stream too, without the flag.
+
+### Updates
+
+The window asks GitHub for the project's latest release and says so when it is newer than the
+program running (`frontend::update`; the HTTP side, shared with waffle-boot's download, is
+`cli::release`). Nothing else in emu-xy uses the network without a click or a command.
+
+- **When.** 5 s after the window opens, and then once an hour, a helper thread looks whether a
+  check is due: a day after the last one, whichever window made it, or an hour after one that did
+  not reach the server. The time of the next is in `update.txt` in the per-user folder
+  (`next_check`, Unix seconds), written before the request; where it cannot be kept (no per-user
+  folder, a file that cannot be written) there is no automatic check. The window, the emulator
+  and the audio never wait for it. A check that fails, for want of a network or of a sensible
+  answer, says nothing.
+- **What is sent.** One `GET` of
+  `https://api.github.com/repos/bagofwaffles/emu-xy/releases/latest` with the header
+  `User-Agent: emu-xy`: no version, no system, nothing of the user. GitHub sees the address it
+  comes from, as with any request.
+- **What is newer.** The tag, `vMAJOR.MINOR.N`, against `host::VERSION`, number by number. Drafts
+  and previews do not count (that address leaves them out, and the answer's own fields are looked
+  at). **A build whose version was not counted from git** (`host::VERSION_COUNTED`: a source
+  archive, a shallow clone) shows the plain version of `Cargo.toml`, which every release is newer
+  than, so it never checks by itself; **Check now** tells it what the latest release is. A
+  developer's build past the last release is newer than it and hears nothing.
+- **The notice** is a strip under the unit, above the side panel's tabs (above the status bar when
+  the panel is hidden), so it covers nothing; the panel gives up the room, not the face
+  (`gui::update`). **Download** gets the package, **What's new** opens the release's page in the
+  browser, **Skip this version** is remembered (`skipped` in `update.txt`: silent up to that
+  version, a newer one is said), **Close** puts it away until the next day's check.
+- **The download** takes `emu-xy-VERSION-macos-arm64.zip` or `emu-xy-VERSION-windows-x86_64.zip`
+  ([release.md](release.md), "The names are an interface") into the user's Downloads folder, with
+  its progress and **Cancel**. It has the name `….zip.part` until its SHA-256 is the one the
+  release's `SHA256SUMS.txt` gives; with another hash, without one, cancelled, or when the window
+  closes, the part is deleted. No file is ever written over: a file of that name with the right
+  hash is used as it is, beside another one the new file is `… (2).zip`. At most 256 MB, and no
+  more than the release says, are taken. On macOS the system may ask first whether emu-xy may use
+  the Downloads folder. Then **Show in Finder** (Explorer), and a line on how to install:
+  **emu-xy installs nothing and runs nothing it downloaded**. A file emu-xy writes has no
+  quarantine mark (macOS) or Mark of the Web (Windows), so the system's first-start warning, which
+  a browser's download gets, may not come: the hash and the HTTPS connection are the check.
+- **Elsewhere** (Linux, an Intel Mac), or when a release lacks the package, the notice offers the
+  release's page alone.
+- **What GitHub sends is untrusted.** The tag must be `v` and three plain numbers; file names and
+  the page's address are made from those numbers, never taken from the answer. Files come over
+  https from GitHub's own hosts only (`cli::release::HOSTS`), at each redirect too. Every answer
+  has a size limit, and what an error shows of it is cut and cleaned.
+- **Settings > Advanced** has the switch (`check_for_updates`, on by default), the version, and
+  **Check now**, which asks at once, due or not, also with the switch off, shows a skipped version
+  too, and says "Up to date" or what went wrong.
+- **Off for a run**: `--no-update-check`, or `EMU_XY_NO_UPDATE_CHECK=1` in the environment (the
+  switch then says it was set on the command line). A scripted run (`--ui-script`, `--quit-after`,
+  `--window-shot-after`) never uses the network for this, not even for Check now, and a
+  `--listen` or `--engine` process has no window to check for.
+- **For tests**: `EMU_XY_UPDATE_URL` names another server in place of the API's address (https, or
+  http on this computer), which a scripted run then does ask, and files may come from that server
+  too; `EMU_XY_DOWNLOADS_DIR` is used in place of the Downloads folder.
+
+Tests, against a fake release on 127.0.0.1 (none reaches the network): `tests/update.rs`,
+`gui::window::tests::the_notice_of_a_release_is_a_strip_under_the_face`,
+`gui::settings::tests::the_update_check_is_turned_off_and_asked_for_and_says_what_it_found`.
 
 ## Two processes
 
@@ -460,6 +520,7 @@ lines. Only what is not the default is written (and `audio_view`, always):
 | `usb_midi` | `off`, `on` |
 | `screenshots_folder`, `videos_folder` | a quoted path; without the line, the usual folders ("Screenshots and video") |
 | `real_time`, `fast_start` | `on`, `off` |
+| `check_for_updates` | `on`, `off` ("Updates") |
 | `settings_page` | `setup`, `display`, `audio`, `keys`, `folders`, `advanced` |
 
 A missing file or line is the default. A name or a value the window does not know is the default
@@ -1709,7 +1770,8 @@ quit
   line that cannot be read does not open the window at all.
 - **An ordinary window otherwise**, in two processes or with `--single-process`: it keeps its
   settings and saves the unit's storage as any other ("The unit's own writes"). To leave your own
-  alone, set `EMU_XY_CONFIG_DIR` to another folder. It opens without coming to the front, and on
+  alone, set `EMU_XY_CONFIG_DIR` to another folder. It asks nobody for a newer release unless
+  `EMU_XY_UPDATE_URL` names a server, and opens no browser and no Finder for one ("Updates"). It opens without coming to the front, and on
   macOS its menus are in the window rather than in the menu bar, where a script can reach them.
 - Not covered: what the system does before the window gets an input (keyboard layouts, input
   methods, the file dialogs, a drop from another program, the macOS menu bar).

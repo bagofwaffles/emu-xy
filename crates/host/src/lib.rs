@@ -16,6 +16,11 @@ use cpu_bf::translate::codecache::{self, SaveMark, Saved};
 /// the version in `Cargo.toml`.
 pub const VERSION: &str = env!("EMU_XY_VERSION");
 
+/// Whether [`VERSION`]'s patch number was counted from git. When it was not (a source archive, a
+/// shallow clone), the build is some commit of the line and cannot tell which, so it is not
+/// compared with a release (the window's update check).
+pub const VERSION_COUNTED: bool = matches!(env!("EMU_XY_VERSION_COUNTED").as_bytes(), b"1");
+
 /// HEAD's short hash at build time, empty when it is unknown.
 pub const COMMIT: &str = env!("EMU_XY_COMMIT");
 

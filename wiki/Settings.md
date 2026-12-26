@@ -66,6 +66,7 @@ The folder contains these items:
 | `board.toml` | The [board file](Board-Files) that the Setup page writes |
 | `firmware/` | The copy of your firmware |
 | `waffle-boot/` | The downloaded bootloader |
+| `update.txt` | The time of the next update check, and the version that you skipped |
 | `storage/` | The files on the unit, and the [backups](Storage#backups) |
 | `saves/` | Snapshots and input recordings |
 | `code-cache/` | Translated code and the fast-start state. If you delete it, emu-xy makes it again |
@@ -77,3 +78,31 @@ The folder contains these items:
 | Run at real-time speed | **Off** runs the unit as fast as your computer can |
 | Fast start | **Off** boots from power-on each time. See [Fast start](Snapshots-and-Recording#fast-start) |
 | Command-line tool | Shows the path of the [runner](Command-Line) |
+| Check for updates | Asks GitHub once a day for a new release. The default is **On**. See [Updates](#updates) |
+| Check now | Asks immediately, and shows the result. The line above it shows your version |
+
+## Updates
+
+When a new release is available, a bar shows below the unit.
+
+| Button | Use |
+| --- | --- |
+| Download | Downloads the package for your computer to your Downloads folder |
+| What's new | Opens the page of the release in your browser |
+| Skip this version | Does not show this version again. emu-xy tells you about the next one |
+| Close | Hides the bar until the check on the next day |
+
+emu-xy compares the package with the checksum of the release. If they are different, emu-xy deletes the package.
+
+emu-xy does not install the update. To install it:
+
+1. Click **Show in Finder** or **Show in Explorer**.
+2. Quit emu-xy.
+3. Open the package.
+4. On a Mac, move the new app to the place of the old one. On Windows, use the new folder in place of the old one.
+
+Your settings, firmware and files stay, because they are in emu-xy's own folder.
+
+The check gets one page from GitHub. emu-xy does not send your version, your files or other data about you. To stop the check, set **Check for updates** to **Off**. For one run, use the option `--no-update-check`.
+
+On Linux and on a Mac with an Intel processor, the bar has no **Download** button. Click **Release page** to open the page of the release.

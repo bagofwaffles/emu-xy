@@ -246,6 +246,7 @@ jobs:
           ls -l
           test -f "emu-xy-$VERSION-macos-arm64.zip"
           test -f "emu-xy-$VERSION-windows-x86_64.zip"
+          # released windows look for these three names (docs/release.md, "The names are an interface")
           sha256sum "emu-xy-$VERSION-macos-arm64.zip" "emu-xy-$VERSION-windows-x86_64.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

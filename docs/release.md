@@ -63,6 +63,21 @@ If a run fails after the draft was made, or the draft should be made again, dele
 first: the workflow refuses to make a second one for a tag. A tag pushed by mistake is
 deleted with `git push origin :refs/tags/vX.Y.Z` (before a release is published).
 
+### The names are an interface
+
+Released windows look for the next release by these names ([frontend.md](frontend.md), "Updates"),
+so a change to one leaves every copy already out unable to download the update (it then offers the
+release's page):
+
+- the tag: `v`, then the version as three plain numbers, `v0.3.20`; anything else (`v0.4.0-rc1`)
+  is not taken for a release;
+- the packages: `emu-xy-VERSION-macos-arm64.zip` and `emu-xy-VERSION-windows-x86_64.zip`;
+- the checksums: `SHA256SUMS.txt`, with a line `HASH  NAME` for each package.
+
+Publishing the draft is what makes windows say "emu-xy VERSION is available", within a day; a
+release marked as a pre-release, or not as the latest one, is not said. To replace a zip of a
+published release, replace `SHA256SUMS.txt` with it: a zip with another hash is refused.
+
 ### What the workflow is allowed to do
 
 - Every action is pinned by a commit SHA (checked with `git ls-remote` against the tag named
@@ -198,7 +213,8 @@ thread (`crates/cpu-bf/src/translate/codemem.rs`). Under the hardened runtime, w
 notarization requires, that needs one entitlement, `com.apple.security.cs.allow-jit`
 (`tools/macos/emu-xy.entitlements`). Nothing else needs an entitlement: the app is not
 sandboxed, it plays audio but does not record any, CoreMIDI, file dialogs, the Unix socket to
-its emulator process, the loopback GDB stub and the HTTPS download of waffle-boot need none.
+its emulator process, the loopback GDB stub and the HTTPS requests (waffle-boot, the update
+check and its download) need none.
 
 The script signs both binaries with the hardened runtime and that file, ad hoc (`codesign -s
 -`). Apple silicon runs no unsigned code, and the entitlement is attached at signing, so the ad

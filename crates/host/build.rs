@@ -6,6 +6,7 @@
 //! has it, otherwise the last commit that changed the workspace's `version = ` line. Without git,
 //! a git checkout or a full history (a source archive, a shallow clone), the version is the one
 //! in `Cargo.toml`; the commit is HEAD's short hash, empty without a checkout.
+//! `EMU_XY_VERSION_COUNTED` is `1` when the patch number was counted, else `0`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -106,7 +107,12 @@ fn main() {
         .then(|| git(&root, &["rev-parse", "--short=10", "HEAD"]))
         .flatten()
         .unwrap_or_default();
-    let shown = match own.then(|| count(&root, &version)).flatten() {
+    let counted = own.then(|| count(&root, &version)).flatten();
+    println!(
+        "cargo:rustc-env=EMU_XY_VERSION_COUNTED={}",
+        u8::from(counted.is_some())
+    );
+    let shown = match counted {
         Some(n) => {
             let mut p = version.splitn(3, '.');
             let (major, minor) = (p.next().unwrap_or("0"), p.next().unwrap_or("0"));

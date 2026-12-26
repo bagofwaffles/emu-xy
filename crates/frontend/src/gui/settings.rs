@@ -20,6 +20,7 @@ use crate::settings::{
 };
 use crate::setup::Import;
 use crate::ui::{palette as pal, DisplayZoom};
+use crate::update::Report;
 use crate::view::Orientation;
 
 /// A folder the Folders category shows.
@@ -60,6 +61,9 @@ pub struct SettingsView {
     pub home: Option<PathBuf>,
     /// The command-line runner beside the window's program.
     pub cli: Option<PathBuf>,
+    /// The program's version, and the check for a newer one.
+    pub version: String,
+    pub update: Report,
 }
 
 impl SettingsView {
@@ -82,6 +86,8 @@ impl SettingsView {
             saves: PathBuf::from("saves"),
             home: None,
             cli: None,
+            version: host::version_line("emu-xy"),
+            update: Report::None,
         }
     }
 }
@@ -111,6 +117,8 @@ pub enum SettingsEvent {
     EditKeys,
     /// The key legend on the unit, on or off.
     Legend,
+    /// Ask for the latest release now.
+    CheckForUpdate,
 }
 
 /// A menu's shortcuts: its title, and each command with its keys.
@@ -221,13 +229,13 @@ fn hair() -> Stroke {
 }
 
 /// The tabs' blue, for what is selected and the bar's main button.
-fn selected(ui: &Ui) -> Color32 {
+pub(super) fn selected(ui: &Ui) -> Color32 {
     ui.visuals().selection.bg_fill
 }
 
 /// A control as it is drawn everywhere on the page: outlined while it has the keyboard's
 /// focus, scrolled to when it gets it, and named `label` for a screen reader.
-fn focusable(ui: &Ui, r: &egui::Response, label: &str, on: Option<bool>) {
+pub(super) fn focusable(ui: &Ui, r: &egui::Response, label: &str, on: Option<bool>) {
     let enabled = r.enabled();
     r.widget_info(|| match on {
         Some(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label),
@@ -276,7 +284,7 @@ fn category_button(
 }
 
 /// A push button; `label`: its name for a screen reader (several say "Open").
-fn button(ui: &mut Ui, text: &str, label: &str, on: bool) -> bool {
+pub(super) fn button(ui: &mut Ui, text: &str, label: &str, on: bool) -> bool {
     let r = ui.add_enabled(on, egui::Button::new(text));
     focusable(ui, &r, label, None);
     r.clicked()
@@ -315,11 +323,12 @@ fn on_off(ui: &mut Ui, name: &str, now: bool, on: bool) -> Option<bool> {
     choice(ui, name, &[(false, "Off"), (true, "On")], &now, on)
 }
 
-/// The bar's row, which has no line over it.
-const BAR: &str = "bar";
+/// A bar's row (the one at the foot, the notice of a newer release): no line over it, and as
+/// wide as there is room.
+pub(super) const BAR: &str = "bar";
 
 /// A radio button in front of a row.
-struct Radio {
+pub(super) struct Radio {
     on: bool,
     enabled: bool,
     /// A tooltip (a shortened path in full).
@@ -328,7 +337,7 @@ struct Radio {
 
 /// A row: `text` at the left and `control` at the right, or under the text where the row is
 /// narrow; with `radio`, the text is its button. Whether that was clicked.
-fn row(
+pub(super) fn row(
     ui: &mut Ui,
     id: &str,
     radio: Option<Radio>,
@@ -447,7 +456,7 @@ fn radio_button(ui: &Ui, name: &str, r: &Radio, rect: egui::Rect) -> bool {
 }
 
 /// A row's name and the line under it.
-fn words(ui: &mut Ui, name: &str, line: &Line) {
+pub(super) fn words(ui: &mut Ui, name: &str, line: &Line) {
     ui.add(
         egui::Label::new(RichText::new(name).color(rgb(pal::WHITE)))
             .wrap()
@@ -1180,6 +1189,34 @@ fn advanced(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
             }
         },
     );
+    ui.add_space(8.0 * Metric::of(ui).s);
+    heading(ui, "Updates");
+    few(
+        ui,
+        v,
+        Few {
+            name: "Check for updates",
+            key: Key::UpdateCheck,
+            line: "Asks GitHub once a day for the latest release. Nothing about you or your \
+                   files is sent",
+            options: &[(false, "Off"), (true, "On")],
+            now: prefs.now().update_check,
+            set: Change::UpdateCheck,
+        },
+        out,
+    );
+    row(
+        ui,
+        "version",
+        None,
+        |ui| words(ui, &v.version, &super::update::report_line(&v.update)),
+        |ui| {
+            let on = v.update != Report::Asking;
+            if button(ui, "Check now", "Check for updates now", on) {
+                out.push(SettingsEvent::CheckForUpdate);
+            }
+        },
+    );
 }
 
 /// The bar at the foot: what runs, or what waits with Undo and Restart now.
@@ -1404,6 +1441,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_update_check_is_turned_off_and_asked_for_and_says_what_it_found() {
+        use crate::update::Version;
+        let mut h = harness(view("updates", true, Vec::new()), 800.0, 420.0);
+        h.run();
+        go(&mut h, Category::Advanced);
+        assert!(selected_of(&h, "Check for updates: On"), "the default");
+        h.get_by_label_contains("Asks GitHub once a day");
+        h.get_by_label(&host::version_line("emu-xy"));
+        h.get_by_label("Not checked since this window opened");
+        h.get_by_label("Check for updates now").click();
+        h.run();
+        assert_eq!(
+            h.state().events.last(),
+            Some(&SettingsEvent::CheckForUpdate)
+        );
+        for (r, says) in [
+            (Report::Asking, "Asking GitHub for the latest release"),
+            (
+                Report::UpToDate(Version(0, 3, 5)),
+                "Up to date. The latest release is 0.3.5",
+            ),
+            (Report::Newer(Version(9, 0, 1)), "emu-xy 9.0.1 is available"),
+            (Report::Failed("why".into()), "The check failed: why"),
+        ] {
+            h.state_mut().v.update = r;
+            h.run();
+            h.get_by_label(says);
+        }
+        h.get_by_label("Check for updates: Off").click();
+        h.run();
+        assert!(!h.state().v.desk.prefs.now().update_check);
     }
 
     #[test]
