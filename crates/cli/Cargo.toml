@@ -24,7 +24,7 @@ bus = { path = "../bus" }
 rom = { path = "../rom" }
 devices = { path = "../devices" }
 images = { path = "../images" }
-# `fetch`: waffle-boot's release from GitHub over HTTPS (native-tls: the OS's TLS and trust store)
+# `release`: waffle-boot's and emu-xy's releases from GitHub over HTTPS (native-tls: the OS's TLS and trust store)
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
 [dev-dependencies]

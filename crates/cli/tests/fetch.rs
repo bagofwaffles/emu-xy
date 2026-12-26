@@ -53,7 +53,7 @@ fn a_release_is_installed_then_kept_then_replaced_by_a_newer_one() {
     assert_eq!(f.installed.tag, "v1.0.0");
     assert_eq!(
         f.installed.sha256,
-        cli::fetch::hex(&cli::fetch::sha256(&one))
+        cli::release::hex(&cli::release::sha256(&one))
     );
     assert_eq!(std::fs::read(&f.installed.path).unwrap(), one);
     assert_eq!(board::boot::installed_in(&dir), Some(f.installed.clone()));
@@ -89,7 +89,7 @@ fn a_release_without_sums_is_installed_with_its_computed_hash() {
     let f = fetch(&url, &dir).unwrap();
     assert_eq!(
         f.installed.sha256,
-        cli::fetch::hex(&cli::fetch::sha256(&one))
+        cli::release::hex(&cli::release::sha256(&one))
     );
     std::fs::remove_dir_all(&dir).ok();
 }
