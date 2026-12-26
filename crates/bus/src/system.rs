@@ -2891,6 +2891,7 @@ mod tests {
             };
             let (mut rows, mut single) = (mk(), mk());
             let mut whole = 0;
+            let mut before = 0u32;
             for round in 0..8000 {
                 let elem = 1usize << (rnd() % 6);
                 let n = 1 + (rnd() % 20) as usize;
@@ -2902,9 +2903,15 @@ mod tests {
                     6 => rnd() as u32 % 64,
                     _ => rnd() as u32,
                 };
-                let addr = edges[(rnd() % edges.len() as u64) as usize]
-                    .wrapping_add(rnd() as u32 % 0x400)
-                    .wrapping_sub(0x200);
+                let addr = match rnd() % 4 {
+                    // a row that grows into the one before, whose range its first element
+                    // alone does not touch
+                    0 => before.wrapping_sub(rnd() as u32 % (n * elem) as u32),
+                    _ => edges[(rnd() % edges.len() as u64) as usize]
+                        .wrapping_add(rnd() as u32 % 0x400)
+                        .wrapping_sub(0x200),
+                };
+                before = addr;
                 let what =
                     format!("watch {watch} round {round}: {n} of {elem} at {addr:08x} by {step:x}");
                 if rnd() & 1 == 0 {
