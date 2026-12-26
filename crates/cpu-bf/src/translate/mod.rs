@@ -1695,10 +1695,13 @@ impl Translator {
         // Budget-tail singles have their own threshold (`SINGLE_AFTER`). A block the code cache
         // holds as promoted by a run is installed at first sight (`docs/translator.md`);
         // any other waits for its `TIER_AFTER`th dispatch in tier 0 (and is then installed from
-        // the cache if a pre-translation pass put it there).
+        // the cache if a pre-translation pass put it there). With a timing model every block
+        // waits: the tiers' CYCLES differ there, so a filled cache must not change when a block
+        // leaves tier 0.
         if single || self.tier_after <= 1 {
             self.promote(id, false);
-        } else if !self.pin_takes(single)
+        } else if self.timed.is_none()
+            && !self.pin_takes(single)
             && self
                 .code_cache
                 .as_ref()

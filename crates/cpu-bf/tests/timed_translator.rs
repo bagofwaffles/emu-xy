@@ -105,6 +105,59 @@ fn the_timed_translators_cycles_do_not_depend_on_the_tier() {
     }
 }
 
+/// The guest's state after a timed run of `line_map` (cached pages, stores of `CYCLES`) on
+/// Cranelift's code with the code cache in `dir`, and the run's statistics.
+fn cached_run(dir: Option<&std::path::Path>) -> Option<(String, cpu_bf::translate::Stats)> {
+    let (mut t, mut bus) = timed("line_map", 3, false)?;
+    if let Some(d) = dir {
+        t.set_code_cache(d, "master").unwrap();
+    }
+    bus.windows = true;
+    let mut total = 0;
+    loop {
+        assert!(total < 4_000_000, "no end by pc {:#x}", t.regs().pc);
+        let (n, exit) = t.run(&mut bus, Budget::cycles(997));
+        total += n;
+        match exit {
+            Exit::Halt(HaltReason::Emulation) => break,
+            Exit::Budget => {}
+            e => panic!("unexpected exit {e:?} at pc={:#x}", t.regs().pc),
+        }
+    }
+    let end = format!(
+        "{total} {} {} {:?} {:?} {:?}",
+        t.tick_carry(),
+        t.instructions(),
+        t.regs(),
+        bus.data.to_vec(),
+        bus.l2.to_vec()
+    );
+    Some((end, t.stats))
+}
+
+/// With a timing model a filled code cache does not change when a block leaves tier 0, whose
+/// `CYCLES` are not those of Cranelift's code: the run is the one without a cache.
+#[test]
+fn a_filled_code_cache_leaves_a_timed_run_as_it_is() {
+    if !cpu_bf::translate::codecache::HOST {
+        eprintln!("SKIPPED: the code cache needs an AArch64 or x86-64 host");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cpu-bf-timed-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some((want, none)) = cached_run(None) else {
+        return;
+    };
+    let (cold, filled) = cached_run(Some(&dir)).unwrap();
+    let (warm, hits) = cached_run(Some(&dir)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(filled.cache_misses > 0, "{filled:?}");
+    assert!(hits.cache_hits > 0 && hits.cache_misses == 0, "{hits:?}");
+    assert!(want == cold, "an empty cache changes the run");
+    assert!(want == warm, "a filled cache changes the run");
+    assert_eq!(none.tier0_runs, hits.tier0_runs, "runs in tier 0");
+}
+
 #[test]
 fn the_timed_translator_is_the_block_mode_model_to_within_its_static_costs() {
     let mut worst = (0.0f64, "");

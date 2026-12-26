@@ -276,8 +276,8 @@ installs a block from the cache instead of interpreting it 128 times and then sp
   version, so without it the directory only grows. It prints a line when it removed something.
 - A pre-translated block is installed when a run promotes it (its 128th dispatch), not at first
   sight; once a run has promoted it the cache marks it and later runs install it at first sight
-  (`docs/translator.md`). So the first run after a pass interprets new code as a cold run does,
-  but compiles almost nothing; the second is warm.
+  (`docs/translator.md`), or, with a timing model, again at its promotion. So the first run after
+  a pass interprets new code as a cold run does, but compiles almost nothing; the second is warm.
 
 ## Input scripts
 
