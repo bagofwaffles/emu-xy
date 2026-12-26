@@ -407,6 +407,10 @@ fn a_store_into_the_bottom_moves_the_skip() {
         .join(format!("cpu-bf-loop-skip-{}", std::process::id()));
     for tier in [Tier::Zero, Tier::Cranelift, Tier::Pinned, Tier::CallOuts] {
         for (after, cache) in [(1, false), (5, false), (1, true), (1, true)] {
+            // The code cache is for AArch64 hosts only.
+            if cache && !cfg!(target_arch = "aarch64") {
+                continue;
+            }
             let Some(mut t) = translator(tier, after, None) else {
                 continue;
             };
