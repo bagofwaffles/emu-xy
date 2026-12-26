@@ -17,7 +17,10 @@
 mod ahead;
 mod block;
 pub mod codecache;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(any(unix, windows), target_arch = "x86_64")
+))]
 mod codemem;
 pub mod ctx;
 mod emit;
@@ -1130,6 +1133,15 @@ impl Translator {
         return self.pin.as_ref().map(|p| p.stats);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         None
+    }
+
+    /// Benchmarks only: Cranelift code goes on in fresh memory, dense (`codemem.rs`, the
+    /// default) or a mapping for each block; flushes the cache.
+    #[doc(hidden)]
+    pub fn bench_code_memory(&mut self, dense: bool) {
+        self.flush();
+        self.graveyard.clear();
+        self.jit = Jit::with_memory("none", dense);
     }
 
     /// Benchmarks only (a block timing harness): link block `start`'s static

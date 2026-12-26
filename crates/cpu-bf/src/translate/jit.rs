@@ -124,6 +124,12 @@ impl Jit {
     /// A module compiling at Cranelift `opt_level` `opt` (`none`, `speed`); the translator uses
     /// `none` (`EMU_XY_JIT_OPT` overrides it, a diagnostic).
     pub fn with_opt(opt: &str) -> Jit {
+        Jit::with_memory(opt, true)
+    }
+
+    /// As [`Jit::with_opt`]; without `dense`, or on a host `codemem.rs` does not serve, every
+    /// block gets memory of its own from cranelift-jit's default provider (benchmarks).
+    pub fn with_memory(opt: &str, dense: bool) -> Jit {
         let verifier = if cfg!(debug_assertions) {
             "true"
         } else {
@@ -146,7 +152,7 @@ impl Jit {
             "false"
         };
         #[cfg_attr(
-            not(all(target_os = "macos", target_arch = "aarch64")),
+            not(any(target_os = "macos", target_arch = "x86_64")),
             allow(unused_mut)
         )]
         let mut builder = JITBuilder::with_flags(
@@ -159,9 +165,15 @@ impl Jit {
             default_libcall_names(),
         )
         .expect("cranelift JIT builder");
-        // Blocks back to back instead of one fresh page each (`codemem.rs`).
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        builder.memory_provider(Box::new(super::codemem::DenseCode::new()));
+        // Blocks back to back instead of fresh memory for each (`codemem.rs`).
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(any(unix, windows), target_arch = "x86_64")
+        ))]
+        if dense {
+            builder.memory_provider(Box::new(super::codemem::DenseCode::new()));
+        }
+        let _ = dense;
         let mut module = JITModule::new(builder);
         let host = module.isa().default_call_conv();
         let i32p = AbiParam::new(types::I32);
