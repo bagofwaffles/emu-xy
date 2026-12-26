@@ -2114,6 +2114,8 @@ mod code {
 
     impl Code {
         pub fn new(len: usize) -> Option<Code> {
+            // `Drop` unmaps `len` bytes: map no more than that
+            let len = len.min(END);
             // SAFETY: an anonymous private mapping at an address of the kernel's choosing.
             let p = unsafe {
                 libc::mmap(
@@ -2130,7 +2132,7 @@ mod code {
             }
             Some(Code {
                 base: p as *mut u8,
-                len: len.min(END),
+                len,
                 pos: 0,
                 cold: COLD,
             })

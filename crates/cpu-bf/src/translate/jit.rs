@@ -10,6 +10,7 @@
 //! executing when its own store invalidated it) until the dispatcher flushes between runs.
 
 use std::mem::offset_of;
+use std::mem::ManuallyDrop;
 
 use cpu_api::Regs;
 use cranelift_codegen::ir::{types, AbiParam, Function, InstBuilder, Signature, UserFuncName};
@@ -82,7 +83,7 @@ impl Holes {
 type Trampoline = unsafe extern "C" fn(*mut Ctx, *mut Regs, usize) -> i64;
 
 pub struct Jit {
-    module: JITModule,
+    module: ManuallyDrop<JITModule>,
     fctx: FunctionBuilderContext,
     cctx: Context,
     sig_block: Signature,
@@ -238,7 +239,7 @@ impl Jit {
             isa.triple().to_string(),
         ));
         Jit {
-            module,
+            module: ManuallyDrop::new(module),
             fctx,
             cctx,
             sig_block,
@@ -500,12 +501,14 @@ impl Jit {
         // signature in `new`.
         unsafe { (self.tramp)(ctx, regs, func) }
     }
+}
 
-    /// Free the code memory. Only when no translated code can be running or referenced.
+/// The module alone would leak its code memory, as it cannot know whether the code still runs.
+impl Drop for Jit {
     #[allow(unsafe_code)]
-    pub fn free(self) {
-        // SAFETY: the translator calls this only from the dispatcher between runs, after it has
-        // dropped every block that held an entry address into this module.
-        unsafe { self.module.free_memory() }
+    fn drop(&mut self) {
+        // SAFETY: a translator drops its `Jit` between runs, with or after every block that held
+        // an entry address into the module, or goes away itself; `module` is not used again.
+        unsafe { ManuallyDrop::take(&mut self.module).free_memory() }
     }
 }

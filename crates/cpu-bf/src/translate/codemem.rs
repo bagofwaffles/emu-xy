@@ -11,7 +11,7 @@
 //! `allocate` to `finalize`. Other threads keep executing their own (or this) code meanwhile.
 //!
 //! Memory is never reused: like the default provider, regions live until `free_memory` (the
-//! translator's `Jit::free`) or are leaked when the module is dropped.
+//! drop of the translator's `Jit`).
 
 #![allow(unsafe_code)]
 

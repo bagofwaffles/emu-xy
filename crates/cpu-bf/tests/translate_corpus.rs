@@ -20,6 +20,10 @@ use oracle::json::Value;
 use oracle::report::{run_fixture, Report};
 use oracle::Program;
 
+/// A translator gives its code's memory back only when it goes, so a thread takes a new one after
+/// this many blocks: with one for the whole corpus the test grew past 10 GB.
+const MAX_BLOCKS: u64 = 20_000;
+
 /// One thread's reports (by work-list index) and its translator's blocks compiled,
 /// instructions compiled and slow instructions.
 type ThreadResult = (Vec<(usize, Report)>, [u64; 3]);
@@ -86,7 +90,22 @@ fn whole_corpus_reproduces_on_the_translator() {
                     let mut cpu = FixtureTranslator::new();
                     let mut programs: HashMap<&str, Program> = HashMap::new();
                     let mut done = Vec::new();
+                    let mut sum = [0u64; 3];
+                    let mut add = |cpu: &FixtureTranslator| {
+                        let s = cpu.cpu.stats;
+                        for (t, n) in sum.iter_mut().zip([
+                            s.blocks_compiled,
+                            s.instructions_compiled,
+                            s.instructions_slow,
+                        ]) {
+                            *t += n;
+                        }
+                    };
                     loop {
+                        if cpu.cpu.stats.blocks_compiled > MAX_BLOCKS {
+                            add(&cpu);
+                            cpu = FixtureTranslator::new();
+                        }
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some((track, file, _)) = work.get(i) else {
                             break;
@@ -97,15 +116,8 @@ fn whole_corpus_reproduces_on_the_translator() {
                         let fx = oracle::load_fixture(&dir.join(file)).unwrap();
                         done.push((i, run_fixture(&fx, program, &mut cpu)));
                     }
-                    let s = cpu.cpu.stats;
-                    (
-                        done,
-                        [
-                            s.blocks_compiled,
-                            s.instructions_compiled,
-                            s.instructions_slow,
-                        ],
-                    )
+                    add(&cpu);
+                    (done, sum)
                 })
             })
             .collect();

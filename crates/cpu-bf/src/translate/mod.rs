@@ -1214,7 +1214,6 @@ impl Translator {
             self.graveyard.clear();
             let mut old = std::mem::replace(&mut self.jit, Jit::new());
             self.jit.irstats = old.irstats.take();
-            old.free();
         }
     }
 
