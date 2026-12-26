@@ -457,7 +457,7 @@ Sizes here are points, the units the window is sized in; the face is drawn in de
 the top of the column, centred.
 
 **The display in the glass.** The drawing's lit area is 200 × 92.5 units inside the glass's
-5-unit border, the display's 480:222. The face's scale is fitted to the window,
+border (about 4 units), the display's 480:222. The face's scale is fitted to the window,
 then brought down to one at which the glass shows the display without filtering
 (`ui::snap_k`): 2:1 (960 × 444 device pixels), 1:1 (480 × 222, 2.4 device pixels a drawing
 unit, a 2400-pixel face) or 1:2 (240 × 111, each pixel the mean of 2 × 2), the largest the
@@ -562,8 +562,9 @@ the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`)
 ### Assets
 
 - **The device drawing** `crates/frontend/assets/op-xy.svg` is the project's own drawing of
-  the OP-XY, embedded with `include_str!`. It is ours to use: no photograph, render or font file of the device is in it.
-  It carries the device's `XY` and `OP` marks as text, drawn as the drawing has them.
+  the OP-XY, embedded with `include_str!`. It is ours to use: no photograph, render or font
+  file of the device is in it.
+  It has no text: the marks on the keys and the device's `XY` and `OP` marks are shapes.
 - **Text** is Inter (SIL Open Font License 1.1, `crates/frontend/fonts/`, Regular only). In the
   window's egui text (menus, panel, status bar) egui shapes with the default OpenType features
   only, so the features the panel wants are given the tags of default ones Inter does not have
@@ -576,8 +577,8 @@ the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`)
   shipped so the window looks the same on macOS, Windows and Linux: no system font is
   read. Inter stands in for a character it lacks. egui's own fonts are not used (its `default_fonts`
   feature is off). The face's labels are drawn by the face's renderer: rasterised by
-  `fontdue` by glyph index (`crates/frontend/src/text.rs`) with sRGB blending. The drawing asks
-  for Helvetica: sizes, `text-anchor`, `letter-spacing` and italic (a 12° shear) are kept;
+  `fontdue` by glyph index (`crates/frontend/src/text.rs`) with sRGB blending. Text in a
+  drawing keeps its size, `text-anchor`, `letter-spacing` and italic (a 12° shear);
   weights 500 and 600 are thickened slightly, 300 is drawn as Regular.
 - The goldens [`ui/golden/`](ui/golden/) `face-s1.png` and `face-s2.png` are the face as this
   renderer draws it (our drawing; `EMU_XY_BLESS=1 cargo test -p frontend golden` rewrites them).
@@ -594,15 +595,15 @@ same on every platform.
 
 `crates/frontend/src/face.rs` caches the drawing without its keys once per size, and each key,
 knob and the volume knob once per look, so a frame is copies (`cargo run --release -p frontend
---example face_time`, M1 Pro: the first frame at a new size 7 to 54 ms for a 1000 to
+--example face_time`, M1 Pro: the first frame at a new size 13 to 96 ms for a 1000 to
 3000-pixel face, then 0.1 to 0.6 ms). On top of the drawing:
 
 - **LEDs.** LED i is key i. The sound, step and piano keys (those with an LED hole in the
   drawing) light the hole in the LED's colour with a soft glow; the other keys tint their cap
   toward it; an encoder's LED lights a ring round its collar.
 - **Held keys** (keyboard, mouse or MIDI) drop their cap a shade and get a white ring.
-- **Knobs** get a pointer dot that follows the turns sent from the window (24 a turn); the
-  volume knob's marker turns from −135° to +135° with control 5.
+- **The volume knob's** marker turns from −135° to +135° with control 5. The four encoders turn
+  without an end and carry no mark, as on the unit.
 - **The display** goes into the drawing's lit area (inside the glass's border, 200 × 92.5
   units): at 2:1, 1:1 or 1:2 as the face is snapped ("The window"), else shrunk to fit with
   each window pixel the area-weighted average of the display pixels it covers. It can be shown

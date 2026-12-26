@@ -369,7 +369,6 @@ fn main() {
         blink_on: true,
         pressed: &pressed,
         volume: frontend::keymap::DEFAULT_VOLUME,
-        turns: [0, 3, 6, 9],
         legend: (help || keys_on).then_some(legend.as_slice()),
         selected: editor.highlight(),
     };

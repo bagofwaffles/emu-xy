@@ -1352,7 +1352,6 @@ impl Gui {
             blink_on,
             pressed: &self.face_in.pressed,
             volume,
-            turns: self.face_in.turns,
             legend: legend.as_deref(),
             selected,
         };
@@ -3994,35 +3993,26 @@ fn open_midi(want: &MidiWant, have: Midi, keys: &MidiKeys, tx: CommandLink) -> M
     Midi { ins, out, usb }
 }
 
-/// What the window has sent that the face shows: keys held and knob turns.
+/// What the window has sent that the face shows: keys held.
 #[derive(Clone, Copy)]
 struct FaceInput {
     pressed: [bool; LEDS],
-    turns: [i32; 4],
 }
 
 impl Default for FaceInput {
     fn default() -> Self {
         FaceInput {
             pressed: [false; LEDS],
-            turns: [0; 4],
         }
     }
 }
 
 impl FaceInput {
     fn note(&mut self, i: &Input) {
-        match *i {
-            Input::Key { index, down } => {
-                if let Some(p) = self.pressed.get_mut(usize::from(index)) {
-                    *p = down;
-                }
+        if let Input::Key { index, down } = *i {
+            if let Some(p) = self.pressed.get_mut(usize::from(index)) {
+                *p = down;
             }
-            Input::Ctl { index, value } if (1..=4).contains(&index) => {
-                let t = &mut self.turns[usize::from(index - 1)];
-                *t = t.wrapping_add(i32::from(value as i16));
-            }
-            _ => {}
         }
     }
 }

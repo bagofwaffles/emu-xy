@@ -16,9 +16,9 @@
 //! tenth of a pixel), a stroke turned into polygons (a quad per segment, joins and caps), dashes
 //! cut along the flattened path; each fill or stroke is then one exact-area coverage
 //! accumulation (the signed area of its edges in each pixel, summed along the row), so abutting
-//! pieces of one stroke meet without seams. Text is Inter ([`crate::text`]): the drawing asks for
-//! Helvetica; sizes, `text-anchor`, `letter-spacing` and italic (a 12 degree shear) are kept;
-//! weights above 400 are thickened slightly, 300 is drawn as Regular (the only face bundled).
+//! pieces of one stroke meet without seams. Text is Inter ([`crate::text`]), whatever
+//! font is asked for; sizes, `text-anchor`, `letter-spacing` and italic (a 12 degree shear) are
+//! kept; weights above 400 are thickened slightly, 300 is drawn as Regular (the only face bundled).
 //!
 //! Determinism: only IEEE `+ - * /` and `sqrt`, never the platform's maths library, so a golden
 //! picture is the same everywhere (as `face.rs`).
@@ -2528,17 +2528,17 @@ mod tests {
         kinds.sort_unstable();
         assert_eq!(
             kinds,
-            ["circle", "defs", "g", "path", "pattern", "rect", "svg", "text", "tspan"]
+            ["circle", "defs", "g", "path", "pattern", "rect", "svg"]
         );
         // The grille pattern, with its one circle.
         let p = &d.patterns["op-xy-grille"];
         assert_eq!(
             (p.x, p.y, p.w, p.h, p.items.len()),
-            (30.0, 32.0, 5.5, 5.5, 1)
+            (31.99, 31.82, 6.81, 6.81, 1)
         );
         // Colours: the variable's fallback, its name kept.
         let body = d.items.iter().find(|i| i.fill().var() == Some("dw-body"));
-        assert_eq!(body.and_then(|i| i.fill().rgb()), Some(0x1e1f21));
+        assert_eq!(body.and_then(|i| i.fill().rgb()), Some(0x25272a));
         // Every path command family in the file parsed into segments, arcs among them.
         let arcs = d
             .items
@@ -2552,24 +2552,6 @@ mod tests {
             })
             .count();
         assert!(arcs >= 3, "{arcs}");
-        // Text: the italic run, letter spacing, the rotated marks.
-        let texts: Vec<&Item> = d
-            .items
-            .iter()
-            .filter(|i| matches!(i.kind, Kind::Text { .. }))
-            .collect();
-        assert!(texts
-            .iter()
-            .any(|t| matches!(&t.kind, Kind::Text { runs, .. }
-            if runs.iter().any(|r| r.italic && r.text == "rnd"))));
-        assert!(texts
-            .iter()
-            .any(|t| matches!(&t.kind, Kind::Text { spacing, .. }
-            if *spacing > 0.0)));
-        assert!(texts.iter().any(|t| !t.transform.axis_aligned()));
-        // A dash with pathLength.
-        assert!(d.items.iter().any(|i| matches!(&i.kind, Kind::Shape {
-            path_length: Some(_), stroke: Some(s), .. } if !s.dash.is_empty())));
         // The ids.
         for id in [
             "screen",
@@ -2706,6 +2688,118 @@ mod tests {
         let d = dashes(&line, &[2.0, 1.0], 0.0, 2.0);
         assert_eq!(d.len(), 2);
         assert_eq!(d[1].0, vec![(6.0, 0.0), (10.0, 0.0)]);
+    }
+
+    /// `inner` (in a 60 x 60 viewBox) parsed, and drawn at one pixel a unit: the document and
+    /// the pixels where its blue is over half.
+    fn drawn(inner: &str) -> (Doc, Vec<(u32, u32)>) {
+        let doc = Doc::parse(&format!("<svg viewBox=\"0 0 60 60\">{inner}</svg>")).unwrap();
+        let (w, h) = (60u32, 60u32);
+        let mut buf = canvas(w, h);
+        doc.draw(
+            &mut Target {
+                buf: &mut buf,
+                w,
+                h,
+            },
+            Place {
+                k: 1.0,
+                x: 0.0,
+                y: 0.0,
+            },
+            &doc.items,
+        );
+        let on = (0..w * h)
+            .filter(|&i| buf[i as usize] & 0xff > 0x80)
+            .map(|i| (i % w, i / w))
+            .collect();
+        (doc, on)
+    }
+
+    /// The width and height of the box round `on`.
+    fn extent(on: &[(u32, u32)]) -> (u32, u32) {
+        let span = |v: Vec<u32>| v.iter().max().unwrap() - v.iter().min().unwrap() + 1;
+        (
+            span(on.iter().map(|p| p.0).collect()),
+            span(on.iter().map(|p| p.1).collect()),
+        )
+    }
+
+    // The device drawing has no text and no dashes: the renderer's code for them is held by the
+    // tests from here on.
+
+    #[test]
+    fn an_italic_run_leans_right() {
+        let text = |inner: &str| {
+            drawn(&format!(
+                "<text x=\"10\" y=\"50\" font-size=\"40\" fill=\"#0000ff\">{inner}</text>"
+            ))
+        };
+        let (doc, lean) = text("<tspan font-style=\"italic\">l</tspan>");
+        assert!(matches!(&doc.items[0].kind, Kind::Text { runs, .. }
+            if runs.iter().any(|r| r.italic && r.text == "l")));
+        let (_, up) = text("l");
+        // The stroke of an l about 29 high leans by 12 degrees: 6 pixels, its top to the right.
+        let ((lw, lh), (uw, uh)) = (extent(&lean), extent(&up));
+        assert_eq!(lh, uh);
+        assert!((4..=8).contains(&(lw - uw)), "{lw} {uw}");
+        let left = |on: &[(u32, u32)], y: u32| on.iter().filter(|p| p.1 == y).map(|p| p.0).min();
+        let (top, bottom) = (lean[0].1, lean[lean.len() - 1].1);
+        assert!(left(&lean, top) > left(&lean, bottom));
+    }
+
+    #[test]
+    fn letter_spacing_widens_a_text() {
+        let text = |attr: &str| {
+            drawn(&format!(
+                "<text x=\"5\" y=\"30\" font-size=\"14\" fill=\"#0000ff\"{attr}>HHH</text>"
+            ))
+        };
+        let (doc, wide) = text(" letter-spacing=\"4\"");
+        assert!(matches!(&doc.items[0].kind, Kind::Text { spacing, .. } if *spacing == 4.0));
+        let (_, tight) = text("");
+        // Two gaps of 4 between three letters.
+        let ((ww, wh), (tw, th)) = (extent(&wide), extent(&tight));
+        assert_eq!(wh, th);
+        assert!((7..=9).contains(&(ww - tw)), "{ww} {tw}");
+    }
+
+    #[test]
+    fn a_rotated_text_stands_on_its_side() {
+        let text = |attr: &str| {
+            drawn(&format!(
+                "<text x=\"30\" y=\"30\" font-size=\"14\" fill=\"#0000ff\"{attr}>HHH</text>"
+            ))
+        };
+        let (doc, side) = text(" transform=\"rotate(-90 30 30)\"");
+        assert!(!doc.items[0].transform.axis_aligned());
+        let (_, flat) = text("");
+        let ((sw, sh), (fw, fh)) = (extent(&side), extent(&flat));
+        assert!(fw > 2 * fh, "{fw} {fh}");
+        assert!(sw.abs_diff(fh) <= 1 && sh.abs_diff(fw) <= 1, "{sw} {sh}");
+        // A quarter turn to the left about (30, 30): up from there, and left of it.
+        assert!(side.iter().all(|p| p.0 <= 30 && p.1 <= 30), "{side:?}");
+    }
+
+    #[test]
+    fn a_dash_is_measured_against_path_length() {
+        let line = |attr: &str| {
+            drawn(&format!(
+                "<path d=\"M10 20h40\" fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\" \
+                 stroke-dasharray=\"1 1\"{attr}/>"
+            ))
+        };
+        // The line is 40 long and called 4: a dash of 1 is 10 pixels.
+        let (doc, on) = line(" pathLength=\"4\"");
+        assert!(matches!(&doc.items[0].kind, Kind::Shape {
+            path_length: Some(l), stroke: Some(s), .. } if *l == 4.0 && s.dash == [1.0, 1.0]));
+        let row: Vec<u32> = on.iter().filter(|p| p.1 == 20).map(|p| p.0).collect();
+        let want: Vec<u32> = (10..20).chain(30..40).collect();
+        assert_eq!(row, want);
+        // Without it a dash is one pixel.
+        let (_, on) = line("");
+        let row: Vec<u32> = on.iter().filter(|p| p.1 == 20).map(|p| p.0).collect();
+        assert_eq!(row, (10..50).step_by(2).collect::<Vec<u32>>());
     }
 
     #[test]

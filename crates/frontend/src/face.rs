@@ -1,12 +1,12 @@
 //! The device face: our own drawing of the OP-XY (`assets/op-xy.svg`, `docs/frontend.md`
 //! for its provenance), drawn by [`crate::svg`] at whatever size the window gives it, with the
-//! live parts on top: each key's LED and held look, the encoders' pointers and LEDs, the volume
+//! live parts on top: each key's LED and held look, the encoders' LEDs, the volume
 //! knob's position, the host-key legend. Drawn and hit-tested here, independent of the window library.
 //!
 //! The drawing's units are its `viewBox` (1000 × 364); the window places it at `k` pixels per
 //! unit ([`size_at`]). Everything that does not change (the body, the tiles, the grille, the
 //! glass) is rasterised once per size into a cached layer; each key, knob and the volume knob is
-//! a cell of its own, rasterised once per look (LED colour, held, legend, turn) over that layer
+//! a cell of its own, rasterised once per look (LED colour, held, legend, volume) over that layer
 //! and cached, so a frame is copies.
 //!
 //! **Which key is which.** The drawing names its keys (`key-project`, `key-step-1`, ...) and
@@ -22,7 +22,8 @@
 //! **LEDs.** LED i is key i ([`crate::leds`]). A key with an LED hole in the drawing (the sound,
 //! step and piano keys: a small circle near the top of the cap) lights the hole in the LED's
 //! colour with a soft glow; the others tint their cap toward it. An encoder's LED lights a ring
-//! round its collar.
+//! round its collar. The encoders turn without an end and carry no mark: only the volume knob, a
+//! pot, shows where it stands.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -487,8 +488,6 @@ pub struct FaceState<'a> {
     pub pressed: &'a [bool; LEDS],
     /// The volume control's position (0..0x7fff), the volume knob's angle.
     pub volume: u16,
-    /// Encoder turns sent from this window, for the knobs' pointers.
-    pub turns: [i32; 4],
     /// Host key labels per key when the legend is on.
     pub legend: Option<&'a [String]>,
     /// The part the key editor has selected (`crate::keyedit`): a key or knob index, or
@@ -666,7 +665,7 @@ struct Look {
     lit: u32,
     held: bool,
     host: Option<String>,
-    /// An encoder's pointer (24 a turn), or the volume.
+    /// The volume, for its knob; else 0.
     turn: i32,
     /// Selected in the key editor.
     selected: bool,
@@ -692,7 +691,7 @@ fn look(i: usize, f: &FaceState) -> Look {
             .and_then(|l| l.get(i))
             .filter(|h| !h.is_empty())
             .cloned(),
-        turn: encoder_of(i as u8).map_or(0, |n| f.turns[usize::from(n - 1)].rem_euclid(24)),
+        turn: 0,
         selected: f.selected == Some(i),
     }
 }
@@ -822,22 +821,13 @@ impl Face {
         let at = |q: (f32, f32)| (q.0 * k - cx0 as f32, q.1 * k - cy0 as f32);
         let (ccx, ccy) = at(p.centre);
         let r = p.cap_r * k;
-        if let Some(n) = knob {
+        if knob.is_some() {
             // the encoder's LED: a ring round its collar
             if lk.lit != 0 {
                 let cr = p.collar_r * k;
                 cv.glow(ccx, ccy, cr + 4.0 * k, lk.lit, 0.35);
                 cv.ring(ccx, ccy, cr, cr + 1.6 * k, lk.lit, 1.0);
             }
-            // the pointer: 24 positions a turn, on the cap
-            let (s, c) = crate::svg::sin_cos(f64::from(lk.turn) * std::f64::consts::TAU / 24.0);
-            let dot = if bright(p.cap_rgb) {
-                0x0030_3236
-            } else {
-                0x00d0_d2d4
-            };
-            let _ = n;
-            cv.disc(ccx + 0.66 * r * s, ccy - 0.66 * r * c, 1.6 * k, dot);
         } else if let Some((hc, hr)) = p.hole {
             if lk.lit != 0 {
                 let (hx, hy) = at(hc);
@@ -1063,7 +1053,6 @@ mod tests {
             blink_on: true,
             pressed: &pressed,
             volume: 0x7fff,
-            turns: [0; 4],
             legend: None,
             selected: None,
         };
@@ -1075,6 +1064,15 @@ mod tests {
         let ((px, py), r) = face.key_centre(0x33);
         let c = at((px - 0.7 * r, py));
         assert!((c >> 16) & 0xff > (c & 0xff) + 0x10, "{c:06x}");
+        // The encoders carry no mark: their caps are one colour all round.
+        for i in 0x0a..=0x0d {
+            let ((ex, ey), r) = face.key_centre(i);
+            for n in 0..24 {
+                let (s, c) = (n as f32 * std::f32::consts::TAU / 24.0).sin_cos();
+                let q = at((ex + 0.66 * r * s, ey - 0.66 * r * c));
+                assert_eq!(q, at((ex, ey)), "encoder {i:#x} at {n}");
+            }
+        }
         // C4 held: the white ring just outside its cap
         let ((hx, hy), r) = face.key_centre(0x21);
         assert_eq!(at((hx, hy - r - 0.7)), HELD);
@@ -1098,23 +1096,17 @@ mod tests {
             blink_on: true,
             pressed: &pressed,
             volume: 0x2000,
-            turns: [1, -3, 30, 0],
             legend: None,
             selected: None,
         };
         let idle = FaceState {
             leds: &no_leds,
             pressed: &no_keys,
-            turns: [0; 4],
             ..busy
         };
         let states = [
             idle,
             busy,
-            FaceState {
-                turns: [2, -3, 30, 5],
-                ..busy
-            },
             FaceState {
                 legend: Some(&legend),
                 ..busy
@@ -1150,7 +1142,6 @@ mod tests {
             blink_on: true,
             pressed: &pressed,
             volume: 0x7fff,
-            turns: [0; 4],
             legend: None,
             selected: None,
         };

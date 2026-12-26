@@ -17,7 +17,6 @@ fn main() {
             blink_on: true,
             pressed: &pressed,
             volume: 0x7fff,
-            turns: [0; 4],
             legend: None,
             selected: None,
         };

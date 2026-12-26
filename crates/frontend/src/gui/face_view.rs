@@ -29,7 +29,6 @@ struct FaceKey {
     blink_on: bool,
     pressed: Vec<bool>,
     volume: u16,
-    turns: [i32; 4],
     legend: Option<Vec<String>>,
     selected: Option<usize>,
 }
@@ -43,7 +42,6 @@ impl FaceKey {
             blink_on: f.blink_on,
             pressed: f.pressed.to_vec(),
             volume: f.volume,
-            turns: f.turns,
             legend: f.legend.map(<[String]>::to_vec),
             selected: f.selected,
         }
@@ -231,7 +229,6 @@ mod tests {
                 blink_on: true,
                 pressed: &pressed,
                 volume: 0,
-                turns: [0; 4],
                 legend: None,
                 selected: None,
             };
