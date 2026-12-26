@@ -1285,6 +1285,11 @@ impl Translator {
         self.stats.map_fills += 1;
     }
 
+    /// The 4 KiB code pages of `[start, end)`.
+    fn pages_of((start, end): (u32, u32)) -> std::ops::RangeInclusive<u32> {
+        Self::page_of(start)..=Self::page_of(end - 1)
+    }
+
     /// Whether the 4 KiB code page of `addr` holds a block (the barrier's fast test).
     fn has_code(&self, addr: u32) -> bool {
         let page = Self::page_of(addr);
@@ -1392,7 +1397,8 @@ impl Translator {
                 }
                 for &id in &pb.ids {
                     if let Some(b) = self.blocks[id as usize].as_ref() {
-                        if b.start < end && b.end > start && !victims.contains(&id) {
+                        let hit = b.extents().any(|(lo, hi)| lo < end && hi > start);
+                        if hit && !victims.contains(&id) {
                             victims.push(id);
                         }
                     }
@@ -1445,7 +1451,7 @@ impl Translator {
         } else {
             self.by_pc_user.remove(&b.start);
         }
-        for page in Self::page_of(b.start)..=Self::page_of(b.end - 1) {
+        for page in b.extents().flat_map(Self::pages_of) {
             if let Some(pb) = self.pages.get_mut(&page) {
                 // The granules stay marked (a superset): cleared with the page's last block.
                 pb.ids.retain(|x| *x != id);
@@ -1611,10 +1617,19 @@ impl Translator {
             .timed
             .as_ref()
             .and_then(|_| timed::fetch_check(pc, end, timed::bp_branch(&d.insns)));
+        let skips = match d.plans.last() {
+            Some(&plan::Plan::Lsetup {
+                bottom,
+                skip: Some(_),
+                ..
+            }) => Some(bottom),
+            _ => None,
+        };
         let data = Box::new(BlockData {
             id,
             start: pc,
             end,
+            skips,
             charge,
             fetch,
             insns: d.insns,
@@ -1637,17 +1652,23 @@ impl Translator {
             wl_hint: 0,
             pin_tried: false,
         });
-        for page in Self::page_of(pc)..=Self::page_of(end - 1) {
-            let pb = self.pages.entry(page).or_default();
-            pb.ids.push(id);
-            pb.granules |= PageBlocks::granules(page, pc, end);
-            self.code_pages[(page >> 6) as usize] |= 1u64 << (page & 63);
+        for (lo, hi) in data.extents() {
+            for page in Self::pages_of((lo, hi)) {
+                let pb = self.pages.entry(page).or_default();
+                if pb.ids.last() != Some(&id) {
+                    pb.ids.push(id);
+                }
+                pb.granules |= PageBlocks::granules(page, lo, hi);
+                self.code_pages[(page >> 6) as usize] |= 1u64 << (page & 63);
+            }
         }
         // Stores into these pages, or starting in the page before, must meet the barrier
         // again (`h_store`).
         if !self.neg_nodrop {
-            self.map
-                .drop_stores(Self::page_of(pc), Self::page_of(end - 1));
+            for (lo, hi) in data.extents() {
+                self.map
+                    .drop_stores(Self::page_of(lo), Self::page_of(hi - 1));
+            }
         }
         if single {
             self.singles.insert((pc, sup), id);
@@ -3223,6 +3244,7 @@ impl Bus for NoBus {
 fn plan_static_target(p: &plan::Plan) -> Option<u32> {
     match p {
         plan::Plan::BrCc { target, .. } => Some(*target),
+        plan::Plan::Lsetup { skip: Some(k), .. } => Some(k.to),
         plan::Plan::Jump {
             target: plan::Tgt::Static(t),
         }

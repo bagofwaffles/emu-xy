@@ -459,6 +459,8 @@ pub enum Plan {
         top: u32,
         bottom: u32,
         count: Count,
+        /// `LSETUPZ` and `LSETUPLEZ`: when the loop is skipped, and to where.
+        skip: Option<Skip>,
     },
     BrCc {
         target: u32,
@@ -472,6 +474,16 @@ pub enum Plan {
     },
     Rts,
     Slow,
+}
+
+/// The skip of an `LSETUPZ` or `LSETUPLEZ` (p. 8-132): a count of 0, or with `le` a signed count
+/// of 0 or less, goes on after the loop's bottom instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Skip {
+    pub le: bool,
+    /// The address after the bottom instruction. Its length is in the code there, not in the
+    /// `LSETUPZ`: [`plan`] gives the bottom itself and `block::discover` adds the length.
+    pub to: u32,
 }
 
 /// The registers [`Plan::PushSys`] and [`Plan::PopSys`] move.
@@ -1217,9 +1229,6 @@ fn plan_inner(s: &Slot, pc: u32, sup: bool) -> Option<Plan> {
             },
         },
         Op::LoopSetup => {
-            if t.starts_with("lsetupz") || t.starts_with("lsetuplez") {
-                return None;
-            }
             let Flow::LoopSetup { lc, top, bottom } = s.flow else {
                 return None;
             };
@@ -1233,11 +1242,14 @@ fn plan_inner(s: &Slot, pc: u32, sup: bool) -> Option<Plan> {
                 Some(Operand::Imm(v)) => Count::Imm(v as u32),
                 _ => Count::Keep,
             };
+            let bottom = pc.wrapping_add(bottom as u32);
+            let le = s.has(F::StartsLsetuplez);
             Plan::Lsetup {
                 unit: usize::from(lc),
                 top: top_addr,
-                bottom: pc.wrapping_add(bottom as u32),
+                bottom,
                 count,
+                skip: (le || s.has(F::StartsLsetupz)).then_some(Skip { le, to: bottom }),
             }
         }
         Op::BrCC => {

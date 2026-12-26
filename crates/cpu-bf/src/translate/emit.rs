@@ -242,7 +242,7 @@ pub struct Emitter<'a, 'b> {
     /// The block ends in a `CALL` whose `func_entry` report `end_block` makes.
     entry: bool,
     /// ASTAT and CYCLES for the block's end are already stored (before a conditional branch's
-    /// split, [`Self::br_cc`]).
+    /// split, [`Self::branch_on`]).
     end_stored: bool,
     /// The function's one exception exit after a memory helper ([`Self::exc_exit_block`]),
     /// once made; sealed at the end.
@@ -1559,7 +1559,25 @@ impl<'a, 'b> Emitter<'a, 'b> {
         match plan {
             p if d.par.is_some() => self.bundle(i, p),
             Plan::BrCc { target, when } => {
-                self.br_cc(target, when);
+                let cc = self.flag(F_CC);
+                self.branch_on(cc, target, when);
+                return;
+            }
+            Plan::Lsetup {
+                unit,
+                skip: Some(k),
+                ..
+            } => {
+                // The loop's registers are written whether it is skipped or not.
+                self.simple(plan);
+                let lc = self.ld(I32, (offset_of!(Regs, lc) + 4 * unit) as i32);
+                let cc = if k.le {
+                    IntCC::SignedLessThanOrEqual
+                } else {
+                    IntCC::Equal
+                };
+                let skip = self.b.ins().icmp_imm_s(cc, lc, 0);
+                self.branch_on(skip, k.to, true);
                 return;
             }
             Plan::Jump { target } => {
@@ -1764,9 +1782,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
-    fn br_cc(&mut self, target: u32, when: bool) {
+    /// The end of a block that branches to `target` when `cc` is `when` and falls through
+    /// otherwise.
+    fn branch_on(&mut self, cc: Value, target: u32, when: bool) {
         let d = self.info.insns[self.cur];
-        let cc = self.flag(F_CC);
         // Both arms end the block with the same ASTAT and CYCLES (the branch writes neither, and
         // neither arm leaves before storing them): store them once, before the split.
         let old = self.tag(tag::CHAIN);
@@ -2972,6 +2991,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 top,
                 bottom,
                 count,
+                skip: _,
             } => {
                 let t = self.c32(top);
                 self.st(t, (offset_of!(Regs, lt) + 4 * unit) as i32);

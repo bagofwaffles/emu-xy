@@ -26,6 +26,28 @@ pub struct Discovered {
     pub loops: Vec<(u32, u32)>,
 }
 
+/// `p`, an `LSETUPZ` or `LSETUPLEZ`, with the address its skip goes to: after the bottom
+/// instruction, whose first parcel says how long it is, as the interpreter reads it at each skip
+/// (`Interp::exec_lsetup`). The block depends on that parcel too (`BlockData::extents`).
+/// `None`, and the interpreter runs it: the parcel does not fetch (a skip raises then), a hook
+/// wants to see each fetch, or the exact data-side pricing prices the set-up at run time.
+fn resolve_skip(interp: &Interp, bus: &mut dyn Bus, mut p: Plan) -> Option<Plan> {
+    let exact = interp.static_timing && crate::translate::timed::EXACT_DATA;
+    if exact || interp.hooks.mem.is_some() {
+        return None;
+    }
+    if let Plan::Lsetup {
+        bottom,
+        skip: Some(k),
+        ..
+    } = &mut p
+    {
+        let hw0 = bus.fetch(*bottom, cpu_api::Width::B2).ok()? as u16;
+        k.to = bottom.wrapping_add(u32::from(crate::decode::parcel_len(hw0)));
+    }
+    Some(p)
+}
+
 /// Decode a block starting at `pc`. `None` when the first instruction does not fetch or
 /// decode. `max` bounds the length (1 for the single-instruction blocks of budget tails).
 pub fn discover(
@@ -72,6 +94,12 @@ pub fn discover(
             Plan::Slow
         } else {
             p
+        };
+        let p = match p {
+            Plan::Lsetup { skip: Some(_), .. } => {
+                resolve_skip(interp, bus, p).unwrap_or(Plan::Slow)
+            }
+            p => p,
         };
         let event = if insn.bundle {
             insn.slots().iter().any(event_sensitive)

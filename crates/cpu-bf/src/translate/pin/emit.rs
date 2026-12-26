@@ -1807,6 +1807,32 @@ impl E<'_> {
                 self.a.bind(fall);
                 self.go_static(d.next);
             }
+            // The loop's registers are written (`lsetup`); the count says whether to skip it.
+            Plan::Lsetup {
+                unit,
+                skip: Some(k),
+                ..
+            } => {
+                let skip = self.a.label();
+                self.a
+                    .mem_imm(Mem::LdrW, T0, REGS, rgo(offset_of!(Regs, lc), unit));
+                self.a.cb(false, false, T0, skip);
+                if k.le {
+                    self.a.tb(true, T0, 31, skip);
+                }
+                self.exit_charge(false);
+                if self.b.bottom {
+                    self.bottom_tail(&[1, 0])?;
+                } else {
+                    self.stop_check(Some(d.next));
+                    self.go_static(d.next);
+                }
+                // A taken branch: no loop action at a bottom.
+                self.a.bind(skip);
+                self.exit_charge(true);
+                self.stop_check(Some(k.to));
+                self.go_static(k.to);
+            }
             Plan::Jump { target } => self.jump(target, None)?,
             Plan::Call { target } => self.jump(target, Some(d.next))?,
             Plan::Rts => {
@@ -2019,6 +2045,7 @@ impl E<'_> {
                 top,
                 bottom,
                 count,
+                skip: _,
             } => return self.lsetup(unit, top, bottom, count),
             _ => {}
         }

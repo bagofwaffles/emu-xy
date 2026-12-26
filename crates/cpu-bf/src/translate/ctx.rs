@@ -259,6 +259,9 @@ pub struct BlockData {
     pub start: u32,
     /// One past the last byte of the last instruction.
     pub end: u32,
+    /// The bottom of the loop its last instruction may skip (`plan::Skip`): the block was
+    /// compiled for the length of the instruction there.
+    pub skips: Option<u32>,
     /// The timed translator's costs (`timed.rs`), computed at discovery.
     pub charge: Option<Box<crate::timing::Timeline>>,
     /// The timed translator's fetch check (`timed::FetchCheck`), for code the instruction cache
@@ -303,4 +306,14 @@ pub struct BlockData {
     /// The pinned tier was offered the block (it holds it, or its emitter refused it): it is not
     /// offered again.
     pub pin_tried: bool,
+}
+
+impl BlockData {
+    /// The guest code the block was made from, as `[start, end)` ranges: its instructions, and
+    /// the first parcel of the bottom of a loop it may skip. A write to any of it drops the
+    /// block.
+    pub fn extents(&self) -> impl Iterator<Item = (u32, u32)> {
+        let bottom = self.skips.map(|b| (b, b.wrapping_add(2)));
+        std::iter::once((self.start, self.end)).chain(bottom)
+    }
 }
