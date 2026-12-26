@@ -5,8 +5,9 @@
 //! the bus's log with its times and what the call observer saw are the same, and at the end the
 //! memory and the snapshot. The runs differ in length and overrun, begin turns of their own, meet
 //! interrupts (one raised by a routine's own store too), accesses that end the run or its turns, a
-//! debugger's trap at a routine and single steps. Half the programs have no observer: pinned code
-//! then calls the routines that only compute by itself (`Cpu::set_pure_services`).
+//! debugger's trap at a routine and single steps. Half the programs have no observer, and some
+//! get one on the way: without it pinned code calls the routines that only compute by itself
+//! (`Cpu::set_pure_services`).
 mod harness;
 
 use cpu_api::{Budget, Bus, BusFault, Cpu, Exit, IrqLines, Ivg, RamWindow, Regs};
@@ -136,7 +137,7 @@ fn program(r: &mut Rng) -> Vec<u16> {
             }
             6 => {
                 // To registers: R0 = P3 or P4 (and sometimes R0 += 16); R1 = P1; R2 = 4
-                code.push(0x3043 | r.below(2) as u16);
+                code.push(0x3043 + r.below(2) as u16);
                 if r.below(3) == 0 {
                     code.push(0x6400 | 16 << 3);
                 }
@@ -181,7 +182,8 @@ struct Kind {
     pinned: bool,
     /// Cacheable L2: priced accesses.
     cached: bool,
-    observed: bool,
+    /// The run the observer comes before.
+    observed: usize,
 }
 
 fn side(code: &[u16], kind: Kind, tier_after: u32, served: bool, seed: u64) -> Side {
@@ -225,22 +227,22 @@ fn side(code: &[u16], kind: Kind, tier_after: u32, served: bool, seed: u64) -> S
         // The owner's loop serves them all, as before there was a trap service.
         core.inner_mut().set_trap_service(None);
     }
-    let calls = Log::default();
-    let l = calls.clone();
-    if kind.observed {
-        core.set_call_observer(Some(Box::new(move |pc, r: &Regs| {
-            let seen = (pc, r.r[0], r.r[1], r.cycles64(), r.ilat, r.rets);
-            l.borrow_mut().push(seen);
-        })));
-    }
     Side {
         core,
         bus: World {
             ram,
             yielding: false,
         },
-        calls,
+        calls: Log::default(),
     }
+}
+
+fn observe(s: &mut Side) {
+    let l = s.calls.clone();
+    s.core.set_call_observer(Some(Box::new(move |pc, r: &Regs| {
+        let seen = (pc, r.r[0], r.r[1], r.cycles64(), r.ilat, r.rets);
+        l.borrow_mut().push(seen);
+    })));
 }
 
 fn inner(s: &Side) -> &Translator {
@@ -252,8 +254,8 @@ enum Do {
     Run(Budget),
     /// A run of several turns, and how many MMR accesses on they are over.
     Turns(Budget, u64, usize),
-    /// One instruction, as the machine steps.
-    Step,
+    /// One instruction, as the machine steps: the turn's budget, every other address trapped.
+    Step(Budget),
 }
 
 fn act(s: &mut Side, what: Do) -> (u64, Exit, Turns) {
@@ -273,14 +275,14 @@ fn act(s: &mut Side, what: Do) -> (u64, Exit, Turns) {
             s.bus.ram.turns_until = s.bus.ram.log.len() + until;
             s.core.run_turns(&mut s.bus, b, &mut t)
         }
-        Do::Step => {
+        Do::Step(b) => {
             let pc = s.core.regs().pc;
             let traps = Traps {
                 ranges: vec![(0, pc), (pc + 1, u32::MAX)],
                 addrs: Vec::new(),
             };
             assert!(s.core.set_traps(TrapSlot::Step, traps));
-            let r = s.core.run(&mut s.bus, Budget::cycles(1));
+            let r = s.core.run(&mut s.bus, b);
             s.core.set_traps(TrapSlot::Step, Traps::EMPTY);
             r
         }
@@ -309,6 +311,10 @@ fn compare(seed: u64, kind: Kind, met: &mut Met) {
     let mut trap = false;
     for k in 0..400 {
         let what = format!("seed {seed} {kind:?} step {k}");
+        if k == kind.observed {
+            observe(&mut a);
+            observe(&mut b);
+        }
         if r.below(12) == 0 {
             a.core.raise(Ivg::SEC);
             b.core.raise(Ivg::SEC);
@@ -331,7 +337,7 @@ fn compare(seed: u64, kind: Kind, met: &mut Met) {
         let overrun = [0, 5, 20, 100][r.below(4) as usize];
         let budget = Budget::cycles(cycles).with_overrun(overrun);
         let act_on = match r.below(20) {
-            0 => Do::Step,
+            0 => Do::Step(budget),
             1 => Do::Run(Budget::instructions(1 + r.below(40))),
             2..=9 => {
                 let step = 1 + r.below(60);
@@ -367,7 +373,7 @@ fn compare(seed: u64, kind: Kind, met: &mut Met) {
     met.calls += a.calls.borrow().len() as u64;
     met.inline += inner(&a).stats.rom_inline;
     let pure = inner(&a).stats.rom_pure;
-    assert!(pure == 0 || !kind.observed, "calls no observer saw");
+    assert!(pure == 0 || kind.observed > 0, "calls no observer saw");
     met.pure += pure;
     assert_eq!(inner(&b).stats.rom_inline, 0);
     met.interrupts += u64::from(a.core.regs().r[7]);
@@ -383,7 +389,7 @@ fn services_in_the_run_leave_what_services_that_end_it_leave() {
                 timed,
                 pinned,
                 cached: seed % 2 == 0,
-                observed: seed % 4 < 2,
+                observed: [0, 100, usize::MAX, usize::MAX][seed as usize % 4],
             };
             compare(seed, kind, &mut met);
         }
