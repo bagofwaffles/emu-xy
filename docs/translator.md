@@ -21,6 +21,7 @@ The translator compiles basic blocks of Blackfin+ code to host machine code with
 | `tests/line_map.rs` | the pinned tier's line map: the prices with it are the interpreter's, and it never says more than the page-flag map and the table |
 | `tests/translate_boot.rs` | the real boot chain on both tiers, MMR traces byte-identical |
 | `tests/loop_skip.rs` | random hardware loops of every form and count, with bottoms rewritten, against the interpreter in every tier |
+| `tests/held_loops.rs` | random one-instruction multiply loops against the interpreter and, timed, tier 0 |
 | `tests/translate_smc.rs` | self-modifying code, DMA invalidation with its negative control, restore; the code cache across a store into code and a changed guest byte |
 | `tests/translate_bench.rs` | instructions/s on the benchmark programs and on the boot path (ignored) |
 | `tests/precompile.rs` | pre-translation: a precompiled program compiles nothing and runs as the interpreter; parallel and single-threaded passes write the same file; a cancelled pass writes no file, a cancel flag never set changes nothing |
@@ -633,6 +634,19 @@ These stay in pinned code rather than leave it or run on the interpreter:
   `IDLE`. x30 is a sixth scratch register and the 16-bit MACs keep their saturation flag in x8's
   V bit, so the hot 16-bit MAC bundles with two loads compile inside specialised loops too,
   the accumulator-only form (`A0 += R0.L * R1.L`, P clear, default mode) among them.
+- **Multiply loops held in registers** (`pin/emit/held.rs`). A hardware loop of one instruction, a
+  16-bit MAC into one or both accumulators with one or two loads (a filter's inner loop), keeps
+  the accumulators, the index registers and their bounds in host registers from pass to pass, where
+  the ordinary pass goes through `Regs` and waits for its own stores. The registers the multiply
+  writes, V and VS are set once at the end: no pass reads them, and VS remembers whether any pass's
+  sum did not fit 32 bits. A pass runs in this form only if it would take the ordinary pass's hot
+  path throughout: 3 to 130 passes left with accumulators of at most 38 bits (they then cannot leave
+  their 40), both map bytes as at the entry (allowed, and priced or not), and the whole pass in the
+  budget. Otherwise the state is stored and the ordinary pass goes on, with nothing of that pass
+  charged or done. The instruction stores nothing and calls nothing, so nobody else changes the map
+  or the budget meanwhile. Host registers beyond the scratch ones are lent by guest registers the
+  loop does not touch. Builds with exact data-side prices do not use it. `tests/held_loops.rs` runs
+  random ones against the interpreter and, with prices, tier 0.
 
 Warm-up and layout: the tier has no warm-up tier of its own.
 

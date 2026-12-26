@@ -27,6 +27,8 @@ use crate::translate::plan::{
 };
 use crate::translate::timed::{TICK, UNIT};
 
+mod held;
+
 /// Host registers of R0-R7, P0-P5, SP, FP.
 pub const RMAP: [R; 16] = [
     19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 9, 10, 11, 12, 13, 14,
@@ -1295,12 +1297,15 @@ impl E<'_> {
                 self.a.section = if u == 0 { 1 } else { 0 };
                 let saved = self.a.counts;
                 self.a.bind(top);
+                let out = self.a.label();
+                if let (Some(h), false) = (held::Held::of(self.b), self.callout[0]) {
+                    self.held(&h, out);
+                }
                 let sbody = self.a.label();
                 self.charge_spec(sbody, u);
                 self.a.bind(sbody);
                 self.insns()?;
                 let lc = rgo(offset_of!(Regs, lc), u);
-                let out = self.a.label();
                 let stop = self.a.label();
                 self.a.set_tag(cat::LOOP);
                 self.a.sub_imm(false, LCREG, LCREG, 1);
