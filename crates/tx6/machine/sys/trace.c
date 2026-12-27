@@ -186,7 +186,7 @@ sym_addr (bfsim_t *sd, const char *name)
 }
 
 /* Function-entry trace: called when PC lands exactly on a symbol.  */
-/* --trace-calls=A,B,C*: comma-separated function names; a trailing '*'
+/* TRACE_CALLS_FILTER: function names with commas between; a trailing '*'
    matches a prefix.  */
 static int
 trace_call_match (bfsim_t *sd, const char *n)

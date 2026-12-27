@@ -303,10 +303,13 @@ rx_free (struct usb *u, int ep)
 static uint8_t
 fifo_pop (struct usb *u, int ep)
 {
-  struct packet *q = &u->rx[ep].queue[0];
+  struct packet *q;
   if (!ep)
     return u->at0 < u->len0 ? u->fifo0[u->at0++] : 0;
-  if (ep >= EPS || !u->rx[ep].n || q->at >= q->len)
+  if (ep >= EPS || !u->rx[ep].n)
+    return 0;
+  q = &u->rx[ep].queue[0];
+  if (q->at >= q->len)
     return 0;
   return q->data[q->at++];
 }

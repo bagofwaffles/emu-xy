@@ -327,7 +327,7 @@ dma_mdma_run (struct dma *src)
     {
       if (!src->running)
         return;
-      while (src->running && guard++ < 0x4000000)
+      while (src->running && !sd->halted && guard++ < 0x4000000)
         {
           crc_feed (crc, dma_get (src, CRC_WORD));
         }
@@ -339,7 +339,7 @@ dma_mdma_run (struct dma *src)
     {
       if (!dst->running)
         return;
-      while (dst->running && guard++ < 0x4000000)
+      while (dst->running && !sd->halted && guard++ < 0x4000000)
         {
           const uint32_t w = crc_fillval (crc);
           crc_feed (crc, w);
@@ -355,7 +355,7 @@ dma_mdma_run (struct dma *src)
         sim_log (sd, "MDMA%d: %s not enabled yet", src->ch, src->running ? "destination" : "source");
       return;
     }
-  while (src->running && dst->running && guard++ < 0x4000000)
+  while (src->running && dst->running && !sd->halted && guard++ < 0x4000000)
     {
       uint32_t w = dma_get (src, mode == 1 ? CRC_WORD : dma_word (src));
       if (mode == 1)

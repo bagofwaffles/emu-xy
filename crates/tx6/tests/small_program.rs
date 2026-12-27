@@ -32,11 +32,15 @@ fn a_small_program_runs() {
     c.nordic = vec![0; 100];
     assert!(Machine::open(&c).is_err());
     c.nordic.clear();
+    c.messages = Some("/no such folder/messages.txt".into());
+    let e = Machine::open(&c).err().unwrap();
+    assert!(e.starts_with("cannot write"), "{e}");
+    c.messages = None;
 
     let mut unit = Machine::open(&c).unwrap();
     assert_eq!(
         Machine::open(&c).err().unwrap(),
-        "there is one TX-6 in this process already"
+        "this process has had its one TX-6 already"
     );
     unit.knob(2, 5, 200);
     unit.fader(1, 9);

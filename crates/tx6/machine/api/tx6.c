@@ -11,6 +11,15 @@ static struct { uint64_t time, nordic, devices, cycles, slept, off; } seen;   /*
 static uint64_t host_running;   /* ns in tx6_run */
 static uint64_t supply_off;     /* cycles without the Blackfin's supply */
 
+static void
+write_out (void)
+{
+  if (unit->evlog)
+    fflush (unit->evlog);
+  if (sim_messages)
+    fflush (sim_messages);
+}
+
 int
 tx6_open (const struct tx6_config *c, char *error, unsigned size)
 {
@@ -19,7 +28,7 @@ tx6_open (const struct tx6_config *c, char *error, unsigned size)
   if (unit)
     {
       snprintf (error, size, "there is one unit already");
-      return -1;
+      return -2;
     }
   if (!c->flash && !c->flash_data)
     {
@@ -46,7 +55,12 @@ tx6_open (const struct tx6_config *c, char *error, unsigned size)
       unit->key_ms = c->hold_key;
     }
   audio_live (1);
-  return machine_start (unit, &m, error, size);
+  if (machine_start (unit, &m, error, size))
+    {
+      write_out ();
+      return -2;
+    }
+  return 0;
 }
 
 int
@@ -78,10 +92,7 @@ void
 tx6_close (void)
 {
   machine_end (unit);
-  if (unit->evlog)
-    fflush (unit->evlog);
-  if (sim_messages)
-    fflush (sim_messages);
+  write_out ();
 }
 
 const char *

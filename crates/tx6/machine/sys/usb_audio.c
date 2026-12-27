@@ -1,6 +1,6 @@
 /* The computer's sound streams: an audio class 1 device's isochronous
    endpoints, a packet each way in every bus interval.  The computer's clock
-   is the bus's; `usb clock PPM` moves it against the machine's.
+   is the bus's; `usb audio clock PPM` moves it against the machine's.
 
    Going out the computer sends as many frames as the device's feedback asks
    for.  What it sends is a tone, a count that shows a lost or doubled frame,

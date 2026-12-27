@@ -138,14 +138,16 @@ pub struct Machine {
     _here: PhantomData<*const ()>,
 }
 
-static THERE: AtomicBool = AtomicBool::new(false);
+/// Whether this process has had its machine.
+static HAD: AtomicBool = AtomicBool::new(false);
 
 fn text(p: &Path) -> Result<CString, String> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| "a zero in a file's name".into())
 }
 
 impl Machine {
-    /// Before its first moment. A second one in the same process is an error.
+    /// Before its first moment. A process can have one, once: after that, and after one that did
+    /// not start, this is an error.
     pub fn open(c: &Config) -> Result<Machine, String> {
         if c.flash.len() != crate::FLASH_SIZE {
             return Err("the flash has 2 MiB".into());
@@ -157,8 +159,8 @@ impl Machine {
         let (events, messages) = (path(&c.events)?, path(&c.messages)?);
         let script = path(&c.script)?;
         let pointer = |t: &Option<CString>| t.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
-        if THERE.swap(true, Ordering::SeqCst) {
-            return Err("there is one TX-6 in this process already".into());
+        if HAD.swap(true, Ordering::SeqCst) {
+            return Err("this process has had its one TX-6 already".into());
         }
         let config = CConfig {
             flash: std::ptr::null(),
@@ -181,6 +183,8 @@ impl Machine {
         // and all of it is only used during the call; `error` has the size given.
         let bad = unsafe { tx6_open(&config, error.as_mut_ptr().cast(), 256) };
         if bad != 0 {
+            // -1: nothing was begun
+            HAD.store(bad != -1, Ordering::SeqCst);
             let e = CStr::from_bytes_until_nul(&error).unwrap_or_default();
             return Err(e.to_string_lossy().into_owned());
         }

@@ -4,7 +4,7 @@
    there does: a form, registers and a constant.  The common forms are done
    here from the record; the others go to exec16 and exec32, which know them
    all, and so does everything inside of an IT block.  The state after each
-   instruction is that of step ().  arm/ops_test.c compares the two. */
+   instruction is that of step ().  */
 
 enum form
 {

@@ -80,10 +80,11 @@ loader_run (struct loader *l)
   while (l->active && !l->in_init)
     {
       uint32_t code, tgt, cnt, arg, flags;
+      int bad = 0;
       uint8_t chk = 0;
       int i;
 
-      if (l->off + 16 > sd->flash_size)
+      if (l->off > sd->flash_size - 16)
         {
           sim_log (sd, "boot stream ran off the end of flash at %06x", l->off);
           give_up (l, "bad boot stream");
@@ -102,6 +103,11 @@ loader_run (struct loader *l)
           return;
         }
       flags = code & 0xffff;
+      if (!(flags & BFLAG_FILL) && cnt > sd->flash_size - 16 - l->off)
+        {
+          give_up (l, "boot block payload beyond flash");
+          return;
+        }
       l->nblocks++;
       if (sd->trace_rom)
         sim_log (sd, "block %06x: flags %04x tgt %08x cnt %08x arg %08x", l->off, flags, tgt, cnt, arg);
@@ -115,21 +121,19 @@ loader_run (struct loader *l)
       if (flags & BFLAG_FILL)
         {
           if (!(flags & BFLAG_IGNORE) && cnt)
-            bus_fill (sd, tgt, arg, cnt);
+            bad = bus_fill (sd, tgt, arg, cnt);
           l->off += 16;
         }
       else
         {
           if (!(flags & BFLAG_IGNORE) && cnt)
-            {
-              if (l->off + 16 + cnt > sd->flash_size)
-                {
-                  give_up (l, "boot block payload beyond flash");
-                  return;
-                }
-              bus_write_block (sd, tgt, sd->flash + l->off + 16, cnt);
-            }
+            bad = bus_write_block (sd, tgt, sd->flash + l->off + 16, cnt);
           l->off += 16 + cnt;
+        }
+      if (bad)
+        {
+          give_up (l, "a boot block for memory that is not there");
+          return;
         }
 
       if (flags & BFLAG_INIT)
@@ -159,7 +163,7 @@ static uint32_t
 without_first_stage (bfsim_t *sd)
 {
   enum { SELECTOR = 0xD000, SLOT_0 = 0x10000, SLOT_1 = 0x50000 };
-  const uint32_t chosen = sd->flash[SELECTOR] ? SLOT_1 : SLOT_0;
+  const uint32_t chosen = fl32 (sd, SELECTOR) & 0xff ? SLOT_1 : SLOT_0;
   const uint32_t off = fl32 (sd, chosen) == 0xffffffff ? SLOT_0 + SLOT_1 - chosen : chosen;
   sim_log (sd, "no first stage: on with the bootloader at %06x", off);
   return off;

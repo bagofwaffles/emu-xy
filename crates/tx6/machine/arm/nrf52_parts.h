@@ -53,6 +53,7 @@ struct nrf
   int rails_on;
   const char *halt;
   uint64_t bus_errors;
+  int ppi_chain;                /* events that this one led to so far, 0 outside of one */
   uint32_t drive_shown[2], level_shown[2];     /* of the outputs, in the event log */
   uint32_t stored_from, stored_to;             /* words written since the last erase or mode change */
   char i2c_line[1024];                         /* the transaction so far, for the event log */

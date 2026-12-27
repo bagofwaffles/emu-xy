@@ -1,5 +1,5 @@
-/* The whole unit: what both programs around it, bfemu (main.c) and a window
-   (api/tx6.c), need to build the machine and to start it.  */
+/* The whole unit: what a program around it needs to build the machine and to
+   start it.  api/tx6.h is the simpler way, for one that runs it piece by piece.  */
 #ifndef BF_MACHINE_H
 #define BF_MACHINE_H
 
@@ -20,7 +20,7 @@ struct machine_setup
   const char *nordic[NORDIC_IMAGES];    /* ADDR=FILE each; none = the small serial peer */
   int n_nordic;
   const uint8_t *nordic_data;   /* ... or all of its flash, 1 MiB, which is copied */
-  int serve;                    /* the Blackfin waits for the server's commands */
+  int serve;                    /* the Blackfin waits for the commands of the program around it */
 };
 
 /* Fills a zeroed bfsim_t with what holds before any option.  */

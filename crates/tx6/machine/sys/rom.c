@@ -64,18 +64,27 @@ arg64 (bfsim_t *sd, int lo, int hi)
   return ((uint64_t)R (hi) << 32) | R (lo);
 }
 
+/* Whether a function goes on through the memory: not after a halt, and not far
+   where there is none.  The chip would raise an exception at the first byte.  */
+static int
+goes_on (bfsim_t *sd, uint64_t errors)
+{
+  return !sd->halted && sd->bus_errors - errors < 0x10000;
+}
+
 static void
 rom_memcpy (bfsim_t *sd)
 {
+  const uint64_t errors = sd->bus_errors;
   uint32_t dst = R (0), src = R (1), n = R (2);
-  uint8_t *d = bus_ptr (sd, dst, n), *s = bus_ptr (sd, src, n);
+  uint8_t *d = bus_ram (sd, dst, n), *s = bus_ptr (sd, src, n);
   if (d && s)
     {
       memmove (d, s, n);
       bus_wrote (sd, dst, n);
     }
   else
-    for (uint32_t i = 0; i < n; i++)
+    for (uint32_t i = 0; i < n && goes_on (sd, errors); i++)
       bus_write (sd, dst + i, bus_read (sd, src + i, 1), 1);
   ret32 (sd, dst);
 }
@@ -83,16 +92,17 @@ rom_memcpy (bfsim_t *sd)
 static void
 rom_memset (bfsim_t *sd)
 {
+  const uint64_t errors = sd->bus_errors;
   uint32_t dst = R (0), n = R (2);
   uint8_t v = R (1);
-  uint8_t *d = bus_ptr (sd, dst, n);
+  uint8_t *d = bus_ram (sd, dst, n);
   if (d)
     {
       memset (d, v, n);
       bus_wrote (sd, dst, n);
     }
   else
-    for (uint32_t i = 0; i < n; i++)
+    for (uint32_t i = 0; i < n && goes_on (sd, errors); i++)
       bus_write (sd, dst + i, v, 1);
   ret32 (sd, dst);
 }
@@ -100,9 +110,10 @@ rom_memset (bfsim_t *sd)
 static void
 rom_memchr (bfsim_t *sd)
 {
+  const uint64_t errors = sd->bus_errors;
   uint32_t p = R (0), n = R (2);
   uint8_t c = R (1);
-  for (uint32_t i = 0; i < n; i++)
+  for (uint32_t i = 0; i < n && goes_on (sd, errors); i++)
     if (bus_read (sd, p + i, 1) == c)
       {
         ret32 (sd, p + i);
@@ -114,8 +125,9 @@ rom_memchr (bfsim_t *sd)
 static void
 rom_memcmp (bfsim_t *sd)
 {
+  const uint64_t errors = sd->bus_errors;
   uint32_t a = R (0), b = R (1), n = R (2);
-  for (uint32_t i = 0; i < n; i++)
+  for (uint32_t i = 0; i < n && goes_on (sd, errors); i++)
     {
       int x = bus_read (sd, a + i, 1), y = bus_read (sd, b + i, 1);
       if (x != y)

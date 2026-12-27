@@ -122,7 +122,7 @@ nordic_setup (bfsim_t *sd, const struct machine_setup *m, char *error, size_t si
   /* a flash that a run left has its own record */
   if (!nrf_flash_blank (n, 0x20000) && nrf_flash_blank (n, 0x1000))
     nrf_poke_flash (n, 0x1000, app_record, sizeof app_record);
-  nrf_start (n, (sd->nrf_boot && !strcmp (sd->nrf_boot, "app")) ? 0x20000 : 0);
+  nrf_start (n, !sd->nrf_boot ? 0 : !strcmp (sd->nrf_boot, "app") ? 0x20000 : !strcmp (sd->nrf_boot, "bl0") ? 0x3000 : 0);
   return 0;
 }
 
@@ -242,6 +242,7 @@ machine_start (bfsim_t *sd, const struct machine_setup *m, char *error, size_t s
 void
 machine_power_cycle (bfsim_t *sd)
 {
+  sd->halted = 0;
   ev_line (sd, "supply off and on");
   if (sd->nrf)
     nrf_power_cycle (sd->nrf);

@@ -13,7 +13,7 @@
    makes itself.  OPEN: the clock is there from the start, whatever the codec
    was told.  On a unit a frame may begin anywhere against the program: also
    between two ports that are switched on one after the other, and then one
-   hears a frame less than the other for good (--first-frame).  */
+   hears a frame less than the other for good (audio_first_frame).  */
 #include "sim.h"
 
 struct sport_half

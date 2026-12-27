@@ -21,19 +21,22 @@ struct gpt
   struct gpt_unit t[8];
 };
 
+enum { SINGLE_PULSE = 13 };     /* TMODE: PWMOUT once */
+
 static int
 gpt_sid (int n)
 {
   return SID_TIMER0_TMR0 + n;
 }
 
-/* With a period of 0 the counter runs through all its 32 bits.  */
+/* How far the counter runs, in cycles of SCLK0: CLKSEL is taken for 0, no other
+   clock is connected.  A single pulse is its delay and its width, and PER does
+   not count.  With 0 it runs through all its 32 bits.  */
 static uint64_t
-gpt_period_cycles (struct gpt_unit *u)
+gpt_length (const struct gpt_unit *u)
 {
-  uint64_t per = u->per ? u->per : 0x100000000ULL;
-  /* CLKSEL is taken for 0, SCLK0: no other clock is connected */
-  return SCLK_TO_CYC (per);
+  const uint64_t n = (u->cfg & 0xf) == SINGLE_PULSE ? (uint64_t)u->dly + u->wid : u->per;
+  return n ? n : 0x100000000ULL;
 }
 
 static void
@@ -52,19 +55,18 @@ gpt_expire (bfsim_t *sd, void *arg)
 {
   struct gpt_unit *u = arg;
   struct gpt *g = sd->gpt;
-  int mode = u->cfg & 0xf;
   if (!u->running)
     return;
   g->data_ilat |= 1u << u->idx;
   gpt_update_irq (g);
   u->start = sd->cycles;
-  if (mode == 13)               /* TMODE: PWMOUT with a single pulse */
+  if ((u->cfg & 0xf) == SINGLE_PULSE)
     {
       u->running = 0;
       g->run &= ~(1u << u->idx);
       return;
     }
-  sched_in (sd, &u->ev, gpt_period_cycles (u));
+  sched_in (sd, &u->ev, SCLK_TO_CYC (gpt_length (u)));
 }
 
 static void
@@ -75,7 +77,7 @@ gpt_start (struct gpt *g, int n)
     return;
   u->running = 1;
   u->start = g->sd->cycles;
-  sched_in (g->sd, &u->ev, gpt_period_cycles (u));
+  sched_in (g->sd, &u->ev, SCLK_TO_CYC (gpt_length (u)));
   if (g->sd->trace_irq)
     sim_log (g->sd, "TIMER0 tmr%d start cfg %04x per %u (%.1f us)", n, u->cfg, u->per,
              (double)u->per / (SCLK0_HZ / 1000000.0));
@@ -106,7 +108,7 @@ gpt_read (bfdev_t *d, uint32_t off, int sz)
             return 0;
           {
             uint64_t el = (d->sd->cycles - u->start) / (CCLK_HZ / SCLK0_HZ);
-            return (uint32_t)(el % (u->per ? u->per : 0x100000000ULL));
+            return (uint32_t)(el % gpt_length (u));
           }
         case 0x08: return u->per;
         case 0x0c: return u->wid;

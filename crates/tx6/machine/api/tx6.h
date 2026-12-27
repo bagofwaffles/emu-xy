@@ -26,7 +26,9 @@ struct tx6_config
                                    0x92000 the OS */
 };
 
-int      tx6_open (const struct tx6_config *c, char *error, unsigned size);   /* 0 = fine */
+/* 0 = fine; else ERROR says why.  -1: nothing was begun, and it may be tried again.  -2: it was, and this
+   process can have no unit any more.  */
+int      tx6_open (const struct tx6_config *c, char *error, unsigned size);
 void     tx6_close (void);                     /* writes out what is left for the files; the unit stays as it is */
 int      tx6_run (uint64_t cycles);            /* about so many of the 400 MHz; 0 = runs on, 1 = halted */
 const char *tx6_halt_reason (void);            /* after a 1; NULL before */

@@ -264,19 +264,6 @@ dev_stub (bfsim_t *sd, const char *name, uint32_t base, uint32_t size)
 
 /* ---------------- logging ---------------- */
 
-FILE *sim_messages;
-
-void
-sim_print (const char *fmt, ...)
-{
-  va_list ap;
-  if (!sim_messages)
-    return;
-  va_start (ap, fmt);
-  vfprintf (sim_messages, fmt, ap);
-  va_end (ap);
-}
-
 uint32_t
 sim_pc (bfsim_t *sd)
 {
@@ -299,6 +286,8 @@ sim_log (bfsim_t *sd, const char *fmt, ...)
 void
 sim_halt (bfsim_t *sd, const char *why)
 {
+  if (sd->halted)
+    return;                     /* what follows from the first one is no reason */
   sd->running = 0;
   sd->halted = 1;
   sd->halt_reason = why;

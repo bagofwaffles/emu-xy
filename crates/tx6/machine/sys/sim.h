@@ -81,7 +81,7 @@ struct dev
 
 /* Address the ROM-boot emulation returns to after an INIT block ran.  */
 #define LOADER_RETURN_HOOK 0x0400FFF0u
-/* Where a function returns to that the server called.  */
+/* Where a function returns to that the program around the machine called.  */
 #define CALL_RETURN_HOOK 0x0400FFE0u
 
 /* The interrupt sources (SEC SIDs) of the hardware reference that this machine raises.  */
@@ -187,16 +187,16 @@ struct machine
   const char *halt_reason;
   int exit_code;
 
-  FILE *evlog;                  /* --events: NULL when there is none */
-  int ev_i2c;                   /* --events-i2c: every I2C transaction too */
-  int ev_nordic;                /* --events-nordic: its pins, I2C and light */
-  int ev_radio;                 /* --events-radio: every packet that it sends and hears */
+  FILE *evlog;                  /* the event log, NULL when there is none */
+  int ev_i2c;                   /* in it every I2C transaction too */
+  int ev_nordic;                /* ... the Nordic's pins, I2C and light */
+  int ev_radio;                 /* ... every packet that its radio sends and hears */
 
   /* options */
   int trace_mmr, trace_unknown, trace_rom, trace_irq, trace_dma, trace_i2c,
       trace_uart, trace_spi, trace_calls, trace_events;
   int trace_insn_from;          /* enable insn trace after N instructions */
-  const char *trace_calls_filter; /* --trace-calls=A,B,C*: only these names (NULL = all) */
+  const char *trace_calls_filter; /* "A,B,C*": only these names (NULL = all) */
   uint64_t max_insns;
   uint64_t max_cycles;
   int paced;                    /* a program outside runs it piece by piece: time goes on while nothing can happen */
@@ -215,9 +215,9 @@ struct machine
   void *rcu;
   struct nrf *nrf;              /* Nordic companion model, NULL if disabled */
   int nrf_trace_mmr, nrf_trace_irq, nrf_trace_uart, nrf_trace_i2c, nrf_trace_insn, nrf_trace_exc;
-  const char *nrf_boot;         /* bl0 | app */
+  const char *nrf_boot;         /* bl0 | app; NULL = the slot that its first stage chooses */
   const char *nrf_watch;        /* comma-separated RAM addresses to log writes to */
-  int bf_powered;               /* Blackfin rails on (always 1 without --nordic) */
+  int bf_powered;               /* Blackfin rails on (always 1 without the Nordic) */
   const struct air_link *air;   /* other radios (arm/air.h), NULL = there are none */
   const struct auth_chip *auth; /* NULL = a silent one */
   uint32_t random;              /* the state of the random number units, never 0 */
@@ -229,6 +229,8 @@ struct machine
   uint64_t slept;               /* cycles in IDLE */
   uint64_t host_nordic, host_devices;   /* paced: ns of the host for the events so far, nearly */
   int reset_requested;
+  int resets;                   /* since RESETS_FROM */
+  uint64_t resets_from;
   uint32_t boot_offset;         /* flash offset the current boot started at */
 
   /* the core (core.c): the fast one, or OTHER when a program brought one */
@@ -244,7 +246,7 @@ struct machine
   const uint64_t *turn_end;     /* with turns_of: where the present turn ends, after link.from */
   const uint64_t *code_pages;   /* a bit for each 4 KB with code that it has translated */
 
-  /* for the server */
+  /* for a program that drives the machine by commands */
   uint32_t stop_pc;             /* stop before this instruction; odd = nowhere */
   int stop_at_entry;            /* stop when a boot stream is loaded */
   int in_call;                  /* an exception ends the call */
@@ -299,6 +301,7 @@ int bus_init (bfsim_t *sd);
 void bus_map (bfsim_t *sd);     /* when the flash is there too */
 uint8_t *bus_memory (uint32_t base, uint32_t size);   /* zeroed, where BASE is for the fast core; NULL = no room */
 uint8_t *bus_ptr (bfsim_t *sd, uint32_t addr, uint32_t len);
+uint8_t *bus_ram (bfsim_t *sd, uint32_t addr, uint32_t len);
 void bus_nothing (bfsim_t *sd, uint32_t addr, int sz, int write, uint32_t val);       /* an access to where nothing is */
 /* Host pages of what can be read: memory, ROM and the flash window.  */
 #define BUS_PAGE 0x1000u
@@ -316,8 +319,9 @@ uint32_t bus_read (bfsim_t *sd, uint32_t addr, int sz);
 void bus_write (bfsim_t *sd, uint32_t addr, uint32_t val, int sz);
 uint32_t mmr_read (bfsim_t *sd, uint32_t addr, int sz);
 void mmr_write (bfsim_t *sd, uint32_t addr, uint32_t val, int sz);
-void bus_write_block (bfsim_t *sd, uint32_t addr, const void *src, uint32_t len);
-void bus_fill (bfsim_t *sd, uint32_t addr, uint32_t val, uint32_t len);
+/* 0, or -1 when they ended where there is no memory */
+int bus_write_block (bfsim_t *sd, uint32_t addr, const void *src, uint32_t len);
+int bus_fill (bfsim_t *sd, uint32_t addr, uint32_t val, uint32_t len);
 uint32_t bus_strlen (bfsim_t *sd, uint32_t addr);
 void bus_read_str (bfsim_t *sd, uint32_t addr, char *dst, size_t max);
 

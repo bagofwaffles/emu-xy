@@ -165,6 +165,7 @@ ccm_task (nperiph_t *p, uint32_t off)
   bfsim_t *sd = p->n->sd;
   if (R (p, 0x500) == 3)                            /* AAR */
     {
+      const int keys = R (p, 0x504) & 0x1f;     /* NIRK */
       int i, k;
       if (off)
         {
@@ -175,10 +176,10 @@ ccm_task (nperiph_t *p, uint32_t off)
       R (p, 0x108) = R (p, 0x104) = 0;
       c->what = RESOLVED;
       c->waiting = 0;
-      if (dma_reaches (p, R (p, 0x510), 9) && dma_reaches (p, R (p, 0x508), 16 * R (p, 0x504)))
+      if (dma_reaches (p, R (p, 0x510), 9) && dma_reaches (p, R (p, 0x508), 16 * keys))
         {
           const uint8_t *a = nrf_ram_at (p->n, R (p, 0x510)) + 3;
-          for (i = 0; i < (int)R (p, 0x504) && !c->waiting; i++)
+          for (i = 0; i < keys && !c->waiting; i++)
             {
               uint8_t r[16] = { 0 }, h[16];
               for (k = 0; k < 3; k++)

@@ -113,6 +113,12 @@ nrf_write (void *ctx, uint32_t addr, uint32_t val, int sz, int *fault)
           sim_log (n->sd, "NRF: flash write %08x without WEN (pc %08x)", addr, n->cpu.r[15]);
           return;
         }
+      if (addr & (sz - 1))
+        {
+          for (int i = 0; i < sz; i++)
+            nrf_write (ctx, addr + i, (val >> (8 * i)) & 0xff, 1, fault);
+          return;
+        }
       /* programming can only clear bits */
       for (int i = 0; i < sz; i++)
         n->flash[addr + i] &= (val >> (8 * i)) & 0xff;
@@ -315,8 +321,8 @@ nrf_periph_write (struct nrf *n, uint32_t addr, uint32_t val, int sz)
     {
       uint32_t word = p->regs[off / 4], shift = (off & 3) * 8, mask = (sz == 2 ? 0xffffu : 0xffu) << shift;
       val = (word & ~mask) | ((val << shift) & mask);
-      off &= ~3u;
     }
+  off &= ~3u;
   if (n->trace_mmr)
     sim_log (n->sd, "NRF W %s+%03x <- %08x (pc %08x)", p->name, off, val, n->cpu.r[15]);
   if (off < 0x100)
@@ -334,6 +340,8 @@ nrf_periph_write (struct nrf *n, uint32_t addr, uint32_t val, int sz)
     }
   if (off == 0x304) { p->regs[0x300 / 4] |= val; periph_update_irq (p); return; }
   if (off == 0x308) { p->regs[0x300 / 4] &= ~val; periph_update_irq (p); return; }
+  if (p == n->radio && off == 0x550)
+    return;                     /* STATE can only be read, and the radio goes by it */
   p->regs[off / 4] = val;
   if (off == 0x300)
     periph_update_irq (p);
@@ -360,12 +368,25 @@ static const struct { uint32_t event, task; } ppi_fixed[12] = {
   { 0x4000b140, 0x40008000 },           /* RTC0 COMPARE[0] -> TIMER0 START */
 };
 
+/* A task may raise its event at once, and that one lead on to another task.  A
+   chain that never ends, as from an event to its own task, runs beside the
+   program for ever on the chip; here it is left after so many events.  */
+#define PPI_CHAIN 256
+
 static void
 ppi_event (struct nrf *n, uint32_t ev_addr)
 {
   nperiph_t *ppi = n->ppi;
   uint32_t chen = ppi->regs[0x500 / 4];
+  const int first = !n->ppi_chain;
   int ch;
+  if (n->ppi_chain >= PPI_CHAIN)
+    {
+      if (n->ppi_chain++ == PPI_CHAIN)
+        sim_log (n->sd, "NRF PPI: a chain without an end at event %08x", ev_addr);
+      return;
+    }
+  n->ppi_chain++;
   for (ch = 20; ch < 32; ch++)
     if ((chen & (1u << ch)) && ppi_fixed[ch - 20].event == ev_addr)
       {
@@ -388,6 +409,8 @@ ppi_event (struct nrf *n, uint32_t ev_addr)
             nrf_periph_write (n, tep, 1, 4);
         }
     }
+  if (first)
+    n->ppi_chain = 0;
 }
 
 static void
@@ -674,7 +697,8 @@ gpiote_write (nperiph_t *p, uint32_t off, uint32_t cnf)
 int
 dma_reaches (nperiph_t *p, uint32_t ptr, uint32_t len)
 {
-  if (!len || (ptr >= 0x20000000 && ptr + len <= 0x20000000 + NRF_RAM_SIZE))
+  const uint32_t at = ptr - 0x20000000;
+  if (!len || (at < NRF_RAM_SIZE && len <= NRF_RAM_SIZE - at))
     return 1;
   p->n->bus_errors++;
   sim_log (p->n->sd, "NRF BUS ERROR: %s moves %u bytes at %08x, which is no RAM", p->name, len, ptr);
@@ -1276,8 +1300,10 @@ spim_done (bfsim_t *sd, void *arg)
 {
   nperiph_t *p = arg;
   struct nrf *n = p->n;
-  uint32_t rxptr = p->regs[0x534 / 4], rxmax = p->regs[0x538 / 4], txmax = p->regs[0x548 / 4];
+  uint32_t rxptr = p->regs[0x534 / 4], rxmax = p->regs[0x538 / 4] & 0xffff, txmax = p->regs[0x548 / 4] & 0xffff;
   uint32_t i;
+  if (!dma_reaches (p, rxptr, rxmax))
+    rxmax = 0;
   /* 10-bit absolute angle sensor: return angle in the top bits of two bytes */
   uint16_t angle = n->angle;
   for (i = 0; i < rxmax; i++)

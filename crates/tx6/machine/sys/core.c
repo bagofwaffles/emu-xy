@@ -2,8 +2,8 @@
    (fast/fast.h), or one that the program brought along (struct other_core).
 
    Its registers are its own while it runs.  Whoever wants them in REGS, as the
-   ROM's routines, the loader and the server do, calls core_regs_here and may
-   then change them; core_give_regs hands them back.  */
+   ROM's routines, the loader and a program around it do, calls core_regs_here
+   and may then change them; core_give_regs hands them back.  */
 #include "sim.h"
 
 /* ---- what else writes to code ---- */
@@ -161,8 +161,8 @@ core_line (bfsim_t *sd, int event, int on)
 
 /* ---- the event controller's registers ----
 
-   The core serves the program's accesses to most of them itself; those of the
-   server come here, and the few that belong to the machine.  */
+   The core serves the firmware's accesses to most of them itself; those of a
+   program around the machine come here, and the few that belong to it.  */
 
 enum
 {

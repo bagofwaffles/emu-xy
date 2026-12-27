@@ -407,7 +407,7 @@ periph_sys_init (bfsim_t *sd)
   {
     struct ports *ps = calloc (1, sizeof *ps);
     /* Default external pin levels: PORTC2 (bootloader hold, active low)
-       reads high unless --hold-key.  Everything else high too
+       reads high unless PORTC2_LOW is set.  Everything else high too
        (pull-ups) except where a driver needs otherwise.  */
     sd->pin_in[0] = 0xffff;
     sd->pin_in[1] = 0xffff;

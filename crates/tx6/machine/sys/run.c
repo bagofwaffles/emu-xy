@@ -77,6 +77,16 @@ static void
 reset (bfsim_t *sd)
 {
   sd->reset_requested = 0;
+  if (sd->cycles - sd->resets_from > MS (1))
+    {
+      sd->resets_from = sd->cycles;
+      sd->resets = 0;
+    }
+  if (++sd->resets > 100)       /* a start takes no time here: this would go on for ever */
+    {
+      sim_halt (sd, "a program that only resets the chip");
+      return;
+    }
   sim_reset_state (sd, KEEP_RESET);
   rcu_reset_reason (sd, 0);
   core_reset (sd);
@@ -179,7 +189,7 @@ plan_run (bfsim_t *sd, struct fast_turns *t)
 int
 run_next (bfsim_t *sd, struct fast_turns *t)
 {
-  if (sd->cycles >= sd->together)
+  if (sd->cycles >= sd->together || !sd->running || sd->reset_requested || !sd->bf_powered)
     return 0;
   sd->run_end = 0;
   if (sd->turns_of)

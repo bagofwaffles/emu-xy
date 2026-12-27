@@ -1,7 +1,7 @@
 /* The nRF52840's RADIO in the Bluetooth Low Energy modes of 1 and 2 Mbit/s:
    states and their times, shortcuts, packet layout, addresses, whitening,
    CRC, address match, bit counter.  What it sends goes to the other emulated
-   units through air.c; without them it sends into the void and hears
+   units through an air_link (air.h); without one it sends into the void and hears
    nothing.  The times are those of the product specification (RADIO,
    "Electrical specification").  */
 #include "nrf52_parts.h"

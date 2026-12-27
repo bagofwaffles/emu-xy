@@ -27,5 +27,7 @@ fn main() {
         .opt_level(3)
         .warnings(false)
         .flag_if_supported("-fno-semantic-interposition")
+        // a multiply and an add round twice, as the emulated instructions do, on every host
+        .flag_if_supported("-ffp-contract=off")
         .compile("tx6_machine");
 }

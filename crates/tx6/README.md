@@ -12,8 +12,9 @@ firmware. The window and the drawing are elsewhere (`crates/frontend`, `crates/t
 | `src/core.rs` | `cpu-bf` behind `fast.h` |
 | `src/machine.rs` | The safe interface: `Machine` |
 | `src/firmware.rs` | The two flash memories, put together from the files of a firmware |
+| `src/nothing.rs` | Stand-ins for the C functions where the machine is not built |
 
-`unsafe` is needed in `src/core.rs` and `src/machine.rs`, where Rust and C meet, and nowhere else.
+`unsafe` is needed in `src/core.rs`, `src/machine.rs` and `src/nothing.rs`, where Rust and C meet, and nowhere else.
 
 ## Running one
 
@@ -60,7 +61,7 @@ start, or `+MS` after the line before. Lines at time 0 set the state the unit st
 | `usb ...` | the USB cable and the computer at its other end, or a device in the socket, see below |
 | `send ID HEX...` | any message from the Nordic; without the emulated Nordic only |
 | `wire HEX...` | bytes on the wire from the Nordic as they are, for frames with faults; without the emulated Nordic only |
-| `noise N [SEED]` | from now on N of a thousand bytes between the two chips, either way, are lost, changed in one bit or come twice; another seed picks others; 0 ends it. The log has what the Blackfin sends and what comes to it |
+| `noise N [SEED]` | from now on N of a thousand bytes between the two chips, either way, are lost, changed in one bit or come twice; another seed picks others; 0 ends it. The log has what the Blackfin sends and what comes to it; with both chips only |
 | `ask ID HEX...` | any message to the emulated Nordic, as if the Blackfin had sent it: not while that one sends |
 | `pass NODE ID HEX...` | the same to another node (1 Blackfin, 2 host, 8 to 11 who waits for a reply): the Nordic passes it on over Bluetooth |
 | `poke ADDR HEX...`, `peek ADDR LEN` | bytes into the Blackfin's memory; from it to the event log (the address in hexadecimal) |
@@ -129,7 +130,6 @@ every message as its bytes: `nordic usb-c unit` and `nordic usb-c other`, `unhea
 | `disk FILE [locked] [empty] [each=US]` | a disk with 512-byte sectors in an image file, which is written to; how long each read or write takes |
 | `disk ... [units=N] [cb] [cbi] [set=N] [uas]` | the medium in the last of N slots; the older ways to carry commands, without and with an interrupt; the subclass; a second setting for faster transfers |
 | `other [config=HEX] [device=HEX]` | any device: its configuration and the first bytes of its device descriptor; endpoint 1 in and 2 out are a keyboard's |
-| `phone` | an Apple device; it only logs that it was asked to become the host. A script then takes it away and plugs a computer that is a phone |
 | `hub` | a hub with four ports |
 | `usb device [PORT] midi HEX...`, `packets HEX...` | it sends a MIDI stream, or USB MIDI packets as they are |
 | `usb device [PORT] sound say` | log the packets, the frames, and how far the unit's sound is ahead of the device's clock |
@@ -147,9 +147,11 @@ emulator. One part follows `crates/rom` of this repository: the arithmetic rules
 
 - ADSP-BF70x Blackfin+ Processor Hardware Reference and Programming Reference, Analog Devices
 - nRF52840 Product Specification, Nordic Semiconductor
-- ARMv7-M Architecture Reference Manual, Arm
+- ARMv7-M Architecture Reference Manual and Cortex-M4 Technical Reference Manual, Arm
 - Bluetooth Core Specification
+- USB Device Class Definition for MIDI Devices 1.0
 - FIPS 197 (AES)
+- Granlund and Montgomery on division by a constant; Lewis, Goodman and Miller on random numbers
 
 The accessory protocol of a phone and the air between two units are only interfaces here (`struct usb_phone`,
 `struct air_link`, `struct auth_chip`): nobody fills them in, so there is no phone, no other radio, and the

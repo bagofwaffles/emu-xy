@@ -271,41 +271,59 @@ bus_write (bfsim_t *sd, uint32_t addr, uint32_t val, int sz)
   bus_wrote (sd, addr, sz);
 }
 
-void
+/* The same for a range that can be written: not the flash's window, nor the ROM.  */
+uint8_t *
+bus_ram (bfsim_t *sd, uint32_t addr, uint32_t len)
+{
+  return addr - XIP_BASE < XIP_SIZE || addr - ROM_BASE < ROM_SIZE ? NULL : bus_ptr (sd, addr, len);
+}
+
+/* One access of a block that is not in one memory.  The block ends, and is an
+   error, where nothing takes it.  */
+static int
+block_write (bfsim_t *sd, uint32_t addr, uint32_t val, int sz)
+{
+  bus_write (sd, addr, val, sz);
+  return sd->halted || !(is_mmr (addr) || bus_ram (sd, addr, sz)) ? -1 : 0;
+}
+
+int
 bus_write_block (bfsim_t *sd, uint32_t addr, const void *src, uint32_t len)
 {
-  uint8_t *p = bus_ptr (sd, addr, len);
+  const uint8_t *s = src;
+  uint8_t *p = bus_ram (sd, addr, len);
   if (p)
     {
       memcpy (p, src, len);
       bus_wrote (sd, addr, len);
+      return 0;
     }
-  else
-    {
-      const uint8_t *s = src;
-      for (uint32_t i = 0; i < len; i++)
-        bus_write (sd, addr + i, s[i], 1);
-    }
+  for (uint32_t i = 0; i < len; i++)
+    if (block_write (sd, addr + i, s[i], 1))
+      return -1;
+  return 0;
 }
 
-void
+int
 bus_fill (bfsim_t *sd, uint32_t addr, uint32_t val, uint32_t len)
 {
-  uint8_t *p = bus_ptr (sd, addr, len);
+  uint8_t *p = bus_ram (sd, addr, len);
   if (p)
     {
       if (val == 0)
         memset (p, 0, len);
       else
-        for (uint32_t i = 0; i + 4 <= len; i += 4)
+        for (uint32_t i = 0; len - i >= 4; i += 4)
           {
             p[i] = val; p[i + 1] = val >> 8; p[i + 2] = val >> 16; p[i + 3] = val >> 24;
           }
       bus_wrote (sd, addr, len);
+      return 0;
     }
-  else
-    for (uint32_t i = 0; i + 4 <= len; i += 4)
-      bus_write (sd, addr + i, val, 4);
+  for (uint32_t i = 0; len - i >= 4; i += 4)
+    if (block_write (sd, addr + i, val, 4))
+      return -1;
+  return 0;
 }
 
 uint32_t

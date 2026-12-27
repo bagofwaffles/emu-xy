@@ -1380,7 +1380,7 @@ exec32 (armcpu_t *c, uint32_t hw1, uint32_t hw2, uint32_t pc)
                     int sat = (hw2 & 0x1f) + 1, sh = (imm3 << 2) | ((hw2 >> 6) & 3);
                     int srtype = (hw1 & 0x20) ? SRT_ASR : SRT_LSL;
                     int32_t v = (int32_t)shift_c (r[rn], srtype, sh ? sh : (srtype == SRT_ASR ? 32 : 0), 0, &cout);
-                    int32_t mx = (1 << (sat - 1)) - 1, mn = -(1 << (sat - 1));
+                    const int32_t mx = (int32_t)((1u << (sat - 1)) - 1), mn = -mx - 1;
                     if (v > mx) { v = mx; c->xpsr |= XPSR_Q; } else if (v < mn) { v = mn; c->xpsr |= XPSR_Q; }
                     r[rdn] = (uint32_t)v;
                     trace (c, pc, "ssat r%d, #%d, r%d", rdn, sat, rn);
@@ -1409,7 +1409,7 @@ exec32 (armcpu_t *c, uint32_t hw1, uint32_t hw2, uint32_t pc)
                   {
                     int lsb = (imm3 << 2) | ((hw2 >> 6) & 3), msb = hw2 & 0x1f;
                     int width = msb - lsb + 1;
-                    uint32_t mask = (width >= 32) ? 0xffffffffu : (((1u << width) - 1) << lsb);
+                    uint32_t mask = width < 1 ? 0 : (width >= 32) ? 0xffffffffu : (((1u << width) - 1) << lsb);
                     uint32_t v = rn == 15 ? 0 : (r[rn] << lsb);
                     r[rdn] = (r[rdn] & ~mask) | (v & mask);
                     trace (c, pc, "bfi r%d, r%d, #%d, #%d", rdn, rn, lsb, width);
@@ -1765,9 +1765,9 @@ exec32 (armcpu_t *c, uint32_t hw1, uint32_t hw2, uint32_t pc)
             }
           case 5:  /* SMMUL / SMMLA */
             {
-              int64_t p = (int64_t)(int32_t)a * (int32_t)b;
-              if (ra != 15) p += (int64_t)(int32_t)r[ra] << 32;
-              if (hw2 & 0x10) p += 0x80000000ll;
+              uint64_t p = (uint64_t)((int64_t)(int32_t)a * (int32_t)b);
+              if (ra != 15) p += (uint64_t)r[ra] << 32;
+              if (hw2 & 0x10) p += 0x80000000u;
               r[rdn] = (uint32_t)(p >> 32);
               break;
             }
@@ -1793,7 +1793,7 @@ exec32 (armcpu_t *c, uint32_t hw1, uint32_t hw2, uint32_t pc)
         switch (o1)
           {
           case 0: { int64_t p = (int64_t)(int32_t)a * (int32_t)b; r[rdlo] = (uint32_t)p; r[rdhi] = (uint32_t)(p >> 32); break; }
-          case 1: r[rdhi] = b ? (uint32_t)((int32_t)a / (int32_t)b) : 0; break;   /* SDIV (rdhi = Rd) */
+          case 1: r[rdhi] = !b ? 0 : b == ~0u ? 0u - a : (uint32_t)((int32_t)a / (int32_t)b); break;   /* SDIV (rdhi = Rd) */
           case 2: { uint64_t p = (uint64_t)a * b; r[rdlo] = (uint32_t)p; r[rdhi] = (uint32_t)(p >> 32); break; }
           case 3: r[rdhi] = b ? a / b : 0; break;   /* UDIV */
           case 4:
@@ -1842,8 +1842,13 @@ coproc:
             uint32_t imm = (hw2 & 0xff) * 4;
             if ((hw1 & 0xfe00) == 0xec00 && !p && !u && !w)
               {
-                /* VMOV between two core regs and two singles (64-bit transfer) */
+                /* VMOV between two core regs and two singles (64-bit transfer), or a double */
                 int rt = (hw2 >> 12) & 0xf, rt2 = hw1 & 0xf;
+                if (dp ? M : sm == 31)
+                  {
+                    undefined (c, pc, insn, "vfp register");
+                    return;
+                  }
                 if (l) { r[rt] = c->s[sm]; r[rt2] = c->s[sm + 1]; }
                 else { c->s[sm] = r[rt]; c->s[sm + 1] = r[rt2]; }
                 trace (c, pc, "vmov 64 r%d,r%d <-> s%d", rt, rt2, sm);
@@ -1855,7 +1860,12 @@ coproc:
                 /* VLDR/VSTR */
                 uint32_t base = rn == 15 ? ((pc + 4) & ~3u) : r[rn];
                 uint32_t addr = u ? base + imm : base - imm;
-                if (dp) sd = (D << 4) | ((hw2 >> 12) & 0xf);
+                if (dp) sd = (hw2 >> 12) & 0xf;
+                if (dp && D)            /* this FPU has 16 doubles */
+                  {
+                    undefined (c, pc, insn, "vfp register");
+                    return;
+                  }
                 if (dp)
                   {
                     if (l) { c->s[sd * 2] = rd (c, addr, 4); c->s[sd * 2 + 1] = rd (c, addr + 4, 4); }
@@ -1875,6 +1885,11 @@ coproc:
               uint32_t base = r[rn];
               uint32_t addr = u ? base : base - imm;
               if (dp) { sd = ((D << 4) | ((hw2 >> 12) & 0xf)) * 2; }
+              if (sd + regs > 32)
+                {
+                  undefined (c, pc, insn, "vfp registers");
+                  return;
+                }
               for (i = 0; i < regs; i++)
                 {
                   if (l) c->s[sd + i] = rd (c, addr, 4); else wr (c, addr, c->s[sd + i], 4);
