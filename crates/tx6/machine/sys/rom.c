@@ -242,9 +242,10 @@ rom_strcpy (bfsim_t *sd)
 static void
 rom_strncpy (bfsim_t *sd)
 {
+  const uint64_t errors = sd->bus_errors;
   uint32_t dst = R (0), src = R (1), n = R (2), i = 0;
   int done = 0;
-  for (i = 0; i < n; i++)
+  for (i = 0; i < n && goes_on (sd, errors); i++)
     {
       uint8_t c = done ? 0 : bus_read (sd, src + i, 1);
       if (!c)

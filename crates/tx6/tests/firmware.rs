@@ -2,6 +2,8 @@
 //! starts, shows its pictures, keeps its settings, and does so the same way each time. Skipped
 //! without the folder.
 
+#![cfg(machine)]
+
 use std::path::Path;
 use std::process::Command;
 

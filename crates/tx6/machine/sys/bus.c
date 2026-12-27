@@ -284,7 +284,7 @@ static int
 block_write (bfsim_t *sd, uint32_t addr, uint32_t val, int sz)
 {
   bus_write (sd, addr, val, sz);
-  return sd->halted || !(is_mmr (addr) || bus_ram (sd, addr, sz)) ? -1 : 0;
+  return sd->halted || !(is_mmr (addr) ? dev_find (sd, addr) != NULL : bus_ram (sd, addr, sz) != NULL) ? -1 : 0;
 }
 
 int

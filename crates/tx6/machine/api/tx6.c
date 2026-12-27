@@ -78,7 +78,7 @@ tx6_run (uint64_t cycles)
       sim_run (unit);
       if (!powered)
         supply_off += unit->cycles - from;
-      if (unit->cycles < end)
+      if (unit->halted || unit->cycles < end)
         {
           halted = 1;
           break;

@@ -1,6 +1,8 @@
 //! Memories with what no firmware would do. The machine may refuse them or halt; the process goes
 //! on. Each case has a process of its own, for there is one machine to a process.
 
+#![cfg(machine)]
+
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -9,11 +11,27 @@ use tx6::{Config, Firmware, Machine, FLASH_SIZE, HZ, NORDIC_FLASH_SIZE};
 /// In a child: the case to run.
 const CASE: &str = "TX6_BAD_MEMORY";
 
-/// A flash that starts with the header of one block, its bytes made to come to 0.
+/// The header of a boot block, its bytes made to come to 0.
+fn block(flags: u32, target: u32, count: u32, argument: u32) -> Vec<u8> {
+    let words = [0xad00_0000 | flags, target, count, argument];
+    let mut b: Vec<u8> = words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+    b[2] = b.iter().fold(0, |x, b| x ^ b);
+    b
+}
+
+/// A flash that starts with the header of one block.
 fn flash(flags: u32, target: u32, count: u32) -> Vec<u8> {
-    let words = [0xad00_0000 | flags, target, count, 0];
-    let mut f: Vec<u8> = words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
-    f[2] = f.iter().fold(0, |x, b| x ^ b);
+    let mut f = block(flags, target, count, 0);
+    f.resize(FLASH_SIZE, 0);
+    f
+}
+
+/// A flash whose blocks write words: to memory, or to registers.
+fn words(list: &[(u32, u32)]) -> Vec<u8> {
+    let mut f: Vec<u8> = list
+        .iter()
+        .flat_map(|(address, word)| block(0x0100, *address, 4, *word))
+        .collect();
     f.resize(FLASH_SIZE, 0);
     f
 }
@@ -80,6 +98,40 @@ const CASES: &[Case] = &[
         "it does not start: a boot block for memory that is not there",
     ),
     (
+        "a fill of addresses for registers that are not there",
+        || (flash(0x0100, 0x2010_0000, 0x1000), Vec::new()),
+        "it does not start: a boot block for memory that is not there",
+    ),
+    (
+        "a flash full of blocks that fill all of the DDR",
+        || {
+            (
+                block(0x0100, 0x8000_0000, 0x400_0000, 0).repeat(FLASH_SIZE / 16),
+                Vec::new(),
+            )
+        },
+        "it does not start: a boot stream that fills the memory again and again",
+    ),
+    (
+        // from one word to CRC0_CTL, whose bit 0 starts the copy; then no block follows
+        "a memory copy that starts itself",
+        || {
+            const FROM: u32 = 0x200a_0000;
+            const TO: u32 = 0x200a_1000;
+            let steps = [
+                (0x11a0_1000, 1),
+                (FROM + 0x04, 0x11a0_1000),
+                (FROM + 0x0c, 0x10_0000),
+                (FROM + 0x08, 0x221),
+                (TO + 0x04, 0x200b_0000),
+                (TO + 0x0c, 0x10_0000),
+                (TO + 0x08, 0x223),
+            ];
+            (words(&steps), Vec::new())
+        },
+        "it does not start: bad boot block",
+    ),
+    (
         // R0 = 1; P0 = 0x20000000; [P0] = R0: the reset control unit
         "a program that resets the chip at once",
         || {
@@ -120,7 +172,8 @@ const CASES: &[Case] = &[
                 store(0x4001_f518, 0x4001_4100),
                 store(0x4001_f51c, 0x4001_4000),
                 store(0x4001_f504, 3),
-                store(0x4001_4000, 1),
+                // and again and again
+                [&store(0x4001_4000, 1)[..], &[0xe7fd]].concat(),
             ];
             (good(), nordic(&steps.each_ref().map(|s| &s[..])))
         },

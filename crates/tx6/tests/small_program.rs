@@ -1,6 +1,8 @@
 //! The machine with a program of six bytes in the bootloader's place, and the small stand-in for
 //! the Nordic. No firmware is needed. One test, for there is one machine to a process.
 
+#![cfg(machine)]
+
 use tx6::{Config, Firmware, Machine, FLASH_SIZE, HZ, OUTS, RATE};
 
 /// A boot stream of one block that goes to L1 instruction memory and starts there.

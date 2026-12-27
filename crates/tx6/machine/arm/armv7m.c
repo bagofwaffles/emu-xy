@@ -1885,6 +1885,7 @@ coproc:
               uint32_t base = r[rn];
               uint32_t addr = u ? base : base - imm;
               if (dp) { sd = ((D << 4) | ((hw2 >> 12) & 0xf)) * 2; }
+              if (dp) regs &= ~1;       /* FLDMX and FSTMX: the last word is only passed over */
               if (sd + regs > 32)
                 {
                   undefined (c, pc, insn, "vfp registers");

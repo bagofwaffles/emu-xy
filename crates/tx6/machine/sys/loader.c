@@ -13,6 +13,9 @@
 #define BFLAG_AUX       0x0020
 #define BFLAG_SAVE      0x0010
 
+/* The blocks take no time here: a few times all the memory there is.  */
+#define MOST_FILLED (4ull * DDR_SIZE)
+
 struct loader
 {
   bfsim_t *sd;
@@ -23,6 +26,7 @@ struct loader
   uint32_t entry;
   int have_entry;
   int nblocks;
+  uint64_t filled;       /* bytes, by blocks that only fill */
   uint32_t saved_pc, saved_rets;
 };
 
@@ -121,7 +125,15 @@ loader_run (struct loader *l)
       if (flags & BFLAG_FILL)
         {
           if (!(flags & BFLAG_IGNORE) && cnt)
-            bad = bus_fill (sd, tgt, arg, cnt);
+            {
+              bad = bus_fill (sd, tgt, arg, cnt);
+              l->filled += cnt;
+              if (!bad && l->filled > MOST_FILLED)
+                {
+                  give_up (l, "a boot stream that fills the memory again and again");
+                  return;
+                }
+            }
           l->off += 16;
         }
       else
@@ -182,6 +194,7 @@ loader_boot (bfsim_t *sd, uint32_t flash_off)
   l->have_entry = 0;
   l->entry = 0;
   l->nblocks = 0;
+  l->filled = 0;
   ev_line (sd, "boot %06x", flash_off);
   sim_log (sd, "ROM boot from flash offset %06x", flash_off);
   loader_run (l);

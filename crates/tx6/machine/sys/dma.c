@@ -17,6 +17,7 @@ struct dma
   int done_irq_sid;        /* SID raised on completion, -1 none */
   void (*on_start) (bfsim_t *, int);
   ev_t ev;
+  int moving;            /* of the source of a memory DMA: MOVING or AGAIN */
 };
 
 #define CFG_EN     (1u << 0)
@@ -314,20 +315,24 @@ dma_push (bfsim_t *sd, int ch, uint32_t word)
    a unit.  */
 #define CRC_WORD 4
 
+/* A ring without an end is copied for so long at each start: all of the DDR.  */
+#define MOST_STEPS 0x4000000
+
+enum { MOVING = 1, AGAIN };
+
 static void
-dma_mdma_run (struct dma *src)
+move_memory (struct dma *src, uint32_t *steps)
 {
   bfsim_t *sd = src->sd;
   struct dma *dst = sd->dma[src->ch + 1];
   void *crc = sd->crc[(src->ch - 18) / 2];
   int mode = crc_opmode (crc);
-  uint32_t guard = 0;
 
   if (mode == 3)
     {
       if (!src->running)
         return;
-      while (src->running && !sd->halted && guard++ < 0x4000000)
+      while (src->running && !sd->halted && (*steps)++ < MOST_STEPS)
         {
           crc_feed (crc, dma_get (src, CRC_WORD));
         }
@@ -339,7 +344,7 @@ dma_mdma_run (struct dma *src)
     {
       if (!dst->running)
         return;
-      while (dst->running && !sd->halted && guard++ < 0x4000000)
+      while (dst->running && !sd->halted && (*steps)++ < MOST_STEPS)
         {
           const uint32_t w = crc_fillval (crc);
           crc_feed (crc, w);
@@ -355,7 +360,7 @@ dma_mdma_run (struct dma *src)
         sim_log (sd, "MDMA%d: %s not enabled yet", src->ch, src->running ? "destination" : "source");
       return;
     }
-  while (src->running && dst->running && !sd->halted && guard++ < 0x4000000)
+  while (src->running && dst->running && !sd->halted && (*steps)++ < MOST_STEPS)
     {
       uint32_t w = dma_get (src, mode == 1 ? CRC_WORD : dma_word (src));
       if (mode == 1)
@@ -364,6 +369,26 @@ dma_mdma_run (struct dma *src)
     }
   if (sd->trace_dma)
     sim_log (sd, "MDMA%d: copied (src run %d dst run %d)", src->ch, src->running, dst->running);
+}
+
+/* A word that it writes may go to its own registers or to those of the CRC
+   engine, and start it again while it runs: that is looked at when it is done.  */
+static void
+dma_mdma_run (struct dma *src)
+{
+  uint32_t steps = 0;
+  if (src->moving)
+    {
+      src->moving = AGAIN;
+      return;
+    }
+  do
+    {
+      src->moving = MOVING;
+      move_memory (src, &steps);
+    }
+  while (src->moving == AGAIN && steps < MOST_STEPS && !src->sd->halted);
+  src->moving = 0;
 }
 
 void

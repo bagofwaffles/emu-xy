@@ -176,6 +176,7 @@ bf_power (bfsim_t *sd, int on)
   if (on == sd->bf_powered)
     return;
   sd->bf_powered = on;
+  sd->halted = 0;
   ev_line (sd, on ? "power on" : "power off");
   if (!on)
     {

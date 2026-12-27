@@ -29,8 +29,8 @@ FOLDER holds `blackfin/bin` (`bootloader.ldr`, `os.ldr`) and `ble/bin` (`nordic_
 it goes on with the bootloader that the selector at 0xD000 names, or with the other when that one is missing.
 
 One machine to a process, on one thread, for its memories lie at fixed places of one reservation of 4 GiB. It runs on
-64-bit Unix; elsewhere the crate builds and `Machine::open` is an error. It has been tried on macOS on Apple silicon
-only.
+64-bit Unix; elsewhere the crate builds and `Machine::open` is an error. It has been tried on macOS
+only, on Apple silicon and as an Intel program there.
 
 ## Time
 

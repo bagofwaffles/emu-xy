@@ -1,5 +1,7 @@
 //! A flash with nothing in it: the machine says so and the process goes on.
 
+#![cfg(machine)]
+
 use tx6::{Config, Machine, FLASH_SIZE};
 
 #[test]

@@ -253,6 +253,8 @@ run_fast (bfsim_t *sd)
 
       if (sd->events && sd->cycles >= sd->events->when)
         sched_run_due (sd);
+      if (sd->halted)
+        break;
       if (sd->max_cycles && sd->cycles >= sd->max_cycles)
         {
           sd->running = 0;

@@ -368,46 +368,55 @@ static const struct { uint32_t event, task; } ppi_fixed[12] = {
   { 0x4000b140, 0x40008000 },           /* RTC0 COMPARE[0] -> TIMER0 START */
 };
 
+/* The enabled channels that this event is connected to.  */
+static uint32_t
+ppi_channels (nperiph_t *ppi, uint32_t ev_addr)
+{
+  uint32_t mask = 0;
+  int ch;
+  for (ch = 0; ch < 32; ch++)
+    if ((ch < 20 ? ppi->regs[(0x510 + ch * 8) / 4] : ppi_fixed[ch - 20].event) == ev_addr)
+      mask |= 1u << ch;
+  return mask & ppi->regs[0x500 / 4];
+}
+
 /* A task may raise its event at once, and that one lead on to another task.  A
    chain that never ends, as from an event to its own task, runs beside the
-   program for ever on the chip; here it is left after so many events.  */
+   program for ever on the chip.  Here it is cut after so many events: the next
+   channels that it takes are switched off.  */
 #define PPI_CHAIN 256
 
 static void
 ppi_event (struct nrf *n, uint32_t ev_addr)
 {
   nperiph_t *ppi = n->ppi;
-  uint32_t chen = ppi->regs[0x500 / 4];
+  uint32_t mask = ppi_channels (ppi, ev_addr);
   const int first = !n->ppi_chain;
-  int ch;
+  int i;
+  if (!mask)
+    return;
   if (n->ppi_chain >= PPI_CHAIN)
     {
       if (n->ppi_chain++ == PPI_CHAIN)
-        sim_log (n->sd, "NRF PPI: a chain without an end at event %08x", ev_addr);
+        {
+          sim_log (n->sd, "NRF PPI: a chain without an end, cut at event %08x (channels %08x)", ev_addr, mask);
+          ppi->regs[0x500 / 4] &= ~mask;
+        }
       return;
     }
   n->ppi_chain++;
-  for (ch = 20; ch < 32; ch++)
-    if ((chen & (1u << ch)) && ppi_fixed[ch - 20].event == ev_addr)
-      {
-        uint32_t tep = ppi->regs[(0x910 + ch * 4) / 4];
-        nrf_periph_write (n, ppi_fixed[ch - 20].task, 1, 4);
-        if (tep)
-          nrf_periph_write (n, tep, 1, 4);
-      }
-  for (ch = 0; ch < 20; ch++)
+  for (i = 0; i < 32; i++)
     {
-      if (!(chen & (1u << ch)))
+      const int ch = (i + 20) % 32;             /* the fixed ones first */
+      uint32_t tep;
+      if (!(mask & (1u << ch)))
         continue;
-      if (ppi->regs[(0x510 + ch * 8) / 4] == ev_addr)
-        {
-          uint32_t tep = ppi->regs[(0x514 + ch * 8) / 4];
-          if (tep)
-            nrf_periph_write (n, tep, 1, 4);
-          tep = ppi->regs[(0x910 + ch * 4) / 4];   /* FORK.TEP */
-          if (tep)
-            nrf_periph_write (n, tep, 1, 4);
-        }
+      tep = ch < 20 ? ppi->regs[(0x514 + ch * 8) / 4] : ppi_fixed[ch - 20].task;
+      if (tep)
+        nrf_periph_write (n, tep, 1, 4);
+      tep = ppi->regs[(0x910 + ch * 4) / 4];    /* FORK.TEP */
+      if (tep)
+        nrf_periph_write (n, tep, 1, 4);
     }
   if (first)
     n->ppi_chain = 0;
@@ -1826,7 +1835,7 @@ pwm_task (nperiph_t *p, uint32_t off)
       pwm_stop (p->n);
       nrf_event (p, 0x104);
     }
-  else if ((off == 0x008 || off == 0x00c) && dma_reaches (p, p->regs[0x520 / 4], p->regs[0x524 / 4] * 2))
+  else if ((off == 0x008 || off == 0x00c) && dma_reaches (p, p->regs[0x520 / 4], (p->regs[0x524 / 4] & 0x7fff) * 2))
     {
       w->running = 1;
       if (!p->n->sd->ev_nordic)
