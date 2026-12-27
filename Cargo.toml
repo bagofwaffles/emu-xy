@@ -14,6 +14,7 @@ members = [
     "crates/cli",
     "crates/host",
     "crates/oracle",
+    "crates/tx6",
     "crates/tx6-face",
 ]
 

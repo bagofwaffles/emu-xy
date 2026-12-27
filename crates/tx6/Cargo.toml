@@ -1,0 +1,18 @@
+[package]
+name = "tx6"
+description = "The TX-6 as a machine: both processors and the parts on its board, around the core of cpu-bf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cpu-api = { path = "../cpu-api" }
+cpu-bf = { path = "../cpu-bf" }
+
+[build-dependencies]
+cc = "1.10"
+
+# What this crate uses of the platform is not there on Windows yet: `open` says so, and no C is built.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(machine)"] }

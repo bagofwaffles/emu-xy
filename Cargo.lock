@@ -3357,6 +3357,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c591d83f69777866b9126b24c6dd9a18351f177e49d625920d19f989fd31cf8"
 
 [[package]]
+name = "tx6"
+version = "0.3.0"
+dependencies = [
+ "cc",
+ "cpu-api",
+ "cpu-bf",
+]
+
+[[package]]
 name = "tx6-face"
 version = "0.3.0"
 
