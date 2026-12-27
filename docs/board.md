@@ -1,6 +1,7 @@
-# The OP-XY board
+# The board
 
-`crates/board` is the OP-XY, built on the `bus`, `devices`, `rom` and `trace` crates and generic
+`crates/board` is the OP-XY, and with `[board] device = "op-1-field"` the OP-1 Field
+(["The OP-1 Field"](#the-op-1-field)), built on the `bus`, `devices`, `rom` and `trace` crates and generic
 over `Cpu`. It has two kinds of board: the **OS board** (`board::os`, the later sections), which
 runs a bootloader (by default the downloaded waffle-boot, "Boot source" below) and the OS on both
 cores, and the **bootloader comparison board**
@@ -366,7 +367,8 @@ downloaded fails to build with `board::boot::NOT_DOWNLOADED`, which says what to
   slot's record or CRC and never writes the selector, so a selector with `verified` ≠ 1 boots
   its slot unchecked. It is padded to the length and CRC-32 by which waffle-boot tells an
   OP-XY's first stage (waffle-boot's specification, S-18.003), so waffle-boot identifies the
-  unit as an OP-XY.
+  unit as an OP-XY; for an OP-1 Field, to those of an OP-1 Field's first stage
+  (`first_stage::ldr_for`).
 - `0xD000`: the selector `{0, 1}`: slot 0, trusted.
 - `0xE000`/`0xF000` and `0x10000`/`0x88000`: the bootloader in both slots, each with its record
   `{crc32, length, 0xb004}`.
@@ -392,6 +394,33 @@ release on 127.0.0.1 serving `$WAFFLE_BOOT_LDR`; needs `OPXY_IMAGES`), `crates/c
 (the fetch against fake releases: install, already current, newer, no sums, wrong hash, bad
 image, no server), the unit tests of `board::boot`, `images::first_stage`, `images::flash`'s
 `build` and `cli::fetch` (SHA-256 vectors).
+
+## The OP-1 Field
+
+`[board] device` in a board file names the unit: `"op-xy"` (the default) or `"op-1-field"`
+(`images::Model`). It applies to the OS board only. A run of the OP-XY with the key is the run
+without it, snapshots included; an OP-1 Field snapshot does not load on an OP-XY.
+
+The OP-1 Field has one BF703, which does the work of the OP-XY's two. Its board is the
+master's, with these differences (observed in its OS 1.7.6 where nothing else is said):
+
+| Part | On the OP-1 Field |
+|---|---|
+| CPU | one, `CoreId` 0, named `master`; no bridge, no `slave` in the outputs |
+| eMMC | on the CPU's own RSI |
+| Codec, I2C devices | on the CPU's own SPORT0 and TWI0: the OP-XY's codec, amplifier and headphone DAC, an FM radio chip (`devices::fm`) and an Apple authentication chip that identifies itself and signs nothing |
+| Display | the same panel; its D/C line is PA11, not PA5 |
+| Backplane | 58 keys without LEDs in place of 72 with them, and messages of its own for the LED bar and the status LED ([devices/psoc.md](devices/psoc.md), "The OP-1 Field") |
+| Built flash | the emulator's first stage has the length and CRC-32 by which waffle-boot tells an OP-1 Field ("Boot source") |
+| OTP | without `[os] otp`, item 1 is a made-up serial number: the OS stops on an assertion without one |
+
+It boots its own bootloader and waffle-boot (`crates/cli/tests/op1_field.rs` starts it, plays a
+note and continues a snapshot). Its first start sets up the storage and copies the
+factory content, as the unit's does.
+
+Not modelled: radio reception (the chip takes its commands and finds no station), Apple's
+authentication, and what no measurement on an OP-1 Field has confirmed. The measured register
+behavior below was read from an OP-XY and applies here because the chip is the same.
 
 ## The OS board's I/O (`board::os_io`)
 

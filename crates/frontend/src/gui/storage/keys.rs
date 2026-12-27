@@ -65,7 +65,10 @@ mod tests {
     /// then the unit's again.
     #[test]
     fn no_key_of_the_map_reaches_the_unit_while_the_browser_has_the_keyboard() {
-        let names: Vec<String> = KeyMap::default_map().host.into_keys().collect();
+        let names: Vec<String> = KeyMap::default_map(images::Model::OpXy)
+            .host
+            .into_keys()
+            .collect();
         assert!(names.len() > 20, "{names:?}");
         for mac in [true, false] {
             for name in &names {

@@ -839,16 +839,17 @@ struct Mark {
 
 impl Mark {
     fn of(b: &mut crate::os::OsBoard) -> Mark {
+        let cores = b.cores();
         let m = b.machine();
         let ex = &m.stats().executed;
         let e = |i: usize| ex.get(i).copied().unwrap_or(0);
         Mark {
             ns: m.now_ns(),
             executed: [e(0), e(1)],
-            instructions: [
-                m.cpu(crate::os::MASTER).instructions().unwrap_or(0),
-                m.cpu(crate::os::SLAVE).instructions().unwrap_or(0),
-            ],
+            instructions: [0, 1].map(|k| match cores.get(k) {
+                Some(&c) => m.cpu(c).instructions().unwrap_or(0),
+                None => 0,
+            }),
             wall: std::time::Instant::now(),
         }
     }
@@ -857,8 +858,10 @@ impl Mark {
 impl Perf {
     /// Start at `b`'s present, one line per `every_ns` of guest time.
     pub fn new(b: &mut crate::os::OsBoard, every_ns: u64) -> Perf {
-        let m = b.machine();
-        let hz = [m.core_hz(crate::os::MASTER), m.core_hz(crate::os::SLAVE)];
+        let hz = [0, 1].map(|k| {
+            let c = b.cores().get(k).copied().unwrap_or(crate::os::MASTER);
+            b.machine_ref().core_hz(c)
+        });
         let first = Mark::of(b);
         Perf {
             every_ns,
@@ -1209,17 +1212,14 @@ pub fn run_file_with(
     let p = out.join("os_report.txt");
     std::fs::write(&p, &report).map_err(io_err(&p))?;
     if cfg.mmr_audit {
-        for (core, name) in [
-            (crate::os::MASTER, "mmr_master.tsv"),
-            (crate::os::SLAVE, "mmr_slave.tsv"),
-        ] {
+        for (&core, name) in b.cores().iter().zip(["mmr_master.tsv", "mmr_slave.tsv"]) {
             let p = out.join(name);
             std::fs::write(&p, b.mmr_audit(core)).map_err(io_err(&p))?;
         }
     }
     // A core with a timing model (`[cpu] tier = "model"`): its cycles by rule.
     let mut timing = String::new();
-    for (name, id) in [("master", crate::os::MASTER), ("slave", crate::os::SLAVE)] {
+    for (name, &id) in ["master", "slave"].into_iter().zip(b.cores()) {
         if let Some(r) = b.machine_ref().cpu(id).timing_report() {
             timing.push_str(&format!("# {name}\n{r}\n"));
         }
@@ -1246,10 +1246,7 @@ pub fn run_file_with(
         std::fs::write(&p, text).map_err(io_err(&p))?;
     }
     if os.log_from_ms.is_some() {
-        for (core, name) in [
-            (crate::os::MASTER, "master.log"),
-            (crate::os::SLAVE, "slave.log"),
-        ] {
+        for (&core, name) in b.cores().iter().zip(["master.log", "slave.log"]) {
             let mut text = b.marks(core).log.join("\n");
             text.push('\n');
             let p = out.join(name);

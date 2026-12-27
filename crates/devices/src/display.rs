@@ -71,7 +71,8 @@
 //!   the GPIO and is dropped and counted ([`Panel::unrouted`]).
 //! - A write cycle through bank 0 reaches the panel only with PB0–7 and WR (PA14) in their SMC
 //!   function; CS is asserted by the SMC when PA15 is in its SMC function, otherwise taken from
-//!   its effective level, and D/C is PA5's effective level. A read cycle needs PB0–7 and RD
+//!   its effective level, and D/C is its pin's effective level (PA5, or PA11 on the OP-1 Field:
+//!   [`Panel::set_dc_pin`]). A read cycle needs PB0–7 and RD
 //!   (PA13) in their SMC function. Otherwise the cycle reaches nothing and its bytes are
 //!   counted as unrouted.
 //! - FER comes from the GPIO's pin reports, `PORT_MUX` from the MMR store at the time of use (the
@@ -123,8 +124,10 @@ pub const SENT_W: u32 = 224;
 /// Columns visible.
 pub const VISIBLE_W: u32 = 222;
 
-/// Port A pins.
+/// Port A pins. D/C on the OP-XY; [`Panel::set_dc_pin`] moves it.
 pub const PIN_DC: u32 = 5;
+/// D/C on the OP-1 Field.
+pub const PIN_DC_OP1F: u32 = 11;
 /// TE, an input to the Blackfin.
 pub const PIN_TE: u32 = 7;
 /// Reset (active low).
@@ -301,6 +304,8 @@ pub struct Panel {
     fer: [Option<u32>; 2],
     cpu_writes: u64,
     unrouted: u64,
+    /// Port A's D/C pin: the board's wiring, not state.
+    pin_dc: u32,
 }
 
 impl Default for Panel {
@@ -344,6 +349,7 @@ impl Panel {
             fer: [None; 2],
             cpu_writes: 0,
             unrouted: 0,
+            pin_dc: PIN_DC,
         };
         p.registers_to_default();
         p
@@ -352,6 +358,11 @@ impl Panel {
     /// The three bytes `RDDID` answers after its dummy byte.
     pub fn set_id(&mut self, id: [u8; 3]) {
         self.id = id;
+    }
+
+    /// Take D/C from port A's pin `n` ([`PIN_DC`] unless told).
+    pub fn set_dc_pin(&mut self, n: u32) {
+        self.pin_dc = n;
     }
 
     fn registers_to_default(&mut self) {
@@ -719,7 +730,7 @@ impl Panel {
             self.smc_dropped += bytes.len() as u64;
             return false;
         }
-        let dc = self.pin(PIN_DC);
+        let dc = self.pin(self.pin_dc);
         if dc && !self.in_reset && matches!(self.cmd, Some(0x2c | 0x3c)) {
             self.ram_run(bytes);
         } else {
@@ -787,7 +798,7 @@ impl Panel {
                         self.unrouted += 1;
                     } else {
                         let b = (self.pb as u8).reverse_bits();
-                        self.bus_write(self.pin(PIN_DC), b);
+                        self.bus_write(self.pin(self.pin_dc), b);
                     }
                 }
                 if fell(PIN_RD) && cs {

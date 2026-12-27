@@ -65,6 +65,8 @@ pub const M1_CLOCK_HZ: u64 = 1_000_000_000;
 /// Paths are resolved against the file's directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardFile {
+    /// `[board] device`: the unit, `"op-xy"` (the default) or `"op-1-field"`. The OS board only.
+    pub model: images::Model,
     /// `[images] regions`: the bootloader's region table (`addr<TAB>size<TAB>file<TAB>name`),
     /// loaded for a `_start` run as the reference's program holds them.
     pub regions: Option<PathBuf>,
@@ -281,6 +283,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "timing_overrides",
         ],
     ),
+    ("board", &["device"]),
     ("run", &["quantum_ns", "limit_ns"]),
     ("program", &["file", "base", "entry", "sp"]),
     ("trace", &["mmr", "functions", "events"]),
@@ -787,7 +790,13 @@ impl BoardFile {
         for p in &elf {
             elf_symbols.extend(elf::read(p).map_err(|e| format!("[names] elf: {e}"))?);
         }
+        let model = match (t.str("board", "device"), t.keys("board").is_empty()) {
+            (Some(s), _) => images::Model::parse(s).map_err(|e| format!("[board] device: {e}"))?,
+            (None, true) => images::Model::default(),
+            (None, false) => return Err("[board] device is a string, \"op-xy\"".to_string()),
+        };
         Ok(BoardFile {
+            model,
             elf,
             elf_symbols,
             report_only,

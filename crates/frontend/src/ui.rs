@@ -229,11 +229,16 @@ pub fn panel_w(ui: u32) -> u32 {
     PANEL_W * ui.max(1)
 }
 
+/// The screen's lit area in the drawing: the same in each unit's (`face`'s tests).
+fn lit() -> (f32, f32, f32, f32) {
+    face::face(images::Model::default()).lit()
+}
+
 /// The face's scale, device pixels per drawing unit, at which the display in its glass is
 /// drawn 1:1: one display pixel to one device pixel (480 over the lit area's width, 190
 /// units: 2.4).
 pub fn k_one() -> f32 {
-    UI_W as f32 / face::face().lit().2
+    UI_W as f32 / lit().2
 }
 
 /// The face's scale `k` (device pixels per drawing unit, as fits the window) brought down to
@@ -371,7 +376,7 @@ pub fn layout(g: &Geometry, size: (u32, u32)) -> Layout {
         face_wh.1
     }
     .min(height);
-    let (lx, ly, lw, lh) = face::face().lit();
+    let (lx, ly, lw, lh) = lit();
     // the lit area in whole pixels, rounded (at a snapped scale, `snap_k`, exactly the
     // display's size or twice or half it)
     let gx = (lx * k).round() as u32;
@@ -395,13 +400,13 @@ pub fn layout(g: &Geometry, size: (u32, u32)) -> Layout {
     }
 }
 
-/// What is at window position (`x`, `y`), device pixels, on the face.
-pub fn hit(l: &Layout, x: f32, y: f32) -> Option<Target> {
+/// What is at window position (`x`, `y`), device pixels, on `model`'s face.
+pub fn hit(l: &Layout, model: images::Model, x: f32, y: f32) -> Option<Target> {
     let (fx, fy) = (x - l.face_at.0 as f32, y - l.face_at.1 as f32);
     if fx < 0.0 || fy < 0.0 || fx >= l.face_wh.0 as f32 || fy >= l.face_wh.1 as f32 {
         return None;
     }
-    face::face().hit(fx / l.k, fy / l.k)
+    face::face(model).hit(fx / l.k, fy / l.k)
 }
 
 /// The window's title: the program, the platform and the board file's name. Nothing that
@@ -1271,7 +1276,6 @@ mod tests {
     use super::*;
 
     use crate::metrics::{CoreMetrics, Metrics, RegionUse, TranslatorFigures};
-    use crate::platform::LEDS;
     use crate::view::screen_size;
 
     fn overlap(a: Rect, b: Rect) -> bool {
@@ -1383,7 +1387,7 @@ mod tests {
                     assert!(p.3 >= PANEL_MIN_H * ui * d, "{why}");
                 }
                 // the display inside the face's lit area (to the pixel it is rounded to)
-                let (lx, ly, lw, lh) = face::face().lit();
+                let (lx, ly, lw, lh) = lit();
                 let s = l.screen;
                 assert!(s.0 as f32 >= l.face_at.0 as f32 + lx * l.k - 0.5, "{why}");
                 assert!(s.1 as f32 >= ly * l.k - 0.5, "{why}");
@@ -1609,7 +1613,7 @@ mod tests {
                             // a click on the enlarged picture reaches nothing
                             let (cx, cy) = (r.0 as f32 + r.2 as f32 / 2.0, r.1 as f32 + 1.0);
                             if r.1 >= l.face_wh.1 {
-                                assert_eq!(hit(&l, cx, cy), None, "{why}");
+                                assert_eq!(hit(&l, images::Model::OpXy, cx, cy), None, "{why}");
                             }
                         }
                     }
@@ -1639,6 +1643,14 @@ mod tests {
     /// face's scale is snapped in device pixels, so it is not the same in points at each).
     #[test]
     fn hits_through_the_window() {
+        for model in images::Model::ALL {
+            hits_on(model);
+        }
+    }
+
+    fn hits_on(model: images::Model) {
+        let (face, keys) = (face::face(model), crate::keymap::keys(model));
+        let hit = |l: &Layout, x: f32, y: f32| hit(l, model, x, y);
         for (size, panel) in [
             ((1496, 900), true),
             ((1000, 364), false),
@@ -1650,12 +1662,9 @@ mod tests {
                 let l = layout(&land(1, d, panel), px(size, d));
                 let at =
                     |x: f32, y: f32| (l.face_at.0 as f32 + x * l.k, l.face_at.1 as f32 + y * l.k);
-                for i in 0..LEDS {
-                    let want = match face::encoder_of(i as u8) {
-                        Some(n) => Target::Encoder(n),
-                        None => Target::Key(i as u8),
-                    };
-                    let ((cx, cy), _) = face::face().key_centre(i);
+                for i in 0..keys.count {
+                    let want = keys.encoder_of(i).map_or(Target::Key(i), Target::Encoder);
+                    let ((cx, cy), _) = face.key_centre(usize::from(i));
                     let (x, y) = at(cx, cy);
                     assert_eq!(hit(&l, x, y), Some(want), "key {i} {size:?} d {d}");
                     let off = 3.0 * d as f32;
@@ -1664,7 +1673,7 @@ mod tests {
                     let (px_, py_) = l.from_points((x / d as f32, y / d as f32));
                     assert_eq!(hit(&l, px_, py_), Some(want));
                 }
-                let (vx, vy) = face::face().volume_centre();
+                let (vx, vy) = face.volume_centre();
                 let v = at(vx, vy);
                 assert_eq!(hit(&l, v.0, v.1), Some(Target::Volume));
                 if let Some(p) = l.panel {
@@ -1952,12 +1961,12 @@ mod tests {
 
     #[test]
     fn help_follows_the_map() {
-        let h = help_lines(&KeyMap::default_map());
+        let h = help_lines(&KeyMap::default_map(images::Model::OpXy));
         assert!(h.iter().any(|l| l == "Encoder 1 keys: UP/DOWN"), "{h:?}");
         assert!(h.iter().any(|l| l.contains("notes 53-76")));
         assert!(h.iter().any(|l| l.contains("turns encoder 1")));
         assert!(h.iter().any(|l| l.starts_with("Ctrl+Z")));
-        let mut m = KeyMap::default_map();
+        let mut m = KeyMap::default_map(images::Model::OpXy);
         m.wheel_encoder = 0;
         m.midi_note_base = None;
         let h = help_lines(&m);
@@ -2066,7 +2075,7 @@ mod tests {
         assert_eq!(hotkey("S"), Some(Hotkey::SaveSnapshot));
         assert_eq!(hotkey("R"), Some(Hotkey::ToggleRecord));
         assert_eq!(hotkey("Escape"), None);
-        assert!(!help_lines(&KeyMap::default_map())
+        assert!(!help_lines(&KeyMap::default_map(images::Model::OpXy))
             .iter()
             .any(|l| l.contains("Escape  quit") || l.contains("or Escape")));
     }
@@ -2133,7 +2142,7 @@ mod tests {
         };
         let mut e = crate::keyedit::KeyEditor::default();
         e.set_on(true);
-        let keys = e.sections(&KeyMap::default_map(), "/c/keymap.txt");
+        let keys = e.sections(&KeyMap::default_map(images::Model::OpXy), "/c/keymap.txt");
         let rows = control_rows(None, None, true, None);
         let ctx = Context {
             more: More {

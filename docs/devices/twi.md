@@ -84,3 +84,13 @@ as the ADI ISR does; the 32-bit codec write; an absent device's NAK; the byte ti
 `CLKDIV`; `the_class_d_interrupt_line_follows_its_registers`,
 `a_class_d_snapshot_from_before_the_lines_loads`; `dcnt_counts_down_as_bytes_transfer`,
 `dcnt_rewritten_mid_transfer_counts_the_remaining_bytes`).
+
+## The OP-1 Field's bus
+
+`Twi::with_op1f_devices`: the codec, the class-D amplifier and the `Cs43131` of the OP-XY, and
+
+- `0x11`, an FM receiver and transmitter with the command set of the Si47xx family
+  (`devices::fm`; Skyworks AN332). Each command completes at once, properties keep their values, and
+  the interrupt output (PA2, active low) follows the enabled conditions. No station is ever
+  received: the signal figures read 0 and a seek ends where it started.
+- `0x10`, an authentication chip for Apple hosts: only the identification its driver checks.

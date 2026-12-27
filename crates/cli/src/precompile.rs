@@ -9,7 +9,7 @@
 //! needed), and then each core's translator translates what it found and what that code leads to,
 //! without executing it (`cpu_bf::translate::Translator::precompile`).
 
-use board::os::{board_from_file, Observers, MASTER, SLAVE};
+use board::os::{board_from_file, Observers};
 use board::{BoardFile, Tier};
 use cpu_api::Cpu;
 use cpu_bf::translate::{codecache, PrecompileReport, Translator};
@@ -194,7 +194,7 @@ pub fn execute_with(
     let mut b = board_from_file(&file, core("master"), core("slave"), obs)?;
     // What the run to the mark compiles is written by each core's completed translation (or the
     // drop after it), never by a pass cut short: the stores are held until then.
-    for id in [MASTER, SLAVE] {
+    for &id in b.cores() {
         b.machine().with_core(id, |cpu, _| {
             if let Some(t) = translator(cpu) {
                 t.hold_code_cache(true);
@@ -229,10 +229,7 @@ pub fn execute_with(
     let ran = t0.elapsed();
     let now = b.machine().now_ns();
     let mut parts = Vec::new();
-    for (core, (id, role)) in [(MASTER, "master"), (SLAVE, "slave")]
-        .into_iter()
-        .enumerate()
-    {
+    for (core, (&id, role)) in b.cores().iter().zip(["master", "slave"]).enumerate() {
         let mut tell = |report: &PrecompileReport| {
             if let Some(f) = progress.as_deref_mut() {
                 f(Progress::Translate {

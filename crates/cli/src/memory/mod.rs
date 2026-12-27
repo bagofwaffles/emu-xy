@@ -15,7 +15,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-use board::os::{board_from_file, End, Observers, OsBoard, MASTER, SLAVE};
+use board::os::{board_from_file, End, Observers, OsBoard};
 use board::{BoardFile, Tier};
 use cpu_api::Cpu;
 use cpu_bf::interp::Interp;
@@ -330,13 +330,13 @@ fn window(
     b.restore_any(&start.0).map_err(|e| e.to_string())?;
     send(&mut b, events)?;
     let began = b.machine().now_ns();
-    let ids = [MASTER, SLAVE];
+    let ids = b.cores();
     let ranges: Vec<_> = assumed
         .iter()
         .map(|x| (x.start, x.end, x.to.place()))
         .collect();
     let (l2, data, code) = likes(map);
-    for id in ids {
+    for &id in ids {
         let assume = if ranges.is_empty() {
             None
         } else {
@@ -355,7 +355,7 @@ fn window(
     run_to(&mut b, start.1)?;
     let from_ns = b.machine().now_ns();
     let mut at = [0; 2];
-    for (k, id) in ids.into_iter().enumerate() {
+    for (k, &id) in ids.iter().enumerate() {
         at[k] = b.machine().core_cycles(id);
         b.machine().with_core(id, |cpu, _| {
             if let Some(t) = interp(cpu).and_then(Interp::timing_mut) {
@@ -366,7 +366,7 @@ fn window(
     run_to(&mut b, start.1 + a.ms * 1_000_000)?;
     let to_ns = b.machine().now_ns();
     let mut cores = Vec::new();
-    for (k, (id, name)) in ids.into_iter().zip(["master", "slave"]).enumerate() {
+    for (k, (&id, name)) in ids.iter().zip(["master", "slave"]).enumerate() {
         let window = b.machine().core_cycles(id) - at[k];
         let run = b.machine().with_core(id, |cpu, bus| {
             let i = interp(cpu)?;

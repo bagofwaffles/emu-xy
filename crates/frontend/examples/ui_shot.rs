@@ -32,7 +32,7 @@ use eframe::egui;
 use frontend::face::FaceState;
 use frontend::fake::FakePlatform;
 use frontend::gui::{self, face_view, face_view::FaceView, window, window::Tab};
-use frontend::keymap::{KeyMap, KEYS};
+use frontend::keymap::KeyMap;
 use frontend::metrics::{self, CoreMetrics, Metrics, Monitor, Place, RegionUse, TranslatorFigures};
 use frontend::os::{load_board_file, OsPlatform};
 use frontend::platform::{Platform, LEDS};
@@ -329,6 +329,7 @@ fn main() {
         },
     );
     let leds = published.leds;
+    let model = published.status.model;
     // the meter over what the run published last
     let mut meter = frontend::meter::MeterView::new();
     meter.add(published.meter.clone());
@@ -352,19 +353,24 @@ fn main() {
         meter.refresh(0.0);
     }
     let mut pressed = [false; LEDS];
-    pressed[0x21] = true;
-    let map = KeyMap::default_map();
-    let legend: Vec<String> = (0..KEYS)
+    let map = KeyMap::default_map(model);
+    pressed[usize::from(map.keys().notes[7])] = true; // C4
+    let legend: Vec<String> = (0..map.keys().count)
         .map(|k| map.key_labels(k).into_iter().next().unwrap_or_default())
         .collect();
     // --keys: the key editor on, PLAY selected (as a click on it selects it)
     let keys_on = args.iter().any(|a| a == "--keys");
-    let mut editor = frontend::keyedit::KeyEditor::default();
+    let mut editor = frontend::keyedit::KeyEditor {
+        model,
+        ..Default::default()
+    };
     if keys_on {
         editor.set_on(true);
-        editor.select(frontend::keymap::Bind::Key(0x33));
+        let play = map.keys().labels.iter().position(|l| *l == "PLAY");
+        editor.select(frontend::keymap::Bind::Key(play.unwrap_or(0) as u8));
     }
     let fs = FaceState {
+        model,
         leds: &leds,
         blink_on: true,
         pressed: &pressed,

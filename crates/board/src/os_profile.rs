@@ -212,7 +212,7 @@ impl Profiler {
     }
 
     fn sample(&mut self, m: &Machine, n: u64) {
-        for i in 0..2usize {
+        for i in 0..m.core_count() {
             let id = CoreId(i as u8);
             let executed = m.stats().executed.get(i).copied().unwrap_or(0);
             let key = match m.core_state(id) {
@@ -240,6 +240,10 @@ impl Profiler {
         for (i, core) in ["master", "slave"].iter().enumerate() {
             let c = &self.counts[i];
             let total: u64 = c.values().sum();
+            if i > 0 && total == 0 {
+                // a unit with one core
+                break;
+            }
             let pct = |n: u64| {
                 if total == 0 {
                     0.0

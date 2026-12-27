@@ -34,6 +34,15 @@ emu-xy-gui --board my-board.toml
 emu-xy run my-board.toml --out out
 ```
 
+## Unit
+
+A board file runs an OP-XY. For OP-1 Field firmware, add:
+
+```toml
+[board]
+device = "op-1-field"
+```
+
 ## Boot source
 
 Set one of these keys in `[images]`:

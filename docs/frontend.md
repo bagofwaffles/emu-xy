@@ -1,10 +1,11 @@
 # The emulator window (`emu-xy-gui`)
 
-`crates/frontend` is the OP-XY emulator's window and a debugging platform for firmware work:
-a clickable device face drawn from the project's own drawing of the OP-XY with the display in it (a
-key per OP-XY key with its LED, the four encoders, the volume knob), a debug panel beside it
+`crates/frontend` is the emulator's window and a debugging platform for firmware work, for the
+OP-XY and the OP-1 Field (["The OP-1 Field"](#the-op-1-field)): a clickable device face drawn
+from the project's own drawing of the unit with the display in it (its keys with their LEDs, the
+four encoders, the volume knob), a debug panel beside it
 with live monitors (run, audio, display, CPU, memory, I/O, translator, watches), the host
-keyboard, mouse and MIDI as OP-XY keys, encoders and controls, and the DAC to the host's audio
+keyboard, mouse and MIDI as the unit's keys, encoders and controls, and the DAC to the host's audio
 device. It drives a `Platform` (`crates/frontend/src/platform.rs`):
 
 - `--board <toml>`: the OS board (`OsPlatform`, `crates/frontend/src/os.rs`, over `board::os`
@@ -74,22 +75,25 @@ category last looked at, and on Setup while nothing is set up.
 - **Firmware.** **Import…** or **Replace…** takes a firmware folder (one holding
   `blackfin/bin/os.ldr` and `blackfin/content/`, as a firmware package unpacks; picking its
   `blackfin` folder works too) and copies `blackfin/bin/`, `blackfin/content/` and the version
-  files into `firmware/<version>/` on a helper thread, with its progress in the row. The last
-  import is the one run.
+  files into `firmware/<version>/` (an OP-1 Field's into `firmware/op-1-field-<version>/`) on a
+  helper thread, with its progress in the row. The last import is the one run, on the unit its OS
+  is for (`setup::firmware_model`: every version of the OP-XY's OS names the `OP-XY`, no version
+  of the OP-1 Field's does).
 - **Start the unit with** one of four, the one that runs marked: **waffle-boot** (the default;
   **Download** or **Check for update** fetches the latest release, `cli::fetch`, only on the
   click), the **firmware's own bootloader** (the imported `blackfin/bin/bootloader.ldr`), a
   **bootloader file** or a **flash dump from a unit** (**Choose…**; picking the row while it has
   no file, or its file is gone, asks for one). Each row says what it has or needs.
   [board.md](board.md), "Boot source", has what each boots.
-- **Restart now** writes `board.toml` in the per-user folder from the choices, ends the emulator
+- **Restart now** writes `board.toml` (for an OP-1 Field `board-op-1-field.toml`, so that each
+  unit keeps its own storage) in the per-user folder from the choices, ends the emulator
   process as a quit does (waiting up to 30 s) and starts a new one on it. With the emulator on a
   thread of the window's process (`--single-process`, and always on Windows) it stops that thread
   and starts a new one, with the window's audio device unless the sound or its delay changed
   (`Gui::restart_thread`); `--scenario` is not applied again then. A window attached to a
   `--listen` emulator does not restart it.
 
-Without `--board` (or `--fake`) the window runs that `board.toml`, written again from `setup.txt`
+Without `--board` (or `--fake`) the window runs that board file, written again from `setup.txt`
 at each start. **The first run**: until the setup is complete the window runs the test pattern
 with the Settings tab open on Setup, whose page starts with two steps: get the firmware (**Choose
 folder…**; the firmware is the user's own, none is included), and start the unit (**Download and
@@ -162,7 +166,7 @@ ports are open is not seen.
 
 `--usb-midi` (with `--board`) plugs the USB host into the OS board (`[usb] host = true` added
 to the board file if it has none; [devices/usb.md](devices/usb.md)) and opens two virtual MIDI ports
-named `OP-XY (emu)`, one in and one out (midir `create_virtual`: CoreMIDI on macOS, ALSA or
+named `OP-XY (emu)` (or `OP-1 Field (emu)`), one in and one out (midir `create_virtual`: CoreMIDI on macOS, ALSA or
 JACK on Linux; not on Windows, where the window says why and runs with the host but no ports). What a DAW sends to the
 port goes to the OS over USB-MIDI bulk OUT; what the OS sends on bulk IN comes out of the port
 (`crates/frontend/src/usb_midi.rs` gathers SysEx). The direct path (`--midi-in`, MIDI to keys)
@@ -561,10 +565,11 @@ the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`)
 
 ### Assets
 
-- **The device drawing** `crates/frontend/assets/op-xy.svg` is the project's own drawing of
-  the OP-XY, embedded with `include_str!`. It is ours to use: no photograph, render or font
-  file of the device is in it.
-  It has no text: the marks on the keys and the device's `XY` and `OP` marks are shapes.
+- **The device drawings** `crates/frontend/assets/op-xy.svg` and `op-1-field.svg` are the
+  project's own drawings of the units, embedded with `include_str!`. They are ours to use: no
+  photograph, render or font file of a device is in them.
+  They have no text: the marks on the keys and the devices' own marks (`XY` and `OP`, `OP–1` and
+  `field`) are shapes.
 - **Text** is Inter (SIL Open Font License 1.1, `crates/frontend/fonts/`, Regular only). In the
   window's egui text (menus, panel, status bar) egui shapes with the default OpenType features
   only, so the features the panel wants are given the tags of default ones Inter does not have
@@ -580,7 +585,8 @@ the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`)
   `fontdue` by glyph index (`crates/frontend/src/text.rs`) with sRGB blending. Text in a
   drawing keeps its size, `text-anchor`, `letter-spacing` and italic (a 12° shear);
   weights 500 and 600 are thickened slightly, 300 is drawn as Regular.
-- The goldens [`ui/golden/`](ui/golden/) `face-s1.png` and `face-s2.png` are the face as this
+- The goldens [`ui/golden/`](ui/golden/) `face-s1.png`, `face-s2.png` and
+  `face-op-1-field-s1.png` are the faces as this
   renderer draws it (our drawing; `EMU_XY_BLESS=1 cargo test -p frontend golden` rewrites them).
 
 ### The face
@@ -617,6 +623,24 @@ The keys are where the drawing has them; which OP-XY key each drawn key is comes
 firmware's key-test grid (`face::KEY_IDS`, `face::BOXES`). A click
 within 26 drawing units of a key's centre presses it (31 for an encoder's dish), so every cap
 and most of its tile is the key.
+
+### The OP-1 Field
+
+The emulator says which unit it runs (`Platform::model`, `runner::Status::model`), and the window
+shows that unit's face and uses its keys, also when it changes while the window is open (a
+firmware for the other unit was imported, or `--attach` found one). Both drawings have the same
+size and the same lit area, so the layout is one. What differs:
+
+- 58 keys with their own indices (`face::OP1F_KEY_IDS`, `keymap::keys`), found by pressing each in
+  the OS and by the notes they play. The white keys are long: a cap is a rounded rectangle, and
+  the whole of it is the key.
+- The keys have no LEDs. The bar at the right of the case is drawn (the drawing's group `level`): 14
+  LEDs from the bottom, 10 white and 4 red, each as bright as its level
+  ([devices/psoc.md](devices/psoc.md), "The OP-1 Field"). The RGB status LED is not drawn: it is
+  on the side by the power button, not visible from above.
+- The face is light, so a held key's ring is orange and the key editor's is blue.
+- Its keys are saved in a key map of its own ("The key editor").
+- It has one core, which the CPU monitor, the Memory monitor and the debugger show as `master`.
 
 ### The panel
 
@@ -1454,6 +1478,13 @@ The rest, grouped:
 | MIDI notes 53–76 | F3–E5 (60 = C4); other notes are dropped | the OP-XY's own two octaves |
 | MIDI CC 70–78 | controls 5–13 (0–127 scaled over each control's range) | one CC per control |
 
+On the OP-1 Field the same computer keys do the same things where it has them: the piano, `1`–`8`
+(its keys 1–8), F1–F4 (tape tracks 1–4), HELP, TMPO, SYN, DRUM, TAPE, MIX, SEQ, MIC, the transport,
+`<`, `>`, SHIFT, the encoders and their clicks, and COM on keypad 5. F5, F6 and F7 are lift, drop
+and split. F8–F12, `Q`–`I` and keypad 6 do nothing. MIDI notes 53–76 are its two octaves as well:
+the notes its OS sends for the keys at octave 0 (observed on USB MIDI; the first factory synth
+starts one octave down). Test: `keymap::tests::the_op1_fields_keys`.
+
 A laptop keyboard without a keypad has no key for the encoder clicks, USB and BAR by default
 (the mouse has them; the key editor binds any free key to them). Every key id has exactly one
 host key except SHIFT, on both Shift keys (test `default_table_covers_every_key_once`, which also
@@ -1496,7 +1527,8 @@ editor turns the key editor on (`crates/frontend/src/keyedit.rs`). While it is o
   and the wheel over the face does nothing. Ctrl hotkeys work as usual; the debugger (Ctrl+E)
   closes the editor and the editor closes the debugger.
 
-Every change is saved at once to the per-user key map file, `keymap.txt` in the mapping-file
+Every change is saved at once to the per-user key map file, `keymap.txt` (for the OP-1 Field,
+whose keys have other numbers, `keymap-op-1-field.txt` beside it) in the mapping-file
 format (`KeyMap::to_text`, `clear = true` and every entry, so it reads back to the same map;
 written to a temporary file and renamed): `~/Library/Application Support/emu-xy/keymap.txt` on
 macOS, `$XDG_CONFIG_HOME/emu-xy/keymap.txt` (or `~/.config/emu-xy/keymap.txt`) on Linux,
@@ -1789,14 +1821,10 @@ are red and white. Each value has two channels: bits 14–8 (A) are red and bits
 both at once show a pink white. The OS blinks LEDs itself; bit 15 never reaches the PSoC. The bar level
 and the RGB LED are other `0x40` sub-commands, not drawn yet.
 
-Why they are not drawn: they are `0x40` sub-commands other than 0 (a key LED) and 1 (all key
-LEDs off), 2 and 3, but which of them is the bar and which the RGB LED, and what their payload
-bytes mean (a level, a count of segments, three colour channels, their ranges), is not
-established. The PSoC model (`devices::psoc`) keeps only the last such message's raw bytes
-(`PsocOut::led_other`), and the `0x53 {channel, level}` and `0x51` messages it records are
-inferred brightness settings, not these outputs. Drawing them would mean guessing the payload
-format; they wait for it to be documented in the PSoC model (with its `// observed:` source),
-after which the face needs only a value to draw.
+The messages are known: `0x40 {2, n}` lights the first `n` of the bar's 14 LEDs and
+`0x40 {3, r, g, b}` sets the RGB LED ([devices/psoc.md](devices/psoc.md), "The OP-1 Field", which
+has the same bar and draws it). The PSoC model keeps only the last of the two
+(`PsocOut::led_other`), so the face of the OP-XY has no value to draw yet.
 
 ## Screen colour
 
@@ -1861,8 +1889,8 @@ These are in the board and device models, not in the window:
   signed 32-bit sample over 2^31) are placeholders;
 - controls 5–13 have no known physical names, and how `0x45` index 0 differs from 1–4 is not
   decoded (above);
-- the bar level and RGB LED are not drawn: their `0x40` payloads are not documented in the
-  PSoC model ("LEDs" above says what is known);
+- the bar level and RGB LED are not drawn on the OP-XY's face: the PSoC model keeps only the last
+  of their messages ("LEDs" above);
 - MIDI out from the guest: wired through `--usb-midi`, but the factory project has every
   track's MIDI channel off, so the OS sends no notes until one is set; clock out is off with
   `midi_clock` 1 ([devices/usb.md](devices/usb.md), "MIDI").

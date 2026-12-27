@@ -59,6 +59,12 @@ pub enum Op {
     F32ToFr16,
     /// `(long double)(float)R0`, binary32 to binary64, in R1:R0 ([`float::f32_to_f64`]).
     F32ToF64,
+    /// Q31 to float ([`float::fr32_to_f32`]).
+    Fr32ToF32,
+    /// Q15 to float ([`float::fr16_to_f32`]).
+    Fr16ToF32,
+    /// A float times `2^R1` to a 64-bit integer in R1:R0 ([`float::f32_to_i64_scaled`]).
+    F32ToI64Scaled,
     /// Dinkumware's `_FDtest(float *px)`: the class of `[R0]` in R0 ([`float::fdtest`]).
     FDtest,
     /// Dinkumware's `_FDnorm(unsigned short *ps)`: normalizes the zero-exponent float at `[R0]`
@@ -85,6 +91,8 @@ pub enum Op {
     Sinf,
     Asinf,
     Tanf,
+    /// The tangent of a Q31 fraction of a quarter turn, in Q31 ([`float::tan_fr32`]).
+    TanFr32,
     Sqrtf,
     // Integer support.
     I32Div,
@@ -97,6 +105,8 @@ pub enum Op {
     U64Divmod,
     I64Lshift,
     I64Mul,
+    /// The high 64 bits of the unsigned product of R1:R0 and R3:R2, in R1:R0.
+    U64MulHigh,
     U32Recip,
     /// The signed divide-by-invariant reciprocal of R0: multiplier in R0, shift in R1
     /// ([`i32_recip`]).
@@ -187,6 +197,14 @@ pub const ROUTINES: &[Routine] = &[
     // store (0x8fed230e) converts the parsed float with it for the `L` modifier only and stores
     // R0, R1 as the 8-byte long double; `l` and no modifier store R0.
     r(0x0402_0f84, "rom_f32_to_f64", 23, Op::F32ToF64),
+    // Q31 to float (proposed name rom_fr32_to_f32), read from its callers. observed: the OP-1
+    // Field OS 1.7.6's atan2f (0x11a0a41c) and asinf (0x11a0a304) work on a Q31 fraction and turn
+    // it back into the float they go on with; they get theirs from rom_f32_to_fr32.
+    r(0x0402_051c, "rom_fr32_to_f32", 0, Op::Fr32ToF32),
+    // Q15 to float (proposed name rom_fr16_to_f32), read from its callers. observed: the same
+    // OS's layout code passes a sign-extended int16 and scales the result by 1024.0 into Q10
+    // (44 sites); f32_to_fr16 (0x04021310) is its inverse.
+    r(0x0402_1bdc, "rom_fr16_to_f32", 0, Op::Fr16ToF32),
     // asinf, by a unit's results.
     // observed: `prism_screen_update` (0x8d525782) refracts with asin(n * sin(t - A)) + A,
     // n = 1.69 in R1 at the call; ROM order puts it before atan2f.
@@ -200,9 +218,18 @@ pub const ROUTINES: &[Routine] = &[
     r(0x0401_1830, "rom_atanf", 27, Op::Atanf),
     r(0x0401_5188, "rom_cosf", 28, Op::Cosf),
     r(0x0401_6a40, "rom_expf", 29, Op::Expf),
+    // float * 2^R1 to a 64-bit integer (proposed name rom_f32_to_i64_scaled), read from its
+    // callers. observed: the OP-1 Field OS 1.7.6's sinf and cosf (0x11a0acdc, 0x11a0a5b8) pass
+    // |x| and 48 or 46, and subtract a multiple of pi held in Q48 or Q46 from R1:R0.
+    r(0x0401_7550, "rom_f32_to_i64_scaled", 0, Op::F32ToI64Scaled),
     r(0x0401_75a4, "rom_floorf", 30, Op::Floorf),
     r(0x0401_7760, "rom_fmodf", 31, Op::Fmodf),
     r(0x0401_7868, "rom_frexpf", 32, Op::Frexpf),
+    // The high half of a 64 x 64 unsigned multiply (proposed name rom_u64_mul_high), read from
+    // its callers. observed: the OP-1 Field OS 1.7.6's fixed-point square root (0x11a0af22) is
+    // Newton's y = y (3 - x y^2) / 2 with x in U0.64, y in U2.62 and 3 in Q4.60, which holds for
+    // this product and no other.
+    r(0x0401_a39c, "rom_u64_mul_high", 0, Op::U64MulHigh),
     r(0x0401_a450, "rom_log10f", 33, Op::Log10f),
     // The table's row says rom_powf, read off the ROM order (log10f < powf). Measured on a unit:
     // the natural logarithm of R0 alone (2.0 gives 0.693147, 10.0 gives 2.302585, with any R1).
@@ -215,6 +242,11 @@ pub const ROUTINES: &[Routine] = &[
     r(0x0401_adec, "rom_modff", 35, Op::Modff),
     r(0x0401_cfb8, "rom_sinf", 36, Op::Sinf),
     r(0x0401_d7e0, "rom_sqrtf", 37, Op::Sqrtf),
+    // tan of a Q31 fraction of a quarter turn (proposed name rom_tan_fr32), read from its
+    // caller. observed: the OP-1 Field OS 1.7.6's filter design (0x8f04b3b0) passes 2 f / fs, at
+    // most 0.5, and makes a second-order section's coefficients of the result K and K^2 as the
+    // bilinear transform does with K = tan(pi f / fs), which is 1 at that limit.
+    r(0x0401_d8e4, "rom_tan_fr32", 0, Op::TanFr32),
     // tanf, by a unit's results.
     // observed: `prism_screen_update` (0x8d525858) draws a ray with slope tan(angle) * 1024
     // (Q10, then y0 + (dx * slope) >> 10); ROM order puts it after sqrtf.
@@ -481,6 +513,10 @@ fn pure(op: Op, mut r: [u32; 4], i64_div_remainder: bool) -> Option<[u32; 4]> {
         Op::F32ToU32 => r[0] = float::f32_to_u32(a),
         Op::F32ToFr32 => r[0] = float::f32_to_fr32(a),
         Op::F32ToFr16 => r[0] = float::f32_to_fr16(a),
+        Op::Fr32ToF32 => r[0] = float::fr32_to_f32(a),
+        Op::Fr16ToF32 => r[0] = float::fr16_to_f32(a),
+        Op::F32ToI64Scaled => set64(&mut r, float::f32_to_i64_scaled(a, b)),
+        Op::TanFr32 => r[0] = float::tan_fr32(a),
         Op::Atan2f => r[0] = float::atan2f(a, b),
         Op::Atanf => r[0] = float::atanf(a),
         Op::Cosf => r[0] = float::cosf(a),
@@ -579,6 +615,7 @@ fn pure(op: Op, mut r: [u32; 4], i64_div_remainder: bool) -> Option<[u32; 4]> {
             set64(&mut r, q);
         }
         Op::I64Mul => set64(&mut r, a64.wrapping_mul(b64)),
+        Op::U64MulHigh => set64(&mut r, ((u128::from(a64) * u128::from(b64)) >> 64) as u64),
         Op::I32Recip => {
             let (m, s) = i32_recip(a);
             r[0] = m;
@@ -628,7 +665,7 @@ macro_rules! pure_services {
 }
 
 pure_services! {
-    F32Mul F32Div F32Add F32Sub I32ToF32 U32ToF32 U64ToF32 I64ToF32 F32ToI32 F32ToU32 F32ToFr32 F32ToFr16 Atan2f Atanf Cosf Expf Floorf Fmodf Log10f Logf F32ToF64 Sinf Asinf Tanf Sqrtf I32Div U32Div I32Mod U32Mod I32Divmod U32Divmod I64Divmod U64Divmod I64Lshift I64Mul I32Recip U32Recip I64Ashift
+    F32Mul F32Div F32Add F32Sub I32ToF32 U32ToF32 U64ToF32 I64ToF32 F32ToI32 F32ToU32 F32ToFr32 F32ToFr16 Fr32ToF32 Fr16ToF32 F32ToI64Scaled TanFr32 Atan2f Atanf Cosf Expf Floorf Fmodf Log10f Logf F32ToF64 Sinf Asinf Tanf Sqrtf I32Div U32Div I32Mod U32Mod I32Divmod U32Divmod I64Divmod U64Divmod I64Lshift I64Mul U64MulHigh I32Recip U32Recip I64Ashift
 }
 
 #[inline(always)]

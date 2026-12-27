@@ -97,6 +97,10 @@ fn unsupported<P: Platform + ?Sized>(p: &P, what: &str) -> PlatformError {
 pub trait Platform {
     /// A short name for the status line.
     fn name(&self) -> String;
+    /// The unit it is: its face, keys and lights. Default: the OP-XY.
+    fn model(&self) -> images::Model {
+        images::Model::OpXy
+    }
     /// Guest time, ns since power-on (the machine's timeline).
     fn guest_ns(&self) -> u64;
     /// Run about `ns` of guest time. The platform may stop early (a halt, a breakpoint); the
@@ -114,7 +118,8 @@ pub trait Platform {
             te,
         )
     }
-    /// The 72 LED values as `led_set` sent them (bit 15: blink; `devices::psoc`).
+    /// The 72 LED values as `led_set` sent them (bit 15: blink; `devices::psoc`); on the OP-1
+    /// Field its LED bar and status LED (`devices::psoc::BAR`).
     fn leds(&self) -> [u16; LEDS];
     /// Power mode and battery.
     fn power(&self) -> Power;

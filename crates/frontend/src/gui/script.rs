@@ -954,7 +954,7 @@ mod tests {
     /// keypad's asterisk, which egui has none for).
     #[test]
     fn the_keys_have_both_names() {
-        for name in KeyMap::default_map().host.keys() {
+        for name in KeyMap::default_map(images::Model::OpXy).host.keys() {
             let k = hostkeys::named(name).unwrap_or_else(|| panic!("{name}"));
             assert!(egui_key(k).is_some() || k == "NumPadAsterisk", "{name}");
         }

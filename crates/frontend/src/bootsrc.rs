@@ -246,6 +246,8 @@ pub struct StartWith {
 /// What the disk says about the choices ([`Desk::refresh`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Facts {
+    /// The unit the firmware is for.
+    model: images::Model,
     version: Option<String>,
     os: bool,
     /// What the firmware lacks that the unit can start without.
@@ -338,6 +340,7 @@ impl Desk {
         let fw = self.saved.firmware.as_deref();
         let there = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| p.is_file());
         self.facts = Facts {
+            model: fw.map(setup::firmware_model).unwrap_or_default(),
             warning: self
                 .saved
                 .firmware
@@ -443,6 +446,11 @@ impl Desk {
         self.saved.firmware.as_ref()?;
         let v = self.facts.version.clone();
         Some((v.unwrap_or_else(|| "imported".into()), self.facts.os))
+    }
+
+    /// The unit the imported firmware is for (the OP-XY without one).
+    pub fn model(&self) -> images::Model {
+        self.facts.model
     }
 
     /// The firmware's version as part of a sentence.
@@ -617,8 +625,8 @@ impl Desk {
                 }
                 (_, Some((_, false))) => self.firmware_line(im),
                 (_, None) => Line::ok(format!(
-                    "emu-xy runs your own OP-XY firmware; none comes with it. Choose the folder \
-                     a firmware package unpacks to (it holds {}): it is copied into emu-xy's \
+                    "emu-xy runs your own OP-XY or OP-1 Field firmware; none comes with it. \
+                     Choose the folder a firmware package unpacks to (it holds {}): it is copied into emu-xy's \
                      folder",
                     setup::FIRMWARE_LAYOUT
                 )),

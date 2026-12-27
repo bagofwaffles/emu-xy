@@ -18,11 +18,13 @@
 //! The stream is padded with an IGNORE block to `0x86C0` bytes and four of its bytes set so that
 //! the CRC-32 over `[0, 0x86C0)` is `0xF3C93780`: the length and CRC by which a bootloader
 //! following waffle-boot's device rule (its specification, S-18.003) tells an OP-XY's first
-//! stage from an OP-1 Field's. The padding is otherwise zero; nothing of a unit's first stage is
+//! stage from an OP-1 Field's, which is `0x8600` bytes with the CRC-32 `0x49267EB8`
+//! ([`ldr_for`]). The padding is otherwise zero; nothing of a unit's first stage is
 //! in it.
 
 use crate::crc32;
 use crate::ldr::{flags, BlockHeader, HEADER_LEN};
+use crate::model::Model;
 
 /// Where the code is loaded and started: L1 instruction SRAM.
 pub const LOAD_ADDR: u32 = 0x11a0_0000;
@@ -30,6 +32,9 @@ pub const LOAD_ADDR: u32 = 0x11a0_0000;
 pub const LEN: usize = 0x86C0;
 /// The CRC-32 of the stream.
 pub const CRC: u32 = 0xF3C9_3780;
+/// The OP-1 Field's length and CRC-32.
+pub const LEN_OP1F: usize = 0x8600;
+pub const CRC_OP1F: u32 = 0x4926_7EB8;
 
 /// The code, assembled with GNU as for `bfin-elf` from the listing beside each line.
 #[rustfmt::skip]
@@ -67,10 +72,19 @@ fn header(flag_bits: u16, addr: u32, count: u32, arg: u32) -> [u8; HEADER_LEN] {
     .encode()
 }
 
-/// The first stage's LDR stream, [`LEN`] bytes.
+/// The OP-XY's first stage's LDR stream, [`LEN`] bytes.
 pub fn ldr() -> Vec<u8> {
-    let final_at = LEN - HEADER_LEN;
-    let mut out = Vec::with_capacity(LEN);
+    ldr_for(Model::OpXy)
+}
+
+/// `model`'s first stage: the same code, the length and CRC-32 that name the model.
+pub fn ldr_for(model: Model) -> Vec<u8> {
+    let (len, crc) = match model {
+        Model::OpXy => (LEN, CRC),
+        Model::Op1Field => (LEN_OP1F, CRC_OP1F),
+    };
+    let final_at = len - HEADER_LEN;
+    let mut out = Vec::with_capacity(len);
     // FIRST: its argument is the offset to the DXE's last block, the FINAL one.
     out.extend(header(
         flags::FIRST | flags::IGNORE,
@@ -84,9 +98,9 @@ pub fn ldr() -> Vec<u8> {
     out.extend(header(flags::IGNORE, LOAD_ADDR, pad as u32, 0));
     out.resize(final_at, 0);
     out.extend(header(flags::FINAL, LOAD_ADDR, 0, 0));
-    // The last four padding bytes, just before the FINAL header, take the CRC to `CRC`.
+    // The last four padding bytes, just before the FINAL header, take the CRC to `crc`.
     let at = final_at - 4;
-    let fix = forge(crc32::crc32(&out[..at]), &out[at + 4..], CRC);
+    let fix = forge(crc32::crc32(&out[..at]), &out[at + 4..], crc);
     out[at..at + 4].copy_from_slice(&fix.to_le_bytes());
     out
 }
@@ -148,6 +162,11 @@ mod tests {
         let n = u32::from_le_bytes(s[12..16].try_into().unwrap()) as usize + 16;
         assert_eq!(n, LEN);
         assert_eq!(crc32::crc32(&s[..n]), CRC);
+        let s = ldr_for(Model::Op1Field);
+        let n = u32::from_le_bytes(s[12..16].try_into().unwrap()) as usize + 16;
+        assert_eq!((n, s.len()), (LEN_OP1F, LEN_OP1F));
+        assert_eq!(crc32::crc32(&s), CRC_OP1F);
+        assert_eq!(Ldr::parse_stream(&s, 0).unwrap().1, LEN_OP1F);
     }
 
     #[test]

@@ -214,6 +214,27 @@ pub fn f32_to_fr32(a: u32) -> u32 {
     to_fixed(a, 31, i32::MAX)
 }
 
+/// `0x0402051c` (proposed `rom_fr32_to_f32`): `x / 2^31` of a Q31 fraction, rounded to nearest
+/// even as the measured integer conversions are; not measured.
+pub fn fr32_to_f32(a: u32) -> u32 {
+    ((f64::from(a as i32) * pow2(-31)) as f32).to_bits()
+}
+
+/// `0x04021bdc` (proposed `rom_fr16_to_f32`): `x / 2^15` of a sign-extended Q15 fraction, exact
+/// for every one; not measured. An argument outside Q15 is read by its low half, assumed.
+pub fn fr16_to_f32(a: u32) -> u32 {
+    (f32::from(a as i16) / 32768.0).to_bits()
+}
+
+/// `0x04017550` (proposed `rom_f32_to_i64_scaled`): `x * 2^n` truncated toward zero and saturated
+/// to a signed 64-bit integer; not measured. The arguments the OS passes come out exact down to
+/// 2^-23 or so, and saturation and a NaN (0) are assumed.
+pub fn f32_to_i64_scaled(a: u32, n: u32) -> u64 {
+    // Within +-400 the product is exact and beyond it the result is the same.
+    let n = (n as i32).clamp(-400, 400);
+    (f64::from(f(a)) * pow2(n)) as i64 as u64
+}
+
 /// `rom_f32_cmp_040217fc`: `a < b` (false when either is NaN).
 pub fn lt(a: u32, b: u32) -> bool {
     f(a) < f(b)
@@ -623,6 +644,21 @@ pub fn tanf(a: u32) -> u32 {
     bits(v as f32)
 }
 
+/// `0x0401d8e4` (proposed `rom_tan_fr32`): `tan(x pi / 2)` of a Q31 fraction, in Q31, rounded to
+/// nearest. It is 1 at x = 0.5, where the result saturates; past it saturation is assumed. Not
+/// measured.
+pub fn tan_fr32(a: u32) -> u32 {
+    let x = f64::from(a as i32) * pow2(-31);
+    let v = if x.abs() >= 0.5 {
+        x.signum()
+    } else {
+        let r = x * PI_2;
+        sin64(r) / cos64(r)
+    };
+    // `as` saturates.
+    (v * pow2(31)).round() as i32 as u32
+}
+
 /// `asinf`: `atan(x / sqrt(1 - x^2))`; NaN outside [-1, 1] (C99 7.12.4.2 domain error).
 pub fn asinf(a: u32) -> u32 {
     let x = f(a);
@@ -779,6 +815,37 @@ mod tests {
         // atan(1) via the reduction is pi/4.
         assert!((atan01(1.0) - PI_4).abs() < 1e-16);
         assert!((atan_small(0.1) - 0.099_668_652_491_162_04).abs() < 1e-17);
+    }
+
+    #[test]
+    fn fixed_point_conversions() {
+        assert_eq!(f(fr32_to_f32(0x4000_0000)), 0.5);
+        assert_eq!(f(fr32_to_f32(0x8000_0000)), -1.0);
+        assert_eq!(f(fr32_to_f32(0x7fff_ffff)), 1.0);
+        assert_eq!(f(fr16_to_f32(0xffff_8000)), -1.0);
+        assert_eq!(f(fr16_to_f32(0x2000)), 0.25);
+        // Back and forth is the identity on all of Q15.
+        for v in i16::MIN..=i16::MAX {
+            let v = v as i32 as u32;
+            assert_eq!(f32_to_fr16(fr16_to_f32(v)), v);
+        }
+        assert_eq!(f32_to_i64_scaled(1.5f32.to_bits(), 48), 3 << 47);
+        assert_eq!(f32_to_i64_scaled((-1.5f32).to_bits(), 1), (-3i64) as u64);
+        assert_eq!(f32_to_i64_scaled(7.0f32.to_bits(), -1i32 as u32), 3);
+        assert_eq!(f32_to_i64_scaled(1.0f32.to_bits(), 63), i64::MAX as u64);
+    }
+
+    #[test]
+    fn tangent_of_a_fraction() {
+        let q31 = |v: f64| (v * 2f64.powi(31)) as i32 as u32;
+        assert_eq!(tan_fr32(0), 0);
+        assert_eq!(tan_fr32(q31(0.5)), i32::MAX as u32);
+        assert_eq!(tan_fr32(q31(-0.5)), i32::MIN as u32);
+        for x in [0.001, 0.125, 0.3, 0.499] {
+            let t = f64::from(tan_fr32(q31(x)) as i32) / 2f64.powi(31);
+            assert!((t - (x * PI_2).tan()).abs() < 2e-9, "{x} {t}");
+            assert_eq!(tan_fr32(q31(-x)), tan_fr32(q31(x)).wrapping_neg());
+        }
     }
 
     #[test]

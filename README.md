@@ -1,6 +1,6 @@
 # emu-xy
 
-emu-xy is an emulator for the teenage engineering OP-XY. It runs the OP-XY operating system on a Mac or a PC, with the two ADSP-BF703 (Blackfin+) processors and the hardware around them.
+emu-xy is an emulator for the teenage engineering OP-XY and OP-1 Field. It runs the operating system of the unit on a Mac or a PC, with the ADSP-BF703 (Blackfin+) processors (two in the OP-XY, one in the OP-1 Field) and the hardware around them.
 
 ![The emu-xy window: the device with the OS on its display, and the monitors below it](docs/ui/window.png)
 
@@ -12,12 +12,12 @@ emu-xy is an emulator for the teenage engineering OP-XY. It runs the OP-XY opera
 - **Debug firmware.** Set breakpoints and watchpoints, step both processors, go back in time, or attach GDB.
 - **Automate it.** The command-line runner runs the same machine without a window, from an input script.
 
-Many of the hardware models follow measurements from a real OP-XY. [How It Works](https://github.com/bagofwaffles/emu-xy/wiki/How-It-Works) gives the details.
+Many of the hardware models follow measurements from a real OP-XY. The OP-1 Field support is newer: it follows the OP-1 Field firmware, and nothing in it has been measured on a real OP-1 Field. [How It Works](https://github.com/bagofwaffles/emu-xy/wiki/How-It-Works) gives the details.
 
 ## You need
 
 - A Mac with Apple silicon and macOS 11 or later, or a PC with 64-bit Windows 10 or later. The project has not tested the Windows program on a real PC yet.
-- Your own copy of the OP-XY firmware, unpacked in a folder.
+- Your own copy of the OP-XY or OP-1 Field firmware, unpacked in a folder.
 
 > **No firmware is included.** This repository and its releases contain no firmware, flash dumps, ROM images or factory content. emu-xy loads them from the files that you supply.
 
@@ -57,4 +57,4 @@ The programs are in `target/release/`. [Building](docs/building.md) has the deta
 
 emu-xy has the [MIT license](LICENSE).
 
-This is an independent project. It is not affiliated with, endorsed by or supported by teenage engineering. OP-XY and teenage engineering are names of their owner. This project uses them only to say what the emulator runs.
+This is an independent project. It is not affiliated with, endorsed by or supported by teenage engineering. OP-XY, OP-1 Field and teenage engineering are names of their owner. This project uses them only to say what the emulator runs.

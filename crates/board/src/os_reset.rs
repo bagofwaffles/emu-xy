@@ -42,7 +42,7 @@
 //! The reset is logged ([`ResetEntry`], `reset.log` and `os_report.txt`). A reset the slave's
 //! RCU requests is logged and not performed (the slave's own reset path is not modelled).
 
-use crate::os::{ids, Observers, OsBoard, MASTER, SLAVE};
+use crate::os::{cores_of, ids, Observers, OsBoard, MASTER, SLAVE};
 use bus::{CoreId, Device, DeviceId, Timeline};
 use cpu_api::null::NullCpu;
 use cpu_api::Cpu;
@@ -189,7 +189,7 @@ impl OsBoard {
         // Table 35-4: SYS_HWRST resets "all functional units, except RTC")
         let mut kept = vec![(MASTER, d(ids::M_USB))];
         if kind != ResetKind::PowerCycle {
-            kept.extend([(MASTER, self.resets.rtc[0]), (SLAVE, self.resets.rtc[1])]);
+            kept.extend(self.cores().iter().copied().zip(self.resets.rtc));
         }
         let kept_bytes: Vec<Vec<u8>> = kept
             .iter()
@@ -213,7 +213,7 @@ impl OsBoard {
             Observers::NONE,
             Some((now, self.m.timeline().next_seq())),
         )?;
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             let mut bytes = Vec::new();
             scratch
                 .m
@@ -283,7 +283,7 @@ impl OsBoard {
         let lose = kind == ResetKind::PowerCycle || self.resets.memory == ResetMemory::Lost;
         let master_bcode = if kind == ResetKind::System { bcode } else { 0 };
         let strict = self.resets.file.strict;
-        for (core, bcode) in [(MASTER, master_bcode), (SLAVE, 0)] {
+        for (&core, bcode) in cores_of(self.model).iter().zip([master_bcode, 0]) {
             let b = self.m.bus_mut(core);
             if lose {
                 // memory lost: zeros, or `[strict] ram_fill`'s word
@@ -297,13 +297,13 @@ impl OsBoard {
         }
 
         // 4. The cores.
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             self.m.cpu_mut(core).reset(rom::ENTRY_RESET);
             self.m.set_running(core);
         }
         let start = self.resets.file.strict.start_cycles();
         if start != [0, 0] {
-            for (core, c) in [MASTER, SLAVE].into_iter().zip(start) {
+            for (&core, c) in cores_of(self.model).iter().zip(start) {
                 self.m.cpu_mut(core).regs_mut().set_cycles64(c);
             }
         }

@@ -12,7 +12,7 @@ The top part of the window is the unit. The bottom part is the side panel, with 
 
 | Tab | Use |
 | --- | --- |
-| Monitors | See the speed, the audio level, the load of both processors, the memory and the input and output |
+| Monitors | See the speed, the audio level, the load of the processors, the memory and the input and output |
 | Debugger | Stop and inspect the firmware. See [Debugging](Debugging) |
 | Keys | See and change the key map. See [Keys and Knobs](Keys-and-Knobs#change-the-key-map) |
 | Storage | Manage the files on the unit. See [Storage](Storage) |
@@ -34,7 +34,7 @@ The shortcuts use the Control key on all systems, also on a Mac. Each shortcut i
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+H | Show which computer key is which OP-XY key |
+| Ctrl+H | Show which computer key is which key of the unit |
 | Ctrl+K | Open the key editor |
 | Ctrl+D | Show or hide the side panel |
 | Ctrl+Space | Pause or resume |

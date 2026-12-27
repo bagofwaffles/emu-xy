@@ -291,7 +291,7 @@ mod tests {
                 all.push(n);
             }
         }
-        let map = crate::keymap::KeyMap::default_map();
+        let map = crate::keymap::KeyMap::default_map(images::Model::OpXy);
         for name in map.host.keys() {
             assert!(all.contains(&name.as_str()), "{name} has no winit key");
         }

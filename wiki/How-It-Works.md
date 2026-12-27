@@ -1,12 +1,12 @@
 # How It Works
 
-emu-xy emulates the hardware of the OP-XY. It does not imitate the OS. The OS and the bootloader run without changes, as they do on a real OP-XY.
+emu-xy emulates the hardware of the OP-XY and the OP-1 Field. It does not imitate the OS. The OS and the bootloader run without changes, as they do on a real unit.
 
 ## What emu-xy emulates
 
 | Part | Function |
 | --- | --- |
-| Two ADSP-BF703 processors | Blackfin+ cores that run the firmware: the master and the slave |
+| ADSP-BF703 processors | Blackfin+ cores that run the firmware. The OP-XY has two, the master and the slave. The OP-1 Field has one |
 | Boot ROM | The routines in the processor that the firmware calls |
 | Memory | The internal memory and the DDR2 memory of each processor |
 | SPI flash | The bootloader and its settings |
@@ -31,10 +31,15 @@ Tests on a real OP-XY give many of the values in emu-xy:
 - **Boot ROM.** The project compared 44 routines with the ROM of a real OP-XY. 33 return the same bits. The others differ only in the last bits.
 - **Registers.** Where a measured register behaves differently from the manual, emu-xy follows the measurement.
 
-These parts are different from a real OP-XY:
+The OP-1 Field uses the same models, with the differences that its firmware shows. No value comes from a real OP-1 Field.
+
+These parts are different from a real unit:
 
 - The order of some events between the two processors depends on an estimate. In some runs, a note can start without sound.
 - The Bluetooth radio does not exist. Input scripts can send Bluetooth MIDI messages.
+- The FM radio of the OP-1 Field finds no stations.
+- The serial number of the OP-1 Field is not a real one.
+- The window does not show the status light of the OP-1 Field. On a real unit, it is on the side, by the power button.
 - A key press from the computer has no pressure.
 
 The [design pages](https://github.com/bagofwaffles/emu-xy/tree/main/docs) give the source and the limits of each model. If you find a difference, please open an [issue](https://github.com/bagofwaffles/emu-xy/issues).

@@ -206,9 +206,17 @@ struct OsSaved {
     leave: bool,
 }
 
-/// The cores the monitors show, with their names.
+/// The cores the monitors show, with their names; the OP-1 Field has the first alone.
 const CORES: [(bus::CoreId, &str); 2] =
     [(board::os::MASTER, "master"), (board::os::SLAVE, "slave")];
+
+/// The cores of `file`'s unit.
+fn cores_of(file: &BoardFile) -> &'static [(bus::CoreId, &'static str)] {
+    match file.model {
+        images::Model::OpXy => &CORES,
+        images::Model::Op1Field => &CORES[..1],
+    }
+}
 
 /// Samples a profile holds: a second of 1 ms slices.
 const PROFILE_SAMPLES: usize = 1000;
@@ -312,6 +320,11 @@ fn build_board(file: &BoardFile) -> Result<OsBoard, PlatformError> {
 }
 
 impl OsPlatform {
+    /// The unit's cores, with their names.
+    fn cores(&self) -> &'static [(bus::CoreId, &'static str)] {
+        cores_of(&self.file)
+    }
+
     /// Build and reset the board of `file` (not run).
     pub fn new(file: &BoardFile) -> Result<OsPlatform, PlatformError> {
         OsPlatform::start(file, None)
@@ -434,11 +447,11 @@ impl OsPlatform {
             names: load_names(file),
             // the longest quantum is the coarse one (a solo run is no longer, `board::os`)
             sampler: Sampler::new(
-                &CORES.map(|c| c.0),
+                &cores_of(file).iter().map(|c| c.0).collect::<Vec<_>>(),
                 PROFILE_SAMPLES,
                 2 * file.run.quantum_ns.unwrap_or(board::os::DEFAULT_QUANTUM_NS),
             ),
-            bps: Breakpoints::new(CORES.len()),
+            bps: Breakpoints::new(cores_of(file).len()),
             hit: None,
             watch: None,
             leave: false,
@@ -580,7 +593,7 @@ impl OsPlatform {
     /// [`crate::history`]): the interpreter's `insn` hook on each core, so a translating core
     /// runs in its interpreter from now on (the same guest, slower). Not state.
     pub fn set_history(&mut self, n: usize) {
-        let h = crate::history::History::new(CORES.len(), n);
+        let h = crate::history::History::new(self.cores().len(), n);
         self.hooks(Some(&h));
         self.history = Some(h);
         self.history_live = true;
@@ -705,6 +718,10 @@ fn sample(v: i32) -> f32 {
 impl Platform for OsPlatform {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn model(&self) -> images::Model {
+        self.file.model
     }
 
     fn guest_ns(&self) -> u64 {
@@ -951,7 +968,7 @@ impl Platform for OsPlatform {
         if self.history_live {
             return Err(PlatformError::Failed("--history is on".into()));
         }
-        let h = crate::history::History::new(CORES.len(), n);
+        let h = crate::history::History::new(self.cores().len(), n);
         self.hooks(Some(&h));
         self.history = Some(h);
         Ok(())
@@ -1117,7 +1134,7 @@ impl Platform for OsPlatform {
     }
 
     fn set_watchpoints(&mut self, core: usize, list: &[WatchPoint]) -> Result<(), PlatformError> {
-        if core >= CORES.len() {
+        if core >= self.cores().len() {
             return Err(PlatformError::Failed(format!("no core {core}")));
         }
         debug::set_watches(self.b.machine(), core, list).map_err(PlatformError::Failed)
@@ -1128,7 +1145,7 @@ impl Platform for OsPlatform {
     }
 
     fn add_watch(&mut self, w: metrics::Watch) -> Result<(), PlatformError> {
-        if w.core >= CORES.len() || ![1, 2, 4].contains(&w.width) {
+        if w.core >= self.cores().len() || ![1, 2, 4].contains(&w.width) {
             return Err(PlatformError::Failed(format!(
                 "watch {}: core master or slave, width 1, 2 or 4",
                 w.name
@@ -1155,7 +1172,8 @@ impl Platform for OsPlatform {
     }
 
     fn debug_view(&mut self, req: &ViewRequest, out: &mut DebugView) {
-        debug::fill_view(self.b.machine(), &CORES, req, out);
+        let cores = self.cores();
+        debug::fill_view(self.b.machine(), cores, req, out);
         let m = self.b.machine_ref();
         for (k, c) in out.cores.iter_mut().enumerate() {
             c.history.clear();

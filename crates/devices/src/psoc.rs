@@ -60,6 +60,22 @@
 //! the PMIC registers, the power mode and battery. Outputs only: nothing in them is read back
 //! into behaviour.
 //!
+//! **The OP-1 Field** ([`PsocConfig::op1_field`]; observed in its OS 1.7.6) has the same link
+//! with these differences:
+//!
+//! - `0x42` is 8 bytes for its [`OP1F_KEYS`] keys;
+//! - the VBUS status asked with `0x33` comes back as `0x35 {0, limit / 10 mA}` (`0x8c0e362c` warns
+//!   of any other id);
+//! - `0x4c {}` asks for the USB-C state, `0x4d {0 attached, power, data}`: the answer is the
+//!   state the OS assumes without one (`0x8c0e3be8`: `0x12`, `0x21`, a device powered by the host);
+//! - `0x40 {2, l0..l13}` is the level of each LED of the bar at the right of the case ([`BAR`] of
+//!   them: [`BAR_WHITE`] white, then the red ones), which the OS fills from the first (the sound's
+//!   level, the battery's charge). The OP-XY has the same bar and sends `0x40 {2, n}`, the count lit;
+//! - `0x40 {6, r, x, g, x, b, x}` is the color of the RGB status LED (`{3, r, g, b}` on the OP-XY).
+//!
+//! Both are kept in [`PsocOut::leds`], which has no key lights to hold here: the bar from 0, the
+//! color at [`OP1F_RGB`].
+//!
 //! **The PSoC's own bootloader** ([`crate::psoc_boot`], `[psoc]` in the board file). With
 //! [`BootBehaviour::None`], the default, the peer is the one above, byte for byte, snapshot
 //! included. With any other behaviour:
@@ -103,6 +119,17 @@ pub const NODE: u8 = 4;
 pub const KEYS: usize = 72;
 /// LEDs (`// observed:` `led_set` takes 0..71).
 pub const LEDS: usize = 72;
+/// Keys on the OP-1 Field (indices 0 to `0x39`).
+pub const OP1F_KEYS: usize = 58;
+/// LEDs of the bar at the right of the case; on the OP-1 Field their levels are the first entries
+/// of [`PsocOut::leds`].
+pub const BAR: usize = 14;
+/// How many of them, from the first (the lowest), are white; the others are red (confirmed on the
+/// device). `// observed:` the OP-XY's backplane gives LEDs 10 to 13 a current setting of their own
+/// and blinks them with the status LED's red when the battery is empty.
+pub const BAR_WHITE: usize = 10;
+/// Where [`PsocOut::leds`] has the RGB status LED's red, green and blue on the OP-1 Field.
+pub const OP1F_RGB: usize = BAR;
 /// The PMIC pass-through selector the firmware uses.
 pub const PMIC_SELECTOR: u8 = 3;
 /// The reply id to a PMIC read (assumed: the request id + 1, as 1 → 2, 5 → 6, 9 → 0xa; the OS's
@@ -173,7 +200,8 @@ impl Battery {
 /// What the PSoC shows the outside world.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PsocOut {
-    /// The 72 LED values as `led_set` sent them (bit 15: blink).
+    /// The 72 LED values as `led_set` sent them (bit 15: blink); on the OP-1 Field its bar
+    /// and status LED ([`BAR`], [`OP1F_RGB`]).
     pub leds: [u16; LEDS],
     /// `0x53` channel levels.
     pub channel_level: [u8; 4],
@@ -223,6 +251,8 @@ impl PsocView {
 /// The PSoC's configuration.
 #[derive(Clone, Debug)]
 pub struct PsocConfig {
+    /// The backplane is the OP-1 Field's (the module doc has the differences).
+    pub op1_field: bool,
     /// Reply delay, core cycles.
     pub delay_cycles: u64,
     /// The `0x41` answer.
@@ -256,6 +286,7 @@ pub struct PsocConfig {
 impl Default for PsocConfig {
     fn default() -> Self {
         PsocConfig {
+            op1_field: false,
             delay_cycles: DEFAULT_DELAY_CYCLES,
             key_status: [0; 8],
             pmic: [0; 256],
@@ -444,9 +475,10 @@ impl PsocPeer {
         o.subscribed = self.subscribed;
     }
 
-    fn bitmap(&self) -> [u8; KEYS / 8] {
-        let mut b = [0u8; KEYS / 8];
-        for (k, &d) in self.keys.iter().enumerate() {
+    fn bitmap(&self) -> Vec<u8> {
+        let keys = if self.cfg.op1_field { OP1F_KEYS } else { KEYS };
+        let mut b = vec![0u8; keys.div_ceil(8)];
+        for (k, &d) in self.keys[..keys].iter().enumerate() {
             if d {
                 b[k >> 3] |= 1 << (k & 7);
             }
@@ -484,7 +516,13 @@ impl PsocPeer {
             // target is raised with `0x34`. Unanswered, the link stays in its request and the
             // OS's deliver path 11a01230 queues the 0x42 key bitmaps to the greeting check.
             // The reply id is assumed (serial_on_message takes a reply by its slot, not id).
-            0x33 => out.push(self.framer.reply(ctx, back, 0x33, &[0, VBUS_ILIM_10MA])),
+            0x33 => {
+                let id = if self.cfg.op1_field { 0x35 } else { 0x33 };
+                out.push(self.framer.reply(ctx, back, id, &[0, VBUS_ILIM_10MA]));
+            }
+            0x4c if self.cfg.op1_field => {
+                out.push(self.framer.reply(ctx, back, 0x4d, &[0, 0x12, 0x21]));
+            }
             // observed: `0x34 {status, limit / 10 mA}` from `power_update_vbus`; no reply read.
             0x34 => ctx.log_fmt(format_args!("psoc vbus ilim {:?}", d)),
             0x36 => {
@@ -514,6 +552,19 @@ impl PsocPeer {
                         }
                     }
                     Some(1) => o.leds = [0; LEDS],
+                    Some(2) if self.cfg.op1_field => {
+                        for (l, &v) in o.leds[..BAR].iter_mut().zip(&d[1..]) {
+                            *l = u16::from(v);
+                        }
+                    }
+                    Some(6) if self.cfg.op1_field && d.len() >= 6 => {
+                        for (l, &v) in o.leds[OP1F_RGB..][..3]
+                            .iter_mut()
+                            .zip([&d[1], &d[3], &d[5]])
+                        {
+                            *l = u16::from(v);
+                        }
+                    }
                     Some(_) => o.led_other = d.clone(),
                     None => {}
                 }
@@ -978,6 +1029,43 @@ mod tests {
         rig.send(0x14, 0x97, &[0xde, 0xad, 0xbe, 0xef]);
         assert!(!rig.view.get().greeted);
         assert!(model_lines(&rig.log).contains(&"psoc soft reset".to_string()));
+    }
+
+    #[test]
+    fn the_op1_fields_backplane() {
+        let cfg = PsocConfig {
+            op1_field: true,
+            ..PsocConfig::default()
+        };
+        let mut rig = Rig::new(
+            cfg,
+            &[Input::Key {
+                index: 0x39,
+                down: true,
+            }],
+        );
+        rig.send(0x14, 0x05, &[1, 4]);
+        rig.send(0x14, 0x43, &[1, 1]);
+        let r = rig.fire(0);
+        assert_eq!(
+            (r[0].id, r[0].data.clone()),
+            (0x42, vec![0, 0, 0, 0, 0, 0, 0, 2])
+        );
+        let r = rig.send(0x14, 0x33, &[]);
+        assert_eq!(
+            (r[0].id, r[0].data.clone()),
+            (0x35, vec![0, VBUS_ILIM_10MA])
+        );
+        let r = rig.send(0x14, 0x4c, &[]);
+        assert_eq!((r[0].id, r[0].data.clone()), (0x4d, vec![0, 0x12, 0x21]));
+        rig.send(0x14, 0x40, &[6, 0x96, 0x48, 0x53, 0x48, 0x01, 0x48]);
+        let mut bar = vec![2u8];
+        bar.extend(1..=14u8);
+        rig.send(0x14, 0x40, &bar);
+        let o = rig.view.get();
+        let want: Vec<u16> = (1..=14).chain([0x96, 0x53, 0x01]).collect();
+        assert_eq!(o.leds[..17], want);
+        assert!(o.leds[17..].iter().all(|&l| l == 0));
     }
 
     /// `0x33` (VBUS status) is a `serial_request` from reply slot 1 (route `0x94`); the reply

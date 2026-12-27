@@ -9,42 +9,58 @@ use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
 const CLIENT: &str = "emu-xy";
 
-/// The virtual source and destination `--usb-midi` creates: the guest's USB MIDI function as
-/// the host computer sees it.
-pub const USB_PORT: &str = "OP-XY (emu)";
+/// The virtual source and destination `--usb-midi` creates for `model`: the guest's USB MIDI
+/// function as the host computer sees it.
+pub fn usb_port(model: images::Model) -> String {
+    format!("{} (emu)", model.title())
+}
 
 /// Our own virtual ports are never opened as ordinary inputs or outputs: the guest's USB MIDI
 /// out would come back in as key presses.
-fn own(name: &str) -> bool {
-    name.contains(USB_PORT)
+pub fn own(name: &str) -> bool {
+    images::Model::ALL
+        .iter()
+        .any(|m| name.contains(&usb_port(*m)))
 }
 
 /// The virtual ports of `--usb-midi`; dropping them removes them.
 pub struct UsbPorts {
+    /// Their name.
+    pub port: String,
     pub input: MidiInputConnection<()>,
     pub output: MidiOutputConnection,
 }
 
 /// Create the virtual destination (apps send to it; each message goes to `on_in`) and source
-/// (the guest's USB MIDI out is sent from it), both named [`USB_PORT`]. CoreMIDI, ALSA and
+/// (the guest's USB MIDI out is sent from it), both named `port`. CoreMIDI, ALSA and
 /// JACK have virtual ports (`midir::os::unix`); WinMM does not.
 #[cfg(unix)]
-pub fn open_usb_ports(mut on_in: impl FnMut(&[u8]) + Send + 'static) -> Result<UsbPorts, String> {
+pub fn open_usb_ports(
+    port: &str,
+    mut on_in: impl FnMut(&[u8]) + Send + 'static,
+) -> Result<UsbPorts, String> {
     use midir::os::unix::{VirtualInput, VirtualOutput};
     let mi = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
     let input = mi
-        .create_virtual(USB_PORT, move |_us, msg, _| on_in(msg), ())
-        .map_err(|e| format!("virtual MIDI in {USB_PORT}: {e}"))?;
+        .create_virtual(port, move |_us, msg, _| on_in(msg), ())
+        .map_err(|e| format!("virtual MIDI in {port}: {e}"))?;
     let mo = MidiOutput::new(CLIENT).map_err(|e| e.to_string())?;
     let output = mo
-        .create_virtual(USB_PORT)
-        .map_err(|e| format!("virtual MIDI out {USB_PORT}: {e}"))?;
-    Ok(UsbPorts { input, output })
+        .create_virtual(port)
+        .map_err(|e| format!("virtual MIDI out {port}: {e}"))?;
+    Ok(UsbPorts {
+        port: port.into(),
+        input,
+        output,
+    })
 }
 
 /// No virtual ports on this platform.
 #[cfg(not(unix))]
-pub fn open_usb_ports(_on_in: impl FnMut(&[u8]) + Send + 'static) -> Result<UsbPorts, String> {
+pub fn open_usb_ports(
+    _port: &str,
+    _on_in: impl FnMut(&[u8]) + Send + 'static,
+) -> Result<UsbPorts, String> {
     Err(
         "--usb-midi needs virtual MIDI ports (CoreMIDI, ALSA or JACK); this platform has none"
             .into(),
@@ -128,6 +144,7 @@ mod tests {
         assert!(matches("IAC Driver Bus 1", Some("iac")));
         assert!(!matches("IAC Driver Bus 1", Some("op-xy")));
         assert!(own("OP-XY (emu)") && own("emu-xy:OP-XY (emu) 128:0"));
+        assert!(own("OP-1 Field (emu)") && !own("OP-1 Field"));
         assert!(!own("OP-XY"), "a real unit's port is not ours");
     }
 }

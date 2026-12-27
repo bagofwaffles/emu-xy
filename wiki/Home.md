@@ -1,10 +1,10 @@
 # emu-xy
 
-emu-xy is an emulator for the teenage engineering OP-XY. It runs the OP-XY operating system on your computer.
+emu-xy is an emulator for the teenage engineering OP-XY and OP-1 Field. It runs the operating system of the unit on your computer.
 
 ![The emu-xy window: the device with the OS on its display, and the monitors below it](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/window.png)
 
-> **No firmware is included.** You supply your own copy of the OP-XY firmware.
+> **No firmware is included.** You supply your own copy of the OP-XY or OP-1 Field firmware.
 
 These pages describe version 0.3.178 and later. An older release does not have all of the functions. To see your version on a Mac, select **About emu-xy** in the application menu. On all systems, `emu-xy-gui --version` prints it.
 
@@ -37,7 +37,7 @@ These pages describe version 0.3.178 and later. An older release does not have a
 
 | Word | Meaning |
 | --- | --- |
-| Unit | The OP-XY that emu-xy emulates |
+| Unit | The OP-XY or OP-1 Field that emu-xy emulates |
 | Real OP-XY | The hardware |
 | Window | The program `emu-xy-gui`, or the app on a Mac |
 | Runner | The program `emu-xy`, which has no window |

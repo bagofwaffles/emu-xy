@@ -6,8 +6,10 @@
 //!
 //! Also here: when the window sends its volume to a new boot ([`VolumeSync`]).
 
-use crate::face::{Target, KEY_E1};
-use crate::keymap::{host_label, Action, Bind, KeyMap};
+use images::Model;
+
+use crate::face::Target;
+use crate::keymap::{host_label, keys, Action, Bind, KeyMap};
 use crate::runner::Status;
 use crate::ui::{Button, PanelButton, Row, Section};
 
@@ -19,6 +21,8 @@ pub const LIST_TITLE: &str = "Key map";
 /// The editor's state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyEditor {
+    /// The unit whose keys it edits.
+    pub model: Model,
     /// The editor is on: the keyboard and face clicks are the editor's.
     pub on: bool,
     /// What the next computer key is bound to.
@@ -37,9 +41,9 @@ pub enum KeyOutcome {
 }
 
 /// A host key's description for the panel: its label and what it did.
-fn describe(a: &Action) -> String {
+fn describe(a: &Action, model: Model) -> String {
     match Bind::of(a) {
-        Some(b) => b.label(),
+        Some(b) => b.label(model),
         None => format!("{a:?}"),
     }
 }
@@ -73,15 +77,18 @@ impl KeyEditor {
     /// Select `b`.
     pub fn select(&mut self, b: Bind) {
         self.selected = Some(b);
-        self.note = format!("{}: press a computer key (Escape cancels)", b.label());
+        self.note = format!(
+            "{}: press a computer key (Escape cancels)",
+            b.label(self.model)
+        );
     }
 
     /// What a click on the face's `t` selects: a key, an encoder's click (its knob), the volume
     /// up.
-    pub fn target_bind(t: Target) -> Bind {
+    pub fn target_bind(&self, t: Target) -> Bind {
         match t {
             Target::Key(k) => Bind::Key(k),
-            Target::Encoder(n) => Bind::Key(KEY_E1 + n - 1),
+            Target::Encoder(n) => Bind::Key(keys(self.model).encoder_key(n)),
             Target::Volume => Bind::Volume { up: true },
         }
     }
@@ -91,7 +98,7 @@ impl KeyEditor {
     pub fn highlight(&self) -> Option<usize> {
         match self.selected? {
             Bind::Key(k) => Some(usize::from(k)),
-            Bind::Encoder { index, .. } => Some(usize::from(KEY_E1 + index - 1)),
+            Bind::Encoder { index, .. } => Some(usize::from(keys(self.model).encoder_key(index))),
             Bind::Volume { .. } => Some(crate::platform::LEDS),
         }
     }
@@ -100,7 +107,7 @@ impl KeyEditor {
     pub fn key(&mut self, map: &mut KeyMap, name: &str) -> KeyOutcome {
         if name == "Escape" {
             if let Some(b) = self.selected.take() {
-                self.note = format!("{}: cancelled", b.label());
+                self.note = format!("{}: cancelled", b.label(self.model));
             }
             return KeyOutcome::Nothing;
         }
@@ -109,9 +116,13 @@ impl KeyEditor {
             return KeyOutcome::Nothing;
         };
         let a = map.assign(b, name);
-        let mut note = format!("{} = {}", b.label(), host_label(name));
+        let mut note = format!("{} = {}", b.label(self.model), host_label(name));
         if let Some(was) = a.was.filter(|w| *w != b.action()) {
-            note.push_str(&format!(" ({} was {})", host_label(name), describe(&was)));
+            note.push_str(&format!(
+                " ({} was {})",
+                host_label(name),
+                describe(&was, self.model)
+            ));
         }
         let gone = labels(a.unbound.iter().filter(|n| *n != name));
         if !gone.is_empty() {
@@ -129,25 +140,29 @@ impl KeyEditor {
         };
         let gone = map.clear(b);
         self.note = if gone.is_empty() {
-            format!("{}: no key to clear", b.label())
+            format!("{}: no key to clear", b.label(self.model))
         } else {
-            format!("{}: {} unbound", b.label(), labels(gone.iter()).join(", "))
+            format!(
+                "{}: {} unbound",
+                b.label(self.model),
+                labels(gone.iter()).join(", ")
+            )
         };
         KeyOutcome::Changed
     }
 
     /// Back to the built-in map.
     pub fn reset(&mut self, map: &mut KeyMap) -> KeyOutcome {
-        *map = KeyMap::default_map();
+        *map = KeyMap::default_map(self.model);
         self.selected = None;
         self.note = "the built-in map again".into();
         KeyOutcome::Changed
     }
 
     /// The entry at row `row` of the key list, `fx` across it.
-    pub fn list_entry(row: usize, fx: f32) -> Option<Bind> {
+    pub fn list_entry(&self, row: usize, fx: f32) -> Option<Bind> {
         let col = ((fx * LIST_COLUMNS as f32) as usize).min(LIST_COLUMNS - 1);
-        Bind::all().get(row * LIST_COLUMNS + col).copied()
+        Bind::all(self.model).get(row * LIST_COLUMNS + col).copied()
     }
 
     /// The editor's sections for the panel (in place of the monitors): what is selected and
@@ -155,7 +170,7 @@ impl KeyEditor {
     pub fn sections(&self, map: &KeyMap, saved: &str) -> Vec<Section> {
         let sel = self
             .selected
-            .map_or_else(|| "nothing".to_string(), |b| b.label());
+            .map_or_else(|| "nothing".to_string(), |b| b.label(self.model));
         let mut rows = vec![
             Row::Kv("selected".into(), sel, 0x00ff_d060),
             Row::Text(self.note.clone(), 0x00e4_e4e2),
@@ -172,7 +187,7 @@ impl KeyEditor {
                 0x0090_9398,
             ));
         }
-        let all = Bind::all();
+        let all = Bind::all(self.model);
         let list: Vec<Row> = all
             .chunks(LIST_COLUMNS)
             .map(|c| {
@@ -186,7 +201,7 @@ impl KeyEditor {
                             } else {
                                 keys.join(" ")
                             };
-                            (format!("{mark}{}", b.label()), v)
+                            (format!("{mark}{}", b.label(self.model)), v)
                         })
                         .collect(),
                 )
@@ -257,18 +272,18 @@ mod tests {
 
     #[test]
     fn the_editor_binds_the_next_key_and_escape_cancels() {
-        let mut m = KeyMap::default_map();
+        let mut m = KeyMap::default_map(Model::OpXy);
         let mut e = KeyEditor::default();
         e.set_on(true);
         // nothing selected: a key does nothing to the map
         assert_eq!(e.key(&mut m, "Z"), KeyOutcome::Nothing);
-        assert_eq!(m, KeyMap::default_map());
+        assert_eq!(m, KeyMap::default_map(Model::OpXy));
         // select PLAY on the face, press Escape: cancelled
-        e.select(KeyEditor::target_bind(Target::Key(0x33)));
+        e.select(Bind::Key(0x33));
         assert_eq!(e.highlight(), Some(0x33));
         assert_eq!(e.key(&mut m, "Escape"), KeyOutcome::Nothing);
         assert_eq!(e.selected, None);
-        assert_eq!(m, KeyMap::default_map());
+        assert_eq!(m, KeyMap::default_map(Model::OpXy));
         // select PLAY, press Z: Z is PLAY, F3 has no key, Space is unbound
         e.select(Bind::Key(0x33));
         assert_eq!(e.key(&mut m, "Z"), KeyOutcome::Changed);
@@ -277,11 +292,10 @@ mod tests {
         assert_eq!(e.note, "PLAY = Z (Z was F3); SPC unbound");
         assert_eq!(e.selected, None);
         // a knob selects its click, the volume its up direction
-        assert_eq!(
-            KeyEditor::target_bind(Target::Encoder(2)),
-            Bind::Key(KEY_E1 + 1)
-        );
-        e.select(KeyEditor::target_bind(Target::Volume));
+        assert_eq!(e.target_bind(Target::Encoder(2)), Bind::Key(0x0b));
+        assert_eq!(e.target_bind(Target::Key(0x33)), Bind::Key(0x33));
+        assert_eq!(e.target_bind(Target::Volume), Bind::Volume { up: true });
+        e.select(Bind::Volume { up: true });
         assert_eq!(e.highlight(), Some(crate::platform::LEDS));
         e.key(&mut m, "Escape");
         // clear and reset
@@ -290,14 +304,14 @@ mod tests {
         assert!(m.bound(Bind::Key(KEY_SHIFT)).is_empty());
         assert_eq!(e.note, "SHFT: SHFT unbound");
         e.reset(&mut m);
-        assert_eq!(m, KeyMap::default_map());
+        assert_eq!(m, KeyMap::default_map(Model::OpXy));
         e.set_on(false);
         assert_eq!(e.selected, None);
     }
 
     #[test]
     fn the_list_is_every_bindable_thing_and_a_click_selects_one() {
-        let m = KeyMap::default_map();
+        let m = KeyMap::default_map(Model::OpXy);
         let mut e = KeyEditor::default();
         e.set_on(true);
         e.select(Bind::Key(0x0e));
@@ -311,19 +325,19 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        assert_eq!(n, Bind::all().len());
+        assert_eq!(n, Bind::all(Model::OpXy).len());
         // row 4 is ids 12..15: 0x0e (S1) is its third cell, bound to the digit 1, marked
         match &s[1].rows[4] {
             Row::Cells(c) => assert_eq!(c[2], ("> S1".to_string(), "1".to_string())),
             r => panic!("{r:?}"),
         }
-        assert_eq!(KeyEditor::list_entry(4, 0.9), Some(Bind::Key(0x0e)));
-        assert_eq!(KeyEditor::list_entry(0, 0.0), Some(Bind::Key(0)));
+        assert_eq!(e.list_entry(4, 0.9), Some(Bind::Key(0x0e)));
+        assert_eq!(e.list_entry(0, 0.0), Some(Bind::Key(0)));
         assert_eq!(
-            KeyEditor::list_entry(24, 0.0),
+            e.list_entry(24, 0.0),
             Some(Bind::Encoder { index: 1, up: true })
         );
-        assert_eq!(KeyEditor::list_entry(99, 0.0), None);
+        assert_eq!(e.list_entry(99, 0.0), None);
     }
 
     fn status(platform: &str, guest_ns: u64) -> Status {

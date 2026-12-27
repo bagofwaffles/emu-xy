@@ -15,6 +15,9 @@
 //!   0–5 and acts on 0–2, i.e. 8–10 ([`CONTROLS`]). Physical names for 5–13 are not evidenced
 //!   (a squared control is typical of a volume knob, a signed pair of a bender; unconfirmed).
 //!
+//! The OP-1 Field sends the same messages for its 58 keys, numbered otherwise ([`keys`] has each
+//! unit's numbers), and its `0x45` indices are the same.
+//!
 //! The default host layout ([`KeyMap::default_map`], `docs/frontend.md` "Default host layout"):
 //! the piano rooted at F on the bottom letter row with its black keys on the home row
 //! (Z S X D C F V B H N J M , L . ; / ' = F3–A#4) and B4–E5 above at the right (O P - [ = ]);
@@ -30,7 +33,7 @@
 //! knob.F2 = 8:+2048     # host key -> control (0x45 index 5-13) : step per press
 //! key.Tab = none        # remove a host key's mapping
 //! wheel = 1             # mouse wheel -> encoder index (0: off)
-//! midi.note_base = 53   # MIDI note base.. base+23 -> the note keys 0x1a-0x31 (none: off)
+//! midi.note_base = 53   # MIDI note base.. base+23 -> the 24 note keys (none: off)
 //! midi.note.60 = 0x37   # one note -> one key (overrides note_base)
 //! midi.cc.74 = 9        # CC number -> control 5-13; CC 0-127 scales over its range (assumed)
 //! ```
@@ -42,6 +45,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use devices::script::Input;
+use images::Model;
 
 /// The first and last encoder index of `0x45`.
 pub const ENCODERS: std::ops::RangeInclusive<u8> = 1..=4;
@@ -209,10 +213,149 @@ const DEFAULT_KEYS: &[(&str, u8)] = &[
     ("NumPad6", 0x19),
 ];
 
+/// One unit's keys: how many, and which index each is.
+#[derive(Debug)]
+pub struct Keys {
+    /// How many; the indices are `0..count`.
+    pub count: u8,
+    /// A short label per key.
+    pub labels: &'static [&'static str],
+    /// The default host keys (minifb names) and the key each holds.
+    defaults: &'static [(&'static str, u8)],
+    /// The 24 note keys, F3 up.
+    pub notes: [u8; NOTE_KEYS as usize],
+    /// The first encoder's click; the other three follow it.
+    pub encoders: u8,
+    /// SHIFT.
+    pub shift: u8,
+}
+
+impl Keys {
+    /// The click key of encoder `n` (1-4).
+    pub fn encoder_key(&self, n: u8) -> u8 {
+        self.encoders + n - 1
+    }
+
+    /// The encoder (1-4) whose click key is `key`.
+    pub fn encoder_of(&self, key: u8) -> Option<u8> {
+        (self.encoders..self.encoders + 4)
+            .contains(&key)
+            .then(|| key - self.encoders + 1)
+    }
+}
+
+/// The keys of `model`.
+pub fn keys(model: Model) -> &'static Keys {
+    match model {
+        Model::OpXy => &OP_XY,
+        Model::Op1Field => &OP_1_FIELD,
+    }
+}
+
+static OP_XY: Keys = Keys {
+    count: KEYS,
+    labels: &KEY_LABELS,
+    defaults: DEFAULT_KEYS,
+    notes: [
+        0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, // F3-E4
+        0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, // F4-E5
+    ],
+    encoders: 0x0a,
+    shift: KEY_SHIFT,
+};
+
+/// The OP-1 Field's keys, `// observed:` in its OS 1.7.6: what each index does (its screens, the
+/// tape, the notes) and the names of its key events.
+static OP_1_FIELD: Keys = Keys {
+    count: devices::psoc::OP1F_KEYS as u8,
+    labels: &[
+        "HELP", "TMPO", "SYN", "DRUM", "TAPE", "MIX", // 0x00-0x05
+        "T1", "T2", "T3", "T4", // 0x06-0x09 track 1-4
+        "LIFT", "DROP", "SPLT", // 0x0a-0x0c
+        "F#3", "G#3", "A#3", // 0x0d-0x0f
+        "4", "5", "6", "7", "8", "SEQ", // 0x10-0x15
+        "D#4", "F#4", "G#4", "A#4", "C#5", "D#5", // 0x16-0x1b
+        "C4", "D4", "E4", "F4", "C#4", // 0x1c-0x20
+        "REC", "PLAY", "STOP", "<", ">", "SHFT", // 0x21-0x26
+        "F3", "G3", "A3", "B3", // 0x27-0x2a
+        "MIC", "COM", "1", "2", "3", // 0x2b-0x2f
+        "G4", "A4", "B4", "C5", "D5", "E5", // 0x30-0x35
+        "E1", "E2", "E3", "E4", // 0x36-0x39 encoder clicks
+    ],
+    // as on the OP-XY, with the tape's lift, drop and split where its steps begin
+    defaults: &[
+        ("Z", 0x27),
+        ("S", 0x0d),
+        ("X", 0x28),
+        ("D", 0x0e),
+        ("C", 0x29),
+        ("F", 0x0f),
+        ("V", 0x2a),
+        ("B", 0x1c),
+        ("H", 0x20),
+        ("N", 0x1d),
+        ("J", 0x16),
+        ("M", 0x1e),
+        ("Comma", 0x1f),
+        ("L", 0x17),
+        ("Period", 0x30),
+        ("Semicolon", 0x18),
+        ("Slash", 0x31),
+        ("Apostrophe", 0x19),
+        ("O", 0x32),
+        ("P", 0x33),
+        ("Minus", 0x1a),
+        ("LeftBracket", 0x34),
+        ("Equal", 0x1b),
+        ("RightBracket", 0x35),
+        ("Key1", 0x2d),
+        ("Key2", 0x2e),
+        ("Key3", 0x2f),
+        ("Key4", 0x10),
+        ("Key5", 0x11),
+        ("Key6", 0x12),
+        ("Key7", 0x13),
+        ("Key8", 0x14),
+        ("F1", 0x06),
+        ("F2", 0x07),
+        ("F3", 0x08),
+        ("F4", 0x09),
+        ("F5", 0x0a),
+        ("F6", 0x0b),
+        ("F7", 0x0c),
+        ("Backquote", 0x00),
+        ("Tab", 0x01),
+        ("A", 0x02),
+        ("G", 0x03),
+        ("K", 0x04),
+        ("Backslash", 0x05),
+        ("Key9", 0x15),
+        ("Key0", 0x2b),
+        ("Enter", 0x21),
+        ("Space", 0x22),
+        ("Backspace", 0x23),
+        ("Left", 0x24),
+        ("Right", 0x25),
+        ("LeftShift", 0x26),
+        ("RightShift", 0x26),
+        ("NumPad1", 0x36),
+        ("NumPad2", 0x37),
+        ("NumPad3", 0x38),
+        ("NumPad4", 0x39),
+        ("NumPad5", 0x2c),
+    ],
+    notes: [
+        0x27, 0x0d, 0x28, 0x0e, 0x29, 0x0f, 0x2a, 0x1c, 0x20, 0x1d, 0x16, 0x1e, // F3-E4
+        0x1f, 0x17, 0x30, 0x18, 0x31, 0x19, 0x32, 0x33, 0x1a, 0x34, 0x1b, 0x35, // F4-E5
+    ],
+    encoders: 0x36,
+    shift: 0x26,
+};
+
 /// What a host key does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Hold an OP-XY key.
+    /// Hold a key of the unit.
     Key(u8),
     /// Turn an encoder by `delta` per press.
     Encoder {
@@ -233,11 +376,13 @@ pub enum Action {
 /// The mapping tables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyMap {
+    /// The unit whose keys these are.
+    pub model: Model,
     /// Host key name (minifb's `Key` variant name) to action.
     pub host: BTreeMap<String, Action>,
     /// Encoder the mouse wheel turns (0: none).
     pub wheel_encoder: u8,
-    /// MIDI notes `base..base + 24` map to the note keys F3–E5 (0x1a–0x31).
+    /// MIDI notes `base..base + 24` map to the note keys F3–E5 ([`Keys::notes`]).
     pub midi_note_base: Option<u8>,
     /// Explicit MIDI note to key.
     pub midi_notes: BTreeMap<u8, u8>,
@@ -288,14 +433,20 @@ fn pair(s: &str) -> Result<(&str, &str), String> {
 }
 
 impl KeyMap {
-    /// The built-in table (see the module doc; a placeholder layout).
-    pub fn default_map() -> KeyMap {
+    /// The unit's keys.
+    pub fn keys(&self) -> &'static Keys {
+        keys(self.model)
+    }
+
+    /// The built-in table for `model` (see the module doc; a placeholder layout).
+    pub fn default_map(model: Model) -> KeyMap {
         let mut m = KeyMap {
+            model,
             wheel_encoder: 1,
             midi_note_base: Some(MIDI_F3),
             ..KeyMap::default()
         };
-        for &(name, key) in DEFAULT_KEYS {
+        for &(name, key) in keys(model).defaults {
             m.host.insert(name.into(), Action::Key(key));
         }
         let enc = [
@@ -317,9 +468,10 @@ impl KeyMap {
         m
     }
 
-    /// Parse a mapping file over the defaults (or over nothing after `clear = true`).
-    pub fn parse(text: &str) -> Result<KeyMap, MapError> {
-        let mut m = KeyMap::default_map();
+    /// Parse a mapping file for `model` over its defaults (or over nothing after
+    /// `clear = true`).
+    pub fn parse(text: &str, model: Model) -> Result<KeyMap, MapError> {
+        let mut m = KeyMap::default_map(model);
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -337,9 +489,13 @@ impl KeyMap {
 
     fn apply(&mut self, k: &str, v: &str) -> Result<(), String> {
         let none = v.eq_ignore_ascii_case("none");
+        let last_key = i64::from(keys(self.model).count) - 1;
         if k == "clear" {
             if v == "true" {
-                *self = KeyMap::default();
+                *self = KeyMap {
+                    model: self.model,
+                    ..KeyMap::default()
+                };
             }
             return Ok(());
         }
@@ -360,7 +516,7 @@ impl KeyMap {
             if none {
                 self.midi_notes.remove(&note);
             } else {
-                let key = ranged(v, 0, i64::from(KEYS) - 1, "key")? as u8;
+                let key = ranged(v, 0, last_key, "key")? as u8;
                 self.midi_notes.insert(note, key);
             }
             return Ok(());
@@ -386,7 +542,7 @@ impl KeyMap {
             return Ok(());
         }
         let action = match kind {
-            "key" => Action::Key(ranged(v, 0, i64::from(KEYS) - 1, "key")? as u8),
+            "key" => Action::Key(ranged(v, 0, last_key, "key")? as u8),
             "enc" => {
                 let (i, d) = pair(v)?;
                 Action::Encoder {
@@ -479,7 +635,7 @@ pub fn host_label(name: &str) -> String {
 }
 
 impl KeyMap {
-    /// The host keys (as [`host_label`]s, without repeats) that hold OP-XY key `key`.
+    /// The host keys (as [`host_label`]s, without repeats) that hold the unit's key `key`.
     pub fn key_labels(&self, key: u8) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         for (name, a) in &self.host {
@@ -511,11 +667,11 @@ impl KeyMap {
     }
 }
 
-/// What a host key can be bound to from the window's key editor: an OP-XY key, one direction
+/// What a host key can be bound to from the window's key editor: a key, one direction
 /// of an encoder, or one direction of the volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Bind {
-    /// Hold an OP-XY key (0–71).
+    /// Hold a key.
     Key(u8),
     /// Turn encoder `index` (1–4) one step up (`up`) or down per press.
     Encoder {
@@ -532,10 +688,10 @@ pub enum Bind {
 }
 
 impl Bind {
-    /// Every bindable thing, in the editor's order: the keys by id, then the encoders, the
-    /// volume.
-    pub fn all() -> Vec<Bind> {
-        let mut v: Vec<Bind> = (0..KEYS).map(Bind::Key).collect();
+    /// Every bindable thing of `model`, in the editor's order: the keys by id, then the
+    /// encoders, the volume.
+    pub fn all(model: Model) -> Vec<Bind> {
+        let mut v: Vec<Bind> = (0..keys(model).count).map(Bind::Key).collect();
         for index in ENCODERS {
             for up in [true, false] {
                 v.push(Bind::Encoder { index, up });
@@ -577,11 +733,13 @@ impl Bind {
         }
     }
 
-    /// A short name: the key's label ([`KEY_LABELS`]), `E1+` / `E1-`, `VOL+` / `VOL-`.
-    pub fn label(self) -> String {
+    /// A short name: the key's label on `model` ([`Keys::labels`]), `E1+` / `E1-`, `VOL+` /
+    /// `VOL-`.
+    pub fn label(self, model: Model) -> String {
         let sign = |up: bool| if up { '+' } else { '-' };
         match self {
-            Bind::Key(k) => KEY_LABELS
+            Bind::Key(k) => keys(model)
+                .labels
                 .get(usize::from(k))
                 .map_or_else(|| format!("{k:#04x}"), |l| (*l).to_string()),
             Bind::Encoder { index, up } => format!("E{index}{}", sign(up)),
@@ -610,7 +768,7 @@ impl KeyMap {
     }
 
     /// Bind host key `host` to `b` alone: whatever `host` did before is replaced, and the host
-    /// keys `b` had are unbound (so one computer key is one OP-XY key, as the editor shows it).
+    /// keys `b` had are unbound (so one computer key is one of the unit's keys, as the editor shows it).
     pub fn assign(&mut self, b: Bind, host: &str) -> Assigned {
         let was = self.host.remove(host);
         let unbound = self.clear(b);
@@ -632,7 +790,7 @@ impl KeyMap {
 /// `$EMU_XY_CONFIG_DIR/keymap.txt` when that is set; else on macOS
 /// `~/Library/Application Support/emu-xy/keymap.txt`, on Windows `%APPDATA%\emu-xy\keymap.txt`,
 /// elsewhere `$XDG_CONFIG_HOME/emu-xy/keymap.txt` or `~/.config/emu-xy/keymap.txt`. `None`
-/// without a home directory.
+/// without a home directory. This is the OP-XY's; [`map_path_of`] has each unit's.
 pub fn user_map_path() -> Option<std::path::PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     user_map_path_from(&var)
@@ -644,6 +802,16 @@ pub fn user_map_path_from(
 ) -> Option<std::path::PathBuf> {
     // the per-user folder the board's downloaded waffle-boot shares (`board::boot::config_dir`)
     Some(board::boot::config_dir_from(var)?.join("keymap.txt"))
+}
+
+/// The per-user key map file of `model`: `keymap.txt` for the OP-XY, `keymap-NAME.txt` beside it
+/// for another unit, whose keys are numbered otherwise.
+pub fn map_path_of(model: Model) -> Option<std::path::PathBuf> {
+    let p = user_map_path()?;
+    Some(match model {
+        Model::OpXy => p,
+        m => p.with_file_name(format!("keymap-{}.txt", m.name())),
+    })
 }
 
 /// Write `map` to `path` in the mapping-file format, creating its directory; written to a
@@ -661,11 +829,11 @@ pub fn save_map(path: &std::path::Path, map: &KeyMap) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Read a mapping file (over the defaults, as [`KeyMap::parse`]); `Ok(None)` when there is no
+/// Read a mapping file for `model` (over the defaults, as [`KeyMap::parse`]); `Ok(None)` when there is no
 /// file.
-pub fn load_map(path: &std::path::Path) -> Result<Option<KeyMap>, String> {
+pub fn load_map(path: &std::path::Path, model: Model) -> Result<Option<KeyMap>, String> {
     match std::fs::read_to_string(path) {
-        Ok(t) => KeyMap::parse(&t)
+        Ok(t) => KeyMap::parse(&t, model)
             .map(Some)
             .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -778,7 +946,7 @@ impl Mapper {
             return Some(k);
         }
         let k = note.checked_sub(self.map.midi_note_base?)?;
-        (k < NOTE_KEYS).then_some(KEY_F3 + k)
+        keys(self.map.model).notes.get(usize::from(k)).copied()
     }
 
     /// One MIDI message (any channel). Note on with velocity 0 is note off.
@@ -828,7 +996,7 @@ mod tests {
 
     #[test]
     fn default_table_covers_every_key_once() {
-        let m = KeyMap::default_map();
+        let m = KeyMap::default_map(Model::OpXy);
         // Every key id 0..72 has exactly one host key, except SHIFT on both shifts.
         let mut seen = std::collections::BTreeMap::new();
         for (n, a) in &m.host {
@@ -947,7 +1115,7 @@ mod tests {
 
     #[test]
     fn the_piano_is_continuous_and_shaped_like_a_piano() {
-        let m = KeyMap::default_map();
+        let m = KeyMap::default_map(Model::OpXy);
         let host_of = |key: u8| {
             let v: Vec<&String> = m
                 .host
@@ -1006,7 +1174,7 @@ mod tests {
     #[test]
     fn the_volume_starts_at_70_percent() {
         // 0x5999 of 0x7fff is 70 % of the knob's travel; the guest squares it (0.49, -6.2 dB).
-        let m = Mapper::new(KeyMap::default_map());
+        let m = Mapper::new(KeyMap::default_map(Model::OpXy));
         assert_eq!(m.knob(5), Some(DEFAULT_VOLUME));
         assert_eq!((u32::from(DEFAULT_VOLUME) * 100 + 16383) / 32767, 70);
         let g = (f64::from(DEFAULT_VOLUME) / 32768.0).powi(2);
@@ -1024,7 +1192,7 @@ mod tests {
 
     #[test]
     fn the_editor_assigns_and_clears() {
-        let mut m = KeyMap::default_map();
+        let mut m = KeyMap::default_map(Model::OpXy);
         // Bind Escape to PLAY: Space (PLAY's key) is unbound, Escape did nothing before.
         let a = m.assign(Bind::Key(0x33), "Escape");
         assert_eq!(a.was, None);
@@ -1072,11 +1240,14 @@ mod tests {
         assert_eq!(m.clear(Bind::Key(0x33)), vec!["Escape".to_string()]);
         assert!(m.bound(Bind::Key(0x33)).is_empty());
         // Labels and the list.
-        assert_eq!(Bind::Key(0x0e).label(), "S1");
-        assert_eq!(Bind::Encoder { index: 3, up: true }.label(), "E3+");
-        assert_eq!(Bind::Volume { up: false }.label(), "VOL-");
-        assert_eq!(Bind::all().len(), usize::from(KEYS) + 8 + 2);
-        assert_ne!(m, KeyMap::default_map());
+        assert_eq!(Bind::Key(0x0e).label(Model::OpXy), "S1");
+        assert_eq!(
+            Bind::Encoder { index: 3, up: true }.label(Model::OpXy),
+            "E3+"
+        );
+        assert_eq!(Bind::Volume { up: false }.label(Model::OpXy), "VOL-");
+        assert_eq!(Bind::all(Model::OpXy).len(), usize::from(KEYS) + 8 + 2);
+        assert_ne!(m, KeyMap::default_map(Model::OpXy));
     }
 
     #[test]
@@ -1084,17 +1255,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("emu-xy-keymap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sub").join("keymap.txt");
-        assert_eq!(load_map(&path), Ok(None));
-        let mut m = KeyMap::default_map();
+        assert_eq!(load_map(&path, Model::OpXy), Ok(None));
+        let mut m = KeyMap::default_map(Model::OpXy);
         m.assign(Bind::Key(0x33), "Escape");
         m.clear(Bind::Key(0x00));
         save_map(&path, &m).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with('#') && text.contains("clear = true\n"));
         assert!(text.contains("key.Escape = 0x33\n"));
-        assert_eq!(load_map(&path).unwrap(), Some(m));
+        assert_eq!(load_map(&path, Model::OpXy).unwrap(), Some(m));
         std::fs::write(&path, "key.A = 72\n").unwrap();
-        assert!(load_map(&path).unwrap_err().contains("line 1"));
+        assert!(load_map(&path, Model::OpXy).unwrap_err().contains("line 1"));
         let _ = std::fs::remove_dir_all(&dir);
         // Where it goes.
         fn env(
@@ -1131,7 +1302,7 @@ mod tests {
 
     #[test]
     fn keys_encoders_knobs() {
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         assert_eq!(
             m.host_key("B", true),
             Some(Input::Key {
@@ -1217,7 +1388,7 @@ mod tests {
     fn controls_rest_and_ranges() {
         // Rest values: volume at the window's 70 %, no bend, the 8-10 values at 0, 11-13 at 0; never 0x8000,
         // which psoc_poll reads as -32768 (full volume by the square, a saturated 8-10 value).
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         let rest: Vec<_> = CONTROLS.map(|i| m.knob(i).unwrap()).collect();
         assert_eq!(rest, [DEFAULT_VOLUME, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(control_spec(4), None);
@@ -1282,7 +1453,7 @@ mod tests {
 
     #[test]
     fn turn_keeps_a_remainder_per_encoder() {
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         assert_eq!(m.turn(2, 0.6), None);
         assert_eq!(m.turn(3, 0.6), None);
         assert_eq!(m.turn(2, 0.6), Some(Input::Ctl { index: 2, value: 1 }));
@@ -1299,7 +1470,7 @@ mod tests {
 
     #[test]
     fn set_control_clamps_and_skips_repeats() {
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         // The volume starts at 70 %: setting it there again sends nothing.
         assert_eq!(m.set_control(5, i32::from(DEFAULT_VOLUME)), None);
         assert_eq!(
@@ -1320,7 +1491,7 @@ mod tests {
 
     #[test]
     fn legend_labels_from_the_live_map() {
-        let mut m = KeyMap::default_map();
+        let mut m = KeyMap::default_map(Model::OpXy);
         assert_eq!(m.key_labels(KEY_C4), vec!["B"]);
         assert_eq!(m.key_labels(KEY_SHIFT), vec!["SHFT"]);
         assert_eq!(m.key_labels(0x27), vec!["L"]);
@@ -1338,7 +1509,7 @@ mod tests {
         assert_eq!(host_label("F12"), "F12");
         // Every default label fits a key button at scale 1 (28 pixels).
         for k in 0..KEYS {
-            for l in KeyMap::default_map().key_labels(k) {
+            for l in KeyMap::default_map(Model::OpXy).key_labels(k) {
                 assert!(crate::font::text_width(&l, 1) <= 28, "{l}");
             }
         }
@@ -1346,7 +1517,7 @@ mod tests {
 
     #[test]
     fn wheel_carries_fractions() {
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         assert_eq!(m.wheel(0.5), None);
         assert_eq!(m.wheel(0.6), Some(Input::Ctl { index: 1, value: 1 }));
         assert_eq!(
@@ -1362,7 +1533,7 @@ mod tests {
 
     #[test]
     fn midi_notes_and_ccs() {
-        let mut m = Mapper::new(KeyMap::default_map());
+        let mut m = Mapper::new(KeyMap::default_map(Model::OpXy));
         // MIDI 60 (C4) is key 0x21; 53 (F3) is 0x1a, 76 (E5) is 0x31.
         assert_eq!(
             m.midi(&[0x90, 60, 100]),
@@ -1430,10 +1601,45 @@ mod tests {
     }
 
     #[test]
+    fn the_op1_fields_keys() {
+        let k = keys(Model::Op1Field);
+        assert_eq!(k.labels.len(), usize::from(k.count));
+        // each key has a host key, SHIFT two
+        let m = KeyMap::default_map(Model::Op1Field);
+        for i in 0..k.count {
+            let n = if i == k.shift { 2 } else { 1 };
+            assert_eq!(m.bound(Bind::Key(i)).len(), n, "{i:#x}");
+        }
+        // the piano is on the same host keys as the OP-XY's, note for note
+        let xy = KeyMap::default_map(Model::OpXy);
+        for (a, b) in k.notes.iter().zip(keys(Model::OpXy).notes) {
+            assert_eq!(m.bound(Bind::Key(*a)), xy.bound(Bind::Key(b)));
+            let label = |m, k| Bind::Key(k).label(m);
+            assert_eq!(label(Model::Op1Field, *a), label(Model::OpXy, b));
+        }
+        for n in 1..=4u8 {
+            assert_eq!(k.labels[usize::from(k.encoder_key(n))], format!("E{n}"));
+            assert_eq!(k.encoder_of(k.encoder_key(n)), Some(n));
+        }
+        // MIDI plays them by note, and nothing outside the two octaves
+        let mut p = Mapper::new(m.clone());
+        for (n, &index) in k.notes.iter().enumerate() {
+            let want = Input::Key { index, down: true };
+            assert_eq!(p.midi(&[0x90, MIDI_F3 + n as u8, 1]), Some(want));
+        }
+        assert_eq!(p.midi(&[0x90, MIDI_F3 + NOTE_KEYS, 1]), None);
+        // a file for it: its own numbers, and no key it does not have
+        assert_eq!(KeyMap::parse(&m.to_text(), Model::Op1Field), Ok(m));
+        assert!(KeyMap::parse("key.A = 57\n", Model::Op1Field).is_ok());
+        assert!(KeyMap::parse("key.A = 58\n", Model::Op1Field).is_err());
+    }
+
+    #[test]
     fn mapping_file() {
         let m = KeyMap::parse(
             "# over the defaults\n key.Tab = 0x40\nenc.W = 3:-5 # comment\nknob.X = 0xd:+100\n\
              key.Q = none\nwheel = 0\nmidi.note_base = none\nmidi.note.36 = 0x37\nmidi.cc.74 = 9\n",
+            Model::OpXy,
         )
         .unwrap();
         assert_eq!(m.host["Tab"], Action::Key(0x40));
@@ -1454,13 +1660,13 @@ mod tests {
         assert!(!m.host.contains_key("Q"));
         assert!(m.host.contains_key("E"));
         assert_eq!(
-            KeyMap::parse("knob.A = 5:1\n").unwrap().host["A"],
+            KeyMap::parse("knob.A = 5:1\n", Model::OpXy).unwrap().host["A"],
             Action::Knob { index: 5, step: 1 }
         );
         assert_eq!((m.wheel_encoder, m.midi_note_base), (0, None));
         assert_eq!(m.midi_notes[&36], 0x37);
         assert_eq!(m.midi_cc[&74], 9);
-        let c = KeyMap::parse("clear = true\nkey.A = 1\n").unwrap();
+        let c = KeyMap::parse("clear = true\nkey.A = 1\n", Model::OpXy).unwrap();
         assert_eq!(c.host.len(), 1);
         for bad in [
             "key.A = 72",
@@ -1472,18 +1678,18 @@ mod tests {
             "foo = 1",
             "key. = 1",
         ] {
-            let e = KeyMap::parse(&format!("\n{bad}\n")).unwrap_err();
+            let e = KeyMap::parse(&format!("\n{bad}\n"), Model::OpXy).unwrap_err();
             assert_eq!(e.line, 2, "{bad}");
         }
     }
 
     #[test]
     fn to_text_round_trips() {
-        let d = KeyMap::default_map();
-        assert_eq!(KeyMap::parse(&d.to_text()).unwrap(), d);
+        let d = KeyMap::default_map(Model::OpXy);
+        assert_eq!(KeyMap::parse(&d.to_text(), Model::OpXy).unwrap(), d);
         let mut e = d.clone();
         e.midi_note_base = None;
         e.midi_notes.insert(1, 2);
-        assert_eq!(KeyMap::parse(&e.to_text()).unwrap(), e);
+        assert_eq!(KeyMap::parse(&e.to_text(), Model::OpXy).unwrap(), e);
     }
 }

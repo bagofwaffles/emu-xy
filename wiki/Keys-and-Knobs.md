@@ -1,6 +1,6 @@
 # Keys and Knobs
 
-Press Ctrl+H to see the computer key for each OP-XY key on the unit.
+Press Ctrl+H to see the computer key for each key on the unit.
 
 ## Mouse
 
@@ -17,7 +17,7 @@ Press Ctrl+H to see the computer key for each OP-XY key on the unit.
 
 ## Computer keyboard
 
-This is the default map on a US keyboard. The letters below each key show the OP-XY key.
+This is the default map on a US keyboard. The letters below each key show the OP-XY key. The OP-1 Field has [its own list](#op-1-field).
 
 ```text
  Esc   F1   F2   F3   F4    F5   F6   F7   F8    F9  F10  F11  F12
@@ -61,6 +61,21 @@ These keys are not in the picture:
 
 A keyboard without a keypad has no default key for the encoder clicks, COM and BAR. Use the mouse, or set your own keys.
 
+## OP-1 Field
+
+The musical keys, Space, Enter, Backspace, Left, Right, Shift, the encoder keys and Keypad 1 to 5 are the same as on the OP-XY. The other keys are:
+
+| Computer key | OP-1 Field |
+| --- | --- |
+| 1 to 8 | The keys 1 to 8 |
+| F1 to F4 | Tape tracks 1 to 4 |
+| F5, F6, F7 | Lift, drop and split |
+| ` and Tab | Help and tempo |
+| A, G, K and \\ | Synthesizer, drum, tape and mixer |
+| 9 and 0 | Sequencer and microphone |
+
+The light bar at the right of the case is the same as on the OP-XY. It shows levels, such as the sound level.
+
 ## Change the key map
 
 1. Press Ctrl+K, or open the **Keys** tab.
@@ -70,7 +85,7 @@ A keyboard without a keypad has no default key for the encoder clicks, COM and B
 
 **Clear key** removes the computer key from the selection. **Reset to defaults** restores the default map. While the key editor is open, no key goes to the unit.
 
-emu-xy keeps your map in `keymap.txt` in [its own folder](Settings#folders). To print the map as text, use this command:
+emu-xy keeps your map in `keymap.txt` in [its own folder](Settings#folders). The map for the OP-1 Field is in `keymap-op-1-field.txt`. To print the map as text, use this command:
 
 ```sh
 emu-xy-gui --dump-config

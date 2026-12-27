@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `devices`: the OP-XY's peripheral models, one module per peripheral, each a [`bus::Device`]
+//! `devices`: the OP-XY's and the OP-1 Field's peripheral models, one module per peripheral, each a [`bus::Device`]
 //! (`docs/devices/README.md`). The **bootloader subset** is what the bootloader needs from the
 //! chip, ported from the behaviour the maintainers' whole-image reference boot emulator
 //! was verified with, so that an `mmr.log` written through
@@ -34,6 +34,7 @@
 //! - [`rsi`]: MSI0, the eMMC host controller and the card behind it (`images::emmc`).
 //! - [`sport`]: SPORT0/SPORT1 TDM at the frame rate, the inter-core TDM link, the codec port.
 //! - [`twi`]: TWI0 and the codec, class-D amplifier, CS43131, CV regulator and CV DAC models.
+//! - [`fm`]: the OP-1 Field's FM radio chip, on its TWI0.
 //!
 //! The rest of the chip (clocks, the DDR controller, reset, watchdog, RTC, memory DMA, the display,
 //! the PSoC and Nordic peers) is installed by [`chip`]; the board wires [`crc`], [`core_timer`] and
@@ -62,6 +63,7 @@ pub mod display;
 pub mod dma;
 pub mod dmc;
 pub mod flash;
+pub mod fm;
 pub mod gpio;
 pub mod link;
 pub mod mdma;

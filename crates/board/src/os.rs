@@ -41,6 +41,7 @@ use devices::sport::{CodecPort, Sport, SportConfig, TdmLink};
 use devices::twi::Twi;
 use devices::uart::tx_dma;
 use images::emmc::{self, BuildOptions, EmmcImage, FatMode, Partition};
+use images::Model;
 use rom::{RomCore, RomModel};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -52,6 +53,25 @@ use std::time::Instant;
 pub const MASTER: CoreId = CoreId(0);
 /// The slave's.
 pub const SLAVE: CoreId = CoreId(1);
+
+/// The OTP of a chip whose contents the board file does not give. The OP-XY's is empty. The OP-1
+/// Field's OS halts on an assertion when item 1, whose first 18 bytes it takes for the unit's
+/// serial, cannot be read (observed: 1.7.6, `0x8f05cb80`), so its board has a made-up one.
+fn default_otp(model: Model) -> rom::Otp {
+    let mut otp = rom::Otp::default();
+    if model == Model::Op1Field {
+        let mut serial = b"EMU-XY-OP1F-000001".to_vec();
+        serial.resize(32, 0);
+        otp.items.insert(1, serial);
+    }
+    otp
+}
+
+/// The CPUs of `model`, in turn order. The OP-1 Field's one CPU is [`MASTER`].
+pub fn cores_of(model: Model) -> &'static [CoreId] {
+    &[MASTER, SLAVE][..model.cores()]
+}
+
 /// The default quantum: 10 us of guest time per core turn.
 pub const DEFAULT_QUANTUM_NS: u64 = 10_000;
 /// The default stall window of a run on `tier`, in ms of guest time with no new function entry. The
@@ -1517,6 +1537,16 @@ pub const MASTER_INPUTS: [u32; 3] = [
     1 << 5,
 ];
 
+/// The OP-1 Field's GPIO input levels at power-up (ports A, B, C). It has no straps. PA8, the
+/// panel's reset, is high as on the OP-XY ([`MASTER_INPUTS`]); the interrupt lines of the FM radio
+/// (PA2), the codec (PC11) and the other chip on PA1 are active low and idle high; the class-D
+/// amplifier's, PC14, is low until the amplifier drives it (`Twi::wire`).
+pub const OP1F_INPUTS: [u32; 3] = [
+    1 << 1 | 1 << 2 | 1 << devices::display::PIN_RESET,
+    0,
+    1 << 11,
+];
+
 /// What watches the board (`docs/board.md` §Observers): each observer installs the hooks it
 /// needs when the board is built, and a hook nobody asked for is not installed. None of them
 /// changes the guest.
@@ -1566,6 +1596,9 @@ impl Observers {
 
 /// The OS board.
 pub struct OsBoard {
+    /// The unit: how many cores `m` has, and what is on their buses. The per-core pairs below keep
+    /// an unused second entry on a unit with one.
+    pub(crate) model: Model,
     pub(crate) m: Machine,
     pub(crate) now: Rc<Cell<u64>>,
     pub(crate) marks: [Rc<RefCell<Marks>>; 2],
@@ -1675,6 +1708,9 @@ pub(crate) mod ids {
     pub const CORE_TIMER: u16 = 18;
     /// USB0 (`os_usb`), the master only.
     pub const M_USB: u16 = 19;
+    /// The OP-1 Field's CPU has the master's devices, with the card's controller in the place of
+    /// the bridge's mirror.
+    pub const ONE_RSI: u16 = MIRROR;
 }
 
 /// The chip's power-on state (HRM: `RCU_STAT` after a hardware reset, Table 35-x via
@@ -1702,8 +1738,9 @@ fn chip_config(
     bmode: u32,
     display: bool,
     pacing: Option<DmaPacing>,
-    strict: &crate::strict::StrictSection,
+    file: &BoardFile,
 ) -> ChipConfig {
+    let (model, strict) = (file.model, &file.strict);
     ChipConfig {
         bmode,
         dma_pacing: pacing,
@@ -1711,13 +1748,205 @@ fn chip_config(
         power_on_cause: devices::rcu::POWER_ON_CAUSE,
         cgu_state: Some((devices::cgu::POWER_ON_CTL, devices::cgu::POWER_ON_DIV)),
         display,
+        panel_dc: match model {
+            Model::OpXy => devices::display::PIN_DC,
+            Model::Op1Field => devices::display::PIN_DC_OP1F,
+        },
         ..ChipConfig::default()
     }
 }
 
+/// What [`slave_bus`] takes of the board.
+struct SlaveParts<'a> {
+    file: &'a BoardFile,
+    hz: u64,
+    pacing: Option<DmaPacing>,
+    hook: Option<cpu_api::MmrHook>,
+    link: &'a devices::bridge::SpiLinkHandle,
+    watch: &'a Rc<BridgeWatch>,
+    tdm: devices::sport::TdmLinkHandle,
+    codec: &'a devices::sport::CodecPortHandle,
+    card: &'a devices::rsi::CardHandle,
+    rsi: RsiConfig,
+    /// The master GPIO's labels of the bridge's two wires from the slave.
+    pa6: usize,
+    attention: usize,
+}
+
+/// A chip's reset request, its RCU and its RTC.
+type ResetParts = (devices::rcu::ResetSignal, DeviceId, DeviceId);
+
+/// The card's controller as the board file has it, on `core`.
+fn rsi_config(file: &BoardFile, core: usize) -> RsiConfig {
+    let os = file.os.clone().unwrap_or_default();
+    let mut c = RsiConfig {
+        flush_ns: os.emmc_flush_ns,
+        flush_fail: os.emmc_flush_fail,
+        cache: os.emmc_cache,
+        ..RsiConfig::default()
+    };
+    file.strict.emmc(&mut c);
+    c.flag_done |= file.dcache.for_core(core).check;
+    c
+}
+
+/// The OP-XY's slave: the storage, the codec's port, the audio chips' control bus and its end of
+/// the bridge.
+fn slave_bus(p: SlaveParts<'_>) -> Result<(SystemBus, ResetParts), String> {
+    let SlaveParts {
+        file,
+        hz,
+        pacing,
+        link,
+        watch,
+        tdm,
+        codec,
+        card,
+        ..
+    } = p;
+    let d = DeviceId;
+    let mut sb = SystemBus::new(SLAVE, MemoryMap::bf703());
+    sb.set_mmr_hook(p.hook);
+    let mut c = Config::new();
+    c.cclk_hz = hz;
+    c.dma_pacing = pacing;
+    c.inputs = slave_inputs(&file.strict);
+    c.dma_sid = crate::slave::SLAVE_DMA_SID.iter().copied().collect();
+    file.strict.devices(&mut c);
+    c.status_defaults = false;
+    c.input_labels = vec!["bridge pb15".into(), "class-d irq".into()];
+    let ex = Extras {
+        // D7: SPI2's SPI_RDY output reaches the master through PA4 and the mirror
+        spi2: Some(Box::new(
+            Spi::new(
+                SpiConfig::spi2_slave(),
+                Role::Slave,
+                link.clone(),
+                d(ids::DMA),
+                d(ids::SEC),
+            )
+            .with_rdy_gpio(d(ids::GPIO), PORT_A),
+        )),
+        dma_paced: vec![
+            (8, d(ids::SPI2)),
+            (9, d(ids::SPI2)),
+            (0, d(ids::S_SPORT0)),
+            (1, d(ids::S_SPORT0)),
+        ],
+        sec_retire_listeners: vec![
+            (devices::spi::SPI2_STATUS_SID, d(ids::SPI2)),
+            (devices::rsi::SID, d(ids::S_RSI)),
+            (devices::twi::SID, d(ids::S_TWI)),
+        ],
+        gpio_listeners: vec![d(ids::MIRROR)],
+        // SPORT0's half A frame sync, PA12: the slave hands it to the SPORT through FER; and
+        // the class-D amplifier's enable, PA11, to the TWI's model of the chip
+        gpio_pin_listeners: [(devices::sport::SPT0_AFS_PIN, ids::S_SPORT0)]
+            .into_iter()
+            .chain(
+                file.strict
+                    .irq_idle_high
+                    .then_some((devices::twi::CLASS_D_ENABLE_PIN, ids::S_TWI)),
+            )
+            .map(|((port, pin), id)| (port, 1 << pin, d(id)))
+            .collect(),
+        pint2: true,
+        mdma0: Some(d(ids::MDMA)),
+        ..Extras::default()
+    };
+    let sids = bootloader::install_with(&mut sb, c, ex).map_err(|e| e.to_string())?;
+    check(sids.spi2, ids::SPI2, "slave spi2")?;
+    let mirror = PinMirror::new(
+        "slave mirror",
+        vec![
+            Mirror {
+                port: PORT_A,
+                bit: 4,
+                kind: MirrorKind::LowWhenFer,
+                target_core: MASTER,
+                target_gpio: d(ids::GPIO),
+                target_port: PORT_A,
+                target_bit: 6,
+                label: p.pa6,
+                delay_ns: 0,
+            },
+            Mirror {
+                port: PORT_B,
+                bit: 2,
+                kind: MirrorKind::Level,
+                target_core: MASTER,
+                target_gpio: d(ids::GPIO),
+                target_port: PORT_C,
+                target_bit: 5,
+                label: p.attention,
+                delay_ns: 0,
+            },
+        ],
+    )
+    .with_spi_rdy(link.clone(), devices::spi::SLAVE_RDY_PIN_MUX)
+    // observed: ready rests low (the slave armed for the next header), attention high
+    .with_watch(
+        watch.clone(),
+        vec![Some((WIRE_READY, false)), Some((WIRE_ATTENTION, true))],
+    );
+    check(
+        sb.add_device(Box::new(mirror)).map_err(|e| e.to_string())?,
+        ids::MIRROR,
+        "slave mirror",
+    )?;
+    // BMODE 2, SPI slave boot (HRM Table 35-16, `RCU_STAT.BMODE`).
+    let ch = chip::install(
+        &mut sb,
+        d(ids::SEC),
+        Some(d(ids::GPIO)),
+        &chip_config(2, false, pacing, file),
+    )
+    .map_err(|e| e.to_string())?;
+    check(ch.cgu, ids::CHIP, "slave cgu")?;
+    check(ch.mdma, ids::MDMA, "slave mdma")?;
+    let slave_reset = (ch.reset.clone(), ch.rcu, ch.rtc);
+    let rsi = Rsi::new(card.clone(), p.rsi, d(ids::SEC));
+    check(
+        sb.add_device(Box::new(rsi)).map_err(|e| e.to_string())?,
+        ids::S_RSI,
+        "slave rsi",
+    )?;
+    let sport0 = Sport::new(
+        SportConfig {
+            fs_pins: [Some(devices::sport::SPT0_AFS_PIN), None],
+            ..SportConfig::sport0_slave(SAMPLE_HZ, Some((MASTER, d(ids::M_SPORT1))))
+        },
+        tdm,
+        Some(codec.clone()),
+        d(ids::DMA),
+    );
+    check(
+        sb.add_device(Box::new(sport0)).map_err(|e| e.to_string())?,
+        ids::S_SPORT0,
+        "slave sport0",
+    )?;
+    let mut twi = Twi::with_opxy_devices(d(ids::SEC), codec.clone());
+    if file.strict.irq_idle_high {
+        twi.wire_class_d(d(ids::GPIO), sids.input_labels["class-d irq"]);
+    }
+    check(
+        sb.add_device(Box::new(twi)).map_err(|e| e.to_string())?,
+        ids::S_TWI,
+        "slave twi",
+    )?;
+    check(
+        sb.add_device(Box::new(CoreTimer::new(hz)))
+            .map_err(|e| e.to_string())?,
+        ids::CORE_TIMER,
+        "slave core timer",
+    )?;
+    Ok((sb, slave_reset))
+}
+
 impl OsBoard {
     /// Build both buses and the machine. `master`/`slave` are bare cores (the ROM model is
-    /// wrapped around them here); `flash` the SPI flash's bytes; `card` the eMMC.
+    /// wrapped around them here); `flash` the SPI flash's bytes; `card` the eMMC. A unit with one
+    /// CPU (`[board] device`) runs `master` and drops `slave`.
     /// `obs` is what watches it ([`Observers`]; `stats` is also turned on by `EMU_XY_STATS`).
     pub fn new(
         file: &BoardFile,
@@ -1766,8 +1995,10 @@ impl OsBoard {
             .find(|(_, n)| n.as_str() == "boot_step_begin")
             .map(|(&a, _)| a);
         let hz = file.cpu.hz.unwrap_or(devices::util::DEFAULT_CCLK_HZ);
+        let model = file.model;
+        let one = model.cores() == 1;
         // Cores that keep exact time on memory get memory DMAs that take the unit's time.
-        let pacing = (master.exact_memory_timing() && slave.exact_memory_timing())
+        let pacing = (master.exact_memory_timing() && (one || slave.exact_memory_timing()))
             .then_some(DmaPacing::MEASURED);
         let link = SpiLink::new();
         let watch = BridgeWatch::new();
@@ -1838,43 +2069,67 @@ impl OsBoard {
             c.flash_id.clone(),
         );
         let flash_view = nor.view();
-        c.inputs = MASTER_INPUTS;
+        c.inputs = if one { OP1F_INPUTS } else { MASTER_INPUTS };
         c.status_defaults = false;
-        c.input_labels = vec!["bridge pa6".into(), "bridge attention".into()];
+        c.input_labels = if one {
+            vec!["class-d irq".into(), "fm irq".into()]
+        } else {
+            vec!["bridge pa6".into(), "bridge attention".into()]
+        };
         c.dma_sid.insert(2, devices::sport::DMA2_SID);
         c.dma_sid.insert(3, devices::sport::DMA3_SID);
         c.dma_sid.insert(16, devices::mdma::DMA16_SID);
         c.dma_sid.insert(17, devices::mdma::DMA17_SID);
         file.strict.devices(&mut c);
         let mut ex = Extras {
-            spi0: Some(Box::new(Spi::new(
-                SpiConfig::spi0(),
-                Role::Master {
-                    peer: (SLAVE, d(ids::SPI2)),
-                },
-                link.clone(),
-                d(ids::DMA),
-                d(ids::SEC),
-            ))),
+            // the OP-1 Field uses no SPI0: it keeps the subset's own, with nothing on it
+            spi0: (!one).then(|| -> Box<dyn bus::Device> {
+                Box::new(Spi::new(
+                    SpiConfig::spi0(),
+                    Role::Master {
+                        peer: (SLAVE, d(ids::SPI2)),
+                    },
+                    link.clone(),
+                    d(ids::DMA),
+                    d(ids::SEC),
+                ))
+            }),
             spi2: Some(Box::new(devices::spi2::Spi2::new(nor, d(ids::SEC)))),
-            dma_paced: vec![
+            dma_paced: [
                 (4, d(ids::SPI0)),
                 (5, d(ids::SPI0)),
                 (2, d(ids::M_SPORT1)),
                 (3, d(ids::M_SPORT1)),
-            ],
+            ]
+            .into_iter()
+            .filter(|&(_, dev)| !(one && dev == d(ids::SPI0)))
+            .collect(),
             sec_retire_listeners: [(devices::twi::SID, d(ids::M_TWI))]
                 .into_iter()
                 .chain(crate::os_usb::retire_listeners(d(ids::M_USB)))
+                .chain(one.then_some((devices::rsi::SID, d(ids::ONE_RSI))))
                 .collect(),
-            gpio_listeners: vec![d(ids::MIRROR)],
+            gpio_listeners: if one {
+                Vec::new()
+            } else {
+                vec![d(ids::MIRROR)]
+            },
+            // the class-D amplifier's enable, to the TWI's model of the chip
+            gpio_pin_listeners: one
+                .then_some(devices::twi::CLASS_D_ENABLE_PIN_OP1F)
+                .map(|(port, pin)| (port, 1 << pin, d(ids::M_TWI)))
+                .into_iter()
+                .collect(),
             pint2: true,
             mdma0: Some(d(ids::MDMA)),
             link: link_capture.clone(),
             ..Extras::default()
         };
         // The peers behind input queues (`os_io`), one queue injection each.
-        let mut pc = PsocConfig::default();
+        let mut pc = PsocConfig {
+            op1_field: one,
+            ..PsocConfig::default()
+        };
         let mut nc = NordicConfig::default();
         if let Some(a) = os.crc_table {
             pc.crc_table_addrs = vec![a];
@@ -1910,45 +2165,87 @@ impl OsBoard {
         }
         let mids = bootloader::install_with(&mut mb, c, ex).map_err(|e| e.to_string())?;
         check(mids.spi0, ids::SPI0, "master spi0")?;
-        let mirror = PinMirror::new(
-            "master mirror",
-            vec![Mirror {
-                port: PORT_C,
-                bit: 11,
-                kind: MirrorKind::Level,
-                target_core: SLAVE,
-                target_gpio: d(ids::GPIO),
-                target_port: PORT_B,
-                target_bit: 15,
-                label: 0, // the slave's "bridge pb15"
-                delay_ns: 0,
-            }],
-        )
-        // observed: CS rests high between transfers (`bridge.md` "Fine windows")
-        .with_watch(watch.clone(), vec![Some((WIRE_CS, true))]);
-        check(
-            mb.add_device(Box::new(mirror)).map_err(|e| e.to_string())?,
-            ids::MIRROR,
-            "master mirror",
-        )?;
+        if one {
+            let rsi = Rsi::new(card.clone(), rsi_config(file, 0), d(ids::SEC));
+            check(
+                mb.add_device(Box::new(rsi)).map_err(|e| e.to_string())?,
+                ids::ONE_RSI,
+                "rsi",
+            )?;
+        } else {
+            let mirror = PinMirror::new(
+                "master mirror",
+                vec![Mirror {
+                    port: PORT_C,
+                    bit: 11,
+                    kind: MirrorKind::Level,
+                    target_core: SLAVE,
+                    target_gpio: d(ids::GPIO),
+                    target_port: PORT_B,
+                    target_bit: 15,
+                    label: 0, // the slave's "bridge pb15"
+                    delay_ns: 0,
+                }],
+            )
+            // observed: CS rests high between transfers (`bridge.md` "Fine windows")
+            .with_watch(watch.clone(), vec![Some((WIRE_CS, true))]);
+            check(
+                mb.add_device(Box::new(mirror)).map_err(|e| e.to_string())?,
+                ids::MIRROR,
+                "master mirror",
+            )?;
+        }
         let ch = chip::install(
             &mut mb,
             d(ids::SEC),
             Some(d(ids::GPIO)),
-            &chip_config(devices::rcu::BMODE_SPI_MASTER, true, pacing, &file.strict),
+            &chip_config(devices::rcu::BMODE_SPI_MASTER, true, pacing, file),
         )
         .map_err(|e| e.to_string())?;
         check(ch.cgu, ids::CHIP, "master cgu")?;
         check(ch.mdma, ids::MDMA, "master mdma")?;
         let panel = ch.panel.clone();
         let master_reset = (ch.reset.clone(), ch.rcu, ch.rtc);
-        let sport1 = Sport::new(SportConfig::sport1_master(), tdm.clone(), None, d(ids::DMA));
+        let sport1 = if one {
+            // the codec's port itself, clocked by the codec
+            Sport::new(
+                SportConfig {
+                    frame_hz: Some(SAMPLE_HZ),
+                    snapshot_link: true,
+                    ..SportConfig::sport1_master()
+                },
+                tdm.clone(),
+                Some(codec.clone()),
+                d(ids::DMA),
+            )
+        } else {
+            Sport::new(SportConfig::sport1_master(), tdm.clone(), None, d(ids::DMA))
+        };
         check(
             mb.add_device(Box::new(sport1)).map_err(|e| e.to_string())?,
             ids::M_SPORT1,
             "master sport1",
         )?;
-        let twi = Twi::new(d(ids::SEC), devices::twi::DEFAULT_SCLK_HZ);
+        let twi = if one {
+            let mut t = Twi::with_op1f_devices(d(ids::SEC), codec.clone());
+            t.wire(devices::twi::Wire {
+                addr: devices::twi::ADDR_CLASS_D,
+                gpio: d(ids::GPIO),
+                irq: devices::twi::CLASS_D_IRQ_PIN_OP1F,
+                label: mids.input_labels["class-d irq"],
+                enable: Some(devices::twi::CLASS_D_ENABLE_PIN_OP1F),
+            });
+            t.wire(devices::twi::Wire {
+                addr: devices::fm::ADDR_FM,
+                gpio: d(ids::GPIO),
+                irq: devices::fm::FM_IRQ_PIN,
+                label: mids.input_labels["fm irq"],
+                enable: None,
+            });
+            t
+        } else {
+            Twi::new(d(ids::SEC), devices::twi::DEFAULT_SCLK_HZ)
+        };
         check(
             mb.add_device(Box::new(twi)).map_err(|e| e.to_string())?,
             ids::M_TWI,
@@ -1963,160 +2260,40 @@ impl OsBoard {
         let usb = crate::os_usb::install(&mut mb, d(ids::SEC), file.usb.as_ref())?;
         check(usb.id, ids::M_USB, "master usb")?;
 
-        // The slave.
-        let mut sb = SystemBus::new(SLAVE, MemoryMap::bf703());
-        sb.set_mmr_hook(mmr_hook(1));
-        let mut c = Config::new();
-        c.cclk_hz = hz;
-        c.dma_pacing = pacing;
-        c.inputs = slave_inputs(&file.strict);
-        c.dma_sid = crate::slave::SLAVE_DMA_SID.iter().copied().collect();
-        file.strict.devices(&mut c);
-        c.status_defaults = false;
-        c.input_labels = vec!["bridge pb15".into(), "class-d irq".into()];
-        let ex = Extras {
-            // D7: SPI2's SPI_RDY output reaches the master through PA4 and the mirror
-            spi2: Some(Box::new(
-                Spi::new(
-                    SpiConfig::spi2_slave(),
-                    Role::Slave,
-                    link.clone(),
-                    d(ids::DMA),
-                    d(ids::SEC),
-                )
-                .with_rdy_gpio(d(ids::GPIO), PORT_A),
-            )),
-            dma_paced: vec![
-                (8, d(ids::SPI2)),
-                (9, d(ids::SPI2)),
-                (0, d(ids::S_SPORT0)),
-                (1, d(ids::S_SPORT0)),
-            ],
-            sec_retire_listeners: vec![
-                (devices::spi::SPI2_STATUS_SID, d(ids::SPI2)),
-                (devices::rsi::SID, d(ids::S_RSI)),
-                (devices::twi::SID, d(ids::S_TWI)),
-            ],
-            gpio_listeners: vec![d(ids::MIRROR)],
-            // SPORT0's half A frame sync, PA12: the slave hands it to the SPORT through FER; and
-            // the class-D amplifier's enable, PA11, to the TWI's model of the chip
-            gpio_pin_listeners: [(devices::sport::SPT0_AFS_PIN, ids::S_SPORT0)]
-                .into_iter()
-                .chain(
-                    file.strict
-                        .irq_idle_high
-                        .then_some((devices::twi::CLASS_D_ENABLE_PIN, ids::S_TWI)),
-                )
-                .map(|((port, pin), id)| (port, 1 << pin, d(id)))
-                .collect(),
-            pint2: true,
-            mdma0: Some(d(ids::MDMA)),
-            ..Extras::default()
+        // The slave, on a unit that has one.
+        let (mut sb, slave_reset) = match one {
+            true => (None, None),
+            false => {
+                let (sb, reset) = slave_bus(SlaveParts {
+                    file,
+                    hz,
+                    pacing,
+                    hook: mmr_hook(1),
+                    link: &link,
+                    watch: &watch,
+                    tdm: tdm.clone(),
+                    codec: &codec,
+                    card: &card,
+                    rsi: rsi_config(file, 1),
+                    pa6: mids.input_labels["bridge pa6"],
+                    attention: mids.input_labels["bridge attention"],
+                })?;
+                (Some(sb), Some(reset))
+            }
         };
-        let sids = bootloader::install_with(&mut sb, c, ex).map_err(|e| e.to_string())?;
-        check(sids.spi2, ids::SPI2, "slave spi2")?;
-        let mirror = PinMirror::new(
-            "slave mirror",
-            vec![
-                Mirror {
-                    port: PORT_A,
-                    bit: 4,
-                    kind: MirrorKind::LowWhenFer,
-                    target_core: MASTER,
-                    target_gpio: d(ids::GPIO),
-                    target_port: PORT_A,
-                    target_bit: 6,
-                    label: mids.input_labels["bridge pa6"],
-                    delay_ns: 0,
-                },
-                Mirror {
-                    port: PORT_B,
-                    bit: 2,
-                    kind: MirrorKind::Level,
-                    target_core: MASTER,
-                    target_gpio: d(ids::GPIO),
-                    target_port: PORT_C,
-                    target_bit: 5,
-                    label: mids.input_labels["bridge attention"],
-                    delay_ns: 0,
-                },
-            ],
-        )
-        .with_spi_rdy(link.clone(), devices::spi::SLAVE_RDY_PIN_MUX)
-        // observed: ready rests low (the slave armed for the next header), attention high
-        .with_watch(
-            watch.clone(),
-            vec![Some((WIRE_READY, false)), Some((WIRE_ATTENTION, true))],
-        );
-        check(
-            sb.add_device(Box::new(mirror)).map_err(|e| e.to_string())?,
-            ids::MIRROR,
-            "slave mirror",
-        )?;
-        // BMODE 2, SPI slave boot (HRM Table 35-16, `RCU_STAT.BMODE`).
-        let ch = chip::install(
-            &mut sb,
-            d(ids::SEC),
-            Some(d(ids::GPIO)),
-            &chip_config(2, false, pacing, &file.strict),
-        )
-        .map_err(|e| e.to_string())?;
-        check(ch.cgu, ids::CHIP, "slave cgu")?;
-        check(ch.mdma, ids::MDMA, "slave mdma")?;
-        let slave_reset = (ch.reset.clone(), ch.rcu, ch.rtc);
-        let mut rsi_cfg = RsiConfig {
-            flush_ns: os.emmc_flush_ns,
-            flush_fail: os.emmc_flush_fail.clone(),
-            cache: os.emmc_cache,
-            ..RsiConfig::default()
-        };
-        file.strict.emmc(&mut rsi_cfg);
-        rsi_cfg.flag_done |= file.dcache.for_core(1).check;
-        let rsi = Rsi::new(card.clone(), rsi_cfg, d(ids::SEC));
-        check(
-            sb.add_device(Box::new(rsi)).map_err(|e| e.to_string())?,
-            ids::S_RSI,
-            "slave rsi",
-        )?;
-        let sport0 = Sport::new(
-            SportConfig {
-                fs_pins: [Some(devices::sport::SPT0_AFS_PIN), None],
-                ..SportConfig::sport0_slave(SAMPLE_HZ, Some((MASTER, d(ids::M_SPORT1))))
-            },
-            tdm,
-            Some(codec.clone()),
-            d(ids::DMA),
-        );
-        check(
-            sb.add_device(Box::new(sport0)).map_err(|e| e.to_string())?,
-            ids::S_SPORT0,
-            "slave sport0",
-        )?;
-        let mut twi = Twi::with_opxy_devices(d(ids::SEC), codec.clone());
-        if file.strict.irq_idle_high {
-            twi.wire_class_d(d(ids::GPIO), sids.input_labels["class-d irq"]);
-        }
-        check(
-            sb.add_device(Box::new(twi)).map_err(|e| e.to_string())?,
-            ids::S_TWI,
-            "slave twi",
-        )?;
-        check(
-            sb.add_device(Box::new(CoreTimer::new(hz)))
-                .map_err(|e| e.to_string())?,
-            ids::CORE_TIMER,
-            "slave core timer",
-        )?;
 
         // The ROM data both OSes read (the C library's tables): the model executes nothing
         // in the ROM window, which otherwise reads as zeros.
-        for b in [&mut mb, &mut sb] {
+        for b in std::iter::once(&mut mb).chain(sb.as_mut()) {
             rom::data::install(b).map_err(|e| e.to_string())?;
+        }
+        if model == Model::Op1Field {
+            rom::data::install_op1f(&mut mb).map_err(|e| e.to_string())?;
         }
         // `[strict] ram_fill`: the power-on RAM is the word, and the ROM's memory
         // initialisation (at power-on `BCODE` is 0) zeroes L2 and L1 again
         if file.strict.ram_fill.is_some() {
-            for b in [&mut mb, &mut sb] {
+            for b in std::iter::once(&mut mb).chain(sb.as_mut()) {
                 file.strict.power_on_ram(b, false, 0);
             }
         }
@@ -2155,10 +2332,12 @@ impl OsBoard {
         file.strict.apply(master.as_mut())?;
         file.strict.apply(slave.as_mut())?;
         file.strict.bus(&mut mb, d(ids::SEC));
-        file.strict.bus(&mut sb, d(ids::SEC));
+        if let Some(sb) = &mut sb {
+            file.strict.bus(sb, d(ids::SEC));
+        }
         // CAN0 and CAN1 at rest, on both chips (`devices::can`): the last devices, stateless, so
         // no other device's id and no snapshot changes
-        for b in [&mut mb, &mut sb] {
+        for b in std::iter::once(&mut mb).chain(sb.as_mut()) {
             for k in 0..2 {
                 b.add_device(Box::new(devices::can::Can::new(k)))
                     .map_err(|e| e.to_string())?;
@@ -2172,7 +2351,7 @@ impl OsBoard {
                 !os.no_id_registers,
             )));
         }
-        if !os.no_id_registers {
+        if let Some(sb) = sb.as_mut().filter(|_| !os.no_id_registers) {
             sb.set_measured_reads(Some(bus::MeasuredReads::bf703_master(false, true)));
         }
         if !os.no_read_faults {
@@ -2182,49 +2361,64 @@ impl OsBoard {
             for &(a, v) in bus::measured::reset_values() {
                 mb.mmr_init(a, v);
             }
-            for &(a, v) in bus::measured::reset_values_slave() {
-                sb.mmr_init(a, v);
+            if let Some(sb) = &mut sb {
+                for &(a, v) in bus::measured::reset_values_slave() {
+                    sb.mmr_init(a, v);
+                }
             }
             for &(a, v, cores) in bus::measured::reset_values_hand() {
                 if cores.has(0) {
                     mb.mmr_init(a, v);
                 }
-                if cores.has(1) {
+                if let Some(sb) = sb.as_mut().filter(|_| cores.has(1)) {
                     sb.mmr_init(a, v);
                 }
             }
         }
         if !os.no_write_masks {
             mb.set_write_masks(Some(bus::WriteMasks::bf703()));
-            sb.set_write_masks(Some(bus::WriteMasks::bf703()));
+            if let Some(sb) = &mut sb {
+                sb.set_write_masks(Some(bus::WriteMasks::bf703()));
+            }
         }
         mb.set_dcache(file.dcache.for_core(0));
-        sb.set_dcache(file.dcache.for_core(1));
+        if let Some(sb) = &mut sb {
+            sb.set_dcache(file.dcache.for_core(1));
+        }
         let mcore = wrap(
             master,
             0,
             RomModel::new()
                 .with_i64_div_remainder(div)
-                .with_otp(os.otp.clone().unwrap_or_default()),
+                .with_otp(os.otp.clone().unwrap_or_else(|| default_otp(model))),
         );
         let mut mcore = mcore;
-        let mut score = wrap(
-            slave,
-            1,
-            RomModel::new()
-                .with_i64_div_remainder(div)
-                .with_otp(os.otp_slave.clone().unwrap_or_default())
-                .with_link(Box::new(RomLink::new(link.clone()))),
-        );
-        file.strict.reset_cycles([mcore.as_mut(), score.as_mut()]);
+        let mut slave = sb.map(|sb| {
+            let core = wrap(
+                slave,
+                1,
+                RomModel::new()
+                    .with_i64_div_remainder(div)
+                    .with_otp(os.otp_slave.clone().unwrap_or_default())
+                    .with_link(Box::new(RomLink::new(link.clone()))),
+            );
+            (core, sb)
+        });
+        file.strict
+            .reset_cycles(std::iter::once(&mut mcore).chain(slave.as_mut().map(|(core, _)| core)));
         let bridge = BridgeState {
             watch: watch.clone(),
             link: link.clone(),
         };
         let mut m = Machine::new(coarse);
         m.set_overrun(os.overrun.unwrap_or(DEFAULT_OVERRUN));
-        if m.add_core(mcore, mb, hz) != MASTER || m.add_core(score, sb, hz) != SLAVE {
+        if m.add_core(mcore, mb, hz) != MASTER {
             return Err("core ids".into());
+        }
+        if let Some((core, sb)) = slave {
+            if m.add_core(core, sb, hz) != SLAVE {
+                return Err("core ids".into());
+            }
         }
         if let Some((now, seq)) = origin {
             m.replace_timeline(bus::Timeline::starting_at(now, seq));
@@ -2232,7 +2426,7 @@ impl OsBoard {
         m.reset_devices();
         // the boot ROM's preboot on each chip, as it leaves the registers before the first
         // instruction runs (at power-on `BCODE` is 0)
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(model) {
             m.with_bus(core, |b| apply_preboot(b, 0));
         }
         m.set_event_hook(Some(bridge_event_hook(marks.clone())));
@@ -2244,7 +2438,10 @@ impl OsBoard {
                 watch: watch.clone(),
                 link: link.clone(),
             };
-            let resets = [master_reset.0.clone(), slave_reset.0.clone()];
+            let resets: Vec<_> = std::iter::once(&master_reset)
+                .chain(&slave_reset)
+                .map(|r| r.0.clone())
+                .collect();
             move || {
                 let b = bridge.now();
                 let asked = resets.iter().filter(|r| r.peek().is_some()).count() as u64;
@@ -2259,7 +2456,7 @@ impl OsBoard {
         if let Some(p) = &prof {
             m.set_turn_probe(Some(p.probe()));
             // the same observer hooks as above, wrapped to note what receives from the peer
-            for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+            for (k, &core) in cores_of(model).iter().enumerate() {
                 m.bus_mut(core)
                     .set_mmr_hook(Some(p.touch_hook(k, mmr_hook(k))));
             }
@@ -2318,7 +2515,14 @@ impl OsBoard {
                 p.before_enter.name()
             )
         });
+        // a unit with one chip has no second signal to take: one nobody gives
+        let slave_reset = slave_reset.unwrap_or((
+            devices::rcu::ResetSignal::new(),
+            master_reset.1,
+            master_reset.2,
+        ));
         Ok(OsBoard {
+            model,
             only: file.report_only.clone(),
             dcache_stop: file.dcache.cfg.stop,
             gates: Default::default(),
@@ -2381,6 +2585,16 @@ impl OsBoard {
         self.io.send(&mut self.m, at_ns, input)
     }
 
+    /// The unit.
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    /// Its cores, in turn order.
+    pub fn cores(&self) -> &'static [CoreId] {
+        cores_of(self.model)
+    }
+
     /// The machine.
     pub fn machine(&mut self) -> &mut Machine {
         &mut self.m
@@ -2397,7 +2611,7 @@ impl OsBoard {
     pub fn dcache_reports(&self) -> Option<(String, String)> {
         let mut log = String::new();
         let mut json = Vec::new();
-        for core in [MASTER, SLAVE] {
+        for &core in self.cores() {
             let bus = self.m.bus(core);
             let Some(dc) = bus.dcache_model() else {
                 continue;
@@ -2579,7 +2793,8 @@ impl OsBoard {
                     self.sens_paths()
                 });
             let t0 = self.prof.as_ref().map(|_| {
-                let mask = [MASTER, SLAVE]
+                let mask = self
+                    .cores()
                     .iter()
                     .enumerate()
                     .filter(|(_, &c)| self.m.core_state(c) == CoreState::Running)
@@ -2592,7 +2807,7 @@ impl OsBoard {
                     e,
                     running,
                     st.solo_quanta,
-                    [st.executed[0], st.executed[1]],
+                    [st.executed[0], st.executed.get(1).copied().unwrap_or(0)],
                     mask,
                 )
             });
@@ -2629,7 +2844,10 @@ impl OsBoard {
                 let st = self.m.stats();
                 let e = st.executed.iter().sum::<u64>() - e0;
                 let solo = st.solo_quanta != solo0;
-                let cyc = [st.executed[0] - c0[0], st.executed[1] - c0[1]];
+                let cyc = [
+                    st.executed[0] - c0[0],
+                    st.executed.get(1).copied().unwrap_or(0) - c0[1],
+                ];
                 let q_ns = h0.elapsed().as_nanos() as u64;
                 pr.add(fine, q_ns, e, running);
                 pr.add_class(solo, fine, mask, cyc, q_ns, t);
@@ -2662,7 +2880,7 @@ impl OsBoard {
                     if mask & 2 != 0 {
                         class |= SENS_S_RUN;
                     }
-                    pr.os_up = pr.os_up || (self.os_loaded(MASTER) && self.os_loaded(SLAVE));
+                    pr.os_up = pr.os_up || self.cores().iter().all(|&c| self.os_loaded(c));
                     let phase = if pr.os_up {
                         2
                     } else if t < SENS_SPLIT_NS {
@@ -2701,7 +2919,7 @@ impl OsBoard {
             if let Some(log) = self.window_log.as_mut() {
                 log.push((self.m.now_ns(), self.policy.fine_until_ns));
             }
-            for core in [MASTER, SLAVE] {
+            for &core in self.cores() {
                 // `[dcache] stop`: the checker saw stale data consumed or written back
                 if self.dcache_stop {
                     if let Some(c) = self.m.bus(core).dcache_stopped() {
@@ -2725,8 +2943,11 @@ impl OsBoard {
                 }
                 Progress::Ran | Progress::TimeSkipped { .. } | Progress::Stepped { .. } => {}
             }
-            for (k, mk) in self.marks.iter().enumerate().filter(|_| self.hooked) {
-                let core = [MASTER, SLAVE][k];
+            for (&core, mk) in cores_of(self.model).iter().zip(&self.marks) {
+                if !self.hooked {
+                    break;
+                }
+                let k = usize::from(core.0);
                 let mut mk = mk.borrow_mut();
                 mk.now = self.m.now_ns();
                 // the labels are string constants: read them after the quantum
@@ -2761,7 +2982,7 @@ impl OsBoard {
     /// Let the cores that nothing can act on run ahead (`Machine::run_ahead`), as long as every
     /// end of a run comes after the place where they stop.
     fn run_ahead(&mut self, limit_ns: u64) {
-        if self.looks_at_each_quantum() {
+        if self.looks_at_each_quantum() || self.model.cores() == 1 {
             return;
         }
         let closed = [self.is_closed(MASTER), self.is_closed(SLAVE)];
@@ -2831,7 +3052,7 @@ impl OsBoard {
             return;
         };
         self.gates = Default::default();
-        for core in [MASTER, SLAVE] {
+        for &core in self.cores() {
             self.m
                 .cpu_mut(core)
                 .set_traps(TrapSlot::Debug, Traps::addrs([addr]));
@@ -2873,7 +3094,7 @@ impl OsBoard {
     /// At a quantum's end: put back a trap [`OsBoard::gate_stop`] lifted. An arrival between the
     /// two is missed and the gate stays shut.
     fn gates_rearm(&mut self) {
-        for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+        for (k, &core) in self.cores().iter().enumerate() {
             if std::mem::take(&mut self.gates[k].lifted) {
                 if let Some(addr) = self.gate_addr() {
                     self.m
@@ -2909,6 +3130,9 @@ impl OsBoard {
     /// `schedsens:`'s receiving paths as they stand now: `SENS_M_PA6`, `SENS_M_PC5`,
     /// `SENS_S_PB15` ([`pin_irqs_open`]), `SENS_BURST`, `SENS_S_ARMED` and `SENS_S_BOOT_RX`.
     fn sens_paths(&self) -> u16 {
+        if self.model.cores() == 1 {
+            return 0;
+        }
         let mut s = pin_irqs_open(&self.m, MASTER, &[(0, 22, SENS_M_PA6), (1, 5, SENS_M_PC5)])
             | pin_irqs_open(&self.m, SLAVE, &[(0, 15, SENS_S_PB15)]);
         let l = self.bridge.link.borrow();
@@ -3049,7 +3273,7 @@ impl OsBoard {
         }
         let mut s = format!("time {} ns\n", self.m.now_ns());
         s += &self.restored_line();
-        for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+        for (k, &core) in self.cores().iter().enumerate() {
             let mk = self.marks[k].borrow();
             let pc = self.m.cpu(core).regs().pc;
             s += &format!(
@@ -3132,7 +3356,7 @@ impl OsBoard {
     fn report_only(&self, f: &crate::os_only::ReportOnly) -> String {
         let mut s = format!("time {} ns\n", crate::os_only::grouped(self.m.now_ns()));
         s += &self.restored_line();
-        for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+        for (k, &core) in self.cores().iter().enumerate() {
             let bus = self.m.bus(core);
             s += &f.core(&crate::os_only::CoreView {
                 name: if k == 0 { "master" } else { "slave" },
@@ -3229,12 +3453,14 @@ pub fn run_file(
         std::fs::write(&p, b.reset_log()).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     crate::os_images::write_emmc_log(&b, out)?;
-    for (core, name) in [(MASTER, "mmr_master.tsv"), (SLAVE, "mmr_slave.tsv")] {
+    let two = [(MASTER, "mmr_master.tsv"), (SLAVE, "mmr_slave.tsv")];
+    for &(core, name) in &two[..b.cores().len()] {
         let p = out.join(name);
         std::fs::write(&p, b.mmr_audit(core)).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     if os.log_from_ms.is_some() {
-        for (core, name) in [(MASTER, "master.log"), (SLAVE, "slave.log")] {
+        let two = [(MASTER, "master.log"), (SLAVE, "slave.log")];
+        for &(core, name) in &two[..b.cores().len()] {
             let mut text = b.marks(core).log.join("\n");
             text.push('\n');
             let p = out.join(name);
@@ -3273,7 +3499,7 @@ pub fn factory_card(file: &BoardFile) -> Result<EmmcImage, String> {
 
 fn load_images(file: &BoardFile) -> Result<(Vec<u8>, EmmcImage), String> {
     let os = file.os.as_ref().ok_or("the board file has no [os]")?;
-    let flash = file.boot().flash()?;
+    let flash = file.boot().flash(file.model)?;
     let mut card = factory_card(file)?;
     if let Some(p) = os.user_area.as_ref().filter(|p| p.is_file()) {
         with_user_area(&mut card, p)?;
@@ -3327,7 +3553,7 @@ pub fn run_file_until(
     until: impl FnMut(&[std::cell::Ref<'_, Marks>; 2]) -> bool,
 ) -> Result<(End, OsBoard), String> {
     let os = file.os.as_ref().ok_or("the board file has no [os]")?;
-    let flash = file.boot().flash()?;
+    let flash = file.boot().flash(file.model)?;
     let p = os.os.as_ref().ok_or("[os] needs `os`")?;
     let card = build_emmc(p, os.content.as_deref())?;
     run_board(file, master, slave, flash, card, limit_ns, until)

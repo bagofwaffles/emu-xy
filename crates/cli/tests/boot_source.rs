@@ -64,7 +64,7 @@ fn with_no_flash_named_waffle_boot_boots_both_oses() {
     let file = board_file(&images, &tools);
     assert_eq!(file.boot(), BootSource::WaffleBoot);
     assert!(!file.boot().available());
-    let e = file.boot().flash().unwrap_err();
+    let e = file.boot().flash(images::Model::OpXy).unwrap_err();
     assert!(e.contains("fetch-waffle-boot"), "{e}");
     let url = fake_release::serve(fake_release::Release {
         tag: "v0.0.1-test".into(),

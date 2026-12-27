@@ -3,7 +3,7 @@
 ## You need
 
 - A Mac with Apple silicon and macOS 11 or later, or a PC with 64-bit Windows 10 or later.
-- Your own copy of the OP-XY firmware, unpacked in a folder. The folder must contain `blackfin/bin/os.ldr` and `blackfin/content`.
+- Your own copy of the OP-XY or OP-1 Field firmware, unpacked in a folder. emu-xy finds out which unit it is for. The folder must contain `blackfin/bin/os.ldr` and `blackfin/content`.
 - An internet connection for the first start, if you use waffle-boot.
 
 > The project has not tested the Windows program on a real PC yet. If you try it, please [report](https://github.com/bagofwaffles/emu-xy/issues) what you find.

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Image tooling for the OP-XY: the formats the emulator loads at run time from paths the user
+//! Image tooling for the OP-XY and the OP-1 Field: the formats the emulator loads at run time from paths the user
 //! supplies. Nothing here embeds or derives from teenage engineering's images; the formats are
 //! written from the firmware's observed behaviour (cited per module) and checked against the
 //! maintainers' Python tools, which serve only as byte-exact oracles in the tests.
@@ -12,6 +12,7 @@
 //! - [`fat`]: FAT12/16/32 volumes (writer, FatFs-compatible FAT32 format, reader).
 //! - [`emmc`]: the eMMC geometry the firmware requires and a sparse container holding the boot
 //!   partitions and the user area.
+//! - [`model`]: which of the two units is meant.
 //! - [`sparse`]: the sparse byte store the writers share.
 //! - [`card`]: the card's two volumes as files and folders: list, read out, add, delete.
 //! - [`crc32`]: zlib's CRC-32, which the firmware uses for flash slots and the eMMC OS header.
@@ -24,8 +25,11 @@ pub mod fat;
 pub mod first_stage;
 pub mod flash;
 pub mod ldr;
+pub mod model;
 pub mod sparse;
 pub mod yaffs;
+
+pub use model::Model;
 
 /// Little-endian field helpers shared by the format modules.
 pub(crate) mod le {

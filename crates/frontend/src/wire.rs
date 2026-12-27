@@ -521,6 +521,7 @@ fn read_frame(d: &mut Dec) -> io::Result<Frame> {
 
 fn status(e: &mut Enc, s: &Status) {
     e.str(&s.platform);
+    e.str(s.model.name());
     e.u64(s.guest_ns);
     e.opt(&s.speed, |e, v| e.f64(*v));
     e.bool(s.paused);
@@ -603,6 +604,7 @@ fn read_watch_point(d: &mut Dec) -> io::Result<WatchPoint> {
 fn read_status(d: &mut Dec) -> io::Result<Status> {
     Ok(Status {
         platform: d.str()?,
+        model: images::Model::parse(&d.str()?).map_err(|e| bad(&e))?,
         guest_ns: d.u64()?,
         speed: d.opt(|d| d.f64())?,
         paused: d.bool()?,
@@ -1155,6 +1157,7 @@ mod tests {
             leds: std::array::from_fn(|i| ((i as u16) * 3) | (0x8000 * (i as u16 & 1))),
             status: Status {
                 platform: "OS BOARD (translator)".into(),
+                model: images::Model::Op1Field,
                 guest_ns: 3_600_000_123,
                 speed: Some(1.25),
                 paused: false,

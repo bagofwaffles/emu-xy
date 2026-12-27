@@ -60,7 +60,14 @@ fn table_has_the_66_rows_and_the_pending_additions_once_each() {
 /// Entries identified in emu-xy and proposed for `bf70x_rom.tsv` but not yet rows of it
 /// (`tsv_line` 0). When a row is added there, [`table_matches_bf70x_rom_tsv`] fails
 /// until the entry gets its line number and leaves this list.
-const PENDING_TSV_ROWS: &[(u32, &str)] = &[(0x0402_16d8, "rom_i64_to_f32")];
+const PENDING_TSV_ROWS: &[(u32, &str)] = &[
+    (0x0402_16d8, "rom_i64_to_f32"),
+    (0x0402_051c, "rom_fr32_to_f32"),
+    (0x0402_1bdc, "rom_fr16_to_f32"),
+    (0x0401_7550, "rom_f32_to_i64_scaled"),
+    (0x0401_a39c, "rom_u64_mul_high"),
+    (0x0401_d8e4, "rom_tan_fr32"),
+];
 
 /// Rows whose name in `bf70x_rom.tsv` a unit showed to be wrong, with that name. When the row is
 /// corrected there, [`table_matches_bf70x_rom_tsv`] fails until it leaves this list.
@@ -140,6 +147,41 @@ fn integer_division_and_edges() {
     let q = u64::from(r.r[1]) << 32 | u64::from(r.r[0]);
     let rm = u64::from(r.r[3]) << 32 | u64::from(r.r[2]);
     assert_eq!((q as i64, rm as i64), (-2_500_000, -7));
+}
+
+/// The square root the OP-1 Field OS makes of the ROM's 64-bit product and seeds: three Newton
+/// steps `y = y (3 - x y^2) / 2` to `1 / sqrt(x)`, x in U0.64 and y in U2.62, then `x y`.
+#[test]
+fn a_square_root_by_the_high_product_and_the_seeds() {
+    let mut b = bus();
+    let mut mul = |x: u64, y: u64| {
+        let args = [x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32];
+        let r = call(&mut b, 0x0401_a39c, &args).r;
+        u64::from(r[1]) << 32 | u64::from(r[0])
+    };
+    assert_eq!(mul(u64::MAX, u64::MAX), u64::MAX - 1);
+    assert_eq!(mul(1 << 63, 6), 3);
+    let (_, seeds) = rom::data::op1f_tables()
+        .into_iter()
+        .find(|&(a, _)| a == rom::data::RSQRT_SEED)
+        .unwrap();
+    for i in 0x40..=0xffu64 {
+        for low in [0, 0x5a_5a5a_5a5a_5a5a, 0xff_ffff_ffff_ffff] {
+            let x = i << 56 | low;
+            let mut y = u64::from(seeds[i as usize]) << 56;
+            for _ in 0..3 {
+                let yy = mul(y, y);
+                let t = mul(yy, x);
+                y = mul((3 << 60) - t, y) << 3;
+            }
+            let root = mul(y, x) as f64 / 2f64.powi(62);
+            let want = (x as f64 / 2f64.powi(64)).sqrt();
+            assert!(
+                (root - want).abs() < 2f64.powi(-44),
+                "{x:#x}: {root} {want}"
+            );
+        }
+    }
 }
 
 /// A divisor of 0 gives what the ROM's division leaves (measured on a unit; the values here are
@@ -1377,4 +1419,17 @@ fn fdnorm_normalizes_a_subnormal_for_frexpf() {
     assert_eq!(run(1), (0, -22));
     assert_eq!(run(0x40_0000), (0, 0));
     assert_eq!(run(0x8000_0003), (0x8040_0000, -21));
+}
+
+/// A snapshot holds the checksum of the ROM's window and is refused with another one: what the
+/// OP-XY maps there may not change.
+#[test]
+fn the_op_xys_rom_window_stays_as_its_snapshots_have_it() {
+    let mut window = vec![0u8; bus::memmap::BOOT_ROM.size as usize];
+    for (a, t) in rom::data::tables() {
+        let at = (a - rom::ROM_BASE) as usize;
+        window[at..at + t.len()].copy_from_slice(&t);
+    }
+    let sum = bus::fnv::fnv64(bus::fnv::FNV0, &window);
+    assert_eq!(sum, 0x71da_4941_271d_6035);
 }

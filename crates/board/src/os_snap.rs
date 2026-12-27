@@ -23,9 +23,9 @@
 //! skips the inputs the snapshot already holds (its header's `sent`). The end state is
 //! compared as a [`Digest`].
 
-use crate::os::{End, OsBoard, QuantumPolicy, MASTER, SLAVE};
+use crate::os::{cores_of, End, OsBoard, QuantumPolicy, MASTER, SLAVE};
 use crate::BoardFile;
-use bus::DeviceId;
+use bus::{CoreId, DeviceId};
 use cpu_api::snap::{SnapRead, SnapWrite};
 use cpu_api::Cpu;
 use devices::script::{self, Event, Input};
@@ -290,6 +290,11 @@ fn config_hash_before_class_d(file: &BoardFile) -> u64 {
         }
         None => h,
     };
+    // the unit: the OP-XY hashes as before there was another
+    let h = match file.model {
+        images::Model::OpXy => h,
+        m => fnv64(fnv64(h, b"device"), m.name().as_bytes()),
+    };
     // `[strict]`: only the keys that are on, so a file without them hashes as before
     let h = file.strict.hash(h);
     // `[dcache]`: only when on
@@ -550,9 +555,9 @@ impl OsBoard {
     /// other marks start at the snapshot's time. On an error the board is left partly
     /// restored and must not be run.
     pub fn restore_machine(&mut self, r: &mut dyn Read) -> std::io::Result<u64> {
-        let hz = [MASTER, SLAVE].map(|c| self.m.core_hz(c));
+        let hz: Vec<u64> = self.cores().iter().map(|&c| self.m.core_hz(c)).collect();
         self.m.restore(r)?;
-        for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+        for (k, &core) in cores_of(self.model).iter().enumerate() {
             let got = self.m.core_hz(core);
             if got != hz[k] {
                 return Err(bad(format!(
@@ -985,14 +990,14 @@ impl OsBoard {
             state.put_u64(mk.last_new_ns).expect("vec");
         }
         self.m.snapshot_with(&mut state, false).expect("vec");
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             // nothing without `[dcache]`
             self.m.bus(core).write_dcache(&mut state).expect("vec");
         }
         let mut ram = Vec::new();
         let mut pages = 0usize;
         let mut new = 0usize;
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             for (_, bytes) in self.m.bus(core).ram_regions() {
                 let before = prev.and_then(|p| p.ram.get(ram.len())).map(Vec::as_slice);
                 let (p, k) = pages_of(bytes, before);
@@ -1017,7 +1022,7 @@ impl OsBoard {
     /// error the board is left partly restored and must not be run.
     pub fn restore_checkpoint(&mut self, c: &Checkpoint) -> std::io::Result<()> {
         let mut i = 0;
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             // the lines of the state left put their bytes into the RAM: before the checkpoint's
             self.m.bus_mut(core).drop_dcache();
             for (_, bytes) in self.m.bus_mut(core).ram_regions_mut() {
@@ -1042,7 +1047,7 @@ impl OsBoard {
             e.1 = r.get_u64()?;
         }
         self.m.restore_with(r, false)?;
-        for core in [MASTER, SLAVE] {
+        for &core in cores_of(self.model) {
             self.m.bus_mut(core).read_dcache(r)?;
         }
         if !r.is_empty() {
@@ -1076,15 +1081,16 @@ impl OsBoard {
 }
 
 /// The cpu-bf core inside the ROM model of `core`, if it is one.
-fn bare(b: &OsBoard, k: usize) -> &dyn Cpu {
-    let c = b.m.cpu([MASTER, SLAVE][k]);
+fn bare(b: &OsBoard, core: CoreId) -> &dyn Cpu {
+    let c = b.m.cpu(core);
     match c.as_any().downcast_ref::<rom::RomCore>() {
         Some(r) => r.inner(),
         None => c,
     }
 }
 
-/// A board's end state, for comparing a run with its replay.
+/// A board's end state, for comparing a run with its replay. On a unit with one core the second of
+/// each pair is 0 (`insns`: `None`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Digest {
     /// Guest time, ns.
@@ -1110,9 +1116,9 @@ impl Digest {
     /// caller's running hash of the DAC words it drained ([`audio_hash`]).
     pub fn of(b: &OsBoard, count: &dyn Fn(&dyn Cpu) -> Option<u64>, audio: u64) -> Digest {
         // hashed as written: the same value as hashing the snapshot bytes, without them
-        let bus = |k: usize| {
+        let bus = |core: CoreId| {
             let mut h = bus::fnv::FnvWriter(FNV0);
-            b.m.bus([MASTER, SLAVE][k])
+            b.m.bus(core)
                 .snapshot(&mut h)
                 .expect("the hash takes every write");
             h.0
@@ -1121,12 +1127,23 @@ impl Digest {
             let px: Vec<u8> = f.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
             fnv64(FNV0, &px)
         });
+        let each = |f: &dyn Fn(CoreId) -> u64| {
+            let mut v = [0; 2];
+            for (v, &core) in v.iter_mut().zip(b.cores()) {
+                *v = f(core);
+            }
+            v
+        };
+        let mut insns = [None; 2];
+        for (n, &core) in insns.iter_mut().zip(b.cores()) {
+            *n = count(bare(b, core));
+        }
         Digest {
             now_ns: b.m.now_ns(),
-            pc: [bare(b, 0).regs().pc, bare(b, 1).regs().pc],
-            cycles: [b.m.core_cycles(MASTER), b.m.core_cycles(SLAVE)],
-            insns: [count(bare(b, 0)), count(bare(b, 1))],
-            bus: [bus(0), bus(1)],
+            pc: each(&|c| u64::from(bare(b, c).regs().pc)).map(|pc| pc as u32),
+            cycles: each(&|c| b.m.core_cycles(c)),
+            insns,
+            bus: each(&bus),
             board: b.state_hash(),
             frame,
             audio,
@@ -1180,7 +1197,7 @@ pub fn diff(a: &OsBoard, b: &OsBoard) -> Vec<String> {
     if state(&a.policy) != state(&b.policy) {
         out.push(format!("policy {:?} vs {:?}", a.policy, b.policy));
     }
-    for (k, core) in [MASTER, SLAVE].into_iter().enumerate() {
+    for (k, &core) in a.cores().iter().enumerate() {
         if a.m.core_cycles(core) != b.m.core_cycles(core) {
             out.push(format!("core {k} cycles"));
         }

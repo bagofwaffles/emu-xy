@@ -49,4 +49,5 @@ The workflow runs the same scripts a developer can run locally: `tools/release-m
 - Rust, with the toolchain pinned in `rust-toolchain.toml`. `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings` should be clean, and `cargo test --workspace` should pass.
 - `unsafe` stays out of every crate except `cpu-bf`, where the translator's code emission and memory mapping need it; document each site.
 - `$OPXY_IMAGES` is a directory holding the user's images: `opxy_flash.bin`, `blackfin/bin/os.ldr`, `blackfin/content/`, and optionally `rom/bf70x_rom.bin` and `fixtures/` for reference runs.
+- `$OP1F_IMAGES` is the same for an OP-1 Field firmware: a directory with `blackfin/bin/` and `blackfin/content/`.
 - `$WAFFLE_BOOT_LDR` names a waffle-boot image (a release's `waffle-boot.ldr` or a local build) for the boot-source tests; they serve it from a fake release on 127.0.0.1. No test reaches the network.

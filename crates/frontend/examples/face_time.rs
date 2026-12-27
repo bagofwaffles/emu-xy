@@ -13,6 +13,7 @@ fn main() {
         leds[0x38] = 0xff;
         let pressed = [false; LEDS];
         let f = FaceState {
+            model: images::Model::OpXy,
             leds: &leds,
             blink_on: true,
             pressed: &pressed,

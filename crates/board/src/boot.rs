@@ -178,11 +178,12 @@ impl BootSource {
         }
     }
 
-    /// The flash's 1 MiB: the image as read, or one built around the bootloader.
-    pub fn flash(&self) -> Result<Vec<u8>, String> {
+    /// The flash's 1 MiB for `model`: the image as read, or one built around the bootloader.
+    pub fn flash(&self, model: images::Model) -> Result<Vec<u8>, String> {
         let built = |p: &Path| {
             let ldr = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            images::flash::build(&ldr).map_err(|e| format!("bootloader {}: {e}", p.display()))
+            images::flash::build_for(&ldr, model)
+                .map_err(|e| format!("bootloader {}: {e}", p.display()))
         };
         match self {
             BootSource::Flash(p) => std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())),
@@ -269,12 +270,15 @@ mod tests {
         std::fs::write(&p, tiny_ldr()).unwrap();
         let src = BootSource::from_option("--bootloader", p.to_str().unwrap()).unwrap();
         assert_eq!(src, BootSource::Bootloader(p.clone()));
-        let f = FlashImage::parse(src.flash().unwrap()).unwrap();
+        let f = FlashImage::parse(src.flash(images::Model::OpXy).unwrap()).unwrap();
         assert_eq!(f.selected_slot_bytes(), tiny_ldr());
         assert_eq!(f.selector.verified, 1);
         std::fs::write(&p, b"not an LDR").unwrap();
-        assert!(src.flash().unwrap_err().contains("other.ldr"));
-        let missing = BootSource::Bootloader(d.join("missing.ldr")).flash();
+        assert!(src
+            .flash(images::Model::OpXy)
+            .unwrap_err()
+            .contains("other.ldr"));
+        let missing = BootSource::Bootloader(d.join("missing.ldr")).flash(images::Model::OpXy);
         assert!(missing.unwrap_err().contains("missing.ldr"));
         std::fs::remove_dir_all(&d).ok();
     }
@@ -285,7 +289,7 @@ mod tests {
         let p = d.join("flash.bin");
         std::fs::write(&p, [1u8, 2, 3]).unwrap();
         let src = BootSource::from_option("--flash", p.to_str().unwrap()).unwrap();
-        assert_eq!(src.flash().unwrap(), vec![1, 2, 3]);
+        assert_eq!(src.flash(images::Model::OpXy).unwrap(), vec![1, 2, 3]);
         std::fs::remove_dir_all(&d).ok();
     }
 

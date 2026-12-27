@@ -1,7 +1,7 @@
 //! Data the OS reads from the boot ROM directly, which the functional model has to map: it
 //! executes nothing in the ROM window, and without an image the window reads as zeros.
 //!
-//! The C library's character tables, the "C" locale of the ROM's Dinkumware C library, and two
+//! The C library's character tables, the "C" locale of the ROM's Dinkumware C library, three
 //! of its float constants (`docs/rom.md`, "The ROM's data accesses"). Observed: the OS loads the address one entry past each table's
 //! start and indexes it by `2 * c`, so entry 0 is `EOF`:
 //! - `_Ctype` at `0x04023da8`: 27 OS sites load `0x04023daa`. One is the hex parser at
@@ -26,7 +26,19 @@
 //! tail at `0x8fed3d8a` returns `[0x04023fbc]` for Dinkumware's `FL_INF` code and
 //! `[0x04023fc4]` for `FL_NAN`, negating either on `FL_NEG`. So they are `_FInf` (+infinity,
 //! IEEE 754 3.4) and `_FNan`. Which NaN the ROM holds is not observed; the model uses the
-//! default quiet NaN `0x7fc00000`.
+//! default quiet NaN `0x7fc00000`. The OP-1 Field OS (1.7.6) also loads `[0x04023fcc]`: its
+//! rectangle check takes a coordinate for finite when it equals none of the three, so on a zero
+//! there it refuses a coordinate of 0. By its place and use it is `_FSnan`; that the ROM's is
+//! `0x7fa00000` is assumed.
+//!
+//! The seeds of a reciprocal square root at `0x0401f9d8`, one byte in U2.6 for each high byte of
+//! the argument: the OP-1 Field OS's fixed-point square root (`0x11a0af22`) loads the byte at
+//! `x >> 24` of an `x` normalized to `[0.25, 1)` and runs three Newton steps from it, which give
+//! some 50 bits from any seed this close. The model's seeds are `64 / sqrt(x)` at the middle of
+//! each step, not the ROM's.
+//!
+//! Those two are mapped for the OP-1 Field only ([`install_op1f`]): a snapshot holds a checksum of the
+//! ROM's window and is refused with another one, so the OP-XY's window stays as it was.
 
 use crate::ROM_BASE;
 
@@ -40,6 +52,17 @@ pub const TOUPPER: u32 = 0x0402_41e8;
 pub const FINF: u32 = 0x0402_3fbc;
 /// `_FNan`'s address.
 pub const FNAN: u32 = 0x0402_3fc4;
+
+/// `_FSnan`'s address.
+pub const FSNAN: u32 = 0x0402_3fcc;
+/// The reciprocal square root's seeds.
+pub const RSQRT_SEED: u32 = 0x0401_f9d8;
+
+/// The seed for an argument whose high byte is `i`.
+fn rsqrt_seed(i: u8) -> u8 {
+    // The square root is IEEE's, the same on every host; `as` saturates.
+    (64.0 / ((f64::from(i) + 0.5) / 256.0).sqrt()).round() as u8
+}
 
 const XD: u16 = 0x01; // hexadecimal digit
 const UP: u16 = 0x02; // upper case
@@ -85,11 +108,28 @@ pub fn tables() -> [(u32, Vec<u8>); 5] {
     ]
 }
 
+/// What the OP-1 Field's OS reads besides [`tables`].
+pub fn op1f_tables() -> [(u32, Vec<u8>); 2] {
+    [
+        (FSNAN, 0x7fa0_0000u32.to_le_bytes().to_vec()),
+        (RSQRT_SEED, (0..=255).map(rsqrt_seed).collect()),
+    ]
+}
+
 /// Map the tables into a bus's ROM region.
 pub fn install(bus: &mut bus::SystemBus) -> Result<(), bus::BusError> {
-    for (a, t) in tables() {
-        debug_assert!(a >= ROM_BASE);
-        bus.load(a, &t)?;
+    load(bus, &tables())
+}
+
+/// Map [`op1f_tables`] as well.
+pub fn install_op1f(bus: &mut bus::SystemBus) -> Result<(), bus::BusError> {
+    load(bus, &op1f_tables())
+}
+
+fn load(bus: &mut bus::SystemBus, tables: &[(u32, Vec<u8>)]) -> Result<(), bus::BusError> {
+    for (a, t) in tables {
+        debug_assert!(*a >= ROM_BASE);
+        bus.load(*a, t)?;
     }
     Ok(())
 }

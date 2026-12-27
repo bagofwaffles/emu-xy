@@ -8,7 +8,7 @@ On a Mac, `emu-xy-gui` in these commands is `/Applications/emu-xy.app/Contents/M
 
 Press Ctrl+E. The **Debugger** tab opens and its command line gets the keyboard. Escape gives the keyboard back to the unit.
 
-The tab shows the registers of both processors, the code at the current address, the call stack and the memory. The OP-XY has two processors, with the names `master` and `slave`.
+The tab shows the registers of both processors, the code at the current address, the call stack and the memory. The OP-XY has two processors, with the names `master` and `slave`. The OP-1 Field has only `master`.
 
 ## Commands
 

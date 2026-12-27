@@ -358,7 +358,7 @@ impl StrictSection {
     }
 
     /// Set the reset cores' counters (a no-op without `cycles_offset`).
-    pub fn reset_cycles(&self, cores: [&mut dyn Cpu; 2]) {
+    pub fn reset_cycles<'a>(&self, cores: impl IntoIterator<Item = &'a mut Box<dyn Cpu>>) {
         if self.cycles_offset.unwrap_or(0) == 0 {
             return;
         }
@@ -582,8 +582,8 @@ mod tests {
             crate::os_snap::config_hash(&off),
             crate::os_snap::config_hash(&c)
         );
-        let mut m = cpu_bf::interp::Interp::new();
-        let mut s = cpu_bf::interp::Interp::new();
+        let mut m: Box<dyn Cpu> = Box::new(cpu_bf::interp::Interp::new());
+        let mut s: Box<dyn Cpu> = Box::new(cpu_bf::interp::Interp::new());
         c.strict.reset_cycles([&mut m, &mut s]);
         assert_eq!((m.regs().cycles64(), s.regs().cycles64()), (0, 1000));
         let u = BoardFile::parse(

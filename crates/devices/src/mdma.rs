@@ -466,10 +466,11 @@ impl Mdma {
         Walk::new(r(ADDRSTART), cfg, r(XCNT), r(XMOD), r(YCNT), r(YMOD))
     }
 
-    /// A source walk's bytes from RAM, at most 16 MiB (to the first element boundary at or
-    /// past it); unreadable elements read as zeros.
+    /// A source walk's bytes from RAM, at most 128 MiB (to the first element boundary at or
+    /// past it; the OP-1 Field's loader clears 20 MiB in one transfer); unreadable elements read
+    /// as zeros.
     fn read_walk(ctx: &DeviceCtx<'_>, walk: &mut Walk) -> Vec<u8> {
-        const LIMIT: usize = 1 << 24;
+        const LIMIT: usize = 1 << 27;
         let mut data = Vec::with_capacity(walk.total().min(LIMIT as u64) as usize);
         while !walk.done() && data.len() < LIMIT {
             // A consecutive run of whole elements, read at once; the loop stops at the

@@ -6,7 +6,8 @@
 //! - **Firmware:** a firmware folder (`blackfin/bin/os.ldr`, `blackfin/content/`, optionally
 //!   `blackfin/bin/bootloader.ldr` and `firmware.version`) imported, that is copied, into
 //!   `firmware/<version>/` ([`import_firmware`]), so the run does not depend on where it came
-//!   from. The last one imported is the one run.
+//!   from. The last one imported is the one run, on the unit it is for ([`firmware_model`]): the
+//!   OP-XY, or the OP-1 Field with a board file of its own ([`board_file`]).
 //! - **Bootloader** ([`BootChoice`]): the downloaded waffle-boot (the default), the firmware's
 //!   own `bootloader.ldr`, a bootloader file, or a unit's SPI flash image.
 
@@ -14,11 +15,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use board::boot::BootSource;
+use images::Model;
 
 /// The setup file's name in the per-user folder.
 pub const SETUP_FILE: &str = "setup.txt";
-/// The board file the window writes from the setup.
+/// The board file the window writes from the setup for the OP-XY ([`board_file`]).
 pub const BOARD_FILE: &str = "board.toml";
+
+/// The board file the window writes for `model`: one each, so that each unit keeps its own
+/// storage (`crate::storage::storage_file` goes by the board file).
+pub fn board_file(model: Model) -> String {
+    match model {
+        Model::OpXy => BOARD_FILE.into(),
+        m => format!("board-{}.toml", m.name()),
+    }
+}
 
 /// What the master boots, as the Settings tab offers it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +65,15 @@ pub fn os_ldr(fw: &Path) -> PathBuf {
 /// The bootloader in a firmware folder.
 pub fn firmware_bootloader(fw: &Path) -> PathBuf {
     fw.join("blackfin/bin/bootloader.ldr")
+}
+
+/// The unit a firmware folder is for, read from its OS image ([`Model::of_os`]); the OP-XY when
+/// the image does not say.
+pub fn firmware_model(fw: &Path) -> Model {
+    std::fs::read(os_ldr(fw))
+        .ok()
+        .and_then(|os| Model::of_os(&os))
+        .unwrap_or_default()
 }
 
 /// A firmware folder's version: the first line of `firmware.version`, else of
@@ -190,6 +210,10 @@ impl Setup {
         let mut t = String::from(
             "# Written by emu-xy-gui's Settings tab from setup.txt; written again on Apply.\n",
         );
+        let model = firmware_model(fw);
+        if model != Model::OpXy {
+            t.push_str(&format!("[board]\ndevice = \"{}\"\n", model.name()));
+        }
         match self.boot_source() {
             Some(BootSource::Flash(p)) => t.push_str(&format!("[images]\nflash = {}\n", q(&p))),
             Some(BootSource::Bootloader(p)) => {
@@ -210,10 +234,13 @@ impl Setup {
         Ok(t)
     }
 
-    /// Write [`Setup::board_text`] to `dir`'s board file; its path.
+    /// Write [`Setup::board_text`] to `dir`'s board file for the firmware's unit
+    /// ([`board_file`]); its path.
     pub fn write_board(&self, dir: &Path) -> Result<PathBuf, String> {
-        let p = dir.join(BOARD_FILE);
-        write_atomic(&p, self.board_text(dir)?.as_bytes())?;
+        let text = self.board_text(dir)?;
+        let model = self.firmware.as_deref().map(firmware_model);
+        let p = dir.join(board_file(model.unwrap_or_default()));
+        write_atomic(&p, text.as_bytes())?;
         Ok(p)
     }
 }
@@ -277,7 +304,7 @@ pub fn firmware_root(picked: &Path) -> Result<PathBuf, String> {
     }
     Err(format!(
         "{}: not a firmware folder: there is no blackfin/bin/os.ldr in it. Pick the folder an \
-         OP-XY firmware package unpacks to, the one that holds {FIRMWARE_LAYOUT}",
+         OP-XY or OP-1 Field firmware package unpacks to, the one that holds {FIRMWARE_LAYOUT}",
         picked.display()
     ))
 }
@@ -314,7 +341,8 @@ pub fn unreadable(p: &Path, e: &std::io::Error) -> String {
     }
 }
 
-/// Copy the firmware at `picked` ([`firmware_root`]) into `dest/firmware/<version>`: the
+/// Copy the firmware at `picked` ([`firmware_root`]) into `dest/firmware/<version>` (for the OP-1
+/// Field `op-1-field-<version>`, as the two units' versions overlap): the
 /// version files, `blackfin/bin/` and `blackfin/content/`. Written to a `.part` folder renamed
 /// into place, replacing an older import of the same version. `progress` gets (files copied,
 /// files in all). The imported folder.
@@ -325,6 +353,10 @@ pub fn import_firmware(
 ) -> Result<PathBuf, String> {
     let root = firmware_root(picked)?;
     let version = firmware_version(&root).unwrap_or_else(|| "imported".into());
+    let version = match firmware_model(&root) {
+        Model::OpXy => version,
+        m => format!("{}-{version}", m.name()),
+    };
     let mut files = Vec::new();
     for f in ["firmware.version", "versions.txt"] {
         if root.join(f).is_file() {
@@ -512,6 +544,33 @@ mod tests {
             import_firmware(&dest, &d.join("other"), &mut |_, _| {}).is_err(),
             "not firmware"
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn an_op1_field_firmware_gets_its_own_board_and_folder() {
+        let d = tmp("op1f");
+        let src = d.join("src");
+        firmware(&src);
+        std::fs::write(os_ldr(&src), b"\0OP-1 Midi\0").unwrap();
+        assert_eq!(firmware_model(&src), Model::Op1Field);
+        let fw = import_firmware(&src, &d, &mut |_, _| {}).unwrap();
+        assert_eq!(fw, d.join("firmware/op-1-field-1.2.0"));
+        let mut s = Setup {
+            firmware: Some(fw),
+            boot: BootChoice::Firmware,
+            ..Setup::default()
+        };
+        let p = s.write_board(&d).unwrap();
+        assert_eq!(p, d.join("board-op-1-field.toml"));
+        let f = board::BoardFile::load(&p).unwrap();
+        assert_eq!(f.model, Model::Op1Field);
+        // the OP-XY's (it names the OP-1 too): the board file without a device, as ever
+        std::fs::write(os_ldr(&src), b"OP-1\0OP-XY\0").unwrap();
+        s.firmware = Some(import_firmware(&src, &d, &mut |_, _| {}).unwrap());
+        let p = s.write_board(&d).unwrap();
+        assert_eq!(p, d.join(BOARD_FILE));
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("device"));
         std::fs::remove_dir_all(&d).ok();
     }
 

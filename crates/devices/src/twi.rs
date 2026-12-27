@@ -1,4 +1,5 @@
-//! TWI0 on the slave: the I2C master ADI's TWI driver programs, and the five devices on its bus:
+//! TWI0 on the slave: the I2C master ADI's TWI driver programs, and the five devices on its bus (the
+//! OP-1 Field's one CPU has others: [`Twi::with_op1f_devices`]):
 //! the audio codec (`0x1a`), the class-D amplifier (`0x38`), the CS43131 headphone DAC (`0x33`),
 //! the CV outputs' supply regulator (`0x3e`) and the CV DAC (`0x48`). The models accept the init
 //! sequences the OS runs, keep their registers, answer reads, and NAK when absent so the OS's error
@@ -118,6 +119,11 @@ pub const CLASS_D_IRQ_DRIVEN: u8 = 1 << 2 | 1;
 /// The amplifier's enable, an output of the slave, and its interrupt, an input: (port, pin).
 pub const CLASS_D_ENABLE_PIN: (u8, u8) = (crate::gpio::PORT_A, 11);
 pub const CLASS_D_IRQ_PIN: (u8, u8) = (crate::gpio::PORT_A, 15);
+/// The same two lines on the OP-1 Field.
+pub const CLASS_D_ENABLE_PIN_OP1F: (u8, u8) = (crate::gpio::PORT_C, 13);
+pub const CLASS_D_IRQ_PIN_OP1F: (u8, u8) = (crate::gpio::PORT_C, 14);
+/// The OP-1 Field's authentication chip for Apple hosts.
+pub const ADDR_MFI: u8 = 0x10;
 
 const TOKEN_BYTE: u64 = 1;
 
@@ -684,6 +690,21 @@ struct Xfer {
     addressed: bool,
 }
 
+/// A device's lines beside the bus ([`Twi::wire`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wire {
+    /// The device's address.
+    pub addr: u8,
+    /// The GPIO the lines are on.
+    pub gpio: DeviceId,
+    /// Its interrupt output, an input of the CPU: (port, pin).
+    pub irq: (u8, u8),
+    /// The GPIO's input label the interrupt line is driven under.
+    pub label: usize,
+    /// Its enable, an output of the CPU, if it has one: (port, pin).
+    pub enable: Option<(u8, u8)>,
+}
+
 /// The controller.
 pub struct Twi {
     sec: DeviceId,
@@ -702,9 +723,8 @@ pub struct Twi {
     /// A device left addressed by a transfer that ended with a repeated start.
     held: Option<u8>,
     pending: Option<EventHandle>,
-    /// The GPIO and the label the class-D amplifier's interrupt line is driven under
-    /// ([`Twi::wire_class_d`]). Wiring, not state.
-    class_d_irq: Option<(DeviceId, usize)>,
+    /// The devices' lines on the GPIO ([`Twi::wire`]). Wiring, not state.
+    wires: Vec<Wire>,
     /// Transactions started, and the last address NAKed.
     pub transactions: u64,
     pub naks: u64,
@@ -729,7 +749,7 @@ impl Twi {
             xfer: None,
             held: None,
             pending: None,
-            class_d_irq: None,
+            wires: Vec::new(),
             transactions: 0,
             naks: 0,
         }
@@ -756,17 +776,47 @@ impl Twi {
     /// [`CLASS_D_IRQ_PIN`] as an input under its label `label`.
     pub fn wire_class_d(&mut self, gpio: DeviceId, label: usize) {
         self.add_device(ADDR_CLASS_D, Box::new(ClassD::wired()));
-        self.class_d_irq = Some((gpio, label));
+        self.wire(Wire {
+            addr: ADDR_CLASS_D,
+            gpio,
+            irq: CLASS_D_IRQ_PIN,
+            label,
+            enable: Some(CLASS_D_ENABLE_PIN),
+        });
     }
 
-    /// Tell the GPIO the level of the amplifier's interrupt line; it takes a change only.
-    fn tell_class_d_irq(&self, ctx: &mut DeviceCtx<'_>) {
-        let Some((gpio, label)) = self.class_d_irq else {
+    /// Connect a device's interrupt line, and its enable, which must have this device as a pin
+    /// listener on that GPIO.
+    pub fn wire(&mut self, wire: Wire) {
+        self.wires.push(wire);
+    }
+
+    /// The OP-1 Field's bus as its OS finds it: the codec, the class-D amplifier and the
+    /// headphone DAC of the OP-XY, an FM radio chip ([`crate::fm`]) and an authentication chip for
+    /// Apple hosts. That chip only identifies itself, with the values its driver checks: its
+    /// signatures cannot be modelled.
+    pub fn with_op1f_devices(sec: DeviceId, codec_port: CodecPortHandle) -> Twi {
+        let mut t = Twi::new(sec, DEFAULT_SCLK_HZ);
+        t.add_device(ADDR_CODEC, Box::new(Codec::new(codec_port)));
+        t.add_device(ADDR_CLASS_D, Box::new(ClassD::wired()));
+        t.add_device(ADDR_CS43131, Box::new(Cs43131::new()));
+        t.add_device(crate::fm::ADDR_FM, Box::new(crate::fm::FmRadio::new()));
+        let mut mfi = ByteRegs::new();
+        mfi.set(0, 0x07);
+        mfi.set(6, 0x03);
+        t.add_device(ADDR_MFI, Box::new(mfi));
+        t
+    }
+
+    /// Tell the GPIO the level of the interrupt line of the device at `addr`, if it has one
+    /// wired; it takes a change only.
+    fn tell_irq(&self, ctx: &mut DeviceCtx<'_>, addr: u8) {
+        let Some(w) = self.wires.iter().find(|w| w.addr == addr) else {
             return;
         };
-        if let Some(high) = self.devices.get(&ADDR_CLASS_D).and_then(|d| d.irq_line()) {
-            let (port, pin) = CLASS_D_IRQ_PIN;
-            ctx.notify(gpio, Gpio::input_token(port, 1 << pin, high, label));
+        if let Some(high) = self.devices.get(&addr).and_then(|d| d.irq_line()) {
+            let (port, pin) = w.irq;
+            ctx.notify(w.gpio, Gpio::input_token(port, 1 << pin, high, w.label));
         }
     }
 
@@ -864,9 +914,7 @@ impl Twi {
             d.at(ctx.now_ns());
             d.stop();
         }
-        if x.addr == ADDR_CLASS_D {
-            self.tell_class_d_irq(ctx);
-        }
+        self.tell_irq(ctx, x.addr);
         self.mstrstat &= !MPROG;
         if !rstart {
             self.mstrstat &= !BUSBUSY;
@@ -1057,13 +1105,16 @@ impl Device for Twi {
             return;
         }
         // the amplifier's enable (an undriven one reads low, as the GPIO model has it)
-        if self.class_d_irq.is_some_and(|(gpio, _)| gpio == from) {
-            let (port, pin) = CLASS_D_ENABLE_PIN;
+        for k in 0..self.wires.len() {
+            let w = self.wires[k];
+            let Some((port, pin)) = w.enable.filter(|_| w.gpio == from) else {
+                continue;
+            };
             if let Some(p) = decode_pin_token(token).filter(|p| p.port == port) {
-                if let Some(d) = self.devices.get_mut(&ADDR_CLASS_D) {
+                if let Some(d) = self.devices.get_mut(&w.addr) {
                     d.enable(p.value >> pin & 1 != 0);
                 }
-                self.tell_class_d_irq(ctx);
+                self.tell_irq(ctx, w.addr);
             }
         }
     }

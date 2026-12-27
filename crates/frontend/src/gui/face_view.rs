@@ -23,6 +23,7 @@ use crate::view::{blit_resized, UI_H, UI_W};
 /// Everything the face's picture depends on besides the layout.
 #[derive(Clone, Debug, PartialEq)]
 struct FaceKey {
+    model: images::Model,
     k: f32,
     wh: (u32, u32),
     leds: Vec<u16>,
@@ -36,6 +37,7 @@ struct FaceKey {
 impl FaceKey {
     fn of(l: &Layout, f: &FaceState) -> FaceKey {
         FaceKey {
+            model: f.model,
             k: l.k,
             wh: l.face_wh,
             leds: f.leds.to_vec(),
@@ -225,6 +227,7 @@ mod tests {
         let mut v = FaceView::new();
         let frame = |v: &mut FaceView, l: &Layout, leds: &[u16; LEDS], seq: u64| {
             let fs = FaceState {
+                model: images::Model::OpXy,
                 leds,
                 blink_on: true,
                 pressed: &pressed,

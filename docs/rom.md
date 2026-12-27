@@ -572,6 +572,17 @@ return an invented value.
 | 78 | `0400004c` | `adi_rom_otp_adi_get` | `rom::Otp` | above |
 | 79 | `04000054` | `adi_rom_otp_cfg` | R0 = 0, or 1 with contents | the reference runs' stub |
 
+Rows only the OP-1 Field's OS (1.7.6) calls. None is measured; each is read from its call sites
+there (`rom::routines`, `rom::float`), and the names are ours:
+
+| Address | Name | Model |
+|---|---|---|
+| `0402051c` | `rom_fr32_to_f32` | R0 as a Q31 fraction to float |
+| `04021bdc` | `rom_fr16_to_f32` | R0's low half as a Q15 fraction to float |
+| `04017550` | `rom_f32_to_i64_scaled` | R0 times 2^R1 to a signed 64-bit integer in R1:R0 |
+| `0401a39c` | `rom_u64_mul_high` | the high 64 bits of the product of two unsigned 64-bit integers |
+| `0401d8e4` | `rom_tan_fr32` | tan(x π/2) of a Q31 fraction, in Q31 |
+
 The memory and string routines stop with `Guard` past 64 MiB, a guard against a runaway scan
 that only the model has.
 
@@ -593,6 +604,12 @@ all 997 OS segments for `CALL.A`, `JUMP.A`, `reg = imm32`, absolute loads and st
   bounds of an address-range check at `0x8c043470`) and `0x04000425` (a constant stored into a
   struct at `0x8c0c9ec6`). Aligned words in the window: none equals a routine entry or points
   into the library data; the rest are instruction halves or constants.
+
+The OP-1 Field's OS also reads `0x04023fcc` (by its place and use Dinkumware's `_FSnan`) and the
+256 bytes at `0x0401f9d8`, the seeds of its reciprocal square root (U2.6, computed by the model
+from what the routine needs of them). Both are in
+`rom::data` and mapped for the OP-1 Field only: a snapshot holds a checksum of the ROM window, so
+more in the OP-XY's would refuse its older snapshots.
 
 Identified from their call sites and modelled:
 - `0x04020f84`, float to long double: the OS's scanf float store (`0x8fed22ec`) gets the parsed

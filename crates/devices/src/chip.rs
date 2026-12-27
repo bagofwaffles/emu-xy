@@ -46,6 +46,8 @@ pub struct ChipConfig {
     pub display: bool,
     /// The panel's `RDDID` bytes.
     pub panel_id: [u8; 3],
+    /// The panel's D/C pin on port A ([`crate::display::Panel::set_dc_pin`]).
+    pub panel_dc: u32,
     /// TE period and high time, ns.
     pub te: (u64, u64),
     /// MDMA1/2's rates, when paced (`crate::dma::DmaPacing`; none by default).
@@ -66,6 +68,7 @@ impl Default for ChipConfig {
             rtc_irq: true,
             display: true,
             panel_id: [0; 3],
+            panel_dc: crate::display::PIN_DC,
             te: (
                 crate::display::DEFAULT_FRAME_NS,
                 crate::display::DEFAULT_TE_WIDTH_NS,
@@ -131,6 +134,7 @@ pub fn install(
     if cfg.display {
         let mut p = Panel::new();
         p.set_id(cfg.panel_id);
+        p.set_dc_pin(cfg.panel_dc);
         let view = DisplayView::new(p);
         mdma.set_panel(view.clone());
         let mut d = Display::new(view.clone(), gpio);

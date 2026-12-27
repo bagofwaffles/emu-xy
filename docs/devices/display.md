@@ -47,7 +47,8 @@ asserted); a pin in any other peripheral function holds the level the panel last
   in a peripheral function latches nothing (counted as unrouted).
 - A bank 0 write reaches the panel only with PB0–7 and PA14 in their SMC function (a read: PB0–7
   and PA13); CS is asserted by the SMC when PA15 is on `SMC0_AMS0`, else the line's level; D/C
-  is PA5's level. Otherwise the cycle reaches nothing (counted as unrouted).
+  is PA5's level (PA11's on the OP-1 Field, `Panel::set_dc_pin`). Otherwise the cycle reaches
+  nothing (counted as unrouted).
 - FER comes with the GPIO's pin reports; `PORT_MUX` is read from the MMR store when used (the
   GPIO stores it unreported, so a MUX write alone takes effect at the panel's next look).
 - CPU writes into bank 0 draw as DMA writes do but are counted (`Panel::cpu_writes`); the OS

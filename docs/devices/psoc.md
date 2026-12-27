@@ -53,3 +53,25 @@ read-modify-write of register 0x10 bits 5–6 with the pass-through and ping, LE
 press before and after the subscription, an encoder turn, the release), and LEDs, power,
 battery, soft reset, snapshot. The ring is read from `XCNT_CUR` as the bootloader's routine at
 `0x11a009c0` does.
+
+## The OP-1 Field
+
+With `[board] device = "op-1-field"` the responder is that unit's backplane
+(`PsocConfig::op1_field`). The link, the controls (`0x45`), the battery and the power messages are
+the OP-XY's. Observed in its OS 1.7.6:
+
+- `0x42` is an 8-byte bitmap: 58 keys, `0x00` to `0x39`.
+- `0x33` is answered with id `0x35`.
+- `0x4c {}` (the USB-C state) is answered `0x4d {0, 0x12, 0x21}`: attached, powered by the host.
+- The keys have no LEDs. `0x40 {2, l0 … l13}` sets the 14 LEDs of the bar at the right of the
+  case, which the OS fills from the first, the lowest; `0x40 {6, r, x, g, x, b, x}` sets the RGB status
+  LED, on the side by the power button.
+
+The bar is the OP-XY's: LEDs 0 to 9 white, 10 to 13, at the top, red (confirmed on the device; the
+OP-XY's backplane gives those four a current setting of their own and blinks them with the status
+LED's red when the battery is empty).
+The OP-XY's OS sends `0x40 {2, n}`, the count lit, and `0x40 {3, r, g, b}`; the model keeps only the
+last of them (`PsocOut::led_other`).
+
+On the OP-1 Field both are kept where the OP-XY's key LEDs are (`PsocOut::leds`, the `leds.txt`
+columns): the bar in 0 to 13, the status LED's red, green and blue in 14 to 16.

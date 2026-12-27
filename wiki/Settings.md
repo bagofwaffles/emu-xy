@@ -6,7 +6,7 @@ An option on the command line has priority over a setting. It applies to that ru
 
 ## Setup
 
-This page has the firmware and the bootloader. See [Getting Started](Getting-Started#set-up-the-unit). To use a different firmware version, click **Replace…** and select its folder.
+This page has the firmware and the bootloader. See [Getting Started](Getting-Started#set-up-the-unit). To use a different firmware version, click **Replace…** and select its folder. The firmware can be for the OP-XY or the OP-1 Field. Each unit keeps its own storage.
 
 ## Display
 
@@ -25,7 +25,7 @@ This page has the firmware and the bootloader. See [Getting Started](Getting-Sta
 | Sound | Turns the sound on or off |
 | Audio delay | The audio queue in milliseconds. A larger value prevents gaps. A smaller value makes the keys faster |
 | MIDI input | The MIDI inputs that play the unit |
-| USB MIDI port for a DAW | Makes the port **OP-XY (emu)** for music programs. Not available on Windows |
+| USB MIDI port for a DAW | Makes the port **OP-XY (emu)** or **OP-1 Field (emu)** for music programs. Not available on Windows |
 
 See [Audio and MIDI](Audio-and-MIDI).
 
@@ -62,8 +62,8 @@ The folder contains these items:
 | Item | Contents |
 | --- | --- |
 | `settings.txt`, `setup.txt` | Your settings |
-| `keymap.txt` | Your key map |
-| `board.toml` | The [board file](Board-Files) that the Setup page writes |
+| `keymap.txt`, `keymap-op-1-field.txt` | Your key maps for the OP-XY and the OP-1 Field |
+| `board.toml`, `board-op-1-field.toml` | The [board files](Board-Files) that the Setup page writes |
 | `firmware/` | The copy of your firmware |
 | `waffle-boot/` | The downloaded bootloader |
 | `update.txt` | The time of the next update check, and the version that you skipped |

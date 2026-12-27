@@ -123,6 +123,8 @@ impl CommandLink {
 pub struct Status {
     /// The platform's name.
     pub platform: String,
+    /// The unit it is ([`Platform::model`]).
+    pub model: images::Model,
     /// Guest time, ns.
     pub guest_ns: u64,
     /// Guest seconds per real second.
@@ -195,6 +197,7 @@ impl Status {
             && self.video_saved == o.video_saved
             && self.power == o.power
             && self.platform == o.platform
+            && self.model == o.model
             && self.audio_rate == o.audio_rate
             && self.audio_underruns == o.audio_underruns
     }
@@ -495,6 +498,7 @@ impl<P: Platform> Engine<P> {
     pub fn new(mut p: P, cfg: RunConfig, audio: Option<AudioSink>) -> Engine<P> {
         let status = Status {
             platform: p.name(),
+            model: p.model(),
             guest_ns: p.guest_ns(),
             throttled: cfg.throttled,
             power: p.power(),
@@ -552,6 +556,7 @@ impl<P: Platform> Engine<P> {
         self.hits.clear();
         self.resampler = None;
         self.status.platform = self.p.name();
+        self.status.model = self.p.model();
         self.status.guest_ns = self.p.guest_ns();
         self.status.power = self.p.power();
         self.status.hit = None;

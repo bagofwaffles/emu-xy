@@ -43,7 +43,7 @@ use frontend::gui::update::{NoticeView, UpdateEvent};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
 use frontend::keyedit::{KeyEditor, KeyOutcome, VolumeSync};
-use frontend::keymap::{self, KeyMap, Mapper, KEYS};
+use frontend::keymap::{self, KeyMap, Mapper};
 use frontend::leds::BLINK;
 use frontend::meter::MeterView;
 use frontend::metrics::Monitor;
@@ -59,9 +59,10 @@ use frontend::storage::StorageCommand;
 use frontend::ui::{self, Hotkey, PanelButton};
 use frontend::update::{self, Notice, Updater};
 use frontend::view::{self, Orientation, ViewOpts};
+use images::Model;
 
 const HELP: &str = "\
-emu-xy-gui: the OP-XY emulator window (docs/frontend.md)
+emu-xy-gui: the OP-XY and OP-1 Field emulator window (docs/frontend.md)
 
 usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
 
@@ -105,7 +106,7 @@ here wins for this run and is not remembered.
   --midi-in NAME         open only MIDI inputs whose name contains NAME (default: all)
   --midi-out NAME        forward the platform's MIDI out to the first port matching NAME
   --list-ports           list MIDI ports and exit
-  --usb-midi             the guest's USB MIDI as virtual MIDI ports OP-XY (emu) (CoreMIDI, ALSA,
+  --usb-midi             the guest's USB MIDI as virtual MIDI ports OP-XY (emu), or OP-1 Field (emu) (CoreMIDI, ALSA,
                          JACK; needs --board, which then gets `[usb] host = true` if it lacks it)
   --usb-audio            play the guest's USB Audio capture stream (iso IN 0x85) instead of the
                          DAC tap; needs --board, which then gets `[usb] host` and `audio = true`
@@ -165,7 +166,7 @@ here wins for this run and is not remembered.
                          --window-shot-after never does, nor does --listen
   --version              print the version and exit
 
-Keys: Ctrl+H shows which computer key is which OP-XY key, and the other hotkeys; Ctrl+K the key
+Keys: Ctrl+H shows which computer key is which key, and the other hotkeys; Ctrl+K the key
 editor; Ctrl+D the debug panel; Ctrl+Z the display's zoom; Ctrl+Space pause, Ctrl+G screenshot of
 the display (Ctrl+Shift+G of the window), Ctrl+V record a video, Ctrl+Q quit (Escape does not
 quit), Ctrl+Shift+R restart (an emulator process that ended: start it again), Ctrl+Shift+U restart
@@ -706,26 +707,9 @@ fn run(t0: Instant) -> Result<(), String> {
         return Ok(());
     }
     // The map: --config, else the key editor's file (if it reads), else the built-in table.
-    let user_map = keymap::user_map_path();
-    let map = match &args.config {
-        Some(p) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            KeyMap::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?
-        }
-        None => match user_map.as_deref().map(keymap::load_map) {
-            Some(Ok(Some(m))) => {
-                if let (false, Some(p)) = (args.dump_config, &user_map) {
-                    eprintln!("emu-xy-gui: key map {}", p.display());
-                }
-                m
-            }
-            Some(Err(e)) => {
-                eprintln!("emu-xy-gui: key map: {e}; using the built-in map");
-                KeyMap::default_map()
-            }
-            _ => KeyMap::default_map(),
-        },
-    };
+    let model = board.as_ref().map_or_else(Model::default, |f| f.model);
+    let user_map = keymap::map_path_of(model);
+    let map = key_map(&args, user_map.as_deref(), model)?;
     if args.dump_config {
         print!("{}", map.to_text());
         return Ok(());
@@ -827,7 +811,7 @@ fn run(t0: Instant) -> Result<(), String> {
         window: Default::default(),
     };
     let midi_open = Some(spawn_midi(
-        MidiWant::new(&args, prefs.now()),
+        MidiWant::new(&args, prefs.now(), model),
         Midi::default(),
         midi_in.clone(),
         link.clone(),
@@ -853,10 +837,7 @@ fn run(t0: Instant) -> Result<(), String> {
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
-    let saved_at = user_map.as_deref().map_or_else(
-        || "nowhere (no home directory)".to_string(),
-        |p| p.display().to_string(),
-    );
+    let saved_at = saved_at(user_map.as_deref());
     // the volume goes to each boot when it reaches the fast start's mark (the fake: at once;
     // an attached window: the default mark)
     let mark_ns = match (&board, args.attach.is_some()) {
@@ -947,7 +928,10 @@ fn run(t0: Instant) -> Result<(), String> {
         storage_keys: storage_keys::Watch::default(),
         storage_on: start_storage,
         storage_asked: None,
-        editor: KeyEditor::default(),
+        editor: KeyEditor {
+            model,
+            ..KeyEditor::default()
+        },
         volume_sync: VolumeSync::new(mark_ns),
         last_saved: None,
         seen_video_saved: None,
@@ -1348,6 +1332,7 @@ impl Gui {
         let (legend, selected, blink_on) = self.face_look(&ctx);
         let volume = lock(&self.mapper).knob(face::VOLUME).unwrap_or(0);
         let fs = FaceState {
+            model: self.model(),
             leds: &self.snap.leds,
             blink_on,
             pressed: &self.face_in.pressed,
@@ -1604,7 +1589,7 @@ impl Gui {
             return;
         }
         let have = lock(&self.midi).take().unwrap_or_default();
-        let want = MidiWant::new(&self.args, self.desk.prefs.now());
+        let want = MidiWant::new(&self.args, self.desk.prefs.now(), self.model());
         match spawn_midi(want, have, self.midi_in.clone(), self.link.clone()) {
             Ok(h) => self.midi_open = Some(h),
             Err(e) => self.note = Some((e, Instant::now())),
@@ -1995,7 +1980,7 @@ impl Gui {
                 }
             }
             UiEvent::Panel(PanelEvent::ListEntry { row, fx }) => {
-                if let (true, Some(b)) = (self.editor.on, KeyEditor::list_entry(row, fx)) {
+                if let (true, Some(b)) = (self.editor.on, self.editor.list_entry(row, fx)) {
                     self.editor.select(b);
                     self.refresh();
                 }
@@ -2138,12 +2123,14 @@ impl Gui {
         let d = lay.density as f32 / 1.0;
         let to_px = |p: egui::Pos2| ((p.x - column.left()) * d, (p.y - column.top()) * d);
         let pos = pos.map(to_px);
-        let target = over.map(to_px).and_then(|(x, y)| ui::hit(lay, x, y));
+        let target = over
+            .map(to_px)
+            .and_then(|(x, y)| ui::hit(lay, self.model(), x, y));
         // the key editor: a click on the face selects what the next computer key is bound to
         let editing_click = self.editor.on && target.is_some();
         if mouse_down && !self.mouse_was_down && editing_click {
             if let Some(t) = target {
-                self.editor.select(KeyEditor::target_bind(t));
+                self.editor.select(self.editor.target_bind(t));
                 self.refresh();
             }
         } else if mouse_down && !self.mouse_was_down {
@@ -2157,6 +2144,7 @@ impl Gui {
                     let (x0, y0) = pos.unwrap_or((0.0, 0.0));
                     self.grab = Some(KnobGrab {
                         n,
+                        key: keymap::keys(self.model()).encoder_key(n),
                         x0,
                         y0,
                         t0: Instant::now(),
@@ -2183,7 +2171,7 @@ impl Gui {
                         g.mode = GrabMode::Turning;
                     } else if g.t0.elapsed() >= Duration::from_millis(300) {
                         inputs.push(Input::Key {
-                            index: g.key(),
+                            index: g.key,
                             down: true,
                         });
                         g.mode = GrabMode::Holding;
@@ -2213,13 +2201,13 @@ impl Gui {
                     // Released before 0.3 s without a drag: a short press, released 80 ms later
                     // so the press is not lost in the same input slice.
                     inputs.push(Input::Key {
-                        index: g.key(),
+                        index: g.key,
                         down: true,
                     });
-                    self.click_up = Some((g.key(), Instant::now()));
+                    self.click_up = Some((g.key, Instant::now()));
                 }
                 Some(g) if g.mode == GrabMode::Holding => inputs.push(Input::Key {
-                    index: g.key(),
+                    index: g.key,
                     down: false,
                 }),
                 _ => {}
@@ -2465,7 +2453,7 @@ impl Gui {
             .name("emu-xy midi ports".into())
             .spawn(move || {
                 let mut ins = midi_io::port_names().map(|p| p.0).unwrap_or_default();
-                ins.retain(|n| !n.contains(midi_io::USB_PORT));
+                ins.retain(|n| !midi_io::own(n));
                 if let Ok(mut p) = ports.lock() {
                     *p = Some(ins);
                 }
@@ -2493,6 +2481,7 @@ impl Gui {
         let st = &self.snap.status;
         let own = self.args.config.as_deref().or(self.user_map.as_deref());
         SettingsView {
+            model: self.model(),
             download: self.downloader.state(),
             import: self.importer.state(),
             stopped: st.stopped.clone(),
@@ -2502,7 +2491,7 @@ impl Gui {
             },
             legend: self.help_on,
             key_map: own
-                .filter(|_| lock(&self.mapper).map != KeyMap::default_map())
+                .filter(|_| lock(&self.mapper).map != KeyMap::default_map(self.model()))
                 .map(Path::to_path_buf),
             key_map_given: self.args.config.is_some(),
             midi_ports: self.midi_ports.lock().map(|p| p.clone()).unwrap_or(None),
@@ -2549,7 +2538,7 @@ impl Gui {
             SettingsEvent::ImportFirmware => {
                 let picked = dialog::pick_folder(
                     rfd::FileDialog::new()
-                        .set_title("The OP-XY firmware folder (it holds blackfin/bin/os.ldr)"),
+                        .set_title("The firmware folder (it holds blackfin/bin/os.ldr)"),
                 );
                 match (picked, self.desk.dir()) {
                     (Some(p), Some(dir)) => {
@@ -2891,8 +2880,35 @@ impl Gui {
 
     /// The emulator's latest snapshot: the frame, the status, the meter, the debugger's view and
     /// names (the guest's MIDI out is the waker's, [`spawn_waker`]).
+    /// The unit the window shows: its face and its keys.
+    fn model(&self) -> Model {
+        self.editor.model
+    }
+
+    /// The emulator runs another unit than the window showed (a firmware for it was imported, or
+    /// the emulator the window attached to runs it): its face, and its key map from its own file.
+    /// The volume and the other controls stay where they are.
+    fn set_model(&mut self, model: Model) {
+        self.editor.set_on(false);
+        self.editor.model = model;
+        self.dbg.core = 0;
+        self.user_map = keymap::map_path_of(model);
+        self.saved_at = saved_at(self.user_map.as_deref());
+        let map = key_map(&self.args, self.user_map.as_deref(), model).unwrap_or_else(|e| {
+            eprintln!("emu-xy-gui: key map: {e}; using the built-in map");
+            KeyMap::default_map(model)
+        });
+        lock(&self.mapper).map = map;
+        if self.args.usb_midi {
+            // its virtual ports have its name
+            self.open_midi();
+        }
+        self.refresh();
+    }
+
     fn take_published(&mut self) {
         let shared = self.shared.clone();
+        let mut unit = None;
         if let Some(mut p) = Some(shared.lock()).filter(|p| p.seq != self.seen_seq) {
             self.seen_seq = p.seq;
             if !runner::same_arc(&self.last_frame, &p.frame) {
@@ -2909,9 +2925,13 @@ impl Gui {
             }
             self.snap.leds = p.leds;
             self.snap.status = p.status.clone();
+            unit = (!p.status.platform.is_empty()).then_some(p.status.model);
             self.snap.audio = p.audio;
             self.meter.add(std::mem::take(&mut p.meter));
             self.snap.debug.clone_from(&p.debug);
+            if let Some(v) = &self.snap.debug {
+                self.dbg.cores = v.cores.len() as u8;
+            }
             if let Some(n) = p.names.take() {
                 self.dbg.set_names(n);
             }
@@ -2919,6 +2939,9 @@ impl Gui {
                 self.storage.set_listing(l);
             }
             self.storage.hear(&p.status.message);
+        }
+        if let Some(m) = unit.filter(|m| *m != self.model()) {
+            self.set_model(m);
         }
         // the window's volume to each boot, at the fast start's mark
         if self.volume_sync.update(&self.snap.status) {
@@ -3066,7 +3089,7 @@ impl Gui {
         }
         let legend: Option<Vec<String>> = (self.help_on || self.editor.on).then(|| {
             let map = lock(&self.mapper);
-            (0..KEYS)
+            (0..map.map.keys().count)
                 .map(|k| map.map.key_labels(k).into_iter().next().unwrap_or_default())
                 .collect()
         });
@@ -3089,7 +3112,7 @@ impl Gui {
         let knob_held = self
             .grab
             .filter(|g| g.mode == GrabMode::Holding)
-            .map(|g| g.key())
+            .map(|g| g.key)
             .or(self.click_up.map(|(k, _)| k));
         if let Some(k) = knob_held {
             self.send(Command::Input(Input::Key {
@@ -3847,14 +3870,17 @@ impl Emu {
 
 /// The MIDI the settings and the command line ask for.
 struct MidiWant {
+    /// The unit, whose name the virtual ports have.
+    model: Model,
     midi_in: MidiIn,
     midi_out: Option<String>,
     usb_midi: bool,
 }
 
 impl MidiWant {
-    fn new(args: &Args, s: &Settings) -> MidiWant {
+    fn new(args: &Args, s: &Settings, model: Model) -> MidiWant {
         MidiWant {
+            model,
             midi_in: s.midi_in.clone(),
             midi_out: args.midi_out.clone(),
             // the test pattern has no USB
@@ -3975,12 +4001,13 @@ fn open_midi(want: &MidiWant, have: Midi, keys: &MidiKeys, tx: CommandLink) -> M
         },
         _ => None,
     };
-    let usb = match usb.filter(|_| want.usb_midi) {
-        None if want.usb_midi => match midi_io::open_usb_ports(move |m| {
+    let port = midi_io::usb_port(want.model);
+    let usb = match usb.filter(|u| want.usb_midi && u.port == port) {
+        None if want.usb_midi => match midi_io::open_usb_ports(&port, move |m| {
             tx.send(Command::UsbMidi(m.to_vec()));
         }) {
             Ok(p) => {
-                eprintln!("emu-xy-gui: USB MIDI as {}", midi_io::USB_PORT);
+                eprintln!("emu-xy-gui: USB MIDI as {port}");
                 Some(p)
             }
             Err(e) => {
@@ -4048,7 +4075,37 @@ fn said(r: Result<(), String>, ok: &str) -> String {
     r.map_or_else(|e| e, |()| ok.to_string())
 }
 
-/// Save the key map to the key editor's file (`keymap::user_map_path`); the panel's message.
+/// `model`'s key map: `--config`'s, else the key editor's file `user_map` (if it reads), else the
+/// built-in table.
+fn key_map(args: &Args, user_map: Option<&Path>, model: Model) -> Result<KeyMap, String> {
+    if let Some(p) = &args.config {
+        let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        return KeyMap::parse(&text, model).map_err(|e| format!("{}: {e}", p.display()));
+    }
+    Ok(match user_map.map(|p| keymap::load_map(p, model)) {
+        Some(Ok(Some(m))) => {
+            if let (false, Some(p)) = (args.dump_config, user_map) {
+                eprintln!("emu-xy-gui: key map {}", p.display());
+            }
+            m
+        }
+        Some(Err(e)) => {
+            eprintln!("emu-xy-gui: key map: {e}; using the built-in map");
+            KeyMap::default_map(model)
+        }
+        _ => KeyMap::default_map(model),
+    })
+}
+
+/// Where the key editor saves, for its panel.
+fn saved_at(user_map: Option<&Path>) -> String {
+    user_map.map_or_else(
+        || "nowhere (no home directory)".to_string(),
+        |p| p.display().to_string(),
+    )
+}
+
+/// Save the key map to the key editor's file (`keymap::map_path_of`); the panel's message.
 fn save_user_map(path: Option<&Path>, map: &KeyMap) -> String {
     match path {
         Some(p) => match keymap::save_map(p, map) {
@@ -4073,15 +4130,11 @@ enum GrabMode {
 #[derive(Clone, Copy)]
 struct KnobGrab {
     n: u8,
+    /// Its click's key.
+    key: u8,
     x0: f32,
     y0: f32,
     t0: Instant,
     sent: i32,
     mode: GrabMode,
-}
-
-impl KnobGrab {
-    fn key(&self) -> u8 {
-        face::KEY_E1 + self.n - 1
-    }
 }

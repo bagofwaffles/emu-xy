@@ -12,7 +12,8 @@ map.
 - `timing_model.md`: what each instruction costs, with its Programming Reference page, and what
   has not been calibrated against hardware.
 - `wait-loops.md`: how the translator skips provably idle wait loops exactly.
-- `board.md`: the OP-XY board: the two cores, the timeline, the devices, how a run is set up.
+- `board.md`: the board, of the OP-XY and of the OP-1 Field: the cores, the timeline, the devices,
+  how a run is set up.
 - `devices/`: one page per peripheral model.
 - `rom.md`: the boot ROM model.
 - `images.md`: image formats, the eMMC layout and `opxy-mkemmc`.

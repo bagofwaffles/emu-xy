@@ -21,6 +21,7 @@
 
 use crate::ldr::{Block, Ldr, LdrError};
 use crate::le::{u16_at, u32_at};
+use crate::Model;
 use std::fmt;
 
 pub const FLASH_SIZE: usize = 0x10_0000;
@@ -263,6 +264,12 @@ fn stray_ranges(data: &[u8], spiboot_len: usize, slots: &[Slot; 2]) -> Vec<(usiz
 ///
 /// Errors when `bootloader` does not fit a slot or is not an LDR stream.
 pub fn build(bootloader: &[u8]) -> Result<Vec<u8>, FlashError> {
+    build_for(bootloader, Model::OpXy)
+}
+
+/// [`build`] for `model`: only the first stage's length and CRC-32 differ, by which a bootloader
+/// for both units tells them apart.
+pub fn build_for(bootloader: &[u8], model: Model) -> Result<Vec<u8>, FlashError> {
     if bootloader.len() > SLOT_ROOM {
         return Err(FlashError::SelectedSlot {
             slot: 0,
@@ -273,7 +280,7 @@ pub fn build(bootloader: &[u8]) -> Result<Vec<u8>, FlashError> {
         });
     }
     let mut data = vec![ERASED; FLASH_SIZE];
-    let first = crate::first_stage::ldr();
+    let first = crate::first_stage::ldr_for(model);
     data[SPIBOOT_OFFSET..SPIBOOT_OFFSET + first.len()].copy_from_slice(&first);
     data[SELECTOR_OFFSET] = 0;
     data[SELECTOR_OFFSET + 1] = 1;

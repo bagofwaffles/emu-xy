@@ -54,6 +54,8 @@ pub struct SettingsView {
     pub midi_open: Option<Vec<String>>,
     /// This system has virtual MIDI ports.
     pub virtual_midi: bool,
+    /// The unit the window shows.
+    pub model: images::Model,
     pub screenshots: PathBuf,
     pub videos: PathBuf,
     pub saves: PathBuf,
@@ -81,6 +83,7 @@ impl SettingsView {
             midi_ports: None,
             midi_open: None,
             virtual_midi: cfg!(unix),
+            model: images::Model::default(),
             screenshots: crate::capture::pictures_dir(None),
             videos: crate::capture::movies_dir(None),
             saves: PathBuf::from("saves"),
@@ -714,12 +717,12 @@ fn firmware(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
             None,
         ),
         (_, Some((ver, _))) => (
-            format!("OP-XY firmware {ver}"),
+            format!("{} firmware {ver}", d.model().title()),
             d.firmware_line(&v.import),
             Some("Replace…"),
         ),
         (_, None) => (
-            "OP-XY firmware".into(),
+            "Firmware".into(),
             d.firmware_line(&v.import),
             Some("Import…"),
         ),
@@ -894,12 +897,16 @@ fn audio(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
         |ui| words(ui, "MIDI input", &given(v, &[Key::MidiIn], &midi_line(v))),
         |ui| midi_in(ui, v, out),
     );
+    let port = format!(
+        "A port named {} that music programs can use",
+        crate::midi_io::usb_port(v.model)
+    );
     let (line, can) = if !v.virtual_midi {
         ("Not on this system: it has no virtual MIDI ports", false)
     } else if v.desk.mode == Mode::Fake {
         ("Not with the test pattern, which has no USB", false)
     } else {
-        ("A port named OP-XY (emu) that music programs can use", true)
+        (port.as_str(), true)
     };
     row(
         ui,
@@ -1370,6 +1377,7 @@ mod tests {
         );
         SettingsView {
             virtual_midi: true,
+            model: images::Model::default(),
             midi_ports: Some(vec!["Keystation 49".into()]),
             midi_open: Some(vec!["Keystation 49".into()]),
             cli: Some("/a/long/way/down/to/the/folder/of/the/program/emu-xy".into()),

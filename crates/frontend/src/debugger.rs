@@ -48,8 +48,7 @@ const RED: u32 = 0x00e0_5050;
 const AMBER: u32 = 0x00e0_b040;
 const GREEN: u32 = 0x0050_d070;
 
-/// The cores by name, in the machine's order.
-/// The cores by number, as the debugger names them.
+/// The cores by number, as the debugger names them (the OP-1 Field has the first alone).
 pub const CORE_NAMES: [&str; 2] = ["master", "slave"];
 
 /// One instruction (or a word that does not decode) of the disassembly.
@@ -307,6 +306,8 @@ pub struct DebuggerUi {
     pub line: String,
     history: Vec<String>,
     back: Option<usize>,
+    /// The cores the unit has, once a view of them has come (0: not known).
+    pub cores: u8,
     /// The selected core (steps, breakpoints and the code listing go to it).
     pub core: u8,
     /// The memory view's core and start.
@@ -471,7 +472,11 @@ impl DebuggerUi {
                 Edit::Changed
             }
             "Tab" => {
-                self.core = (self.core + 1) % CORE_NAMES.len() as u8;
+                let n = match self.cores {
+                    0 => CORE_NAMES.len() as u8,
+                    n => n,
+                };
+                self.core = (self.core + 1) % n;
                 Edit::Changed
             }
             "Up" | "Down" => {
