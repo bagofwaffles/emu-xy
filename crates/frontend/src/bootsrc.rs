@@ -11,6 +11,7 @@ use crate::settings::{Change, Prefs};
 use crate::setup::{self, BootChoice, Import, Setup};
 use board::boot::BootSource;
 use cli::fetch::{Fetched, Progress};
+use images::Model::Tx6;
 
 /// Where a download is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -279,6 +280,8 @@ pub struct Desk {
     /// The firmware that runs was imported again.
     again: bool,
     facts: Facts,
+    /// The unit of the `--board` file.
+    unit: Option<images::Model>,
     /// "Download and start": the finished download starts the unit.
     start_after_download: bool,
 }
@@ -312,6 +315,7 @@ impl Desk {
             running: None,
             again: false,
             facts: Facts::default(),
+            unit: None,
             start_after_download: false,
         };
         // --board: the page starts at what that board boots
@@ -355,6 +359,17 @@ impl Desk {
         };
     }
 
+    /// The unit the `--board` file is of.
+    pub fn board_is_of(&mut self, model: images::Model) {
+        self.unit = self.board_mode().then_some(model);
+        self.running = self.running.is_some().then(|| self.wanted());
+    }
+
+    /// The source chosen, as the unit takes it ([`BootChoice::on`]).
+    fn boot(&self) -> BootChoice {
+        self.boot.on(self.model())
+    }
+
     /// The per-user folder.
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
@@ -362,7 +377,7 @@ impl Desk {
 
     /// The source chosen on the page.
     pub fn chosen(&self) -> Source {
-        Source::of(&self.boot)
+        Source::of(&self.boot())
     }
 
     /// The setup the page asks for, to write the board file from.
@@ -389,12 +404,12 @@ impl Desk {
         StartWith {
             firmware: self.saved.firmware.clone().filter(|_| !self.board_mode()),
             again: self.again,
-            boot: self.boot.clone(),
+            boot: self.boot(),
             waffle_boot: self
                 .facts
                 .waffle_boot
                 .clone()
-                .filter(|_| self.boot == BootChoice::WaffleBoot),
+                .filter(|_| self.boot() == BootChoice::WaffleBoot),
             sound: p.sound,
             audio_delay_ms: p.audio_delay_ms,
             usb_midi: p.usb_midi,
@@ -448,9 +463,9 @@ impl Desk {
         Some((v.unwrap_or_else(|| "imported".into()), self.facts.os))
     }
 
-    /// The unit the imported firmware is for (the OP-XY without one).
+    /// The unit the imported firmware is for (the OP-XY without one), or the `--board` file.
     pub fn model(&self) -> images::Model {
-        self.facts.model
+        self.unit.unwrap_or(self.facts.model)
     }
 
     /// The firmware's version as part of a sentence.
@@ -498,6 +513,10 @@ impl Desk {
             Source::BootloaderFile => {
                 file(&self.bootloader_file, f.bootloader_file, "bootloader file")
             }
+            Source::FlashDump if self.model() == Tx6 => match &self.flash_file {
+                Some(p) if setup::is_tx6_flash(p) => None,
+                _ => Some("choose a TX-6's flash dump".into()),
+            },
             Source::FlashDump => file(&self.flash_file, f.flash_file, "flash dump"),
         }
     }
@@ -512,14 +531,23 @@ impl Desk {
                 }
                 Some(_) => {}
             }
+        } else if self.model() == Tx6 {
+            // the file says all of it
+            return None;
         }
         self.lacks(self.chosen())
     }
 
-    /// The four sources, `dl` being where waffle-boot's download is.
-    pub fn sources(&self, dl: &Download) -> [SourceRow; 4] {
+    /// The sources the unit can start with, `dl` being where waffle-boot's download is: all four
+    /// of them; for the TX-6 its firmware and a flash dump, or none when a board file says it.
+    pub fn sources(&self, dl: &Download) -> Vec<SourceRow> {
         let f = &self.facts;
-        Source::ALL.map(|source| {
+        let tx6 = self.model() == Tx6;
+        let of = |s: &Source| match s {
+            Source::Firmware | Source::FlashDump => !(tx6 && self.board_mode()),
+            Source::WaffleBoot | Source::BootloaderFile => !tx6,
+        };
+        let row = |source| {
             let lacks = self.lacks(source);
             let ready = lacks.is_none();
             let mut row = SourceRow {
@@ -575,6 +603,7 @@ impl Desk {
                 Source::Firmware => {
                     row.enabled = !self.board_mode();
                     row.line = match &lacks {
+                        None if tx6 => Line::ok("As a new unit, its settings at their defaults"),
                         None => Line::ok(format!("Included with {}", self.firmware_name())),
                         Some(_) if self.board_mode() => {
                             Line::ok("Not with --board: the board file names the firmware")
@@ -589,7 +618,13 @@ impl Desk {
                     };
                 }
                 Source::BootloaderFile | Source::FlashDump => {
-                    let (p, none) = if source == Source::FlashDump {
+                    let (p, none) = if source == Source::FlashDump && tx6 {
+                        // one chosen for another unit is not shown here
+                        (
+                            if ready { &self.flash_file } else { &None },
+                            "None chosen. A unit's 2 MiB SPI flash, with its settings",
+                        )
+                    } else if source == Source::FlashDump {
                         (&self.flash_file, "None chosen. A unit's 1 MiB SPI flash")
                     } else {
                         (&self.bootloader_file, "None chosen. An LDR file")
@@ -604,7 +639,8 @@ impl Desk {
                 }
             }
             row
-        })
+        };
+        Source::ALL.into_iter().filter(of).map(row).collect()
     }
 
     /// The first run's two steps.
@@ -625,7 +661,7 @@ impl Desk {
                 }
                 (_, Some((_, false))) => self.firmware_line(im),
                 (_, None) => Line::ok(format!(
-                    "emu-xy runs your own OP-XY or OP-1 Field firmware; none comes with it. \
+                    "emu-xy runs your own OP-XY, OP-1 Field or TX-6 firmware; none comes with it. \
                      Choose the folder a firmware package unpacks to (it holds {}): it is copied into emu-xy's \
                      folder",
                     setup::FIRMWARE_LAYOUT
@@ -640,8 +676,8 @@ impl Desk {
                 !busy,
             ),
         };
-        let with = Desk::boot_name(&self.boot, self.facts.waffle_boot.as_deref());
-        let fetch = self.boot == BootChoice::WaffleBoot && self.facts.waffle_boot.is_none();
+        let with = Desk::boot_name(&self.boot(), self.facts.waffle_boot.as_deref());
+        let fetch = self.boot() == BootChoice::WaffleBoot && self.facts.waffle_boot.is_none();
         let label = if fetch { "Download and start" } else { "Start" };
         let (line, on) = match (dl, self.lacks(self.chosen())) {
             (Download::Busy(s), _) if fetch && self.start_after_download => (
@@ -830,6 +866,12 @@ impl Desk {
     /// The file dialog's `path` for `source`, which is then the one chosen.
     pub fn chose_file(&mut self, source: Source, path: PathBuf) -> Result<(), String> {
         let there = path.is_file();
+        if source == Source::FlashDump && self.model() == Tx6 && !setup::is_tx6_flash(&path) {
+            return Err(format!(
+                "{}: a TX-6's flash dump is 2 MiB long",
+                name(&path)
+            ));
+        }
         if source == Source::FlashDump {
             self.flash_file = Some(path.clone());
             self.saved.flash_file = Some(path.clone());
@@ -1249,6 +1291,42 @@ mod tests {
         assert!(!d.first_run());
         assert_eq!(d.chosen(), Source::Firmware);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tx6_starts_from_its_firmware_or_its_own_flash() {
+        let d = tmp("tx6");
+        let fw = firmware(&d.join("fw"), "1.2.0", true);
+        std::fs::write(setup::os_ldr(&fw), b"\0TX-6\0").unwrap();
+        std::fs::create_dir_all(fw.join("ble/bin")).unwrap();
+        std::fs::write(fw.join("ble/bin/ble.bin"), b"ble").unwrap();
+        let mut k = desk(Mode::Setup, &d, None);
+        assert_eq!(k.needs().as_deref(), Some("choose the firmware folder"));
+        k.imported(fw).unwrap();
+        // waffle-boot stays chosen for the other units
+        assert_eq!((k.model(), k.chosen()), (Tx6, Source::Firmware));
+        assert_eq!(k.needs(), None);
+        let of = |k: &Desk| -> Vec<Source> {
+            let rows = k.sources(&Download::Idle);
+            rows.iter().map(|r| r.source).collect()
+        };
+        assert_eq!(of(&k), [Source::Firmware, Source::FlashDump]);
+        k.started();
+        assert!(k.waiting().is_empty());
+        let dump = d.join("dump.bin");
+        std::fs::write(&dump, vec![0; 1 << 20]).unwrap();
+        assert_eq!(k.pick(Source::FlashDump).0, Pick::AskFile);
+        assert!(k.chose_file(Source::FlashDump, dump.clone()).is_err());
+        assert_eq!(k.chosen(), Source::Firmware);
+        std::fs::write(&dump, vec![0; 2 << 20]).unwrap();
+        k.chose_file(Source::FlashDump, dump).unwrap();
+        assert_eq!(k.chosen(), Source::FlashDump);
+        assert_eq!(k.waiting().len(), 1);
+        // a board file of one says all of it
+        let mut b = desk(Mode::Board(d.join("b.toml")), &d, None);
+        b.board_is_of(Tx6);
+        assert_eq!((b.needs(), of(&b)), (None, Vec::new()));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

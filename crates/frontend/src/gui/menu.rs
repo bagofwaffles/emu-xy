@@ -115,8 +115,61 @@ fn hk(h: Hotkey) -> Action {
     Action::Hotkey(h, false)
 }
 
+/// What the TX-6's machine does not do: it has no snapshots, no recordings, no storage or
+/// debugger to look into, and one display, in its drawing.
+const NOT_TX6: [&str; 21] = [
+    "emu.reload",
+    "file.save",
+    "file.load",
+    "file.save_as",
+    "file.load_from",
+    "file.record",
+    "file.replay",
+    "file.replay_from",
+    "file.storage_add",
+    "file.storage_reset",
+    "view.storage",
+    "view.zoom0",
+    "view.zoom1",
+    "view.zoom15",
+    "view.zoom2",
+    "view.zoom_next",
+    "view.raw",
+    "view.swap",
+    "view.invert",
+    "tools.debugger",
+    "tools.step",
+];
+
 /// The menu bar: Emulator, File, View, Tools, Help.
 pub fn tree(s: &State) -> Vec<Menu> {
+    let mut all = every(s);
+    if !s.status.model.on_the_board() {
+        for e in all.iter_mut().flat_map(|m| &mut m.entries) {
+            match e {
+                Entry::Item(i) if NOT_TX6.contains(&i.id) => i.shown = false,
+                Entry::Item(i) if i.id == "emu.bootloader" => {
+                    i.label = "Restart in update mode".into();
+                }
+                _ => {}
+            }
+        }
+    }
+    all
+}
+
+/// Whether what `h` does applies to the unit in `s`: its menu item is shown, or it has none.
+pub fn applies(h: Hotkey, s: &State) -> bool {
+    let all = tree(s);
+    let mut of = all
+        .iter()
+        .flat_map(Menu::items)
+        .filter(|i| i.action == hk(h))
+        .peekable();
+    of.peek().is_none() || of.any(|i| i.shown)
+}
+
+fn every(s: &State) -> Vec<Menu> {
     use Entry::Separator;
     let st = s.status;
     let sw = s.switches;

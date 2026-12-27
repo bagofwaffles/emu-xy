@@ -350,11 +350,12 @@ pub struct Face {
 /// The LED bar's index as a part, after the volume knob's.
 const BAR_PART: usize = LEDS + 1;
 
-/// `model`'s face (parsed once; the drawings are embedded and tested, so this does not fail).
+/// `model`'s face; the TX-6 has its own (`crate::gui::unit_view`), and nothing here is drawn for
+/// it. (Parsed once; the drawings are embedded and tested, so this does not fail.)
 pub fn face(model: Model) -> &'static Face {
     static FACES: [OnceLock<Face>; 2] = [const { OnceLock::new() }; 2];
     let (at, src) = match model {
-        Model::OpXy => (0, DRAWING),
+        Model::OpXy | Model::Tx6 => (0, DRAWING),
         Model::Op1Field => (1, OP1F_DRAWING),
     };
     FACES[at].get_or_init(|| Face::new(src, model).expect("the embedded drawing loads"))
@@ -363,7 +364,7 @@ pub fn face(model: Model) -> &'static Face {
 /// The drawing's ids of `model`'s keys and knobs, by key index.
 fn key_ids(model: Model) -> &'static [(&'static str, u8)] {
     match model {
-        Model::OpXy => &KEY_IDS,
+        Model::OpXy | Model::Tx6 => &KEY_IDS,
         Model::Op1Field => &OP1F_KEY_IDS,
     }
 }
@@ -552,7 +553,7 @@ impl Face {
         }
         let volume = group_part(&doc, "volume")?;
         let bar = match model {
-            Model::OpXy => None,
+            Model::OpXy | Model::Tx6 => None,
             Model::Op1Field => Some(bar_part(&doc)?),
         };
         let live: Vec<&str> = ids.iter().map(|(id, _)| *id).chain(["volume"]).collect();
@@ -912,7 +913,7 @@ fn look(i: usize, f: &FaceState) -> Look {
         part: i,
         lit: match f.model {
             Model::OpXy => leds::color(f.leds[i], f.blink_on),
-            Model::Op1Field => 0,
+            Model::Op1Field | Model::Tx6 => 0,
         },
         held: f.pressed[i],
         host: f
@@ -1477,7 +1478,7 @@ mod tests {
         for w in k.notes.windows(2) {
             assert!(at(w[0]).0 < at(w[1]).0, "{w:x?}");
         }
-        for n in k.notes {
+        for &n in k.notes {
             let white = !k.labels[usize::from(n)].contains('#');
             assert_eq!(f.parts[usize::from(n)].tall > 0.0, white, "{n:#x}");
             assert_eq!(at(n).1 > 240.0, white, "{n:#x}");

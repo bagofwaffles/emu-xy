@@ -74,6 +74,7 @@ pub mod spectrum;
 pub mod storage;
 pub mod svg;
 pub mod text;
+pub mod tx6;
 pub mod ui;
 pub mod update;
 pub mod usb_midi;

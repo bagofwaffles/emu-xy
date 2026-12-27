@@ -39,6 +39,8 @@ use frontend::gui::panel::{self, PanelEvent};
 use frontend::gui::script::Script;
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
 use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
+use frontend::gui::unit_panel::{UnitEvent, UnitPanel};
+use frontend::gui::unit_view::{self, UnitView};
 use frontend::gui::update::{NoticeView, UpdateEvent};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
@@ -56,6 +58,7 @@ use frontend::runner::{
 };
 use frontend::settings::{self, Category, Change, Key, MidiIn, Prefs, Settings};
 use frontend::storage::StorageCommand;
+use frontend::tx6::platform::Tx6Platform;
 use frontend::ui::{self, Hotkey, PanelButton};
 use frontend::update::{self, Notice, Updater};
 use frontend::view::{self, Orientation, ViewOpts};
@@ -76,6 +79,7 @@ here wins for this run and is not remembered.
                          value waffle-boot names the downloaded waffle-boot, the default when the
                          board file gives neither `[images] flash` nor `bootloader` (needs --board)
   --fake                 run the fake test pattern
+  --fake-device NAME     run the fake of this unit: op-xy (as --fake) or tx-6
   (neither)              run what the Settings tab set up: the imported firmware and the chosen
                          bootloader (the board file it writes, board.toml in the per-user
                          folder); until that is complete, the test pattern with Settings open
@@ -199,6 +203,8 @@ struct Args {
     /// `--flash` / `--bootloader`: the boot source in place of the board file's.
     boot: Option<board::boot::BootSource>,
     fake: bool,
+    /// `--fake-device NAME`: the unit the fake is of.
+    fake_model: Model,
     fake_speed: Option<f64>,
     unthrottled: bool,
     snapshot: PathBuf,
@@ -276,6 +282,7 @@ fn parse_args() -> Result<Args, String> {
         board: None,
         boot: None,
         fake: false,
+        fake_model: Model::OpXy,
         fake_speed: None,
         unthrottled: false,
         snapshot: settings::default_save("emu-xy.snap"),
@@ -391,6 +398,13 @@ fn parse_args() -> Result<Args, String> {
                 a.boot = Some(board::boot::BootSource::from_option(o, &val(o)?)?);
             }
             "--fake" => a.fake = true,
+            "--fake-device" => {
+                a.fake = true;
+                a.fake_model = Model::parse(&val("--fake-device")?)?;
+                if a.fake_model == Model::Op1Field {
+                    return Err("--fake-device: op-xy or tx-6".into());
+                }
+            }
             "--fake-speed" => {
                 let r: f64 = val("--fake-speed")?
                     .parse()
@@ -655,9 +669,11 @@ fn run(t0: Instant) -> Result<(), String> {
         Some(p) => {
             let mut f = load_board_file(p)?;
             if let Some(b) = &args.boot {
-                f.set_boot(b.clone());
+                boot_from(&mut f, b);
             }
-            eprintln!("emu-xy-gui: boot source: {}", f.boot().describe());
+            if f.model.on_the_board() {
+                eprintln!("emu-xy-gui: boot source: {}", f.boot().describe());
+            }
             if args.rewind.is_some() && f.cpu.tier == Tier::Timed {
                 eprintln!(
                     "emu-xy-gui: --rewind: the timed tier does not repeat a run exactly after a \
@@ -707,7 +723,7 @@ fn run(t0: Instant) -> Result<(), String> {
         return Ok(());
     }
     // The map: --config, else the key editor's file (if it reads), else the built-in table.
-    let model = board.as_ref().map_or_else(Model::default, |f| f.model);
+    let model = board.as_ref().map_or(args.fake_model, |f| f.model);
     let user_map = keymap::map_path_of(model);
     let map = key_map(&args, user_map.as_deref(), model)?;
     if args.dump_config {
@@ -827,11 +843,12 @@ fn run(t0: Instant) -> Result<(), String> {
         zoom: prefs.now().zoom(),
         panel: !args.no_panel,
     };
-    let (w0, h0) = ui::natural_size(
-        &geo,
-        args.scale
-            .map_or(ui::default_face_w(geo.ui), |s| (500.0 * s) as u32),
-    );
+    let (w0, h0) = if model == Model::Tx6 {
+        window::natural_beside(geo.ui, geo.panel)
+    } else {
+        let w = args.scale.map(|s| (500.0 * s) as u32);
+        ui::natural_size(&geo, w.unwrap_or(ui::default_face_w(geo.ui)))
+    };
     let board_name = args
         .board
         .as_ref()
@@ -857,6 +874,9 @@ fn run(t0: Instant) -> Result<(), String> {
         boot_source.as_ref(),
         waffle_boot_version(),
     );
+    if args.board.is_some() {
+        desk.board_is_of(model);
+    }
     if desk.first_run() && desk.prefs.now().category != Category::Setup {
         let _ = desk.prefs.set(&Change::Category(Category::Setup));
     }
@@ -915,7 +935,16 @@ fn run(t0: Instant) -> Result<(), String> {
         seen_seq: u64::MAX,
         metrics: None,
         held: HashSet::new(),
-        snap: Published::default(),
+        snap: Published {
+            status: runner::Status {
+                model,
+                ..Default::default()
+            },
+            ..Published::default()
+        },
+        unit: UnitView::default(),
+        unit_files: Default::default(),
+        usb_midi_on: false,
         redraw: true,
         face_in: FaceInput::default(),
         mouse_was_down: false,
@@ -1171,6 +1200,12 @@ impl eframe::App for Window {
 
 /// The window's state between frames.
 struct Gui {
+    /// The TX-6 in the column, while it is the unit.
+    unit: UnitView,
+    /// The sound files last chosen for its inputs.
+    unit_files: [Option<PathBuf>; 6],
+    /// Its MIDI ports were opened ([`Gui::unit_midi`]).
+    usb_midi_on: bool,
     /// The window's egui, once it is open.
     ctx: Option<egui::Context>,
     args: Args,
@@ -1373,6 +1408,8 @@ impl Gui {
         if matches!(update.notice, Notice::Downloading { .. }) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        let no_unit = frontend::tx6::State::default();
+        let is_tx6 = self.model() == Model::Tx6;
         let mut chrome = window::Chrome {
             status: &self.snap.status,
             tab,
@@ -1407,10 +1444,32 @@ impl Gui {
             },
             menu_bar: self.native_menu.is_none(),
             update: &update,
+            unit: is_tx6.then(|| UnitPanel {
+                state: self.snap.unit.as_deref().unwrap_or(&no_unit),
+                files: &self.unit_files,
+                finish: self.desk.prefs.now().tx6_finish,
+            }),
         };
         let tree = menu::tree(&window::menu_state(&chrome));
+        let mut worked = unit_view::Done::default();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let (mut drawn, lay) = window::frame(ui, &mut chrome, &mut self.column, &col, self.geo, d);
+        let (mut drawn, lay) = if chrome.unit.is_some() {
+            let mut mapper = lock(&self.mapper);
+            let map = (self.help_on || self.editor.on).then(|| mapper.map.clone());
+            let shown = unit_view::Shown {
+                finish: self.desk.prefs.now().tx6_finish,
+                keys: map.as_ref(),
+                editing: self.editor.on,
+                selected: self.editor.selected.filter(|_| self.editor.on),
+            };
+            let (drawn, done) =
+                window::frame_beside(ui, &mut chrome, &mut self.unit, shown, &mut mapper);
+            worked = done;
+            (drawn, None)
+        } else {
+            let (drawn, lay) = window::frame(ui, &mut chrome, &mut self.column, &col, self.geo, d);
+            (drawn, Some(lay))
+        };
         #[cfg(target_os = "macos")]
         if let Some(n) = self.native_menu.as_mut() {
             n.sync(&tree);
@@ -1453,9 +1512,15 @@ impl Gui {
         }
         self.storage_poll();
         self.fit(drawn.spare);
-        self.display_lay = Some(lay);
-        let mut inputs = Vec::new();
-        self.mouse(&ctx, drawn.column, &lay, &mut inputs);
+        self.display_lay = lay;
+        let mut inputs = worked.inputs;
+        if let Some(lay) = &lay {
+            self.mouse(&ctx, drawn.column, lay, &mut inputs);
+        }
+        if let Some(b) = worked.selected {
+            self.editor.select(b);
+            self.refresh();
+        }
         for i in inputs {
             self.input(i);
         }
@@ -1583,13 +1648,22 @@ impl Gui {
 
     /// Open the MIDI ports the settings name, on a thread, in place of those open (the USB
     /// ports stay as they are if they are still wanted).
+    /// Whether the TX-6 is a MIDI device of this computer: while a computer is in its socket.
+    fn unit_midi(&self) -> bool {
+        let unit = self.snap.unit.as_ref();
+        unit.is_some_and(|u| u.socket == frontend::tx6::Socket::Computer)
+            && self.desk.prefs.now().midi_in != MidiIn::Off
+    }
+
     fn open_midi(&mut self) {
         if self.midi_open.is_some() {
             self.midi_again = true;
             return;
         }
         let have = lock(&self.midi).take().unwrap_or_default();
-        let want = MidiWant::new(&self.args, self.desk.prefs.now(), self.model());
+        let mut want = MidiWant::new(&self.args, self.desk.prefs.now(), self.model());
+        self.usb_midi_on = self.unit_midi();
+        want.usb_midi |= self.usb_midi_on;
         match spawn_midi(want, have, self.midi_in.clone(), self.link.clone()) {
             Ok(h) => self.midi_open = Some(h),
             Err(e) => self.note = Some((e, Instant::now())),
@@ -1604,7 +1678,12 @@ impl Gui {
     /// The menus as they are now (the macOS menu bar is built from this at the start).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn menu_tree(&self) -> Vec<menu::Menu> {
-        menu::tree(&menu::State {
+        menu::tree(&self.menu_state())
+    }
+
+    /// What the menus show.
+    fn menu_state(&self) -> menu::State<'_> {
+        menu::State {
             status: &self.snap.status,
             tab: self.tab(),
             panel: self.geo.panel,
@@ -1617,7 +1696,7 @@ impl Gui {
                 attached: self.emu.as_ref().is_some_and(Emu::attached),
             },
             audio_view: self.desk.prefs.now().audio_view,
-        })
+        }
     }
 
     fn send(&self, c: Command) {
@@ -1627,6 +1706,7 @@ impl Gui {
     /// An input for the unit, shown on the face.
     fn input(&mut self, i: Input) {
         self.face_in.note(&i);
+        self.unit.note(&i);
         if let (Some(s), Input::Key { down: true, .. }) = (&mut self.script, &i) {
             s.note_press();
         }
@@ -1674,7 +1754,13 @@ impl Gui {
         if !k.down && !self.held.remove(k.name) {
             return;
         }
-        let i = lock(&self.mapper).host_key(k.name, k.down);
+        let (i, action) = {
+            let mut m = lock(&self.mapper);
+            (m.host_key(k.name, k.down), m.map.host.get(k.name).cloned())
+        };
+        if self.model() == Model::Tx6 {
+            self.unit.key(k.name, action.filter(|_| k.down));
+        }
         if let Some(i) = i {
             if k.down {
                 self.held.insert(k.name.to_string());
@@ -1690,6 +1776,9 @@ impl Gui {
             if let Some(i) = i {
                 self.input(i);
             }
+        }
+        for i in self.unit.let_go() {
+            self.input(i);
         }
     }
 
@@ -1875,6 +1964,12 @@ impl Gui {
         quit: &mut bool,
     ) {
         let status = self.snap.status.clone();
+        if hk.is_some_and(|h| !menu::applies(h, &self.menu_state())) {
+            let m = format!("the {} does not have this", self.model().title());
+            self.note = Some((m, Instant::now()));
+            ctx.request_repaint();
+            return;
+        }
         // the settings' hotkeys and menu items
         if let Some(c) = hk.and_then(|h| h.change(self.desk.prefs.now(), status.throttled)) {
             self.change(ctx, &c);
@@ -1966,6 +2061,20 @@ impl Gui {
         match e {
             UiEvent::Hotkey(h, shift) => self.hotkey(ctx, Some(h), shift, actions, quit),
             UiEvent::Update(e) => self.update_event(e),
+            UiEvent::Unit(UnitEvent::Input(i)) => self.input(i),
+            UiEvent::Unit(UnitEvent::Finish(f)) => self.change(ctx, &Change::Finish(f)),
+            UiEvent::Unit(UnitEvent::PickFile(track)) => {
+                let d = rfd::FileDialog::new()
+                    .set_title("A sound for this input")
+                    .add_filter("WAV files", &["wav", "WAV"]);
+                if let Some(file) = dialog::pick_file(d) {
+                    self.unit_files[track] = Some(file.clone());
+                    self.send(Command::PlayAt {
+                        track: track as u8,
+                        file,
+                    });
+                }
+            }
             UiEvent::Panel(PanelEvent::Button(b)) => actions.push(b),
             UiEvent::Panel(PanelEvent::AudioView(v)) => self.change(ctx, &Change::AudioView(v)),
             UiEvent::Panel(PanelEvent::Fold(t)) => {
@@ -2678,7 +2787,9 @@ impl Gui {
             .desk
             .setup()
             .boot_source()
-            .filter(|_| on_setup || given.is_some());
+            .filter(|_| on_setup || given.is_some())
+            // its board file says it
+            .filter(|_| self.desk.model().on_the_board());
         // without --board, the board file written from the choices
         let board = if on_setup {
             let Some(dir) = self.desk.dir() else {
@@ -2925,6 +3036,14 @@ impl Gui {
             }
             self.snap.leds = p.leds;
             self.snap.status = p.status.clone();
+            self.snap.unit.clone_from(&p.unit);
+            if p.status.platform.is_empty() {
+                // nothing runs yet: the window's own unit
+                self.snap.status.model = self.editor.model;
+            }
+            if let Some(u) = &p.unit {
+                self.unit.take(u, &mut lock(&self.mapper));
+            }
             unit = (!p.status.platform.is_empty()).then_some(p.status.model);
             self.snap.audio = p.audio;
             self.meter.add(std::mem::take(&mut p.meter));
@@ -2943,8 +3062,12 @@ impl Gui {
         if let Some(m) = unit.filter(|m| *m != self.model()) {
             self.set_model(m);
         }
+        // the TX-6 is a MIDI device of the computer in its socket, and only then
+        if self.midi_open.is_none() && self.unit_midi() != self.usb_midi_on {
+            self.open_midi();
+        }
         // the window's volume to each boot, at the fast start's mark
-        if self.volume_sync.update(&self.snap.status) {
+        if self.volume_sync.update(&self.snap.status) && self.model().on_the_board() {
             self.send(Command::Input(lock(&self.mapper).volume_input()));
         }
         if self.snap.status.video_saved != self.seen_video_saved {
@@ -3041,6 +3164,7 @@ impl Gui {
             None => (None, None),
         };
         let controls = ui::control_rows(
+            self.model(),
             restart_why,
             self.snap.status.video,
             self.editor.on,
@@ -3270,6 +3394,7 @@ fn spawn_emulation(
     // Fast start: the snapshot goes beside the code cache (derived from the images, so never in
     // the repository); without a cache directory there is nowhere to put it.
     let fast = match &board {
+        Some(f) if !f.model.on_the_board() => None,
         Some(_) if args.no_fast_start => None,
         Some(_) if scenario.is_some() => {
             eprintln!("emu-xy-gui: fast start: off (--scenario boots from power-on)");
@@ -3309,6 +3434,36 @@ fn spawn_emulation(
         None => None,
     };
     match board {
+        Some(file) if file.model == Model::Tx6 => {
+            let folder = frontend::storage::storage_dir()
+                .zip(args.board.as_ref())
+                .map(|(d, b)| frontend::tx6::kept::folder(&d, b));
+            let (file, keep) = (file.clone(), !args.no_save_storage);
+            runner::spawn_with(
+                move |_| {
+                    let u = frontend::tx6::machine::open(&file, folder.as_deref())
+                        .map_err(PlatformError::Failed)?;
+                    let folder = folder.as_deref().filter(|_| keep);
+                    Ok(Tx6Platform::new(u, "TX-6", folder))
+                },
+                cfg,
+                sink,
+                shared,
+                rx,
+                gdb,
+            )
+        }
+        None if args.fake_model == Model::Tx6 => runner::spawn_with(
+            move |_| {
+                let u = Box::new(frontend::tx6::unit::FakeUnit::new());
+                Ok(Tx6Platform::new(u, "fake TX-6", None))
+            },
+            cfg,
+            sink,
+            shared,
+            rx,
+            gdb,
+        ),
         // Only the path crosses to the emulation thread; the board is built there (it is !Send).
         Some(file) => {
             let first = file.clone();
@@ -3454,7 +3609,7 @@ fn reload_board_file(
 ) -> Result<BoardFile, String> {
     let mut f = load_board_file(path)?;
     if let Some(b) = boot {
-        f.set_boot(b.clone());
+        boot_from(&mut f, b);
     }
     if usb_midi {
         frontend::os::with_usb_host(&mut f);
@@ -3463,6 +3618,16 @@ fn reload_board_file(
         frontend::os::with_usb_audio(&mut f);
     }
     Ok(f)
+}
+
+/// `b` in place of the board file's own boot source. The TX-6 takes a flash dump; it has no other
+/// bootloader than its firmware's.
+fn boot_from(f: &mut BoardFile, b: &BootSource) {
+    match (&mut f.tx6, b) {
+        (Some(t), BootSource::Flash(p)) => t.flash = Some(p.clone()),
+        (Some(_), _) => {}
+        (None, b) => f.set_boot(b.clone()),
+    }
 }
 
 /// The start-up phase in the published status, for the window's start-up card (host-side only).
@@ -3538,7 +3703,13 @@ fn precompile_if_missing(
 /// snapshot, and the next start would boot from reset. A process of its own, which nobody waits
 /// for, boots the board on it now and writes that snapshot ([`prepare_start`]).
 fn prepare_next_start(args: &Args) {
-    let Some(board) = args.board.as_ref().filter(|_| !args.no_fast_start) else {
+    let on_board = |b: &&PathBuf| load_board_file(b).is_ok_and(|f| f.model.on_the_board());
+    let Some(board) = args
+        .board
+        .as_ref()
+        .filter(|_| !args.no_fast_start)
+        .filter(on_board)
+    else {
         return;
     };
     let dir = frontend::storage::storage_dir();

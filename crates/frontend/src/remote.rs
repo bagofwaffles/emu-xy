@@ -183,6 +183,7 @@ fn merge(p: &mut Published, m: Published) {
     }
     p.te_pulses = m.te_pulses;
     p.leds = m.leds;
+    p.unit = m.unit;
     p.status = m.status;
     if m.metrics.is_some() {
         p.metrics = m.metrics;
@@ -440,6 +441,7 @@ fn take_message(p: &mut Published, sent: &mut Sent) -> Published {
         frame: news(&p.frame, &mut sent.frame),
         te_pulses: p.te_pulses,
         leds: p.leds,
+        unit: p.unit.clone(),
         status: p.status.clone(),
         midi_out: std::mem::take(&mut p.midi_out),
         usb_midi_out: std::mem::take(&mut p.usb_midi_out),

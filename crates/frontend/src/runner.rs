@@ -66,6 +66,12 @@ pub enum Command {
     /// Start recording a video of the display with the platform's audio into `PATH` (no
     /// extension; [`crate::capture::VideoRecorder`]).
     StartVideo(PathBuf),
+    /// Play a sound file at the input of a track of the TX-6, over and over.
+    PlayAt {
+        /// The track, 0-5.
+        track: u8,
+        file: PathBuf,
+    },
     /// Stop the video; it is finished (encoded) off the emulation thread.
     StopVideo,
     /// The storage browser ([`crate::storage`]); an add, a delete or a reset restarts the
@@ -244,6 +250,8 @@ pub struct Published {
     pub te_pulses: u64,
     /// LED values.
     pub leds: [u16; LEDS],
+    /// How a unit with a face of its own is ([`Platform::unit_state`]).
+    pub unit: Option<Arc<crate::tx6::State>>,
     /// Status.
     pub status: Status,
     /// MIDI the guest sent, waiting for the window to forward (capped at 1024 messages).
@@ -275,6 +283,7 @@ impl Default for Published {
             frame: None,
             te_pulses: 0,
             leds: [0; LEDS],
+            unit: None,
             status: Status::default(),
             midi_out: Vec::new(),
             usb_midi_out: Vec::new(),
@@ -747,6 +756,17 @@ impl<P: Platform> Engine<P> {
         })
     }
 
+    /// Start the platform again in place, if it is one that does so ([`Platform::restart`]).
+    fn restart(&mut self, start: Start) -> Option<Result<(), PlatformError>> {
+        let r = self.p.restart(start)?;
+        if r.is_ok() {
+            self.stop_video();
+            self.status.stopped = None;
+            self.status.paused = false;
+        }
+        Some(r)
+    }
+
     /// The platform.
     pub fn platform(&self) -> &P {
         &self.p
@@ -846,6 +866,10 @@ impl<P: Platform> Engine<P> {
                     self.stop_video();
                     self.status.message = "video: stopped, finishing the file".into();
                 }
+            }
+            Command::PlayAt { track, file } => {
+                let what = format!("track {}: {}", track + 1, file.display());
+                self.status.message = outcome(&what, self.p.play_at(track, &file));
             }
             Command::Debug(d) => self.debug(d),
             Command::Storage(s) => {
@@ -1195,6 +1219,7 @@ impl<P: Platform> Engine<P> {
         }
         out.te_pulses = te_pulses;
         out.leds = self.p.leds();
+        out.unit = self.p.unit_state();
         self.status.rewind = self
             .rewind
             .as_ref()
@@ -1430,6 +1455,15 @@ impl<P: Platform> Driver<P> {
             Start::Bootloader => "restart into the bootloader",
             _ => "reload",
         };
+        if let Some(r) = self.eng.restart(start) {
+            self.eng.status.message = match r {
+                Ok(()) => what.into(),
+                Err(e) => format!("{what}: {e}"),
+            };
+            self.standing();
+            self.publish(None);
+            return;
+        }
         if self.build.is_none() {
             self.eng.status.message =
                 format!("{what}: this emulator cannot build its platform again");

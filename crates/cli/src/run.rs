@@ -224,6 +224,12 @@ pub fn refuse_address_env(set: impl Fn(&str) -> bool) -> Result<(), String> {
 /// Run as the arguments say.
 pub fn execute(args: &RunArgs) -> Result<Outcome, String> {
     let mut file = BoardFile::load(&args.board)?;
+    if !file.model.on_the_board() {
+        return Err(format!(
+            "the {} runs in the window only (emu-xy-gui --board)",
+            file.model.title()
+        ));
+    }
     if let Some(b) = &args.boot {
         if file.os.is_none() && matches!(b, board::boot::BootSource::Bootloader(_)) {
             return Err("--bootloader needs an [os] board (docs/board.md, \"Boot source\")".into());

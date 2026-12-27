@@ -25,6 +25,7 @@ use crate::metrics::{
 use crate::platform::{Battery, Frame, Input, Power, LEDS};
 use crate::runner::{Command, Published, Startup, Status};
 use crate::storage::{Edit, StorageCommand, StorageListing, VolumeListing};
+use crate::tx6;
 use crate::ui::AudioReport;
 use cpu_api::Regs;
 use images::card::{Kind, Listing, Node, Volume};
@@ -240,6 +241,11 @@ pub fn encode_command(c: &Command) -> Vec<u8> {
             path(&mut e, p);
         }
         Command::StopVideo => e.u8(17),
+        Command::PlayAt { track, file } => {
+            e.u8(19);
+            e.u8(*track);
+            path(&mut e, file);
+        }
         Command::Debug(d) => {
             e.u8(13);
             debug_command(&mut e, d);
@@ -277,6 +283,10 @@ pub fn decode_command(b: &[u8]) -> io::Result<Command> {
         16 => Command::StartVideo(p(&mut d)?),
         17 => Command::StopVideo,
         18 => Command::Storage(read_storage_command(&mut d)?),
+        19 => Command::PlayAt {
+            track: d.u8()?,
+            file: p(&mut d)?,
+        },
         t => return Err(bad(&format!("command tag {t}"))),
     };
     d.end()?;
@@ -769,6 +779,73 @@ fn read_metrics(d: &mut Dec) -> io::Result<Metrics> {
     })
 }
 
+/// How the TX-6 is: its parts one after the other, the display's points as bits.
+fn tx6_state(e: &mut Enc, s: &tx6::State) {
+    let l = &s.look;
+    let bytes = |e: &mut Enc, b: &[u8]| b.iter().for_each(|&b| e.u8(b));
+    l.knob.iter().for_each(|k| bytes(e, k));
+    bytes(e, &l.fader);
+    bytes(e, &l.held.map(u8::from));
+    e.u32(l.encoder as u32);
+    l.row.iter().flatten().for_each(|d| bytes(e, d));
+    l.track.iter().for_each(|d| bytes(e, d));
+    bytes(e, &l.side);
+    for eight in l.pixel.iter().flat_map(|r| r.chunks(8)) {
+        e.u8(eight.iter().fold(0, |b, &p| b << 1 | u8::from(p != 0)));
+    }
+    bytes(e, &[l.display_on, l.adapter, l.power].map(u8::from));
+    bytes(e, &[l.contrast, s.battery, s.socket as u8, s.listen as u8]);
+    bytes(e, &s.plugs.map(|p| p as u8));
+}
+
+fn read_tx6_state(d: &mut Dec) -> io::Result<tx6::State> {
+    fn fill(d: &mut Dec, to: &mut [u8]) -> io::Result<()> {
+        for b in to {
+            *b = d.u8()?;
+        }
+        Ok(())
+    }
+    let mut l = tx6::Look::default();
+    for k in &mut l.knob {
+        fill(d, k)?;
+    }
+    fill(d, &mut l.fader)?;
+    for h in &mut l.held {
+        *h = d.bool()?;
+    }
+    l.encoder = d.u32()? as i32;
+    for dot in l.row.iter_mut().flatten() {
+        fill(d, dot)?;
+    }
+    for dot in &mut l.track {
+        fill(d, dot)?;
+    }
+    fill(d, &mut l.side)?;
+    for eight in l.pixel.iter_mut().flat_map(|r| r.chunks_mut(8)) {
+        let b = d.u8()?;
+        for (i, p) in eight.iter_mut().enumerate() {
+            *p = b >> (7 - i) & 1;
+        }
+    }
+    (l.display_on, l.adapter, l.power) = (d.bool()?, d.bool()?, d.bool()?);
+    l.contrast = d.u8()?;
+    let battery = d.u8()?;
+    let unknown = || bad("a TX-6 with something unknown plugged in");
+    let socket = tx6::Socket::of(d.u8()?.into()).ok_or_else(unknown)?;
+    let listen = tx6::Listen::of(d.u8()?.into()).ok_or_else(unknown)?;
+    let mut plugs = [tx6::Plug::default(); 6];
+    for p in &mut plugs {
+        *p = tx6::Plug::of(d.u8()?.into()).ok_or_else(unknown)?;
+    }
+    Ok(tx6::State {
+        look: l,
+        socket,
+        listen,
+        plugs,
+        battery,
+    })
+}
+
 /// A published snapshot as bytes (without the length). The frame and the monitors' numbers are
 /// sent as `p` holds them (the sender leaves out what has not changed since the last message);
 /// `seq` is each side's own.
@@ -780,6 +857,7 @@ pub fn encode_published(p: &Published) -> Vec<u8> {
     for l in &p.leds {
         e.u16(*l);
     }
+    e.opt(&p.unit, |e, u| tx6_state(e, u));
     status(&mut e, &p.status);
     e.vec(&p.midi_out, |e, m| e.bytes(m));
     e.vec(&p.usb_midi_out, |e, m| e.bytes(m));
@@ -1076,6 +1154,7 @@ pub fn decode_published(b: &[u8]) -> io::Result<Published> {
         frame,
         te_pulses,
         leds,
+        unit: d.opt(read_tx6_state)?.map(Arc::new),
         status: read_status(&mut d)?,
         midi_out: d.vec(|d| d.bytes())?,
         usb_midi_out: d.vec(|d| d.bytes())?,
@@ -1154,6 +1233,7 @@ mod tests {
             })),
             seq: 0,
             te_pulses: 12399,
+            unit: None,
             leds: std::array::from_fn(|i| ((i as u16) * 3) | (0x8000 * (i as u16 & 1))),
             status: Status {
                 platform: "OS BOARD (translator)".into(),
@@ -1376,6 +1456,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tx6_round_trips() {
+        let mut look = tx6::Look {
+            knob: [[1; 6], [2; 6], [3, 4, 5, 6, 7, 8]],
+            fader: [9, 10, 11, 12, 13, 14],
+            encoder: -70_000,
+            display_on: true,
+            contrast: 99,
+            adapter: false,
+            power: true,
+            side: [1, 2, 3],
+            ..Default::default()
+        };
+        look.held[11] = true;
+        look.row[5][4] = [7, 8];
+        look.track[2] = [9, 9, 1];
+        (look.pixel[0][0], look.pixel[63][47], look.pixel[20][9]) = (1, 1, 1);
+        let state = tx6::State {
+            look,
+            socket: tx6::Socket::Computer,
+            listen: tx6::Listen::Aux,
+            plugs: [tx6::Plug::Tone; 6],
+            battery: 3,
+        };
+        let p = Published {
+            unit: Some(Arc::new(state)),
+            ..sample()
+        };
+        let q = decode_published(&encode_published(&p)).unwrap();
+        assert_eq!(q.unit, p.unit);
+        assert_eq!(q.status, p.status);
+    }
+
+    #[test]
     fn the_startup_phase_round_trips() {
         for startup in [
             None,
@@ -1422,6 +1535,10 @@ mod tests {
             Command::Restart { bootloader: true },
             Command::StartVideo("v/emu-xy-video".into()),
             Command::StopVideo,
+            Command::PlayAt {
+                track: 5,
+                file: "a/b c.wav".into(),
+            },
             Command::Storage(StorageCommand::List { force: true }),
             Command::Storage(StorageCommand::Export {
                 items: vec![

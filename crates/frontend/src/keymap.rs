@@ -47,6 +47,8 @@ use std::fmt::Write as _;
 use devices::script::Input;
 use images::Model;
 
+use crate::tx6;
+
 /// The first and last encoder index of `0x45`.
 pub const ENCODERS: std::ops::RangeInclusive<u8> = 1..=4;
 /// The `0x45` indices that carry absolute 16-bit values (see the module doc).
@@ -63,7 +65,8 @@ pub struct ControlSpec {
     pub max: i16,
 }
 
-/// The rest value and range of control `index` (5–13); `None` outside 5–13.
+/// The rest value and range of control `index` (5–13, and the TX-6's faders and knobs, which stand
+/// where they are set, 0 to 255: `crate::tx6`); `None` for another index.
 ///
 /// - 5, the volume: `psoc_poll` squares it as a signed Q15 fraction (`R0.H = R1.L * R1.L (T)`,
 ///   8d5b0994), so 0..0x7fff is silence..full and 0x8000..0xffff (negative) rises again from
@@ -83,6 +86,8 @@ pub fn control_spec(index: u8) -> Option<ControlSpec> {
         6 | 7 => (0, 0, i16::MAX),
         8..=10 => (0, -511, 511),
         11..=13 => (0, i16::MIN, i16::MAX),
+        _ if tx6::FADERS.contains(&index) => (0, 0, 255),
+        _ if tx6::KNOBS.contains(&index) => (128, 0, 255),
         _ => return None,
     };
     Some(ControlSpec { rest, min, max })
@@ -222,10 +227,16 @@ pub struct Keys {
     pub labels: &'static [&'static str],
     /// The default host keys (minifb names) and the key each holds.
     defaults: &'static [(&'static str, u8)],
-    /// The 24 note keys, F3 up.
-    pub notes: [u8; NOTE_KEYS as usize],
-    /// The first encoder's click; the other three follow it.
+    /// The 24 note keys, F3 up; none on the TX-6.
+    pub notes: &'static [u8],
+    /// The first encoder's click; the others follow it.
     pub encoders: u8,
+    /// How many encoders there are.
+    pub encoder_count: u8,
+    /// The host keys that turn encoders and move controls by default.
+    moves: &'static [(&'static str, Action)],
+    /// The controls that MIDI CCs from 70 on move by default.
+    controls: &'static [u8],
     /// SHIFT.
     pub shift: u8,
 }
@@ -236,9 +247,9 @@ impl Keys {
         self.encoders + n - 1
     }
 
-    /// The encoder (1-4) whose click key is `key`.
+    /// The encoder (from 1) whose click key is `key`.
     pub fn encoder_of(&self, key: u8) -> Option<u8> {
-        (self.encoders..self.encoders + 4)
+        (self.encoders..self.encoders + self.encoder_count)
             .contains(&key)
             .then(|| key - self.encoders + 1)
     }
@@ -249,6 +260,7 @@ pub fn keys(model: Model) -> &'static Keys {
     match model {
         Model::OpXy => &OP_XY,
         Model::Op1Field => &OP_1_FIELD,
+        Model::Tx6 => &TX_6,
     }
 }
 
@@ -256,13 +268,35 @@ static OP_XY: Keys = Keys {
     count: KEYS,
     labels: &KEY_LABELS,
     defaults: DEFAULT_KEYS,
-    notes: [
+    notes: &[
         0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, // F3-E4
         0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, // F4-E5
     ],
     encoders: 0x0a,
+    encoder_count: 4,
+    moves: ENCODER_KEYS,
+    controls: &KNOB_CONTROLS,
     shift: KEY_SHIFT,
 };
+
+/// The default host keys of the four encoders.
+const ENCODER_KEYS: &[(&str, Action)] = &[
+    ("Up", turn(1, 1)),
+    ("Down", turn(1, -1)),
+    ("PageUp", turn(2, 1)),
+    ("PageDown", turn(2, -1)),
+    ("Home", turn(3, 1)),
+    ("End", turn(3, -1)),
+    ("Insert", turn(4, 1)),
+    ("Delete", turn(4, -1)),
+];
+
+const fn turn(index: u8, delta: i16) -> Action {
+    Action::Encoder { index, delta }
+}
+
+/// [`CONTROLS`], one by one.
+const KNOB_CONTROLS: [u8; 9] = [5, 6, 7, 8, 9, 10, 11, 12, 13];
 
 /// The OP-1 Field's keys, `// observed:` in its OS 1.7.6: what each index does (its screens, the
 /// tape, the notes) and the names of its key events.
@@ -344,13 +378,78 @@ static OP_1_FIELD: Keys = Keys {
         ("NumPad4", 0x39),
         ("NumPad5", 0x2c),
     ],
-    notes: [
+    notes: &[
         0x27, 0x0d, 0x28, 0x0e, 0x29, 0x0f, 0x2a, 0x1c, 0x20, 0x1d, 0x16, 0x1e, // F3-E4
         0x1f, 0x17, 0x30, 0x18, 0x31, 0x19, 0x32, 0x33, 0x1a, 0x34, 0x1b, 0x35, // F4-E5
     ],
     encoders: 0x36,
+    encoder_count: 4,
+    moves: ENCODER_KEYS,
+    controls: &KNOB_CONTROLS,
     shift: 0x26,
 };
+
+/// The TX-6's buttons ([`tx6`] has the numbers), and the two things that are pushed there and back:
+/// the plug in the main output and the power switch.
+static TX_6: Keys = Keys {
+    count: tx6::KEYS,
+    labels: &[
+        "TRACK 1", "TRACK 2", "TRACK 3", "TRACK 4", "TRACK 5", "TRACK 6", "PRESS", "FX I", "FX II",
+        "SHFT", "AUX", "CUE", "MAIN", "PWR",
+    ],
+    defaults: &[
+        ("Key1", 0),
+        ("Key2", 1),
+        ("Key3", 2),
+        ("Key4", 3),
+        ("Key5", 4),
+        ("Key6", 5),
+        ("Enter", tx6::ENCODER),
+        ("Comma", tx6::FX_1),
+        ("Period", tx6::FX_2),
+        // the computer's shift makes a drag finer
+        ("Space", tx6::SHIFT),
+        ("Z", tx6::AUX),
+        ("X", tx6::CUE),
+        ("M", tx6::MAIN_PLUG),
+        ("P", tx6::POWER),
+    ],
+    notes: &[],
+    encoders: tx6::ENCODER,
+    encoder_count: 1,
+    moves: &[
+        ("Right", turn(1, 1)),
+        ("Left", turn(1, -1)),
+        ("Up", turn(1, 1)),
+        ("Down", turn(1, -1)),
+        // the two rows of letters under the digits: a column for each track's fader
+        ("Q", slide(0, FADER_STEP)),
+        ("W", slide(1, FADER_STEP)),
+        ("E", slide(2, FADER_STEP)),
+        ("R", slide(3, FADER_STEP)),
+        ("T", slide(4, FADER_STEP)),
+        ("Y", slide(5, FADER_STEP)),
+        ("A", slide(0, -FADER_STEP)),
+        ("S", slide(1, -FADER_STEP)),
+        ("D", slide(2, -FADER_STEP)),
+        ("F", slide(3, -FADER_STEP)),
+        ("G", slide(4, -FADER_STEP)),
+        ("H", slide(5, -FADER_STEP)),
+    ],
+    controls: &tx6::CONTROLS,
+    shift: tx6::SHIFT,
+};
+
+/// How far a key moves a fader of the TX-6, each time it is pressed or repeats while it is held:
+/// 32 times for all of its way.
+pub const FADER_STEP: i32 = 8;
+
+const fn slide(track: u8, step: i32) -> Action {
+    Action::Knob {
+        index: tx6::FADER + track,
+        step,
+    }
+}
 
 /// What a host key does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,26 +542,16 @@ impl KeyMap {
         let mut m = KeyMap {
             model,
             wheel_encoder: 1,
-            midi_note_base: Some(MIDI_F3),
+            midi_note_base: (!keys(model).notes.is_empty()).then_some(MIDI_F3),
             ..KeyMap::default()
         };
         for &(name, key) in keys(model).defaults {
             m.host.insert(name.into(), Action::Key(key));
         }
-        let enc = [
-            ("Up", 1, 1),
-            ("Down", 1, -1),
-            ("PageUp", 2, 1),
-            ("PageDown", 2, -1),
-            ("Home", 3, 1),
-            ("End", 3, -1),
-            ("Insert", 4, 1),
-            ("Delete", 4, -1),
-        ];
-        for (name, index, delta) in enc {
-            m.host.insert(name.into(), Action::Encoder { index, delta });
+        for &(name, action) in keys(model).moves {
+            m.host.insert(name.into(), action);
         }
-        for (cc, index) in (70u8..).zip(CONTROLS) {
+        for (cc, &index) in (70u8..).zip(keys(model).controls) {
             m.midi_cc.insert(cc, index);
         }
         m
@@ -500,7 +589,7 @@ impl KeyMap {
             return Ok(());
         }
         if k == "wheel" {
-            self.wheel_encoder = ranged(v, 0, 4, "encoder")? as u8;
+            self.wheel_encoder = ranged(v, 0, self.encoders(), "encoder")? as u8;
             return Ok(());
         }
         if k == "midi.note_base" {
@@ -526,7 +615,7 @@ impl KeyMap {
             if none {
                 self.midi_cc.remove(&cc);
             } else {
-                let knob = ranged(v, 5, 13, "control")? as u8;
+                let knob = self.control(v)?;
                 self.midi_cc.insert(cc, knob);
             }
             return Ok(());
@@ -546,14 +635,14 @@ impl KeyMap {
             "enc" => {
                 let (i, d) = pair(v)?;
                 Action::Encoder {
-                    index: ranged(i, 1, 4, "encoder")? as u8,
+                    index: ranged(i, 1, self.encoders(), "encoder")? as u8,
                     delta: ranged(d, -32768, 32767, "delta")? as i16,
                 }
             }
             "knob" => {
                 let (i, s) = pair(v)?;
                 Action::Knob {
-                    index: ranged(i, 5, 13, "control")? as u8,
+                    index: self.control(i)?,
                     step: ranged(s, -65535, 65535, "step")? as i32,
                 }
             }
@@ -561,6 +650,25 @@ impl KeyMap {
         };
         self.host.insert(name.into(), action);
         Ok(())
+    }
+
+    fn encoders(&self) -> i64 {
+        i64::from(self.keys().encoder_count)
+    }
+
+    /// The control `s` names, if the unit has it.
+    fn control(&self, s: &str) -> Result<u8, String> {
+        let all = self.keys().controls;
+        let v = num(s)?;
+        let known = u8::try_from(v).ok().filter(|v| all.contains(v));
+        known.ok_or_else(|| {
+            let (lo, hi) = (all.iter().min(), all.iter().max());
+            format!(
+                "control {v} outside {}..={}",
+                lo.unwrap_or(&0),
+                hi.unwrap_or(&0)
+            )
+        })
     }
 
     /// The tables as a mapping file that [`KeyMap::parse`] reads back to the same map.
@@ -685,20 +793,31 @@ pub enum Bind {
         /// Louder.
         up: bool,
     },
+    /// Move a fader of the TX-6 by [`FADER_STEP`].
+    Fader {
+        /// The track, 0-5.
+        track: u8,
+        /// Up.
+        up: bool,
+    },
 }
 
 impl Bind {
     /// Every bindable thing of `model`, in the editor's order: the keys by id, then the
-    /// encoders, the volume.
+    /// encoders, the volume or the faders.
     pub fn all(model: Model) -> Vec<Bind> {
         let mut v: Vec<Bind> = (0..keys(model).count).map(Bind::Key).collect();
-        for index in ENCODERS {
-            for up in [true, false] {
-                v.push(Bind::Encoder { index, up });
-            }
+        let both = [true, false];
+        for index in 1..=keys(model).encoder_count {
+            v.extend(both.map(|up| Bind::Encoder { index, up }));
         }
-        v.push(Bind::Volume { up: true });
-        v.push(Bind::Volume { up: false });
+        if model == Model::Tx6 {
+            for track in 0..tx6::TRACKS {
+                v.extend(both.map(|up| Bind::Fader { track, up }));
+            }
+        } else {
+            v.extend(both.map(|up| Bind::Volume { up }));
+        }
         v
     }
 
@@ -714,6 +833,7 @@ impl Bind {
                 index: 5,
                 step: if up { VOLUME_STEP } else { -VOLUME_STEP },
             },
+            Bind::Fader { track, up } => slide(track, if up { FADER_STEP } else { -FADER_STEP }),
         }
     }
 
@@ -729,6 +849,12 @@ impl Bind {
                 })
             }
             Action::Knob { index: 5, step } if step != 0 => Some(Bind::Volume { up: step > 0 }),
+            Action::Knob { index, step } if tx6::FADERS.contains(&index) && step != 0 => {
+                Some(Bind::Fader {
+                    track: index - tx6::FADER,
+                    up: step > 0,
+                })
+            }
             _ => None,
         }
     }
@@ -742,8 +868,10 @@ impl Bind {
                 .labels
                 .get(usize::from(k))
                 .map_or_else(|| format!("{k:#04x}"), |l| (*l).to_string()),
+            Bind::Encoder { up, .. } if model == Model::Tx6 => format!("TURN{}", sign(up)),
             Bind::Encoder { index, up } => format!("E{index}{}", sign(up)),
             Bind::Volume { up } => format!("VOL{}", sign(up)),
+            Bind::Fader { track, up } => format!("FADER {}{}", track + 1, sign(up)),
         }
     }
 }
@@ -846,7 +974,8 @@ pub fn load_map(path: &std::path::Path, model: Model) -> Result<Option<KeyMap>, 
 pub struct Mapper {
     /// The tables.
     pub map: KeyMap,
-    knobs: [u16; 9],
+    /// How the controls stand, by their index.
+    knobs: [u16; 64],
     /// Wheel remainders per encoder (index 1-4; 0 unused).
     wheel_acc: [f32; 5],
 }
@@ -855,9 +984,9 @@ impl Mapper {
     /// A mapper with every knob at its rest value ([`control_spec`]), the volume at
     /// [`DEFAULT_VOLUME`].
     pub fn new(map: KeyMap) -> Mapper {
-        let mut knobs: [u16; 9] =
-            std::array::from_fn(|i| control_spec(5 + i as u8).map_or(0, |c| c.rest as u16));
-        knobs[0] = DEFAULT_VOLUME;
+        let mut knobs: [u16; 64] =
+            std::array::from_fn(|i| control_spec(i as u8).map_or(0, |c| c.rest as u16));
+        knobs[5] = DEFAULT_VOLUME;
         Mapper {
             map,
             knobs,
@@ -870,20 +999,27 @@ impl Mapper {
     pub fn volume_input(&self) -> Input {
         Input::Ctl {
             index: 5,
-            value: self.knobs[0],
+            value: self.knobs[5],
         }
     }
 
-    /// The position of control `index` (5–13) as last sent.
+    /// The position of control `index` ([`control_spec`]) as last sent.
     pub fn knob(&self, index: u8) -> Option<u16> {
-        self.knobs.get(usize::from(index.checked_sub(5)?)).copied()
+        control_spec(index)?;
+        self.knobs.get(usize::from(index)).copied()
     }
 
-    /// Store and send control `index`; nothing for an index outside 5–13 (the map's fields are
-    /// public, so one can arrive without going through `parse`).
+    /// Store and send control `index`; nothing for an index that is none ([`control_spec`]: the
+    /// map's fields are public, so one can arrive without going through `parse`).
     fn set_knob(&mut self, index: u8, value: u16) -> Option<Input> {
-        *self.knobs.get_mut(usize::from(index.checked_sub(5)?))? = value;
+        control_spec(index)?;
+        *self.knobs.get_mut(usize::from(index))? = value;
         Some(Input::Ctl { index, value })
+    }
+
+    /// Control `index` stands at `value` already: nothing is sent.
+    pub fn place(&mut self, index: u8, value: u16) {
+        let _ = self.set_knob(index, value);
     }
 
     /// A host key (minifb `Key` variant name) went down or up.
@@ -1601,6 +1737,34 @@ mod tests {
     }
 
     #[test]
+    fn the_tx6_has_its_own_keys_controls_and_ccs() {
+        let k = keys(Model::Tx6);
+        assert_eq!(k.labels.len(), usize::from(k.count));
+        let mut m = Mapper::new(KeyMap::default_map(Model::Tx6));
+        for i in 0..k.count {
+            assert_eq!(m.map.bound(Bind::Key(i)).len(), 1, "{i}");
+        }
+        for b in Bind::all(Model::Tx6) {
+            assert_eq!(Bind::of(&b.action()), Some(b));
+            assert!(!m.map.bound(b).is_empty(), "{b:?}");
+        }
+        // a fader by its key and by MIDI, a knob by MIDI; no note is a key
+        let ctl = |index, value| Some(Input::Ctl { index, value });
+        assert_eq!(m.host_key("W", true), ctl(33, 8));
+        assert_eq!(m.host_key("S", true), ctl(33, 0));
+        assert_eq!(m.host_key("S", false), None);
+        assert_eq!(m.midi(&[0xb0, 71, 127]), ctl(33, 255));
+        assert_eq!(m.midi(&[0xb0, 76, 0]), ctl(40, 0));
+        assert_eq!(m.midi(&[0xb0, 93, 127]), ctl(57, 255));
+        assert_eq!(m.midi(&[0x90, 60, 100]), None);
+        // its map file reads back, and says no to what the unit does not have
+        let t = m.map.to_text();
+        assert_eq!(KeyMap::parse(&t, Model::Tx6), Ok(m.map));
+        assert!(KeyMap::parse("midi.cc.20 = 5", Model::Tx6).is_err());
+        assert!(KeyMap::parse("midi.cc.20 = 32", Model::OpXy).is_err());
+    }
+
+    #[test]
     fn the_op1_fields_keys() {
         let k = keys(Model::Op1Field);
         assert_eq!(k.labels.len(), usize::from(k.count));
@@ -1613,9 +1777,9 @@ mod tests {
         // the piano is on the same host keys as the OP-XY's, note for note
         let xy = KeyMap::default_map(Model::OpXy);
         for (a, b) in k.notes.iter().zip(keys(Model::OpXy).notes) {
-            assert_eq!(m.bound(Bind::Key(*a)), xy.bound(Bind::Key(b)));
+            assert_eq!(m.bound(Bind::Key(*a)), xy.bound(Bind::Key(*b)));
             let label = |m, k| Bind::Key(k).label(m);
-            assert_eq!(label(Model::Op1Field, *a), label(Model::OpXy, b));
+            assert_eq!(label(Model::Op1Field, *a), label(Model::OpXy, *b));
         }
         for n in 1..=4u8 {
             assert_eq!(k.labels[usize::from(k.encoder_key(n))], format!("E{n}"));

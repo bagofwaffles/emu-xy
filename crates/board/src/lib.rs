@@ -65,8 +65,11 @@ pub const M1_CLOCK_HZ: u64 = 1_000_000_000;
 /// Paths are resolved against the file's directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardFile {
-    /// `[board] device`: the unit, `"op-xy"` (the default) or `"op-1-field"`. The OS board only.
+    /// `[board] device`: the unit, `"op-xy"` (the default) or `"op-1-field"`, on the OS board;
+    /// or `"tx-6"`, a machine of its own, which the window runs from [`BoardFile::tx6`].
     pub model: images::Model,
+    /// `[tx6]`: what the TX-6 starts with; only with that device, which needs it.
+    pub tx6: Option<Tx6Section>,
     /// `[images] regions`: the bootloader's region table (`addr<TAB>size<TAB>file<TAB>name`),
     /// loaded for a `_start` run as the reference's program holds them.
     pub regions: Option<PathBuf>,
@@ -129,6 +132,16 @@ pub struct BoardFile {
     /// `[dcache]`: the data cache's contents and the coherency checker ([`dcache`]); in the
     /// config hash only when on.
     pub dcache: dcache::DcacheSection,
+}
+
+/// What the TX-6 starts with (`[tx6]`): its firmware, or its memories as they are on a unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tx6Section {
+    /// `firmware`: a firmware folder (`blackfin/bin`, `ble/bin`), from which both flashes are
+    /// made.
+    pub firmware: Option<PathBuf>,
+    /// `flash`: a unit's whole 2 MiB SPI flash, instead of the one made from the firmware.
+    pub flash: Option<PathBuf>,
 }
 
 /// Which core implementation runs a CPU (`[cpu] master`/`slave`).
@@ -284,6 +297,7 @@ const KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("board", &["device"]),
+    ("tx6", &["firmware", "flash"]),
     ("run", &["quantum_ns", "limit_ns"]),
     ("program", &["file", "base", "entry", "sp"]),
     ("trace", &["mmr", "functions", "events"]),
@@ -795,8 +809,26 @@ impl BoardFile {
             (None, true) => images::Model::default(),
             (None, false) => return Err("[board] device is a string, \"op-xy\"".to_string()),
         };
+        let tx6 = Some(Tx6Section {
+            firmware: path("tx6", "firmware"),
+            flash: path("tx6", "flash"),
+        })
+        .filter(|s| *s != Tx6Section::default());
+        match (model.on_the_board(), &tx6) {
+            (true, None) | (false, Some(_)) => {}
+            (true, Some(_)) => {
+                return Err("[tx6] is for [board] device = \"tx-6\"".to_string());
+            }
+            (false, None) => {
+                return Err("[board] device = \"tx-6\" needs [tx6] firmware or flash".to_string());
+            }
+        }
+        if !model.on_the_board() && !t.keys("os").is_empty() {
+            return Err("[os] is not for [board] device = \"tx-6\"".to_string());
+        }
         Ok(BoardFile {
             model,
+            tx6,
             elf,
             elf_symbols,
             report_only,
@@ -1882,4 +1914,33 @@ pub fn mmr_regions_to_map() -> Vec<(u32, u32)> {
         .filter(|r| matches!(r.kind, bus::RegionKind::SystemMmr | bus::RegionKind::Window))
         .map(|r| (r.base, r.size))
         .collect()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn the_tx6_needs_its_own_section_and_no_others_does() {
+        let parse = |t: &str| BoardFile::parse(t, Path::new("/b"));
+        let f = parse("[board]\ndevice = \"tx-6\"\n[tx6]\nfirmware = \"fw\"\nflash = \"/f.bin\"\n");
+        let f = f.expect("a TX-6");
+        assert_eq!(f.model, images::Model::Tx6);
+        let want = Tx6Section {
+            firmware: Some("/b/fw".into()),
+            flash: Some("/f.bin".into()),
+        };
+        assert_eq!(f.tx6, Some(want));
+        for (text, says) in [
+            ("[board]\ndevice = \"tx-6\"\n", "needs [tx6]"),
+            ("[tx6]\nfirmware = \"fw\"\n", "[tx6] is for"),
+            (
+                "[board]\ndevice = \"tx-6\"\n[tx6]\nfirmware = \"fw\"\n[os]\nos = \"o\"\n",
+                "[os] is not for",
+            ),
+        ] {
+            let e = parse(text).expect_err(text);
+            assert!(e.contains(says), "{e}");
+        }
+    }
 }

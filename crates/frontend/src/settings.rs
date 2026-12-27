@@ -11,6 +11,8 @@
 
 use std::path::{Path, PathBuf};
 
+use tx6_face::Finish;
+
 use crate::ui::DisplayZoom;
 use crate::view::Orientation;
 
@@ -126,6 +128,8 @@ pub struct Settings {
     pub fast_start: bool,
     /// GitHub is asked once a day for a newer release (`crate::update`).
     pub update_check: bool,
+    /// Which of the TX-6's two finishes is drawn.
+    pub tx6_finish: Finish,
     /// The Settings tab's category last viewed.
     pub category: Category,
 }
@@ -148,6 +152,7 @@ impl Default for Settings {
             real_time: true,
             fast_start: true,
             update_check: true,
+            tx6_finish: Finish::default(),
             category: Category::default(),
         }
     }
@@ -158,7 +163,7 @@ pub const MAX_TEXT_SIZE: u32 = 4;
 pub const MAX_AUDIO_DELAY_MS: u64 = 2000;
 
 /// The names of the settings file, in its order.
-pub const FILE_KEYS: [&str; 16] = [
+pub const FILE_KEYS: [&str; 17] = [
     "audio_view",
     "display_under",
     "display_direction",
@@ -174,6 +179,7 @@ pub const FILE_KEYS: [&str; 16] = [
     "real_time",
     "fast_start",
     "check_for_updates",
+    "tx6_finish",
     "settings_page",
 ];
 
@@ -196,6 +202,7 @@ pub enum Change {
     RealTime(bool),
     FastStart(bool),
     UpdateCheck(bool),
+    Finish(Finish),
     Category(Category),
 }
 
@@ -217,6 +224,7 @@ pub enum Key {
     RealTime,
     FastStart,
     UpdateCheck,
+    Finish,
     Category,
 }
 
@@ -239,6 +247,7 @@ impl Change {
             Change::RealTime(_) => Key::RealTime,
             Change::FastStart(_) => Key::FastStart,
             Change::UpdateCheck(_) => Key::UpdateCheck,
+            Change::Finish(_) => Key::Finish,
             Change::Category(_) => Key::Category,
         }
     }
@@ -281,6 +290,7 @@ impl Settings {
             Change::RealTime(b) => self.real_time = b,
             Change::FastStart(b) => self.fast_start = b,
             Change::UpdateCheck(b) => self.update_check = b,
+            Change::Finish(f) => self.tx6_finish = f,
             Change::Category(c) => self.category = c,
         }
     }
@@ -364,6 +374,12 @@ impl Settings {
             "real_time" => Change::RealTime(on_off(v)?),
             "fast_start" => Change::FastStart(on_off(v)?),
             "check_for_updates" => Change::UpdateCheck(on_off(v)?),
+            "tx6_finish" => Change::Finish(
+                Finish::ALL
+                    .into_iter()
+                    .find(|f| f.name() == v)
+                    .ok_or("silver or black")?,
+            ),
             "settings_page" => Change::Category(
                 Category::ALL
                     .into_iter()
@@ -406,6 +422,7 @@ impl Settings {
             differs(self.real_time, d.real_time),
             differs(self.fast_start, d.fast_start),
             differs(self.update_check, d.update_check),
+            (self.tx6_finish != d.tx6_finish).then(|| self.tx6_finish.name().into()),
             (self.category != d.category).then(|| self.category.name().into()),
         ];
         let mut t = String::from("# emu-xy window settings (written by the window)\n");
@@ -637,6 +654,7 @@ mod tests {
             Change::RealTime(false),
             Change::FastStart(false),
             Change::UpdateCheck(false),
+            Change::Finish(Finish::Black),
             Change::Category(Category::Folders),
         ]
     }

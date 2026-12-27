@@ -15,6 +15,8 @@ pub mod settings;
 pub mod soft;
 pub mod startup;
 pub mod storage;
+pub mod unit_panel;
+pub mod unit_view;
 pub mod update;
 pub mod window;
 

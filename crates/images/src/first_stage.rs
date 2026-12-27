@@ -77,10 +77,11 @@ pub fn ldr() -> Vec<u8> {
     ldr_for(Model::OpXy)
 }
 
-/// `model`'s first stage: the same code, the length and CRC-32 that name the model.
+/// `model`'s first stage: the same code, the length and CRC-32 that name the model. (The TX-6's
+/// flash is laid out otherwise: `flash::build_for` refuses it.)
 pub fn ldr_for(model: Model) -> Vec<u8> {
     let (len, crc) = match model {
-        Model::OpXy => (LEN, CRC),
+        Model::OpXy | Model::Tx6 => (LEN, CRC),
         Model::Op1Field => (LEN_OP1F, CRC_OP1F),
     };
     let final_at = len - HEADER_LEN;

@@ -7,7 +7,8 @@
 //!   `blackfin/bin/bootloader.ldr` and `firmware.version`) imported, that is copied, into
 //!   `firmware/<version>/` ([`import_firmware`]), so the run does not depend on where it came
 //!   from. The last one imported is the one run, on the unit it is for ([`firmware_model`]): the
-//!   OP-XY, or the OP-1 Field with a board file of its own ([`board_file`]).
+//!   OP-XY, or the OP-1 Field or the TX-6 with a board file of its own ([`board_file`]). A TX-6's
+//!   folder has `ble/bin/` for its second processor and no content.
 //! - **Bootloader** ([`BootChoice`]): the downloaded waffle-boot (the default), the firmware's
 //!   own `bootloader.ldr`, a bootloader file, or a unit's SPI flash image.
 
@@ -89,7 +90,33 @@ pub fn firmware_version(fw: &Path) -> Option<String> {
         })
 }
 
+/// The length of a TX-6's SPI flash.
+pub const TX6_FLASH: u64 = 2 << 20;
+
+/// Whether `p` can be a TX-6's flash dump, which its length says.
+pub fn is_tx6_flash(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == TX6_FLASH)
+}
+
+impl BootChoice {
+    /// The choice as `model` takes it. The TX-6 starts with its own firmware's bootloader, or
+    /// with a unit's flash; a choice made for another unit is not one for it.
+    pub fn on(&self, model: Model) -> BootChoice {
+        match self {
+            BootChoice::Flash(p) if model == Model::Tx6 && is_tx6_flash(p) => self.clone(),
+            _ if model == Model::Tx6 => BootChoice::Firmware,
+            _ => self.clone(),
+        }
+    }
+}
+
 impl Setup {
+    /// The boot choice as the firmware's unit takes it.
+    fn choice(&self) -> BootChoice {
+        let model = self.firmware.as_deref().map(firmware_model);
+        self.boot.on(model.unwrap_or_default())
+    }
+
     /// Read from the text of a setup file (unknown lines and bad values are skipped).
     pub fn parse(text: &str) -> Setup {
         let mut s = Setup::default();
@@ -160,7 +187,7 @@ impl Setup {
 
     /// The boot source the choice names (`None`: the firmware's bootloader without a firmware).
     pub fn boot_source(&self) -> Option<BootSource> {
-        Some(match &self.boot {
+        Some(match &self.choice() {
             BootChoice::WaffleBoot => BootSource::WaffleBoot,
             BootChoice::Firmware => {
                 BootSource::Bootloader(firmware_bootloader(self.firmware.as_ref()?))
@@ -214,6 +241,13 @@ impl Setup {
         if model != Model::OpXy {
             t.push_str(&format!("[board]\ndevice = \"{}\"\n", model.name()));
         }
+        if model == Model::Tx6 {
+            t.push_str(&format!("[tx6]\nfirmware = {}\n", q(fw)));
+            if let BootChoice::Flash(p) = self.choice() {
+                t.push_str(&format!("flash = {}\n", q(&p)));
+            }
+            return Ok(t);
+        }
         match self.boot_source() {
             Some(BootSource::Flash(p)) => t.push_str(&format!("[images]\nflash = {}\n", q(&p))),
             Some(BootSource::Bootloader(p)) => {
@@ -255,8 +289,8 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, p).map_err(err)
 }
 
-/// What a firmware folder holds: the OS image and the factory content.
-pub const FIRMWARE_LAYOUT: &str = "blackfin/bin/os.ldr and blackfin/content";
+/// What every firmware folder holds: the OS image.
+pub const FIRMWARE_LAYOUT: &str = "blackfin/bin/os.ldr";
 
 /// The firmware root `picked` names: the folder itself when it holds `blackfin/bin/os.ldr`;
 /// its parent or grandparent when `picked` is the `blackfin` or `blackfin/bin` folder; or the
@@ -304,13 +338,20 @@ pub fn firmware_root(picked: &Path) -> Result<PathBuf, String> {
     }
     Err(format!(
         "{}: not a firmware folder: there is no blackfin/bin/os.ldr in it. Pick the folder an \
-         OP-XY or OP-1 Field firmware package unpacks to, the one that holds {FIRMWARE_LAYOUT}",
+         OP-XY, OP-1 Field or TX-6 firmware package unpacks to, the one that holds {FIRMWARE_LAYOUT}",
         picked.display()
     ))
 }
 
 /// What is missing from a firmware folder that still runs: `None` when nothing is.
 pub fn firmware_warning(root: &Path) -> Option<String> {
+    if firmware_model(root) == Model::Tx6 {
+        return (!root.join("ble/bin/ble.bin").is_file()).then(|| {
+            "it has no ble/bin/ble.bin, the firmware of the unit's second processor, which the \
+             TX-6 needs"
+                .to_string()
+        });
+    }
     (!root.join("blackfin/content").is_dir()).then(|| {
         "it has no blackfin/content, so the unit starts without its factory content (its \
          sounds and projects)"
@@ -342,8 +383,8 @@ pub fn unreadable(p: &Path, e: &std::io::Error) -> String {
 }
 
 /// Copy the firmware at `picked` ([`firmware_root`]) into `dest/firmware/<version>` (for the OP-1
-/// Field `op-1-field-<version>`, as the two units' versions overlap): the
-/// version files, `blackfin/bin/` and `blackfin/content/`. Written to a `.part` folder renamed
+/// Field `op-1-field-<version>`, for the TX-6 `tx-6-<version>`, as the units' versions overlap): the
+/// version files, `blackfin/bin/`, `blackfin/content/` and (the TX-6's) `ble/bin/`. Written to a `.part` folder renamed
 /// into place, replacing an older import of the same version. `progress` gets (files copied,
 /// files in all). The imported folder.
 pub fn import_firmware(
@@ -363,7 +404,7 @@ pub fn import_firmware(
             files.push(PathBuf::from(f));
         }
     }
-    for d in ["blackfin/bin", "blackfin/content"] {
+    for d in ["blackfin/bin", "blackfin/content", "ble/bin"] {
         list_files(&root, Path::new(d), &mut files)?;
     }
     let base = dest.join("firmware");
@@ -571,6 +612,46 @@ mod tests {
         let p = s.write_board(&d).unwrap();
         assert_eq!(p, d.join(BOARD_FILE));
         assert!(!std::fs::read_to_string(&p).unwrap().contains("device"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_tx6_firmware_brings_its_second_processors_and_needs_no_bootloader_choice() {
+        let d = tmp("tx6");
+        let src = d.join("src");
+        firmware(&src);
+        std::fs::remove_dir_all(src.join("blackfin/content")).unwrap();
+        std::fs::write(os_ldr(&src), b"\0TX-6 MIDI\0").unwrap();
+        assert!(firmware_warning(&src).unwrap().contains("ble.bin"));
+        std::fs::create_dir_all(src.join("ble/bin")).unwrap();
+        std::fs::write(src.join("ble/bin/ble.bin"), b"ble").unwrap();
+        assert_eq!(firmware_warning(&src), None);
+        let fw = import_firmware(&src, &d, &mut |_, _| {}).unwrap();
+        assert_eq!(fw, d.join("firmware/tx-6-1.2.0"));
+        assert!(fw.join("ble/bin/ble.bin").is_file());
+        // waffle-boot is chosen and not downloaded: not a TX-6's business
+        let mut s = Setup {
+            firmware: Some(fw.clone()),
+            ..Setup::default()
+        };
+        assert_eq!(s.missing_with(false), None);
+        let p = s.write_board(&d).unwrap();
+        assert_eq!(p, d.join("board-tx-6.toml"));
+        let f = board::BoardFile::load(&p).unwrap();
+        assert_eq!(f.model, Model::Tx6);
+        let want = board::Tx6Section {
+            firmware: Some(fw),
+            flash: None,
+        };
+        assert_eq!(f.tx6, Some(want));
+        // another unit's flash dump is not taken, one of its size is
+        let dump = d.join("dump.bin");
+        for (len, taken) in [(1 << 20, false), (TX6_FLASH as usize, true)] {
+            std::fs::write(&dump, vec![0; len]).unwrap();
+            s.boot = BootChoice::Flash(dump.clone());
+            let f = board::BoardFile::load(&s.write_board(&d).unwrap()).unwrap();
+            assert_eq!(f.tx6.unwrap().flash.is_some(), taken, "{len}");
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

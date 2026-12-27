@@ -524,12 +524,18 @@ impl Button {
 /// restarts are greyed (`None`: they work); `video`: the length of the video being recorded,
 /// guest ns.
 pub fn control_rows(
+    model: images::Model,
     restart_why: Option<&str>,
     video: Option<u64>,
     keys_on: bool,
     last_saved: Option<&str>,
 ) -> Vec<Row> {
     let r = restart_why.is_none();
+    let (second, into) = if model.on_the_board() {
+        ("Restart into bootloader", "into the bootloader")
+    } else {
+        ("Restart in update mode", "in update mode")
+    };
     let rec = match video {
         Some(ns) => {
             let s = ns / 1_000_000_000;
@@ -540,7 +546,7 @@ pub fn control_rows(
     let mut rows = vec![
         Row::Buttons(vec![
             Button::new(PanelButton::Restart, "Restart", r),
-            Button::new(PanelButton::RestartBootloader, "Restart into bootloader", r),
+            Button::new(PanelButton::RestartBootloader, second, r),
         ]),
         Row::Buttons(vec![
             Button::new(PanelButton::ShotDisplay, "Screenshot", true),
@@ -556,7 +562,7 @@ pub fn control_rows(
         rows.push(kv("last saved", l));
     }
     rows.push(Row::Text(
-        "Ctrl+Shift+R restart, Ctrl+Shift+U into the bootloader".into(),
+        format!("Ctrl+Shift+R restart, Ctrl+Shift+U {into}"),
         GREY,
     ));
     rows.push(Row::Text(
@@ -775,6 +781,8 @@ pub fn panel(c: &Context, mon: &Monitor) -> Panel {
 pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
     let s = c.status;
     let m = &mon.now;
+    // the TX-6 has no volume of the window's, and its machine shows less of itself
+    let board = s.model.on_the_board();
     let mut sections = Vec::new();
 
     // Run
@@ -822,7 +830,12 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
             mon.sampled_s,
         ),
         kvc("state", state, state_c),
-        kv("power", power_mode_name(s.power.mode)),
+        if board {
+            kv("power", power_mode_name(s.power.mode))
+        } else {
+            let b = s.power.battery;
+            kv("battery", format!("{} %, {} mA", b.charge, b.current_ma))
+        },
         message,
     ];
     if let Some(g) = &s.gdb {
@@ -900,6 +913,9 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
             kv("volume", volume_text(c.volume)),
         ],
     };
+    if !board {
+        rows.pop();
+    }
     // what is played, per channel: peak and RMS in dBFS with the held peak, the clip
     // indicator, the trace (`crate::meter`)
     if let Some(m) = c.more.meter {
@@ -929,7 +945,7 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
         (_, false, _) => "off".to_string(),
         _ => "on".to_string(),
     };
-    sections.push(section(
+    let display = section(
         "Display",
         vec![
             kv(
@@ -939,7 +955,8 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
             kv("in the face", glass_text(&d)),
             kv("under the face", zoom_text(&d)),
         ],
-    ));
+    );
+    sections.extend(board.then_some(display));
 
     // CPU, memory, translator: a column per core
     let cores = &m.cores;
@@ -974,10 +991,16 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
                         ("guest /s".into(), ips(r.ips_guest)),
                         ("host /s".into(), ips(r.ips_host)),
                     ]),
+                ];
+                if !board {
+                    rows.remove(2);
+                    return rows;
+                }
+                rows.extend([
                     kv("pc", format!("{:08x}", cm.pc)),
                     kv("mode", mode),
                     Row::Text(format!("where, of {} samples (1 s)", cm.samples), GREY),
-                ];
+                ]);
                 let places = cm.top.iter().filter(|p| p.samples > 0).take(where_n);
                 let mut shown = 0;
                 for p in places {
@@ -1019,7 +1042,9 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
             .collect();
         // CPU, then Memory: under the face Memory heads the column with I/O
         sections.push(section("CPU", vec![Row::Columns(cpu)]));
-        sections.push(section("Memory", vec![Row::Columns(mem)]));
+        if board {
+            sections.push(section("Memory", vec![Row::Columns(mem)]));
+        }
     }
 
     // I/O
@@ -1093,8 +1118,35 @@ pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
     }
 }
 
+/// The TX-6's help: its machine does less than the board's.
+const TX6_HELP: [&str; 20] = [
+    "Help: Ctrl+H hides it.",
+    "On a control: the computer key for it.",
+    "Click a button to press it; right-click holds it until the next click.",
+    "Drag a knob up or down, or a fader along its way.",
+    "Double-click a knob: its middle.",
+    "Drag or scroll on the encoder to turn it; click to press, a long press holds it.",
+    "Shift while dragging: finer.",
+    "Click the power switch, or the main plug below the unit, to change it.",
+    "MIDI CCs 70-75 set the faders, 76-93 the knobs.",
+    "Ctrl+D  the side panel on/off",
+    "Ctrl+Space  pause",
+    "Ctrl+T  real-time pacing on/off",
+    "Ctrl+G / Ctrl+Shift+G  screenshot of the display / the window",
+    "Ctrl+V  record a video",
+    "Ctrl+K  the key editor",
+    "Ctrl+Shift+R  restart",
+    "Ctrl+Shift+U  restart in update mode",
+    "Ctrl+Q  quit",
+    "What is plugged in, and which output you hear:",
+    "the Monitors tab, Connections.",
+];
+
 /// The help text shown with the legend (Ctrl+H), from the live map.
 pub fn help_lines(map: &KeyMap) -> Vec<String> {
+    if !map.model.on_the_board() {
+        return TX6_HELP.map(Into::into).to_vec();
+    }
     let wheel = match map.wheel_encoder {
         0 => "nothing".to_string(),
         n => format!("encoder {n}"),
@@ -1643,7 +1695,7 @@ mod tests {
     /// face's scale is snapped in device pixels, so it is not the same in points at each).
     #[test]
     fn hits_through_the_window() {
-        for model in images::Model::ALL {
+        for model in [images::Model::OpXy, images::Model::Op1Field] {
             hits_on(model);
         }
     }
@@ -2082,7 +2134,13 @@ mod tests {
 
     #[test]
     fn the_controls_are_buttons_in_the_panel() {
-        let rows = control_rows(None, Some(75_000_000_000), true, Some("/p/x.png"));
+        let rows = control_rows(
+            images::Model::OpXy,
+            None,
+            Some(75_000_000_000),
+            true,
+            Some("/p/x.png"),
+        );
         let Row::Buttons(b) = &rows[0] else {
             panic!("{:?}", rows[0])
         };
@@ -2108,7 +2166,7 @@ mod tests {
         );
         assert!(rows.contains(&kv("last saved", "/p/x.png")));
         // greyed with the reason
-        let rows = control_rows(Some("no"), None, false, None);
+        let rows = control_rows(images::Model::OpXy, Some("no"), None, false, None);
         let Row::Buttons(b) = &rows[0] else {
             panic!("{:?}", rows[0])
         };
@@ -2120,7 +2178,7 @@ mod tests {
             ..Status::default()
         };
         s.video = Some(3_000_000_000);
-        let rows = control_rows(None, s.video, false, None);
+        let rows = control_rows(images::Model::OpXy, None, s.video, false, None);
         let ctx = Context {
             more: More {
                 controls: Some(&rows),
@@ -2143,7 +2201,7 @@ mod tests {
         let mut e = crate::keyedit::KeyEditor::default();
         e.set_on(true);
         let keys = e.sections(&KeyMap::default_map(images::Model::OpXy), "/c/keymap.txt");
-        let rows = control_rows(None, None, true, None);
+        let rows = control_rows(images::Model::OpXy, None, None, true, None);
         let ctx = Context {
             more: More {
                 controls: Some(&rows),

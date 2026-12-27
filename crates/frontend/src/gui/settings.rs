@@ -19,6 +19,7 @@ use crate::settings::{
     AudioView, Category, Change, Key, MidiIn, MAX_AUDIO_DELAY_MS, MAX_TEXT_SIZE,
 };
 use crate::setup::Import;
+use crate::tx6::Finish;
 use crate::ui::{palette as pal, DisplayZoom};
 use crate::update::Report;
 use crate::view::Orientation;
@@ -592,8 +593,11 @@ fn setup(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
         firmware(ui, v, out);
     }
     ui.add_space(8.0 * Metric::of(ui).s);
-    heading(ui, "Start the unit with");
-    for r in d.sources(&v.download) {
+    let sources = d.sources(&v.download);
+    if !sources.is_empty() {
+        heading(ui, "Start the unit with");
+    }
+    for r in sources {
         let tip = r.file.as_ref().map(|p| p.display().to_string());
         let clicked = row(
             ui,
@@ -750,45 +754,23 @@ fn firmware(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
 fn display(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
     let p = v.desk.prefs.now();
     heading(ui, "Display");
-    few(
-        ui,
-        v,
-        Few {
-            name: "Large display under the unit",
-            key: Key::DisplayUnder,
-            line: "The unit's screen again, enlarged (Ctrl+Z)",
-            options: &[
-                (DisplayZoom::Off, "Off"),
-                (DisplayZoom::X1, "1x"),
-                (DisplayZoom::X1_5, "1.5x"),
-                (DisplayZoom::X2, "2x"),
-            ],
-            now: p.zoom(),
-            set: Change::DisplayUnder,
-        },
-        out,
-    );
-    few(
-        ui,
-        v,
-        Few {
-            name: "Its direction",
-            key: Key::Direction,
-            line: if p.zoom().shown() {
-                "As the unit shows it, or the raw portrait panel (Ctrl+O)"
-            } else {
-                "As the unit shows it, or the raw portrait panel (Ctrl+O). Seen when the large \
-                 display is on"
+    if v.model.on_the_board() {
+        large_display(ui, v, out);
+    } else {
+        few(
+            ui,
+            v,
+            Few {
+                name: "The TX-6's finish",
+                key: Key::Finish,
+                line: "The unit is sold in both",
+                options: &[(Finish::Silver, "Silver"), (Finish::Black, "Black")],
+                now: p.tx6_finish,
+                set: Change::Finish,
             },
-            options: &[
-                (Orientation::Landscape, "As drawn"),
-                (Orientation::Panel, "Raw panel"),
-            ],
-            now: p.orientation,
-            set: Change::Direction,
-        },
-        out,
-    );
+            out,
+        );
+    }
     few(
         ui,
         v,
@@ -841,6 +823,50 @@ fn display(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
             options: &[(false, "Off"), (true, "On")],
             now: p.invert,
             set: Change::Invert,
+        },
+        out,
+    );
+}
+
+/// The display drawn again under the face.
+fn large_display(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
+    let p = v.desk.prefs.now();
+    few(
+        ui,
+        v,
+        Few {
+            name: "Large display under the unit",
+            key: Key::DisplayUnder,
+            line: "The unit's screen again, enlarged (Ctrl+Z)",
+            options: &[
+                (DisplayZoom::Off, "Off"),
+                (DisplayZoom::X1, "1x"),
+                (DisplayZoom::X1_5, "1.5x"),
+                (DisplayZoom::X2, "2x"),
+            ],
+            now: p.zoom(),
+            set: Change::DisplayUnder,
+        },
+        out,
+    );
+    few(
+        ui,
+        v,
+        Few {
+            name: "Its direction",
+            key: Key::Direction,
+            line: if p.zoom().shown() {
+                "As the unit shows it, or the raw portrait panel (Ctrl+O)"
+            } else {
+                "As the unit shows it, or the raw portrait panel (Ctrl+O). Seen when the large \
+                 display is on"
+            },
+            options: &[
+                (Orientation::Landscape, "As drawn"),
+                (Orientation::Panel, "Raw panel"),
+            ],
+            now: p.orientation,
+            set: Change::Direction,
         },
         out,
     );

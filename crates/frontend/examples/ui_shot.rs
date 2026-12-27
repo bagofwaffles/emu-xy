@@ -424,7 +424,13 @@ fn main() {
         status.paused = s.paused;
         status.breaks.clone_from(&s.breaks);
     }
-    let controls = ui::control_rows(None, video, keys_on, Some("~/Pictures/emu-xy/x.png"));
+    let controls = ui::control_rows(
+        images::Model::OpXy,
+        None,
+        video,
+        keys_on,
+        Some("~/Pictures/emu-xy/x.png"),
+    );
     let key_sections = if keys_on {
         editor.sections(&map, "~/Library/Application Support/emu-xy/keymap.txt")
     } else {
@@ -548,6 +554,7 @@ fn main() {
                     },
                     menu_bar,
                     update: &Default::default(),
+                    unit: None,
                 };
                 let (drawn, l) = window::frame(ui, &mut chrome, &mut view, &col, g, density as f32);
                 spare = drawn.spare;

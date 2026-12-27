@@ -270,6 +270,12 @@ pub fn build(bootloader: &[u8]) -> Result<Vec<u8>, FlashError> {
 /// [`build`] for `model`: only the first stage's length and CRC-32 differ, by which a bootloader
 /// for both units tells them apart.
 pub fn build_for(bootloader: &[u8], model: Model) -> Result<Vec<u8>, FlashError> {
+    if !model.on_the_board() {
+        return Err(FlashError::SelectedSlot {
+            slot: 0,
+            problem: format!("the {}'s flash is another one", model.title()),
+        });
+    }
     if bootloader.len() > SLOT_ROOM {
         return Err(FlashError::SelectedSlot {
             slot: 0,

@@ -1749,7 +1749,7 @@ fn chip_config(
         cgu_state: Some((devices::cgu::POWER_ON_CTL, devices::cgu::POWER_ON_DIV)),
         display,
         panel_dc: match model {
-            Model::OpXy => devices::display::PIN_DC,
+            Model::OpXy | Model::Tx6 => devices::display::PIN_DC,
             Model::Op1Field => devices::display::PIN_DC_OP1F,
         },
         ..ChipConfig::default()

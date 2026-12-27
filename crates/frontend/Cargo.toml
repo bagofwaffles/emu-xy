@@ -30,6 +30,8 @@ images = { path = "../images" }
 # the register numbering and names the debugger panel shares with the GDB stub
 gdb = { path = "../gdb", features = ["tcp"] }
 rom = { path = "../rom" }
+# the drawing of the TX-6 and what it shows
+tx6-face = { path = "../tx6-face" }
 
 [[bin]]
 name = "emu-xy-gui"

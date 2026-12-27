@@ -68,7 +68,12 @@ impl KeyEditor {
             self.selected = None;
         }
         self.note = if on {
-            "click a key, knob or the volume (or an entry below), then press a computer key".into()
+            if self.model.on_the_board() {
+                "click a key, knob or the volume (or an entry below), then press a computer key"
+            } else {
+                "click a button, a fader or the encoder (or an entry below), then press a computer key"
+            }
+            .into()
         } else {
             String::new()
         };
@@ -100,6 +105,8 @@ impl KeyEditor {
             Bind::Key(k) => Some(usize::from(k)),
             Bind::Encoder { index, .. } => Some(usize::from(keys(self.model).encoder_key(index))),
             Bind::Volume { .. } => Some(crate::platform::LEDS),
+            // the TX-6 shows it itself (`crate::gui::unit_view`)
+            Bind::Fader { .. } => None,
         }
     }
 
@@ -181,7 +188,7 @@ impl KeyEditor {
             ]),
             Row::Text(format!("saved to {saved}"), 0x0090_9398),
         ];
-        if map.wheel_encoder != 0 {
+        if map.wheel_encoder != 0 && self.model.on_the_board() {
             rows.push(Row::Text(
                 format!("mouse wheel: encoder {}", map.wheel_encoder),
                 0x0090_9398,

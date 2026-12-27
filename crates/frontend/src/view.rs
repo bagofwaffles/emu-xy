@@ -106,6 +106,18 @@ pub fn screen_size(o: Orientation) -> (u32, u32) {
 pub fn render(frame: &Frame, opts: &ViewOpts) -> (u32, u32, Vec<u32>) {
     let (w, h) = screen_size(opts.orientation);
     let mut out = vec![0u32; (w * h) as usize];
+    if frame.width != GRAM_W && frame.display_on {
+        // another unit's small display, in the middle of the picture
+        let (fw, fh) = (frame.width, frame.height);
+        let px: Vec<u32> = frame
+            .pixels
+            .iter()
+            .map(|&p| rgb565_to_0rgb(p, opts))
+            .collect();
+        let k = best_scale((w, h), (fw, fh));
+        let (x, y) = (w.saturating_sub(fw * k) / 2, h.saturating_sub(fh * k) / 2);
+        blit_scaled(&mut out, w, &px, fw, k, x, y);
+    }
     if !frame.display_on || frame.sleeping || frame.width != GRAM_W || frame.height != GRAM_H {
         return (w, h, out);
     }
@@ -328,6 +340,34 @@ pub fn blit_resized(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_small_display_stands_in_the_middle() {
+        let f = Frame {
+            width: 48,
+            height: 64,
+            pixels: (0..48 * 64)
+                .map(|i| if i == 0 { 0xffff } else { 0 })
+                .collect(),
+            madctl: 0,
+            display_on: true,
+            sleeping: false,
+            inverted: false,
+            te_pulses: 0,
+        };
+        let (w, h, px) = render(&f, &ViewOpts::default());
+        assert_eq!((w, h), (UI_W, UI_H));
+        // three times as large: 144 x 192
+        let lit: Vec<usize> = (0..px.len()).filter(|&i| px[i] != 0).collect();
+        let first = 15 * UI_W as usize + 168;
+        assert_eq!(lit.len(), 9);
+        assert_eq!(lit[0], first);
+        let off = Frame {
+            display_on: false,
+            ..f
+        };
+        assert!(render(&off, &ViewOpts::default()).2.iter().all(|&p| p == 0));
+    }
+
     use super::*;
 
     #[test]

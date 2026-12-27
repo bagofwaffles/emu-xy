@@ -31,6 +31,13 @@ pub enum Tab {
     Settings,
 }
 
+impl Tab {
+    /// Whether the unit has it: the TX-6's machine has no debugger and no storage to look into.
+    pub fn of(self, model: images::Model) -> bool {
+        model.on_the_board() || !matches!(self, Tab::Debugger | Tab::Storage)
+    }
+}
+
 /// What the window's chrome asked for this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
@@ -55,6 +62,8 @@ pub enum UiEvent {
     Settings(super::settings::SettingsEvent),
     /// The notice of a newer release.
     Update(super::update::UpdateEvent),
+    /// What is plugged into the TX-6.
+    Unit(super::unit_panel::UnitEvent),
 }
 
 /// The view's switches the menus show checked.
@@ -107,6 +116,9 @@ pub struct Chrome<'a> {
     pub menu_bar: bool,
     /// The notice of a newer release, a strip under the column.
     pub update: &'a super::update::NoticeView,
+    /// What is plugged into the TX-6, over the monitors; it is also what says that the panel goes
+    /// beside the unit, which is taller than wide.
+    pub unit: Option<super::unit_panel::UnitPanel<'a>>,
 }
 
 /// What [`draw`] gives back: the events, the column's rectangle (points: the face and the
@@ -133,16 +145,20 @@ pub fn menu_state<'a>(c: &Chrome<'a>) -> super::menu::State<'a> {
 
 /// The menu bar in the window ([`super::menu::tree`]), each item with its hotkey and its check.
 fn menus(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
-    use super::menu::{events, tree, Entry};
+    use super::menu::{events, tree, Entry, Item};
     let t = tree(&menu_state(c));
     egui::MenuBar::new().ui(ui, |ui| {
         for m in &t {
             ui.menu_button(m.title, |ui| {
+                // one line between two groups of which something is shown
+                let mut line = false;
                 for e in &m.entries {
+                    if let (Entry::Item(Item { shown: true, .. }), true) = (e, line) {
+                        ui.separator();
+                        line = false;
+                    }
                     match e {
-                        Entry::Separator => {
-                            ui.separator();
-                        }
+                        Entry::Separator => line = ui.min_rect().height() > 1.0,
                         Entry::Item(i) if i.shown => {
                             let mut b = egui::Button::new(i.label.as_str()).shortcut_text(i.keys);
                             if let Some(on) = i.checked {
@@ -277,7 +293,7 @@ fn side(ui: &mut Ui, c: &mut Chrome, d: &mut Drawn) {
             (Tab::Storage, "Storage", ""),
             (Tab::Settings, "Settings", ""),
         ] {
-            if t == Tab::Storage && c.storage.is_none() {
+            if (t == Tab::Storage && c.storage.is_none()) || !t.of(c.status.model) {
                 continue;
             }
             let r = ui.selectable_label(c.tab == t, name);
@@ -334,11 +350,16 @@ fn side(ui: &mut Ui, c: &mut Chrome, d: &mut Drawn) {
     } else {
         ((ui.available_width() / col_w).floor() as usize).max(1)
     };
+    let mut unit = Vec::new();
     let o = area.show(ui, |ui| {
+        if let Some(u) = c.unit.as_ref().filter(|_| c.tab == Tab::Monitors) {
+            super::unit_panel::show(ui, u, &mut unit);
+        }
         panel::sections_in_columns(ui, secs, n, salt, c.live, &mut ev);
     });
     let row = panel::Metric::of(ui).row;
     d.spare = Some((c.tab, o.inner_rect.height() - o.content_size.y, row));
+    d.events.extend(unit.into_iter().map(UiEvent::Unit));
     d.events.extend(ev.into_iter().map(UiEvent::Panel));
 }
 
@@ -436,7 +457,14 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
     }
     egui::Panel::bottom("status").show(ui, |ui| status_bar(ui, c));
     let notice = super::update::height(ui, c.update);
-    if c.panel {
+    if c.panel && c.unit.is_some() {
+        // the unit as tall as the window, the panel in the rest
+        let w = beside_w(ui.available_rect_before_wrap().size(), c.scale);
+        egui::Panel::right("side-beside")
+            .resizable(false)
+            .exact_size(w)
+            .show(ui, |ui| side(ui, c, &mut d));
+    } else if c.panel {
         let room = ui.available_rect_before_wrap();
         let h = (room.height() - notice).max(1.0);
         let col = column_h(room.width(), h).min(h);
@@ -482,6 +510,51 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
         d.events.push(UiEvent::Dropped(dropped));
     }
     d
+}
+
+/// The TX-6's margin in its column, points.
+const UNIT_MARGIN: f32 = 10.0;
+
+/// How wide the panel beside the TX-6 is in a room of `size` points: what the unit leaves, and not
+/// less than the panel needs.
+fn beside_w(size: egui::Vec2, scale: u32) -> f32 {
+    let (w, h) = super::unit_view::natural();
+    let unit = (size.y - 2.0 * UNIT_MARGIN).max(1.0) * w / h + 2.0 * UNIT_MARGIN;
+    let least = crate::ui::PANEL_W as f32 * scale.max(1) as f32;
+    (size.x - unit).max(least).min(size.x * 0.7)
+}
+
+/// The size the window opens at for the TX-6, points, without the menu and the status bar.
+pub fn natural_beside(scale: u32, panel: bool) -> (u32, u32) {
+    let (w, h) = super::unit_view::natural();
+    let tall = 820.0;
+    let unit = (tall - 2.0 * UNIT_MARGIN) * w / h + 2.0 * UNIT_MARGIN;
+    let side = if panel {
+        crate::ui::PANEL_W * scale.max(1) + 40
+    } else {
+        0
+    };
+    (unit.ceil() as u32 + side, tall as u32)
+}
+
+/// A window frame with the TX-6 in the column, the mouse and the held keys on it, and the panel
+/// beside it. Returns what [`draw`] does and what was done on the unit.
+pub fn frame_beside(
+    ui: &mut Ui,
+    c: &mut Chrome,
+    view: &mut super::unit_view::UnitView,
+    shown: super::unit_view::Shown,
+    mapper: &mut crate::keymap::Mapper,
+) -> (Drawn, super::unit_view::Done) {
+    let drawn = draw_with(ui, c, &|_, h| h);
+    let room = drawn.column.shrink(UNIT_MARGIN);
+    let mut over = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(drawn.column)
+            .id_salt("unit"),
+    );
+    let done = view.show(&mut over, room, shown, mapper);
+    (drawn, done)
 }
 
 /// A colour for a message from the panel model's.
@@ -565,7 +638,7 @@ mod tests {
     fn harness(tab: Tab, debugger: Vec<Section>) -> Harness<'static, State> {
         let monitors = vec![Section {
             title: "Controls".into(),
-            rows: control_rows(None, None, false, None),
+            rows: control_rows(images::Model::OpXy, None, None, false, None),
             beside: false,
             fold: None,
         }];
@@ -614,6 +687,7 @@ mod tests {
                         live: panel::Live::default(),
                         menu_bar: s.menu_bar,
                         update: &s.update,
+                        unit: None,
                     };
                     let d = draw(ui, &mut c);
                     s.column = d.column.width();

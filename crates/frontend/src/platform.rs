@@ -135,6 +135,22 @@ pub trait Platform {
     fn push_usb_midi(&mut self, _msg: &[u8]) {}
     /// Append the MIDI messages the guest sent over USB since the last call. Default: none.
     fn pull_usb_midi(&mut self, _out: &mut Vec<Vec<u8>>) {}
+    /// How a unit with a face of its own is ([`crate::tx6`]); `None` for the others, whose face
+    /// shows [`Platform::leds`] and [`Platform::frame`].
+    fn unit_state(&self) -> Option<std::sync::Arc<crate::tx6::State>> {
+        None
+    }
+
+    /// Play the sound file `file` at the input of track `track`, over and over.
+    fn play_at(&mut self, _track: u8, _file: &Path) -> Result<(), PlatformError> {
+        Err(unsupported(self, "a sound at an input"))
+    }
+
+    /// Start again in place for `start`; `None` when a new platform is to be built.
+    fn restart(&mut self, _start: crate::runner::Start) -> Option<Result<(), PlatformError>> {
+        None
+    }
+
     /// Save the machine state.
     fn save_snapshot(&mut self, _path: &Path) -> Result<(), PlatformError> {
         Err(unsupported(self, "snapshot save"))

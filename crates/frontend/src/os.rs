@@ -88,7 +88,7 @@ pub fn keep_compiled_blocks() {
 /// Cheap (no images are read), so the binary calls it before it opens the window.
 pub fn load_board_file(path: &Path) -> Result<BoardFile, String> {
     let file = BoardFile::load(path)?;
-    if file.os.is_none() {
+    if file.os.is_none() && file.model.on_the_board() {
         return Err(format!(
             "{}: no [os] table; the window runs the OS board only (docs/frontend.md)",
             path.display()
@@ -214,7 +214,7 @@ const CORES: [(bus::CoreId, &str); 2] =
 fn cores_of(file: &BoardFile) -> &'static [(bus::CoreId, &'static str)] {
     match file.model {
         images::Model::OpXy => &CORES,
-        images::Model::Op1Field => &CORES[..1],
+        images::Model::Op1Field | images::Model::Tx6 => &CORES[..1],
     }
 }
 
