@@ -99,7 +99,7 @@ impl Bus for Board {
     }
     fn next_run(&mut self, _: u32, n: u64, turns: &mut Turns) -> bool {
         // now and then none is at hand
-        if self.starts.len() % 100 == 0 {
+        if self.starts.len().is_multiple_of(100) {
             return false;
         }
         let Some(cycles) = self.runs.next() else {
