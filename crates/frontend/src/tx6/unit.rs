@@ -16,13 +16,6 @@ pub const OUTS: usize = 6;
 /// The sockets' numbers for [`Unit::jack`] after the tracks' inputs.
 pub const MAIN_JACK: usize = 6;
 
-/// The Blackfin's cycles since the last look, and whether the unit is on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Load {
-    pub busy: u64,
-    pub idle: u64,
-}
-
 /// A TX-6. It stays on the thread that made it.
 pub trait Unit {
     /// Lets about so many cycles go by; `false` when the machine has halted.
@@ -58,7 +51,6 @@ pub trait Unit {
     fn midi_out(&mut self, bytes: &mut [u8]) -> usize;
     /// What it keeps without power: each memory's file name and what it holds.
     fn memories(&self) -> Vec<(&'static str, &[u8])>;
-    fn load(&mut self) -> Load;
 }
 
 /// A stand-in without a firmware: its lights and its display show its controls, and a track's
@@ -80,7 +72,6 @@ pub struct FakeUnit {
     out: Vec<[f32; OUTS]>,
     midi: Vec<u8>,
     memory: Vec<u8>,
-    load: Load,
 }
 
 impl FakeUnit {
@@ -136,8 +127,6 @@ impl Unit for FakeUnit {
         let frames = |c: u64| c * u64::from(RATE) / HZ;
         let n = frames(self.cycles + cycles) - frames(self.cycles);
         self.cycles += cycles;
-        self.load.busy += cycles / 2;
-        self.load.idle += cycles - cycles / 2;
         for _ in 0..n {
             let mut f = [0.0; OUTS];
             for (track, fed) in self.fed.iter_mut().enumerate() {
@@ -244,9 +233,5 @@ impl Unit for FakeUnit {
 
     fn memories(&self) -> Vec<(&'static str, &[u8])> {
         vec![("flash.bin", &self.memory)]
-    }
-
-    fn load(&mut self) -> Load {
-        std::mem::take(&mut self.load)
     }
 }

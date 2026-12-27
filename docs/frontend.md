@@ -649,8 +649,13 @@ size and the same lit area, so the layout is one. What differs:
 ### The TX-6
 
 A mixer, and a machine of its own beside the OS board: `frontend::tx6` has what the window needs of
-it, over the trait `tx6::unit::Unit`. `FakeUnit` stands in for it in the tests and with
-`--fake-device tx-6`: its lights and its display show its controls.
+it, over the trait `tx6::unit::Unit`. `tx6::machine::open` makes the unit that runs the firmware,
+from the crate `tx6` ([its README](../crates/tx6/README.md)): both processors, on `cpu-bf`'s core
+and one of the crate's own, and the parts on their board. `FakeUnit` stands in for it in the tests
+and with `--fake-device tx-6`: its lights and its display show its controls.
+
+A process holds one such unit, once. Restart therefore takes its supply away and gives it back;
+new settings start a new emulator process, and with `--single-process` they need a new window.
 
 - **The drawing** is the crate `tx6-face`: two drawings of the project's own, one for each finish
   the unit is sold in, drawn at the size the window needs, with the lights, the display and every
@@ -677,6 +682,8 @@ it, over the trait `tx6::unit::Unit`. `FakeUnit` stands in for it in the tests a
   `before` in it (`kept::same_unit`).
 - **Restart in update mode** starts the unit with cue held, which is how its bootloader is asked
   for an update.
+- **No CPU monitor**: the firmware waits in loops and never idles, so its load would always be
+  100 %.
 - **Not there**: snapshots, recordings, fast start, rewind, the debugger, the Storage tab and the
   large display. Their menu items and tabs are not shown (`gui::menu::tree`, `window::Tab::of`),
   and a hotkey for one says so (`menu::applies`). It runs in the window only: `emu-xy run` refuses

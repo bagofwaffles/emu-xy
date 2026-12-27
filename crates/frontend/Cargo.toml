@@ -32,6 +32,8 @@ gdb = { path = "../gdb", features = ["tcp"] }
 rom = { path = "../rom" }
 # the drawing of the TX-6 and what it shows
 tx6-face = { path = "../tx6-face" }
+# the TX-6 itself
+tx6 = { path = "../tx6" }
 
 [[bin]]
 name = "emu-xy-gui"

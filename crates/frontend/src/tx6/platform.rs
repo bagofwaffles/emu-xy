@@ -15,7 +15,7 @@ use super::wave::Wave;
 use super::{Listen, Look, Plug, Socket, State};
 use super::{BATTERY, CUE, FADER, FADERS, KEYS, KNOB, KNOBS, LISTEN, MAIN_PLUG, POWER};
 use super::{SOCKET, SOURCE, SOURCES, STEP_COUNTS, TRACKS, TURN, TURN_FINE};
-use crate::metrics::{CoreMetrics, Metrics};
+use crate::metrics::Metrics;
 use crate::platform::{Frame, Platform, PlatformError, Power};
 use crate::runner::Start;
 
@@ -65,7 +65,6 @@ pub struct Tx6Platform {
     sound: Vec<[f32; OUTS]>,
     heard: Vec<[f32; 2]>,
     midi: MidiStream,
-    executed: u64,
     message: Option<String>,
 }
 
@@ -92,7 +91,6 @@ impl Tx6Platform {
             sound: vec![[0.0; OUTS]; 4800],
             heard: Vec::new(),
             midi: MidiStream::default(),
-            executed: 0,
             message: None,
         };
         p.place(&placed.unwrap_or_else(|| {
@@ -433,14 +431,9 @@ impl Platform for Tx6Platform {
     }
 
     fn metrics(&mut self, out: &mut Metrics) {
-        self.executed += self.unit.load().busy;
         out.guest_ns = self.guest_ns();
-        out.cores = vec![CoreMetrics {
-            name: "Blackfin".into(),
-            hz: HZ,
-            executed: self.executed,
-            ..CoreMetrics::default()
-        }];
+        // its firmware waits in loops and never idles: a load would always be 100 %
+        out.cores.clear();
     }
 }
 
@@ -478,7 +471,6 @@ mod tests {
             sound_in(t: usize, f: &[[f32; 2]]);
             midi_in(b: &[u8]);
             midi_out(b: &mut [u8]) -> usize;
-            load() -> super::super::unit::Load;
         }
         fn halted(&self) -> Option<String> {
             None

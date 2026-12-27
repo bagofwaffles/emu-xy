@@ -28,8 +28,10 @@
 //! Register mirroring: Table 14-6 says the bit-reversed `POLY`/`COMP` "is used", §Data Mirroring
 //! (p. 503) that the value is reversed "before the write". The model mirrors at use and reads
 //! back what was written (no image sets these bits; the programming model writes `POLY` before
-//! `CTL`, which only the at-use reading makes meaningful). `RESULT_CUR`/`RESULT_FIN` read
-//! mirrored under RSLTMIRR and a `RESULT_CUR` write is mirrored into the engine.
+//! `CTL`, which only the at-use reading makes meaningful). `RESULT_CUR` reads mirrored under
+//! RSLTMIRR and a write to it is mirrored into the engine. `RESULT_FIN` is mirrored when the
+//! block ends and then stays (`// observed:` the TX-6's bootloader clears `CTL` before it
+//! reads it).
 //!
 //! `STAT` (Table 14-18, pp. 535-536): bit 1 CMPERR and bit 4 DCNTEXP are W1C (`// observed:` `STAT
 //! = 0x12` before every set-up); bit 19 LUTDONE is read-only and set by a `POLY` write

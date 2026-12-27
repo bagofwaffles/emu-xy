@@ -1,7 +1,9 @@
 # Building
 
-emu-xy builds with Cargo alone: no C compiler is needed on either host, and the toolchain is the
-one `rust-toolchain.toml` names (rustup installs it on first use). Two hosts are targeted:
+emu-xy builds with Cargo alone, and the toolchain is the one `rust-toolchain.toml` names (rustup
+installs it on first use). The machine of the TX-6 (`crates/tx6`) is in C: its build script calls
+the system's C compiler on macOS and Linux. On Windows none is needed, for that machine is left out
+there. Two hosts are targeted:
 macOS on Apple silicon (`aarch64-apple-darwin`) and Windows on x86-64
 (`x86_64-pc-windows-msvc`). Linux builds from the same code but is not checked.
 
@@ -21,7 +23,7 @@ even when a check fails. Published releases come from `.github/workflows/release
 
 ## macOS (Apple silicon)
 
-Xcode's command line tools (`xcode-select --install`) for the linker, and rustup.
+Xcode's command line tools (`xcode-select --install`) for the linker and the C compiler, and rustup.
 
 ## Windows (x86-64)
 

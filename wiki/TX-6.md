@@ -72,4 +72,6 @@ If you import a different firmware version, the unit starts as a new unit. emu-x
 - The debugger and the storage browser
 - The large display
 - Runs without a window
+- Bluetooth to other units
+- The CPU monitor
 - Windows

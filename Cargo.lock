@@ -1252,6 +1252,7 @@ dependencies = [
  "rfd",
  "rom",
  "ttf-parser",
+ "tx6",
  "tx6-face",
  "winit",
 ]

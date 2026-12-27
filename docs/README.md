@@ -15,6 +15,7 @@ map.
 - `board.md`: the board, of the OP-XY and of the OP-1 Field: the cores, the timeline, the devices,
   how a run is set up.
   It also names the TX-6, a machine of its own.
+- `../crates/tx6/README.md`: that machine, what its scripts can do and where it comes from.
 - `devices/`: one page per peripheral model.
 - `rom.md`: the boot ROM model.
 - `images.md`: image formats, the eMMC layout and `opxy-mkemmc`.

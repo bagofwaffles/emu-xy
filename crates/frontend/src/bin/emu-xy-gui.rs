@@ -65,7 +65,7 @@ use frontend::view::{self, Orientation, ViewOpts};
 use images::Model;
 
 const HELP: &str = "\
-emu-xy-gui: the OP-XY and OP-1 Field emulator window (docs/frontend.md)
+emu-xy-gui: the OP-XY, OP-1 Field and TX-6 emulator window (docs/frontend.md)
 
 usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
 
@@ -2882,6 +2882,11 @@ impl Gui {
             )?),
             None => None,
         };
+        if file.as_ref().is_some_and(|f| f.tx6.is_some()) && frontend::tx6::machine::spent() {
+            return Err(
+                "with --single-process the TX-6 starts once; start the window again".into(),
+            );
+        }
         let Some(Emu::Thread(h)) = self.emu.take() else {
             return Err("the emulator is not a thread of this window".into());
         };
