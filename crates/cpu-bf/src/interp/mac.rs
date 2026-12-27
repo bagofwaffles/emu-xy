@@ -26,7 +26,9 @@ pub const MM_ISS2: u32 = 9;
 pub const MM_IH: u32 = 11;
 pub const MM_IU: u32 = 12;
 
-fn unsigned16(mmod: u32) -> bool {
+/// Modes whose accumulator is an unsigned number, of 0 to 2^40 - 1 (the FU, TFU and IU rows of
+/// the MMOD tables); the (M) option makes it a signed one.
+pub fn unsigned16(mmod: u32) -> bool {
     matches!(mmod, MM_FU | MM_TFU | MM_IU)
 }
 
@@ -57,13 +59,23 @@ pub fn product16(a: u16, b: u16, mmod: u32, mixed: bool) -> i64 {
 
 /// Apply a MAC operation (0: `=`, 1: `+=`, 2: `-=`) to a 40-bit accumulator with 40-bit
 /// saturation (p. 1-10), or 32-bit saturation under W32 (p. 8-69): returns the new
-/// accumulator and the overflow (AVn) indication.
-pub fn accumulate(acc: i64, product: i64, op: u32, w32: bool) -> (i64, bool) {
+/// accumulator and the overflow (AVn) indication. `unsigned`: the mode saturates between 0 and
+/// 0xFF_FFFF_FFFF (the MMOD tables, "saturate accumulator to maintain 8.32 precision").
+pub fn accumulate(acc: i64, product: i64, op: u32, w32: bool, unsigned: bool) -> (i64, bool) {
+    let old = if unsigned {
+        unsigned40(acc)
+    } else {
+        i128::from(acc)
+    };
     let v: i128 = match op {
         0 => i128::from(product),
-        1 => i128::from(acc) + i128::from(product),
-        _ => i128::from(acc) - i128::from(product),
+        1 => old + i128::from(product),
+        _ => old - i128::from(product),
     };
+    if unsigned {
+        let r = v.clamp(0, (1 << 40) - 1);
+        return (acc_i64(r as u64), r != v);
+    }
     if w32 {
         let (r, o) = sat32(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
         (i64::from(r as i32), o)
@@ -171,14 +183,18 @@ pub fn mac32(a0: u64, a1: u64, src0: u32, src1: u32, w: u32, biased: bool) -> Ma
     let p = (w >> 19) & 1 != 0;
     let w0 = (w >> 13) & 1 != 0;
     let op0 = (w >> 11) & 3;
+    let unsigned = m32_unsigned(mmod) && !m32_mixed(mmod);
     let mut acc = pair_from(a0, a1);
+    if unsigned {
+        acc &= PAIR_MAX;
+    }
     let mut out = Mac32Out {
         acc: None,
         dst: None,
     };
     if op0 != 3 {
         let prod = product32(src0, src1, mmod);
-        let (r, ov) = accumulate72(acc, prod, op0);
+        let (r, ov) = accumulate72(acc, prod, op0, unsigned);
         acc = r;
         let (a0, a1) = pair_to(r);
         out.acc = Some((a0, a1, ov));
@@ -195,13 +211,21 @@ pub fn mac32(a0: u64, a1: u64, src0: u32, src1: u32, w: u32, biased: bool) -> Ma
     out
 }
 
-/// Apply a MAC operation to the 72-bit pair with 72-bit saturation (p. 1-11).
-pub fn accumulate72(acc: i128, product: i128, op: u32) -> (i128, bool) {
+/// The largest unsigned number of the 72-bit pair.
+const PAIR_MAX: i128 = (1 << 72) - 1;
+
+/// Apply a MAC operation to the 72-bit pair with 72-bit saturation (p. 1-11), `unsigned`
+/// between 0 and [`PAIR_MAX`].
+pub fn accumulate72(acc: i128, product: i128, op: u32, unsigned: bool) -> (i128, bool) {
     let v = match op {
         0 => product,
         1 => acc + product,
         _ => acc - product,
     };
+    if unsigned {
+        let r = v.clamp(0, PAIR_MAX);
+        return (r, r != v);
+    }
     sat72(v)
 }
 

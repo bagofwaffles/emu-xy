@@ -546,7 +546,10 @@ impl Interp {
             }
             Op::AddSubShift => {
                 let n = if s.has(F::EndsShl2) { 2 } else { 1 };
-                let (r, ov) = sat32((i64::from(v(0) as i32) + i64::from(v(1) as i32)) << n);
+                // The description on p. 8-15 ("Saturation is not supported"), not the abstract on
+                // p. 8-14 ("always saturates"): compilers use this for unsigned arithmetic.
+                let sum = (i64::from(v(0) as i32) + i64::from(v(1) as i32)) << n;
+                let (r, ov) = (sum as u32, sat32(sum).1);
                 self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_v(ov);
@@ -2021,7 +2024,7 @@ pub(crate) fn apply_mac(
             } else {
                 if op1 != 3 {
                     let prod = mac::product16(half(src0, h01), half(src1, h11), mmod, mm);
-                    let (r, ov) = mac::accumulate(a1, prod, op1, w32);
+                    let (r, ov) = mac::accumulate(a1, prod, op1, w32, !mm && mac::unsigned16(mmod));
                     a1 = r;
                     set_acc(rf, 1, r);
                     flag_av(rf, 1, ov);
@@ -2029,7 +2032,7 @@ pub(crate) fn apply_mac(
                 }
                 if op0 != 3 {
                     let prod = mac::product16(half(src0, h00), half(src1, h10), mmod, false);
-                    let (r, ov) = mac::accumulate(a0, prod, op0, w32);
+                    let (r, ov) = mac::accumulate(a0, prod, op0, w32, mac::unsigned16(mmod));
                     a0 = r;
                     set_acc(rf, 0, r);
                     flag_av(rf, 0, ov);
@@ -2126,8 +2129,8 @@ pub(crate) fn apply_mac(
             let (re, im) = mac::cmul(src0, src1, op1, is);
             let (mut vr, mut vi) = (re, im);
             if op0 != 3 {
-                let (r0, o0) = mac::accumulate(acc_i64(a0), re, op0, false);
-                let (r1, o1) = mac::accumulate(acc_i64(a1), im, op0, false);
+                let (r0, o0) = mac::accumulate(acc_i64(a0), re, op0, false, false);
+                let (r1, o1) = mac::accumulate(acc_i64(a1), im, op0, false, false);
                 set_acc(rf, 0, r0);
                 set_acc(rf, 1, r1);
                 flag_av(rf, 0, o0);

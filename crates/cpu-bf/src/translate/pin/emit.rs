@@ -4398,6 +4398,8 @@ impl E<'_> {
         let unsigned = r.mmod & 4 != 0;
         let integer = r.mmod & 2 != 0;
         let flag0 = r.mmod & 1 != 0;
+        // The accumulator pair is a number of 0 to 2^72 - 1, not a signed one.
+        let plain = unsigned && !mixed;
         // The product: its low 32 bits in T0 (zero-extended), the rest in T1 (signed).
         if r.mm || r.op0 != 3 {
             if mixed {
@@ -4424,7 +4426,11 @@ impl E<'_> {
         let load_acc = |e: &mut Self| {
             e.a.mem_imm(Mem::LdrW, lo, REGS, a0);
             e.a.mem_imm(Mem::LdrX, hi, REGS, a1);
-            e.a.sbfx(true, hi, hi, 0, 40);
+            if plain {
+                e.a.ubfx(true, hi, hi, 0, 40);
+            } else {
+                e.a.sbfx(true, hi, hi, 0, 40);
+            }
         };
         if r.mm || r.op0 == 0 {
             self.a.mov_x(lo, T0);
@@ -4442,11 +4448,20 @@ impl E<'_> {
             }
         }
         if !r.mm && r.op0 != 3 {
-            // 72-bit saturation (`sat72`): `hi` must fit 40 bits.
+            // 72-bit saturation (`accumulate72`): `hi` must fit 40 bits.
             if r.op0 != 0 {
+                let (least, most) = if plain {
+                    (0, (1u64 << 40) - 1)
+                } else {
+                    ((!0u64) << 39, (1u64 << 39) - 1)
+                };
                 let cold = self.a.label();
                 let back = self.a.label();
-                self.a.sbfx(true, T0, hi, 0, 40);
+                if plain {
+                    self.a.ubfx(true, T0, hi, 0, 40);
+                } else {
+                    self.a.sbfx(true, T0, hi, 0, 40);
+                }
                 self.a.sub(true, T0, hi, T0);
                 self.a.cb(true, true, T0, cold);
                 self.a.logic_imm(true, 0, AST, AST, !u64::from(AV0));
@@ -4456,11 +4471,11 @@ impl E<'_> {
                 let neg = self.a.label();
                 let set = self.a.label();
                 self.a.tb(true, hi, 63, neg);
-                self.a.mov_imm_x(hi, (1u64 << 39) - 1);
+                self.a.mov_imm_x(hi, most);
                 self.a.mov_imm_x(lo, 0xffff_ffff);
                 self.a.b(set);
                 self.a.bind(neg);
-                self.a.mov_imm_x(hi, (!0u64) << 39);
+                self.a.mov_imm_x(hi, least);
                 self.a.mov_imm_x(lo, 0);
                 self.a.bind(set);
                 self.a.logic_imm(true, 1, AST, AST, u64::from(AV0 | AV0S));
@@ -4480,7 +4495,7 @@ impl E<'_> {
         }
         // The extraction; the saturation flag in x8's V bit (as `mac16`).
         self.a.logic_imm(true, 0, AST, AST, !(1u64 << B_VSAT));
-        let sat_unsigned = unsigned && !mixed;
+        let sat_unsigned = plain;
         // `cold` is entered with the value out of range; it sets the saturated value(s) from
         // the sign of `hi` and the flag.
         let saturate = |e: &mut Self, cold: Label, back: Label, vals: [(u64, u64); 2]| {

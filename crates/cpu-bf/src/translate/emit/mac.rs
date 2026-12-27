@@ -12,8 +12,8 @@
 use super::*;
 use crate::interp::alu::{ACC_MAX, ACC_MIN};
 use crate::interp::mac::{
-    m32_flag0, m32_integer, m32_mixed, m32_unsigned, MM_DEFAULT, MM_FU, MM_IH, MM_IS, MM_ISS2,
-    MM_IU, MM_S2RND, MM_TFU, MM_W32,
+    m32_flag0, m32_integer, m32_mixed, m32_unsigned, unsigned16, MM_DEFAULT, MM_FU, MM_IH, MM_IS,
+    MM_ISS2, MM_IU, MM_S2RND, MM_TFU, MM_W32,
 };
 
 /// A 32 x 32 product as an `I64` value.
@@ -144,14 +144,29 @@ impl Emitter<'_, '_> {
     }
 
     /// `mac::accumulate` (op 0 `=`, 1 `+=`, 2 `-=`) on a signed 40-bit accumulator value: the
-    /// new value and AVn. Every operand fits 41 bits, so the sum is exact in 64.
-    fn accumulate_v(&mut self, acc: Value, prod: Value, op: u32, w32: bool) -> (Value, Value) {
+    /// new value and AVn. Every operand fits 41 bits, so the sum is exact in 64. `unsigned`: the
+    /// accumulator is a number of 0 to 2^40 - 1, and so is the new value.
+    fn accumulate_v(
+        &mut self,
+        acc: Value,
+        prod: Value,
+        op: u32,
+        w32: bool,
+        unsigned: bool,
+    ) -> (Value, Value) {
+        let acc = if unsigned {
+            self.b.ins().band_imm_s(acc, 0xff_ffff_ffff)
+        } else {
+            acc
+        };
         let v = match op {
             0 => prod,
             1 => self.b.ins().iadd(acc, prod),
             _ => self.b.ins().isub(acc, prod),
         };
-        if w32 {
+        if unsigned {
+            self.clamp(v, 0, 0xff_ffff_ffff)
+        } else if w32 {
             self.clamp(v, i64::from(i32::MIN), i64::from(i32::MAX))
         } else {
             self.clamp(v, ACC_MIN, ACC_MAX)
@@ -408,7 +423,8 @@ impl Emitter<'_, '_> {
                 let a = self.half(src0, h01);
                 let b = self.half(src1, h11);
                 let prod = self.product16_v(a, b, mmod, mm);
-                let (r, ov) = self.accumulate_v(a1.unwrap(), prod, op1, w32);
+                let (r, ov) =
+                    self.accumulate_v(a1.unwrap(), prod, op1, w32, !mm && unsigned16(mmod));
                 a1 = Some(r);
                 self.store_acc_signed(1, r);
                 self.set_av(1, ov);
@@ -418,7 +434,7 @@ impl Emitter<'_, '_> {
                 let a = self.half(src0, h00);
                 let b = self.half(src1, h10);
                 let prod = self.product16_v(a, b, mmod, false);
-                let (r, ov) = self.accumulate_v(a0.unwrap(), prod, op0, w32);
+                let (r, ov) = self.accumulate_v(a0.unwrap(), prod, op0, w32, unsigned16(mmod));
                 a0 = Some(r);
                 self.store_acc_signed(0, r);
                 self.set_av(0, ov);
