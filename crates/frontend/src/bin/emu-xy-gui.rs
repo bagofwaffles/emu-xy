@@ -2839,6 +2839,10 @@ impl Gui {
             }
             self.boot_source = src;
             self.desk.started();
+            // its face from now on, also if it does not get far enough to say what it is
+            if board.is_some() && self.desk.model() != self.model() {
+                self.set_model(self.desk.model());
+            }
             if board.is_some() {
                 self.args.board = board;
             }
@@ -3003,6 +3007,9 @@ impl Gui {
         self.editor.set_on(false);
         self.editor.model = model;
         self.dbg.core = 0;
+        // not on a tab that this unit does not have
+        self.dbg.open &= Tab::Debugger.of(model);
+        self.storage_on &= Tab::Storage.of(model);
         self.user_map = keymap::map_path_of(model);
         self.saved_at = saved_at(self.user_map.as_deref());
         let map = key_map(&self.args, self.user_map.as_deref(), model).unwrap_or_else(|e| {

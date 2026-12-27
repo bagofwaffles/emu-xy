@@ -3,7 +3,7 @@
 ## You need
 
 - A Mac with Apple silicon and macOS 11 or later, or a PC with 64-bit Windows 10 or later.
-- Your own copy of the OP-XY or OP-1 Field firmware, unpacked in a folder. emu-xy finds out which unit it is for. The folder must contain `blackfin/bin/os.ldr` and `blackfin/content`.
+- Your own copy of the OP-XY, OP-1 Field or TX-6 firmware, unpacked in a folder. emu-xy finds out which unit it is for. The folder must contain `blackfin/bin/os.ldr` and `blackfin/content`. A TX-6 folder contains `blackfin/bin/os.ldr` and `ble/bin/ble.bin`.
 - An internet connection for the first start, if you use waffle-boot.
 
 > The project has not tested the Windows program on a real PC yet. If you try it, please [report](https://github.com/bagofwaffles/emu-xy/issues) what you find.
@@ -76,6 +76,8 @@ The unit needs a bootloader. Select one under **Start the unit with**:
 | Firmware's own bootloader | Your firmware folder contains a bootloader, or you have no internet connection |
 | Bootloader file | You have your own bootloader, as an LDR file |
 | Flash dump from a unit | You have the 1 MiB SPI flash from a real OP-XY |
+
+For a TX-6, emu-xy uses the bootloader in the firmware folder. You do not download anything. See [TX-6](TX-6).
 
 ## Next
 

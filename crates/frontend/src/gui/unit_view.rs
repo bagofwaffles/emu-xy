@@ -124,6 +124,8 @@ pub struct UnitView {
     mouse: Option<usize>,
     /// Held until they are clicked again.
     latched: [bool; BUTTONS],
+    /// The one just latched, whose own press is still to come to [`UnitView::note`].
+    latching: Option<usize>,
     held: Vec<Held>,
     /// How the unit looks.
     look: Look,
@@ -178,11 +180,13 @@ impl UnitView {
     /// An input that goes to the unit, from here, the keys or MIDI.
     pub fn note(&mut self, i: &Input) {
         if let Input::Key { index, down: true } = *i {
-            if self.mouse != Some(usize::from(index)) {
-                if let Some(l) = self.latched.get_mut(usize::from(index)) {
+            let index = usize::from(index);
+            if self.latching != Some(index) && self.mouse != Some(index) {
+                if let Some(l) = self.latched.get_mut(index) {
                     *l = false;
                 }
             }
+            self.latching = None;
         }
         tx6::show(&mut self.look, i);
         self.touched = Some(Instant::now());
@@ -458,6 +462,7 @@ impl UnitView {
             };
             if let Some(i) = i {
                 self.latched[i] = !self.latched[i];
+                self.latching = Some(i).filter(|i| self.latched[*i]);
                 out.push(button(i, self.latched[i]));
             }
         }
@@ -791,6 +796,34 @@ mod tests {
         drag(&mut h, p, p);
         let e = usize::from(tx6::ENCODER);
         assert_eq!(h.state().sent, [button(e, true), button(e, false)]);
+    }
+
+    #[test]
+    fn a_right_click_holds_a_button_until_the_next_or_its_key() {
+        let mut h = harness();
+        let p = at(&mut h, Control::Button(8));
+        let right = |h: &mut Harness<'static, Test>| {
+            for pressed in [true, false] {
+                h.hover_at(p);
+                h.event(Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+                h.step();
+            }
+        };
+        right(&mut h);
+        assert_eq!(h.state().sent, [button(8, true)]);
+        assert!(h.state().view.latched[8] && h.state().view.look.held[8]);
+        right(&mut h);
+        assert_eq!(h.state().sent[1..], [button(8, false)]);
+        assert!(!h.state().view.latched[8]);
+        // the computer's key takes it over
+        right(&mut h);
+        h.state_mut().view.note(&button(8, true));
+        assert!(!h.state().view.latched[8]);
     }
 
     #[test]

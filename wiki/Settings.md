@@ -6,7 +6,7 @@ An option on the command line has priority over a setting. It applies to that ru
 
 ## Setup
 
-This page has the firmware and the bootloader. See [Getting Started](Getting-Started#set-up-the-unit). To use a different firmware version, click **Replace…** and select its folder. The firmware can be for the OP-XY or the OP-1 Field. Each unit keeps its own storage.
+This page has the firmware and the bootloader. See [Getting Started](Getting-Started#set-up-the-unit). To use a different firmware version, click **Replace…** and select its folder. The firmware can be for the OP-XY, the OP-1 Field or the TX-6. Each unit keeps its own storage.
 
 ## Display
 
@@ -14,6 +14,7 @@ This page has the firmware and the bootloader. See [Getting Started](Getting-Sta
 | --- | --- |
 | Large display under the unit | Shows the display again, at 1x, 1.5x or 2x |
 | Its direction | As the unit shows it, or as the raw portrait panel |
+| The TX-6's finish | Silver or black. This row replaces the two rows above and the last row while a TX-6 runs |
 | Audio view | A waveform or a spectrum in the Monitors tab |
 | Text size of this panel | The size of the text in the side panel |
 | Swap red and blue, Invert colours | Checks for people who write display code |
@@ -62,8 +63,8 @@ The folder contains these items:
 | Item | Contents |
 | --- | --- |
 | `settings.txt`, `setup.txt` | Your settings |
-| `keymap.txt`, `keymap-op-1-field.txt` | Your key maps for the OP-XY and the OP-1 Field |
-| `board.toml`, `board-op-1-field.toml` | The [board files](Board-Files) that the Setup page writes |
+| `keymap.txt`, `keymap-op-1-field.txt`, `keymap-tx-6.txt` | Your key maps for the OP-XY, the OP-1 Field and the TX-6 |
+| `board.toml`, `board-op-1-field.toml`, `board-tx-6.toml` | The [board files](Board-Files) that the Setup page writes |
 | `firmware/` | The copy of your firmware |
 | `waffle-boot/` | The downloaded bootloader |
 | `update.txt` | The time of the next update check, and the version that you skipped |

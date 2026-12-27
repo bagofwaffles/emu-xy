@@ -1,7 +1,8 @@
 # The emulator window (`emu-xy-gui`)
 
 `crates/frontend` is the emulator's window and a debugging platform for firmware work, for the
-OP-XY and the OP-1 Field (["The OP-1 Field"](#the-op-1-field)): a clickable device face drawn
+OP-XY, the OP-1 Field (["The OP-1 Field"](#the-op-1-field)) and the TX-6 (["The
+TX-6"](#the-tx-6)): a clickable device face drawn
 from the project's own drawing of the unit with the display in it (its keys with their LEDs, the
 four encoders, the volume knob), a debug panel beside it
 with live monitors (run, audio, display, CPU, memory, I/O, translator, watches), the host
@@ -10,9 +11,9 @@ device. It drives a `Platform` (`crates/frontend/src/platform.rs`):
 
 - `--board <toml>`: the OS board (`OsPlatform`, `crates/frontend/src/os.rs`, over `board::os`
   and `board::os_io`; [board.md](board.md)), built from a board file exactly as `emu-xy run` builds
-  it;
+  it. For a TX-6 the board file has `[tx6]`, and the platform is `tx6::platform::Tx6Platform`;
 - `--fake`, or no `--board`: a test pattern with sines and an LED chase (`FakePlatform`), for
-  trying the window without images.
+  trying the window without images. `--fake-device tx-6` is the same for the TX-6's window.
 
 ## Running it
 
@@ -73,19 +74,22 @@ category last looked at, and on Setup while nothing is set up.
 `board::boot::config_dir`):
 
 - **Firmware.** **Import…** or **Replace…** takes a firmware folder (one holding
-  `blackfin/bin/os.ldr` and `blackfin/content/`, as a firmware package unpacks; picking its
-  `blackfin` folder works too) and copies `blackfin/bin/`, `blackfin/content/` and the version
-  files into `firmware/<version>/` (an OP-1 Field's into `firmware/op-1-field-<version>/`) on a
+  `blackfin/bin/os.ldr`, and for all but the TX-6 `blackfin/content/`, as a firmware package
+  unpacks; picking its `blackfin` folder works too) and copies `blackfin/bin/`,
+  `blackfin/content/`, the TX-6's `ble/bin/` and the version files into `firmware/<version>/` (an
+  OP-1 Field's into `firmware/op-1-field-<version>/`, a TX-6's into `firmware/tx-6-<version>/`) on a
   helper thread, with its progress in the row. The last import is the one run, on the unit its OS
   is for (`setup::firmware_model`: every version of the OP-XY's OS names the `OP-XY`, no version
-  of the OP-1 Field's does).
+  of the OP-1 Field's or the TX-6's does).
 - **Start the unit with** one of four, the one that runs marked: **waffle-boot** (the default;
   **Download** or **Check for update** fetches the latest release, `cli::fetch`, only on the
   click), the **firmware's own bootloader** (the imported `blackfin/bin/bootloader.ldr`), a
   **bootloader file** or a **flash dump from a unit** (**Choose…**; picking the row while it has
   no file, or its file is gone, asks for one). Each row says what it has or needs.
-  [board.md](board.md), "Boot source", has what each boots.
-- **Restart now** writes `board.toml` (for an OP-1 Field `board-op-1-field.toml`, so that each
+  [board.md](board.md), "Boot source", has what each boots. A TX-6 starts with its firmware's own
+  bootloader or a 2 MiB flash dump of a TX-6, and the page shows those two alone; what is chosen
+  for the other units stays chosen for them (`setup::BootChoice::on`).
+- **Restart now** writes `board.toml` (for an OP-1 Field `board-op-1-field.toml`, for a TX-6 `board-tx-6.toml`, so that each
   unit keeps its own storage) in the per-user folder from the choices, ends the emulator
   process as a quit does (waiting up to 30 s) and starts a new one on it. With the emulator on a
   thread of the window's process (`--single-process`, and always on Windows) it stops that thread
@@ -641,6 +645,43 @@ size and the same lit area, so the layout is one. What differs:
 - The face is light, so a held key's ring is orange and the key editor's is blue.
 - Its keys are saved in a key map of its own ("The key editor").
 - It has one core, which the CPU monitor, the Memory monitor and the debugger show as `master`.
+
+### The TX-6
+
+A mixer, and a machine of its own beside the OS board: `frontend::tx6` has what the window needs of
+it, over the trait `tx6::unit::Unit`. `FakeUnit` stands in for it in the tests and with
+`--fake-device tx-6`: its lights and its display show its controls.
+
+- **The drawing** is the crate `tx6-face`: two drawings of the project's own, one for each finish
+  the unit is sold in, drawn at the size the window needs, with the lights, the display and every
+  control as they are. Only what changed is drawn anew (`Face::changed`). `gui::unit_view` puts it
+  in the window, as tall as its column; the unit is taller than wide, so the side panel is beside
+  it, not under it.
+- **The mouse.** A button goes down and up with the mouse; a right click holds it until the next
+  one. A knob follows a drag up or down, all of its way in 200 points, and a double click puts it
+  in the middle. A fader's cap follows the pointer. The encoder turns with a drag in any direction
+  or the wheel; a click presses it, and a press of a quarter of a second or more holds it. Shift
+  makes a drag finer. The power switch and the main adapter change with a click.
+- **What it shows.** A control stands where the window has put it at once. What the unit says of
+  its controls is taken when the window has moved none for 250 ms (`UnitView::take`).
+- **Connections**, at the top of the Monitors tab (`gui::unit_panel`): the output that is heard
+  (main, aux or cue), what is at each of the six inputs (nothing, silence, a tone, or a WAV file,
+  again and again), what is in the USB-C socket (nothing, a charger or a computer), the battery's
+  charge, and the finish, which is the setting `tx6_finish`.
+- **A computer in the socket** gets the unit's MIDI: while it is chosen the window has the ports
+  `TX-6 (emu)`, unless MIDI input is off in the settings.
+- **Its memories** are kept in a folder of their own beside the other units' storage files
+  (`tx6::kept`): written when the unit has changed them, at most every two seconds and at the end,
+  with the places of the knobs and faders. The folder also says which firmware or flash dump they
+  were made from. With another one the unit starts as new, and the old memories go into the folder
+  `before` in it (`kept::same_unit`).
+- **Restart in update mode** starts the unit with cue held, which is how its bootloader is asked
+  for an update.
+- **Not there**: snapshots, recordings, fast start, rewind, the debugger, the Storage tab and the
+  large display. Their menu items and tabs are not shown (`gui::menu::tree`, `window::Tab::of`),
+  and a hotkey for one says so (`menu::applies`). It runs in the window only: `emu-xy run` refuses
+  its board file.
+
 
 ### The panel
 
@@ -1485,6 +1526,22 @@ and split. F8–F12, `Q`–`I` and keypad 6 do nothing. MIDI notes 53–76 are i
 the notes its OS sends for the keys at octave 0 (observed on USB MIDI; the first factory synth
 starts one octave down). Test: `keymap::tests::the_op1_fields_keys`.
 
+The TX-6 has a table of its own (`keymap::keys`):
+
+| Computer | TX-6 |
+| --- | --- |
+| `1`–`6` | the tracks' buttons |
+| `Q W E R T Y`, `A S D F G H` | faders 1–6 up, and down; a held key goes on |
+| Left, Down; Right, Up | the encoder, a step back or on; a held key goes on |
+| Enter | press the encoder |
+| `,` `.` | FX I, FX II |
+| Space | SHIFT |
+| `Z`, `X` | aux, cue |
+| `M`, `P` | the main adapter in or out, the power switch |
+| MIDI CC 70–75, 76–93 | the faders; the knobs, a row at a time from the top |
+
+It has no note keys. Test: `keymap::tests::the_tx6_has_its_own_keys_controls_and_ccs`.
+
 A laptop keyboard without a keypad has no key for the encoder clicks, USB and BAR by default
 (the mouse has them; the key editor binds any free key to them). Every key id has exactly one
 host key except SHIFT, on both Shift keys (test `default_table_covers_every_key_once`, which also
@@ -1528,7 +1585,7 @@ editor turns the key editor on (`crates/frontend/src/keyedit.rs`). While it is o
   closes the editor and the editor closes the debugger.
 
 Every change is saved at once to the per-user key map file, `keymap.txt` (for the OP-1 Field,
-whose keys have other numbers, `keymap-op-1-field.txt` beside it) in the mapping-file
+whose keys have other numbers, `keymap-op-1-field.txt` beside it, for the TX-6 `keymap-tx-6.txt`) in the mapping-file
 format (`KeyMap::to_text`, `clear = true` and every entry, so it reads back to the same map;
 written to a temporary file and renamed): `~/Library/Application Support/emu-xy/keymap.txt` on
 macOS, `$XDG_CONFIG_HOME/emu-xy/keymap.txt` (or `~/.config/emu-xy/keymap.txt`) on Linux,

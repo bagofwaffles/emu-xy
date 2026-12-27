@@ -14,11 +14,12 @@ map.
 - `wait-loops.md`: how the translator skips provably idle wait loops exactly.
 - `board.md`: the board, of the OP-XY and of the OP-1 Field: the cores, the timeline, the devices,
   how a run is set up.
+  It also names the TX-6, a machine of its own.
 - `devices/`: one page per peripheral model.
 - `rom.md`: the boot ROM model.
 - `images.md`: image formats, the eMMC layout and `opxy-mkemmc`.
 - `cli.md`: the `emu-xy` command line.
-- `frontend.md`: the window: the face, the side panel, audio, MIDI, the storage browser.
+- `frontend.md`: the window: the faces of the three units, the side panel, audio, MIDI, the storage browser.
 - `gdb.md`: the GDB server.
 - `release.md`: binary releases: making one (tag, workflow, draft), opening a download, the `dist` profile, the packages, signing.
 - `trace_formats.md`: the `mmr.log` and `trace.log` formats.

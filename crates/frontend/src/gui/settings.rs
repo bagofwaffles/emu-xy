@@ -800,6 +800,10 @@ fn display(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
         },
         out,
     );
+    if !v.model.on_the_board() {
+        // its display has one colour and is part of its drawing
+        return;
+    }
     few(
         ui,
         v,

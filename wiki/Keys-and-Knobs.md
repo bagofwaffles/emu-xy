@@ -17,7 +17,7 @@ Press Ctrl+H to see the computer key for each key on the unit.
 
 ## Computer keyboard
 
-This is the default map on a US keyboard. The letters below each key show the OP-XY key. The OP-1 Field has [its own list](#op-1-field).
+This is the default map on a US keyboard. The letters below each key show the OP-XY key. The OP-1 Field has [its own list](#op-1-field), and so does the [TX-6](TX-6#keys).
 
 ```text
  Esc   F1   F2   F3   F4    F5   F6   F7   F8    F9  F10  F11  F12
@@ -85,7 +85,7 @@ The light bar at the right of the case is the same as on the OP-XY. It shows lev
 
 **Clear key** removes the computer key from the selection. **Reset to defaults** restores the default map. While the key editor is open, no key goes to the unit.
 
-emu-xy keeps your map in `keymap.txt` in [its own folder](Settings#folders). The map for the OP-1 Field is in `keymap-op-1-field.txt`. To print the map as text, use this command:
+emu-xy keeps your map in `keymap.txt` in [its own folder](Settings#folders). The map for the OP-1 Field is in `keymap-op-1-field.txt`, and the map for the TX-6 is in `keymap-tx-6.txt`. To print the map as text, use this command:
 
 ```sh
 emu-xy-gui --dump-config

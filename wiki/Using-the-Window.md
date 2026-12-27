@@ -2,6 +2,8 @@
 
 The top part of the window is the unit. The bottom part is the side panel, with five tabs. The status bar is at the bottom.
 
+A [TX-6](TX-6) is taller than it is wide. Its side panel is at the right, and has three tabs.
+
 ## The unit
 
 - Click a key to press it. Drag a knob to turn it. See [Keys and Knobs](Keys-and-Knobs).

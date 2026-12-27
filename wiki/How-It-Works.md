@@ -1,12 +1,12 @@
 # How It Works
 
-emu-xy emulates the hardware of the OP-XY and the OP-1 Field. It does not imitate the OS. The OS and the bootloader run without changes, as they do on a real unit.
+emu-xy emulates the hardware of the OP-XY, the OP-1 Field and the TX-6. It does not imitate the OS. The OS and the bootloader run without changes, as they do on a real unit.
 
 ## What emu-xy emulates
 
 | Part | Function |
 | --- | --- |
-| ADSP-BF703 processors | Blackfin+ cores that run the firmware. The OP-XY has two, the master and the slave. The OP-1 Field has one |
+| ADSP-BF703 processors | Blackfin+ cores that run the firmware. The OP-XY has two, the master and the slave. The OP-1 Field and the TX-6 have one |
 | Boot ROM | The routines in the processor that the firmware calls |
 | Memory | The internal memory and the DDR2 memory of each processor |
 | SPI flash | The bootloader and its settings |
@@ -32,6 +32,8 @@ Tests on a real OP-XY give many of the values in emu-xy:
 - **Registers.** Where a measured register behaves differently from the manual, emu-xy follows the measurement.
 
 The OP-1 Field uses the same models, with the differences that its firmware shows. No value comes from a real OP-1 Field.
+
+The TX-6 is a separate machine in emu-xy. It uses the same processor core, and has its own models of the hardware around it, with the second processor that runs its Bluetooth firmware. See [TX-6](TX-6).
 
 These parts are different from a real unit:
 

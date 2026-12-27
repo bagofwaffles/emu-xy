@@ -31,7 +31,7 @@ This is the same as a press on the keys of the unit. To send MIDI to the OS itse
 
 ## Use a music program
 
-On a Mac, emu-xy can make a MIDI port with the name **OP-XY (emu)**. The port is the USB MIDI connection of the unit. For an OP-1 Field, the name is **OP-1 Field (emu)**.
+On a Mac, emu-xy can make a MIDI port with the name **OP-XY (emu)**. The port is the USB MIDI connection of the unit. For an OP-1 Field, the name is **OP-1 Field (emu)**. A TX-6 makes its port when you connect it to a computer. See [TX-6](TX-6#connections).
 
 1. Open **Settings > Audio and MIDI**.
 2. Set **USB MIDI port for a DAW** to **On**.

@@ -404,7 +404,12 @@ pub fn import_firmware(
             files.push(PathBuf::from(f));
         }
     }
-    for d in ["blackfin/bin", "blackfin/content", "ble/bin"] {
+    let second = if firmware_model(&root) == Model::Tx6 {
+        "ble/bin"
+    } else {
+        "blackfin/content"
+    };
+    for d in ["blackfin/bin", second] {
         list_files(&root, Path::new(d), &mut files)?;
     }
     let base = dest.join("firmware");

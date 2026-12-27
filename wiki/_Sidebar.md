@@ -9,6 +9,7 @@
 **Use the unit**
 
 - [Keys and Knobs](Keys-and-Knobs)
+- [TX-6](TX-6)
 - [Audio and MIDI](Audio-and-MIDI)
 - [Storage](Storage)
 - [Snapshots and Recording](Snapshots-and-Recording)

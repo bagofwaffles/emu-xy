@@ -422,6 +422,23 @@ Not modelled: radio reception (the chip takes its commands and finds no station)
 authentication, and what no measurement on an OP-1 Field has confirmed. The measured register
 behavior below was read from an OP-XY and applies here because the chip is the same.
 
+## The TX-6
+
+`[board] device = "tx-6"` is not a board of this crate but a machine of its own, which the window
+runs ([frontend.md](frontend.md), "The TX-6"). The board file says what it starts with
+(`board::Tx6Section`), and `[os]` is refused in it:
+
+```toml
+[board]
+device = "tx-6"
+[tx6]
+firmware = "firmware"   # a firmware folder: blackfin/bin/ and ble/bin/
+flash = "flash.bin"     # or a unit's whole 2 MiB SPI flash
+```
+
+One of the two is needed. With both, the flash is the dump's and the second processor's firmware
+the folder's.
+
 ## The OS board's I/O (`board::os_io`)
 
 For the front end and headless runs. `OsBoard::io()` returns an `OsIo`, a clone of

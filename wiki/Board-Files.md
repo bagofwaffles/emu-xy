@@ -43,6 +43,18 @@ A board file runs an OP-XY. For OP-1 Field firmware, add:
 device = "op-1-field"
 ```
 
+A TX-6 board file is short. It has no other sections:
+
+```toml
+[board]
+device = "tx-6"
+
+[tx6]
+firmware = "firmware"
+```
+
+`firmware` is the folder that contains `blackfin` and `ble`. To start from the memory of a real TX-6, add `flash = "PATH"` with its 2 MiB flash dump. The runner does not run a TX-6. Use the window.
+
 ## Boot source
 
 Set one of these keys in `[images]`:
