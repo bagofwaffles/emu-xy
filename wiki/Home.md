@@ -8,6 +8,8 @@ emu-xy is an emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It
 
 These pages describe version 0.3.178 and later. An older release does not have all of the functions. To see your version on a Mac, select **About emu-xy** in the application menu. On all systems, `emu-xy-gui --version` prints it.
 
+The OP-1 Field and the TX-6 need a version after 0.3.214. If there is no such release yet, [build emu-xy from the source](Building-from-Source).
+
 ## Start here
 
 - [Getting Started](Getting-Started): download, open and set up emu-xy.

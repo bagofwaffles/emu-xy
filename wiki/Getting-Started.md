@@ -16,6 +16,8 @@
    - Windows: `emu-xy-VERSION-windows-x86_64.zip`
 3. Unpack the package.
 
+The OP-1 Field and the TX-6 need a version after 0.3.214. If there is no such release yet, [build emu-xy from the source](Building-from-Source).
+
 To check the download, compare its SHA-256 checksum with `SHA256SUMS.txt` on the same page. With the GitHub command line tool, you can also check that GitHub built the file from this project:
 
 ```sh

@@ -1,6 +1,6 @@
 # TX-6
 
-emu-xy also runs the firmware of the TX-6 mixer. The TX-6 is available on a Mac only.
+emu-xy also runs the firmware of the TX-6 mixer. The TX-6 is available on a Mac only. It needs a version after 0.3.214. If there is no such release yet, [build emu-xy from the source](Building-from-Source).
 
 ## Set it up
 
