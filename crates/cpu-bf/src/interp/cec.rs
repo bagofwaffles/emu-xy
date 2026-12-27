@@ -83,6 +83,9 @@ impl RetReg {
     }
 }
 
+/// Where the core starts out of reset: the boot ROM.
+pub const RESET_VECTOR: u32 = 0x0400_0000;
+
 /// `EVT_OVERRIDE`'s reset value: IVG1 (bit 15) set (PRM Figure 4-19, p. 4-71).
 pub const EVT_OVERRIDE_RESET: u32 = 0x8000;
 
@@ -138,9 +141,11 @@ impl Cec {
     }
 
     /// The vector for `level`: EVT1 only when EVT_OVERRIDE[15] is clear (p. 4-38); with it set
-    /// (its reset value) the RCU supplies the reset vector, which this model has no source for,
-    /// so EVT1 is used there too.
+    /// (its reset value) the RCU supplies the reset vector, the start of the boot ROM.
     pub fn vector(&self, level: u8) -> u32 {
+        if level == LEVEL_RST && self.evt_override & EVT_OVERRIDE_RESET != 0 {
+            return RESET_VECTOR;
+        }
         self.evt[usize::from(level & 15)]
     }
 

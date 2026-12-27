@@ -842,10 +842,21 @@ impl Translator {
     /// Whether something looks at each instruction or block, so that a run is the interpreter's.
     fn steps_only(&self) -> bool {
         self.interp.hooks.insn.is_some()
+            || self.interp.hooks.step.is_some()
             || self.interp.hooks.block.is_some()
             || self.interp.has_step_controller()
             || self.interp.watching()
             || self.interp.zero_skip_pending()
+    }
+
+    /// One instruction (or an interrupt's entry and its handler's first one) in the interpreter,
+    /// past a trap at the pc.
+    pub fn step_past_trap(&mut self, bus: &mut dyn Bus) -> (u64, Exit) {
+        self.interp.pass_trap(self.interp.regs.pc);
+        let st = std::mem::take(&mut self.interp.static_timing);
+        let r = self.interp.run(bus, Budget::instructions(1));
+        self.interp.static_timing = st;
+        r
     }
 
     /// What [`Self::mmr_status`] compares after an access: taken by a helper before it.
@@ -968,6 +979,7 @@ impl Translator {
                 turns: 0,
                 ahead: 0,
                 turn_step: 0,
+                from_stop: 0,
                 turns_used: 0,
                 turns_begun: 0,
                 late: [0; 3],
@@ -1904,10 +1916,7 @@ impl Translator {
         // user-mode ones too; budget-tail singles stay on Cranelift (its precise form runs tails).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(p) = self.pin.as_mut() {
-            if !single
-                && (self.interp.timing.is_none() || self.timed.is_some())
-                && !(self.interp.strict.self_nest && plans.iter().any(pending_input))
-            {
+            if !single && (self.interp.timing.is_none() || self.timed.is_some()) {
                 // A static successor the `Rom` slot holds (a call of a ROM routine): its service
                 // runs in the run (`pin::p_rom`), which checks the slot again when it runs.
                 let rom = plans
@@ -1924,6 +1933,7 @@ impl Translator {
                     table,
                     func_entry,
                     flat: self.interp.flat,
+                    self_nest: self.interp.strict.self_nest,
                     rom,
                     pure: rom.and_then(|t| self.pure.get(&t).copied()),
                     charge: b.charge.as_deref(),
@@ -2030,9 +2040,6 @@ impl Translator {
             return false;
         };
         b.pin_tried = true;
-        if self.interp.strict.self_nest && b.plans.iter().any(pending_input) {
-            return false;
-        }
         let rom = b
             .plans
             .last()
@@ -2048,6 +2055,7 @@ impl Translator {
             table,
             func_entry,
             flat: self.interp.flat,
+            self_nest: self.interp.strict.self_nest,
             rom,
             pure: rom.and_then(|t| self.pure.get(&t).copied()),
             charge: b.charge.as_deref(),
@@ -2574,8 +2582,9 @@ impl Translator {
     /// as before (the service may have run and stopped, `ServiceOutcome::Stopped`, which the owner
     /// knows; or have left the pc in a trap again). Only where nothing of a fresh run's start would
     /// differ: only the `Rom` slot holds `pc` (a debugger's or a step's trap goes to its owner), some
-    /// of the soft budget is left (the owner ends a used-up turn first), no wait-loop witness or
-    /// resync is in progress (its end-of-run step), and by [`Translator::serves`], which the caller
+    /// of the soft budget is left (the owner ends a used-up turn first; not where turns go on from
+    /// the stop, `Turns::from_stop`), no wait-loop witness or resync is in progress (its end-of-run
+    /// step), and by [`Translator::serves`], which the caller
     /// has checked, the instruction budget is unlimited (the owner's own instruction count), there is
     /// no `mem` hook (its per-run map flush), and the run is not one ahead (a service may reach
     /// anything).
@@ -2587,10 +2596,14 @@ impl Translator {
     ///
     /// The progress of the run so far is reported first (the owner's service runs after the run's
     /// `end_progress`). After the service, as the owner's loop: a requested yield ends the run, and
-    /// a pc in the `Rom` slot again goes back to the owner, which serves it before any event.
+    /// a pc in the `Rom` slot again goes back to the owner, which serves it before any event. A service
+    /// that took cycles (`ServiceOutcome::Took`) has them charged here, and nothing of that after
+    /// it: the run goes on as the owner's new run does, with `n >= soft` perhaps, where the turn
+    /// ends.
+    #[cold]
     #[inline(never)]
-    fn serve_trap(&mut self, bus: &mut dyn Bus, pc: u32, n: u64, soft: u64) -> Served {
-        if n >= soft
+    fn serve_trap(&mut self, bus: &mut dyn Bus, pc: u32, n: &mut u64, soft: u64) -> Served {
+        if (*n >= soft && !self.turns.from_stop)
             || (self.wl.on && self.wl.active())
             || !self.interp.slot_traps(TrapSlot::Rom).contains(pc)
             || self.interp.slot_traps(TrapSlot::Debug).contains(pc)
@@ -2598,12 +2611,12 @@ impl Translator {
         {
             return Served::No;
         }
-        self.interp.progress = n;
+        self.interp.progress = *n;
         self.interp.report_progress(bus);
         if self.wl.on {
-            self.wl.ran += n - self.seg0;
+            self.wl.ran += *n - self.seg0;
         }
-        self.seg0 = n;
+        self.seg0 = *n;
         let Some(svc) = self.trap_service.as_mut() else {
             return Served::No;
         };
@@ -2626,13 +2639,20 @@ impl Translator {
         };
         match outcome {
             cpu_api::ServiceOutcome::Continue => {}
+            cpu_api::ServiceOutcome::Took(c) => {
+                self.stats.rom_inline += 1;
+                self.charge_cycles(c, n);
+                self.seg0 = *n;
+                self.wl.retried = false;
+                return Served::On;
+            }
             cpu_api::ServiceOutcome::NotServed | cpu_api::ServiceOutcome::Stopped => {
                 return Served::No
             }
         }
         self.stats.rom_inline += 1;
-        // The owner's loop: a yield ends its run at the budget.
-        if bus.yield_requested() {
+        // The owner's loop: a yield or the soft budget used up ends its run at the budget.
+        if bus.yield_requested() || *n >= soft {
             return Served::End;
         }
         // A pc in the ROM again: the owner serves it at once, before any event (its loop runs
@@ -2681,8 +2701,24 @@ impl Translator {
             return self.next_stop(n, stop);
         }
         if self.turns.left == 0 || bus.turns_over() || !self.turns.next(n) {
+            return self.next_run(bus, n);
+        }
+        self.interp.note_ddr_dma(0, self.turns.start_ns);
+        true
+    }
+
+    /// The turns are used up, or ended, `n` cycles into the run: the next run from the machine, if
+    /// it has it at hand (`Bus::next_run`).
+    fn next_run(&mut self, bus: &mut dyn Bus, n: u64) -> bool {
+        if !self.turns.from_stop || self.ahead.on {
             return false;
         }
+        self.interp.progress = n;
+        self.interp.report_progress(bus);
+        if !bus.next_run(self.interp.regs.pc, n, &mut self.turns) {
+            return false;
+        }
+        debug_assert!(self.turns.end > n);
         self.interp.note_ddr_dma(0, self.turns.start_ns);
         true
     }
@@ -2699,7 +2735,12 @@ impl Translator {
             .as_deref()
             .is_some_and(|t| t.ddr_dma_quiet());
         if self.ahead.on || (quiet && !bus.turns_over()) {
-            let room = timed::CAP.saturating_sub(remaining) / self.turns.step.max(1);
+            let unit = if self.turns.from_stop {
+                1
+            } else {
+                self.turns.step.max(1)
+            };
+            let room = timed::CAP.saturating_sub(remaining) / unit;
             self.ctx.turns = self.turns.left.min(room);
             self.ctx.turn_step = self.turns.step;
         }
@@ -2790,7 +2831,15 @@ impl Translator {
             // An MMR access ends a translated block (`ST_EXIT`), so this follows the instruction
             // that made it: the machine wants the quantum to end here (`Bus::yield_requested`).
             if n > 0 && std::mem::take(&mut self.interp.mmr_seen) && bus.yield_requested() {
-                return (n, Exit::Budget);
+                if !self.next_run(bus, n) {
+                    return (n, Exit::Budget);
+                }
+                (soft, hard) = (self.turns.end, self.turns.end + over);
+                self.ctx.soft = soft;
+                self.interp.poll(bus);
+                stop = false;
+                prev = 0;
+                self.wl.retried = false;
             }
             self.interp.sync_mode();
             let pending = if self.interp.flat {
@@ -2843,14 +2892,17 @@ impl Translator {
             let pc = self.interp.regs.pc;
             if self.interp.trapped(pc) {
                 if self.serves {
-                    match self.serve_trap(bus, pc, n, soft) {
+                    match self.serve_trap(bus, pc, &mut n, soft) {
                         Served::On => {
                             // The run goes on as a fresh run would start: its poll, no MMR
                             // access seen, the last instruction no stop point (the turn-end
-                            // rule looks only past `soft`, which `serve_trap` ruled out).
-                            self.interp.poll(bus);
+                            // rule looks only past `soft`). Past `soft`, by the cycles that the
+                            // service took, the turn ends here.
+                            stop = n >= soft;
+                            if !stop {
+                                self.interp.poll(bus);
+                            }
                             self.interp.mmr_seen = false;
-                            stop = false;
                             prev = 0;
                             continue;
                         }
@@ -3341,7 +3393,9 @@ impl Cpu for Translator {
             return self.run(bus, budget);
         }
         self.turns = *turns;
+        self.ctx.from_stop = u64::from(turns.from_stop);
         let r = self.run(bus, budget);
+        self.ctx.from_stop = 0;
         *turns = std::mem::take(&mut self.turns);
         r
     }
@@ -3539,6 +3593,18 @@ impl Cpu for Translator {
 
 /// Read-only figures for the window's translator monitor (`docs/frontend.md`, "Translator").
 impl Translator {
+    /// One bit for each 4 KiB page of the guest that holds translated code, the lowest page in
+    /// bit 0 of the first word. The words stay where they are as long as the core lives.
+    pub fn code_page_bits(&self) -> *const u64 {
+        self.code_pages.as_ptr()
+    }
+
+    /// Where the running turn of the run in progress ends, in cycles from the run's start. The
+    /// word stays where it is as long as the core lives.
+    pub fn turn_end_word(&self) -> *const u64 {
+        &raw const self.ctx.soft
+    }
+
     /// Bytes of host machine code emitted since creation (blocks compiled or loaded from the
     /// code cache).
     pub fn code_bytes(&self) -> usize {
@@ -3559,23 +3625,6 @@ fn step_hole(t: &Traps) -> Option<u32> {
         a = a.max(e);
     }
     Some(a)
-}
-
-/// A plan whose only effect the dispatcher acts on is on the pending test's inputs (IMASK,
-/// IPEND[4], ILAT): CLI, STI, the RETI push and pop, RAISE. The pinned tier tests pending
-/// events inline after them with the levels' plain priority, so with self-nesting modelled
-/// such a block stays on Cranelift, whose test then always leaves for the dispatcher.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn pending_input(p: &plan::Plan) -> bool {
-    use plan::{Plan, SysReg};
-    matches!(
-        p,
-        Plan::Cli { .. }
-            | Plan::Sti { .. }
-            | Plan::PushSys { r: SysReg::Reti }
-            | Plan::PopSys { r: SysReg::Reti }
-            | Plan::Raise { .. }
-    )
 }
 
 #[cfg(test)]

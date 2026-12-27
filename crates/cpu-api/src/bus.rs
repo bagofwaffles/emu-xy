@@ -242,6 +242,15 @@ pub trait Bus {
         true
     }
 
+    /// A run of turns with [`crate::Turns::from_stop`] ends at `pc`, `n` cycles after its start:
+    /// its cycles are used up, or an access has asked for the end; the bus has been told of all of
+    /// them. A machine that can do what it does between two runs right here, without a call of the
+    /// core, does it, puts the next run into `turns` (its `end` more than `n`, from the same start)
+    /// and answers true: the core goes on as in a new run. By default the run ends.
+    fn next_run(&mut self, _pc: u32, _n: u64, _turns: &mut crate::Turns) -> bool {
+        false
+    }
+
     /// A load performed by a functional model of hardware (the boot ROM's model, `crates/rom`)
     /// rather than by an instruction: dispatched exactly like [`Bus::read`] (devices see it and may
     /// act on it) but not reported to the MMR trace hook. The trace shows what such a model did

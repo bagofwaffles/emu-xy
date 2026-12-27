@@ -88,6 +88,7 @@ fn hooks_observe_without_changing_the_run() {
     let (i, bl, me, mm) = (insns.clone(), blocks.clone(), mems.clone(), mmrs.clone());
     b.set_hooks(Hooks {
         insn: Some(Box::new(move |_| i.set(i.get() + 1))),
+        step: None,
         block: Some(Box::new(move |_| bl.set(bl.get() + 1))),
         mem: Some(Box::new(move |_| me.set(me.get() + 1))),
         mmr: Some(Box::new(move |_| mm.set(mm.get() + 1))),

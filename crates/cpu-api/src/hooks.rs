@@ -55,11 +55,17 @@ pub type MemHook = Box<dyn FnMut(&MemAccess)>;
 /// A hook taking a sequence of addresses and a repetition count ([`Hooks::func_entry_repeat`]).
 pub type RepeatHook = Box<dyn FnMut(&[u32], u64)>;
 
+/// A hook taking the registers and the cycles of the run that [`crate::Bus::elapse`] has not
+/// been told of yet.
+pub type RegsHook = Box<dyn FnMut(&crate::Regs, u64)>;
+
 /// Hooks a core (or the bus, for `mmr`) calls. All optional; absent hooks cost nothing.
 #[derive(Default)]
 pub struct Hooks {
     /// Before each instruction, with its address.
     pub insn: Option<PcHook>,
+    /// Before each instruction, with the registers as it finds them.
+    pub step: Option<RegsHook>,
     /// At the start of each basic block, with its address. A core without a block notion (an
     /// interpreter) calls it at every branch target.
     pub block: Option<PcHook>,
@@ -93,6 +99,7 @@ impl std::fmt::Debug for Hooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hooks")
             .field("insn", &self.insn.is_some())
+            .field("step", &self.step.is_some())
             .field("block", &self.block.is_some())
             .field("mem", &self.mem.is_some())
             .field("mmr", &self.mmr.is_some())

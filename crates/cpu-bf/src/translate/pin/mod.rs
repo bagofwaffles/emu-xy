@@ -120,6 +120,9 @@ pub struct BlockIn<'a> {
     pub func_entry: bool,
     /// The flat-memory mode (oracle fixtures): CYCLES does not count.
     pub flat: bool,
+    /// Self-nesting is modelled: a latched interrupt of the level in service counts as pending
+    /// in the inline test, and the dispatcher decides with SYSCFG.SNEN.
+    pub self_nest: bool,
     /// The last instruction's static successor when the `Rom` trap slot holds it (a call of a
     /// ROM routine): the fast form serves it in the run ([`p_rom`]) instead of leaving.
     pub rom: Option<u32>,
@@ -140,7 +143,7 @@ struct Compiled {
     precise: u64,
     /// What the precise form is compiled from besides the decode and the plans: `BlockIn`'s
     /// flags as they were for the fast form.
-    shape: (bool, bool, bool, bool, bool, Option<u32>),
+    shape: (bool, bool, bool, bool, bool, bool, Option<u32>),
     /// The timed translator's costs the fast form was compiled with (for the precise form).
     charge: Option<crate::timing::Timeline>,
     /// Branch sites in this block's code aimed at another block's entry, with the stub each
@@ -658,10 +661,11 @@ impl PinTier {
         // x7 = UNIT * (soft - n - 1) + the ticks and instructions: how far past the end, from 0.
         a.asr_imm(true, 2, BUD, unit);
         a.mvn_w(2, 2);
-        // A run ahead has turns of one cycle, and counts none that ran late.
-        a.mem_imm(Mem::LdrX, 3, 16, r(offset_of!(Ctx, ahead)));
+        // Turns that go on from where the last one stopped (a run ahead has such of one cycle):
+        // the turns left are cycles, and none that ran late is counted.
+        a.mem_imm(Mem::LdrX, 3, 16, r(offset_of!(Ctx, from_stop)));
         a.cb(false, true, 3, turns);
-        a.add_imm(true, 3, 2, 1);
+        a.add(true, 3, 2, 17);
         a.sub(true, 1, 1, 3);
         a.tb(true, 1, 63, none);
         a.addsub_sh(true, false, false, BUD, BUD, 3, Sh::Lsl, unit);
@@ -854,7 +858,15 @@ impl PinTier {
             start: b.start,
             fast: fast_at,
             precise: 0,
-            shape: (b.bottom, b.chain, b.table, b.func_entry, b.flat, b.rom),
+            shape: (
+                b.bottom,
+                b.chain,
+                b.table,
+                b.func_entry,
+                b.flat,
+                b.self_nest,
+                b.rom,
+            ),
             charge: b.charge.cloned(),
             sites: sites.clone(),
             counts: f.counts,
@@ -928,7 +940,7 @@ impl PinTier {
         }
         let c = self.blocks.get(id as usize)?.as_ref()?;
         let t0 = std::time::Instant::now();
-        let (bottom, chain, table, func_entry, flat, rom) = c.shape;
+        let (bottom, chain, table, func_entry, flat, self_nest, rom) = c.shape;
         let b = BlockIn {
             id,
             start: c.start,
@@ -939,6 +951,7 @@ impl PinTier {
             table,
             func_entry,
             flat,
+            self_nest,
             rom,
             pure: None,
             charge: c.charge.as_ref(),
@@ -1869,17 +1882,22 @@ unsafe fn turn_after_mmr(
     let after = c.budget - units;
     let n = c.run_n + (c.run_budget.div_euclid(UNIT) - after.div_euclid(UNIT)).max(0) as u64;
     let late = n.checked_sub(c.soft)?;
-    let used = late / c.turn_step + 1;
+    let from_stop = c.from_stop != 0;
+    let used = if from_stop {
+        late + c.turn_step
+    } else {
+        late / c.turn_step + 1
+    };
     if used > c.turns {
         return None;
     }
-    if !tr.ahead.on {
+    if !tr.ahead.on && !from_stop {
         c.turns_begun += 1;
         c.late[0] += u64::from(late > 0);
         c.late[1] += late;
         c.late[2] = c.late[2].max(late);
     }
-    let gone = used * c.turn_step;
+    let gone = if from_stop { used } else { used * c.turn_step };
     c.turns -= used;
     c.turns_used += used;
     c.soft += gone;
@@ -1955,7 +1973,7 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
     // SAFETY: as in `p_insn`.
     let (tr, bus) = unsafe { ((*ctx).tr.as_mut().unwrap(), &mut *(*ctx).bus) };
     // SAFETY: plain fields of the live context (the call-out thunk stored `budget`).
-    let (done, ccen, n, stop, soft, remaining) = unsafe {
+    let (done, ccen, mut n, stop, soft, mut remaining) = unsafe {
         (
             super::timed::cycles_done(&*ctx),
             (*ctx).ccen,
@@ -1998,10 +2016,18 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
         let c = tr.interp.regs.cycles64().wrapping_add(done);
         tr.interp.regs.set_cycles64(c);
     }
-    let served = tr.serve_trap(bus, pc, n, soft);
+    let at = n;
+    let served = tr.serve_trap(bus, pc, &mut n, soft);
+    // The cycles that the service took come off the budget, as those of code do.
+    let took = (n - at) as i64;
     if count {
-        let c = tr.interp.regs.cycles64().wrapping_sub(done);
+        let c = tr.interp.regs.cycles64().wrapping_sub(done + took as u64);
         tr.interp.regs.set_cycles64(c);
+    }
+    // SAFETY: as in `after` below.
+    unsafe {
+        remaining -= took * (*ctx).unit;
+        (*ctx).budget = remaining;
     }
     match served {
         Served::On => {}
@@ -2010,8 +2036,16 @@ pub unsafe extern "C" fn p_rom(ctx: *mut Ctx, pc: u64) -> u64 {
     }
     // `Served::On`: the run goes on as a fresh run would start (its poll, no MMR access seen),
     // and the loop's next iteration up to its entry into the block at the new pc.
-    tr.interp.poll(bus);
     tr.interp.mmr_seen = false;
+    if n >= soft {
+        // The service took the rest of the turn: its end, as after a stop point, for the
+        // dispatcher.
+        tr.interp.turn_end = true;
+        // SAFETY: as in `after` below.
+        unsafe { (*ctx).stop = 0 };
+        return PL_LEAVE | EXIT_OK as u64;
+    }
+    tr.interp.poll(bus);
     // SAFETY: plain fields of the live context.
     unsafe {
         // The turns lent at the entry, looked at again as `lend_turns` would.

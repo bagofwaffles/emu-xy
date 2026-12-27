@@ -34,7 +34,9 @@ pub mod watch;
 pub use bus::{Bus, BusFault, IrqLines, MmrWord, RamWindow, Width};
 pub use dcache::{CachedBus, DcacheAnswer, DcacheMode, DcacheModes, DcacheOp};
 pub use exc::{ExcCause, Exception};
-pub use hooks::{AccessKind, Hooks, MemAccess, MemHook, MmrEvent, MmrHook, PcHook, RepeatHook};
+pub use hooks::{
+    AccessKind, Hooks, MemAccess, MemHook, MmrEvent, MmrHook, PcHook, RegsHook, RepeatHook,
+};
 pub use irq::Ivg;
 pub use regs::Regs;
 pub use step::{OwnRam, StepAction, StepController, StepInfo, StepKind};
@@ -102,7 +104,11 @@ pub struct Turns {
     /// From one turn's end to the next one's: the core's cycles, and ns.
     pub step: u64,
     pub step_ns: u64,
-    /// The turns that may still follow the running one.
+    /// Each turn ends `step` cycles after the place where the one before it has stopped, not after
+    /// its end: a machine whose clock goes on from there.
+    pub from_stop: bool,
+    /// The turns that may still follow the running one; with [`Self::from_stop`] the cycles by
+    /// which the last turn may end later than the running one.
     pub left: u64,
     /// Where the running turn ends (its cycle budget), in cycles from the start of the run.
     pub end: u64,
@@ -123,7 +129,11 @@ impl Turns {
     /// `false`, and nothing changed, when there is none: the run ends.
     pub fn next(&mut self, n: u64) -> bool {
         let late = n.saturating_sub(self.end);
-        let used = late.checked_div(self.step).map_or(u64::MAX, |k| k + 1);
+        let used = if self.from_stop {
+            late + self.step
+        } else {
+            late.checked_div(self.step).map_or(u64::MAX, |k| k + 1)
+        };
         if used > self.left {
             return false;
         }
@@ -134,10 +144,14 @@ impl Turns {
         true
     }
 
-    /// Go on by `used` turns, `begun` of which ran or run now.
+    /// Go on by `used` turns (cycles with [`Self::from_stop`]), `begun` of which ran or run now.
     pub fn advance(&mut self, used: u64, begun: u64) {
         self.left -= used;
-        self.end += used * self.step;
+        self.end += if self.from_stop {
+            used
+        } else {
+            used * self.step
+        };
         self.start_ns += used * self.step_ns;
         self.begun += begun;
     }

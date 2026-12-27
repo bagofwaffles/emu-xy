@@ -1738,8 +1738,9 @@ impl E<'_> {
     /// Branch to `yes` when an event is pending, as `Cec::pending` decides it at the
     /// dispatcher (`emit::Emitter::pending_event`): the lowest set bit of
     /// `ILAT & (IMASK | ALWAYS_ENABLED) & 0xffff` is below the lowest active level of
-    /// `IPEND & !DISABLE`, and is not an interrupt held by IPEND[4]. No host flags; clobbers
-    /// w0-w2, T0, T1.
+    /// `IPEND & !DISABLE`, and is not an interrupt held by IPEND[4]. With self-nesting modelled
+    /// it may also be that level: the dispatcher knows whether SYSCFG.SNEN is set. No host
+    /// flags; clobbers w0-w2, T0, T1.
     fn pending_event(&mut self, yes: Label) {
         use crate::interp::cec::{ALWAYS_ENABLED, DISABLE, LEVEL_IVHW};
         let ld = |e: &mut Self, r: R, f: usize| e.a.mem_imm(Mem::LdrW, r, REGS, off(f));
@@ -1750,6 +1751,10 @@ impl E<'_> {
         debug_assert!(ok);
         self.a.and(false, 0, 0, 1);
         self.a.logic_imm(false, 0, 0, 0, 0xffff);
+        let no = self.a.label();
+        if self.b.self_nest {
+            self.a.cb(false, false, 0, no);
+        }
         self.a.rbit(false, T0, 0);
         self.a.clz(false, T0, T0);
         // `!DISABLE & 0xffff` is no bitmask immediate.
@@ -1757,9 +1762,11 @@ impl E<'_> {
         self.a.and(false, 1, 2, 1);
         self.a.rbit(false, T1, 1);
         self.a.clz(false, T1, T1);
-        let no = self.a.label();
-        // level < active level, else not pending.
+        // level < active level (or not above it, self-nesting), else not pending.
         self.a.sub(false, T1, T0, T1);
+        if self.b.self_nest {
+            self.a.sub_imm(false, T1, T1, 1);
+        }
         self.a.tb(false, T1, 31, no);
         // An interrupt (level >= IVHW) held by IPEND[4] is not pending.
         self.a.sub_imm(false, T1, T0, u32::from(LEVEL_IVHW));

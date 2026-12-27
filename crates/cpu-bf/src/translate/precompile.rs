@@ -629,6 +629,7 @@ impl Translator {
                     table: s.table,
                     func_entry: s.func_entry,
                     flat: self.interp.flat,
+                    self_nest: self.interp.strict.self_nest,
                     rom: None,
                     pure: None,
                     charge: job.charge.as_ref(),

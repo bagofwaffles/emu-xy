@@ -136,6 +136,8 @@ pub struct Interp {
     /// union is a single range, which the envelope then is; `trap_free` per slot, whether it
     /// holds nothing (asked at every dispatch of the translator).
     traps: [Traps; 3],
+    /// The trapped address that the next instruction there may run at ([`Interp::pass_trap`]).
+    pass: Option<u32>,
     trap_free: [bool; 3],
     trap_lo: u32,
     trap_len: u32,
@@ -145,6 +147,8 @@ pub struct Interp {
     pub(crate) insns: u64,
     /// The last exception registered (diagnostics; not architectural state).
     pub(crate) last_exc: Option<Exception>,
+    /// How many were registered (diagnostics).
+    raised: u32,
     /// Flat-memory mode for the oracle fixtures (`docs/fixtures.md`, `oracle::cpu`): every
     /// address is plain memory (no core MMR serving, no CPLB or mode checks), no event is
     /// delivered, an exception ends the step as a fault, `IDLE` and `EMUEXCPT` complete as
@@ -224,6 +228,11 @@ impl Interp {
         self.traps.iter().any(|t| t.contains(pc))
     }
 
+    /// Run the instruction at `pc` once although it traps, when the core comes to it.
+    pub(crate) fn pass_trap(&mut self, pc: u32) {
+        self.pass = Some(pc);
+    }
+
     /// Replace `slot`'s traps and recompute the envelope; the ranges and addresses added.
     pub(crate) fn replace_traps(&mut self, slot: TrapSlot, traps: Traps) -> Vec<(u32, u32)> {
         let added = traps.added_since(&self.traps[slot.index()]);
@@ -281,6 +290,7 @@ impl Interp {
             excl: None,
             hooks: Hooks::none(),
             traps: [Traps::EMPTY, Traps::EMPTY, Traps::EMPTY],
+            pass: None,
             trap_free: [true; 3],
             trap_lo: 0,
             trap_len: 0,
@@ -288,6 +298,7 @@ impl Interp {
             cache: vec![None; CACHE_SIZE],
             insns: 0,
             last_exc: None,
+            raised: 0,
             flat: false,
             strict: Strict::default(),
             timing: None,
@@ -309,6 +320,48 @@ impl Interp {
             watch_hit: None,
             watch_stop: false,
         }
+    }
+
+    /// Run on after a halt or a fault: the core forgets that it stopped, and an exception that
+    /// was registered but not delivered.
+    pub fn clear_stop(&mut self) {
+        self.stopped = None;
+        self.exc_pending = false;
+        self.regs.ilat &= !(1 << cec::LEVEL_EVX);
+    }
+
+    /// How many exceptions the core has registered.
+    pub fn exceptions(&self) -> u32 {
+        self.raised
+    }
+
+    /// Where [`Self::exceptions`] is, for a bus that ends a run of turns after one.
+    pub fn exceptions_word(&self) -> *const u32 {
+        &raw const self.raised
+    }
+
+    /// Leave IDLE without an event.
+    pub fn wake(&mut self) {
+        self.idle = false;
+    }
+
+    /// The core register at `addr` that this core serves itself (events, masks, CPLBs), read and
+    /// written as by an instruction; `None`, `false`: the bus has it.
+    pub fn core_register(&self, addr: u32) -> Option<u32> {
+        self.served(addr).then(|| self.core_mmr_read(addr))
+    }
+
+    pub fn set_core_register(&mut self, addr: u32, value: u32) -> bool {
+        let here = self.served(addr);
+        if here {
+            self.core_mmr_write(addr, value);
+        }
+        here
+    }
+
+    /// Where the pc of the last data access is kept: a bus looks here for who is asking.
+    pub fn access_pc(&self) -> *const u32 {
+        std::ptr::addr_of!(self.last_mem.0)
     }
 
     /// Select how cycles are counted. `Model` installs a timing model with the default
@@ -611,6 +664,7 @@ impl Interp {
     /// ends with `Exit::Fault` and the exception stays registered but undelivered.
     pub(crate) fn raise_exception(&mut self, exc: Exception) -> Option<Exit> {
         self.last_exc = Some(exc);
+        self.raised += 1;
         if self.regs.ipend & 0xf != 0 {
             self.regs.seqstat = (self.regs.seqstat & !0x3f) | 0x25;
             self.regs.retx = exc.pc;
@@ -1588,12 +1642,15 @@ impl Interp {
                     continue;
                 }
             }
-            if self.trapped(pc) {
+            if self.trapped(pc) && self.pass.take_if(|p| *p == pc).is_none() {
                 self.step_kind = StepKind::Other;
                 return (used(n, cyc), Exit::Breakpoint(pc));
             }
             if let Some(h) = self.hooks.insn.as_mut() {
                 h(pc);
+            }
+            if let Some(h) = self.hooks.step.as_mut() {
+                h(&self.regs, self.progress - self.reported);
             }
             // CYCLES counts the instruction before it executes, so a read sees its own cycle
             // and a write is the value the next instruction sees (the convention

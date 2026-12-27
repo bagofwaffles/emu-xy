@@ -156,6 +156,10 @@ impl crate::Bus for CachedBus<'_> {
         self.bus.turns_over()
     }
 
+    fn next_run(&mut self, pc: u32, n: u64, turns: &mut crate::Turns) -> bool {
+        self.bus.next_run(pc, n, turns)
+    }
+
     fn read_untraced(&mut self, addr: u32, width: crate::Width) -> Result<u64, crate::BusFault> {
         self.bus.read_untraced(addr, width)
     }

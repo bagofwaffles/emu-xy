@@ -111,6 +111,7 @@ impl Translator {
         (self.ahead.end, self.ahead.count) = (None, 0);
         self.ahead.turns = turns.is_some();
         self.ctx.ahead = u64::from(turns.is_none());
+        self.ctx.from_stop = self.ctx.ahead;
         self.turns = turns.unwrap_or(Turns {
             step: 1,
             left: cycles - 1,
@@ -121,6 +122,7 @@ impl Translator {
         let (used, exit) = cpu_api::Cpu::run(self, bus, first);
         self.ahead.on = false;
         self.ctx.ahead = 0;
+        self.ctx.from_stop = 0;
         let turns = std::mem::take(&mut self.turns);
         let stop = self.ahead.end.take().unwrap_or(turns.end - 1);
         let marks = &self.ahead.marks[..self.ahead.marks_to(stop)];

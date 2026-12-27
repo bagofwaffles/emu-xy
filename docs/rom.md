@@ -216,7 +216,8 @@ without them:
 - `cpu_api::Cpu::set_pure_services(&mut self, Vec<(u32, PureService)>)` and
   `take_pure_calls(&mut self) -> u64`, by default nothing and 0
 - `cpu_api::Cpu::set_trap_service(&mut self, Option<TrapService>) -> bool`, default `false`
-  (`TrapService` and `ServiceOutcome` in `cpu_api::trap`).
+  (`TrapService` and `ServiceOutcome` in `cpu_api::trap`). `ServiceOutcome::Took(cycles)` is a
+  service that takes time: the core counts the cycles as its own. The model here has none.
 - `cpu_api::Bus::read_untraced` and `write_untraced`, defaulting to the traced access, and
   `model_line(&str)`, defaulting to a no-op. `bus::SystemBus` implements all three: MMR
   dispatch without the hook call, and the line through the hook.

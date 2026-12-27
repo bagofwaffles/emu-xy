@@ -71,7 +71,8 @@ pub trait Cpu {
 - Exceptions: `Exception { cause: ExcCause, pc, addr }`; `ExcCause` has the PRM's `EXCAUSE`
   codes (Tables 4-12/4-13) and `code()`/`from_code()`. `BusFault::excause(fetch)` is the suggested
   cause for a bus fault.
-- Hooks (`Hooks`): `insn(pc)`, `block(pc)`, `mem(&MemAccess)` (non-MMR accesses), `mmr(&MmrEvent)`
+- Hooks (`Hooks`): `insn(pc)`, `step(&Regs, cycles)` (before each instruction, with the cycles
+  the bus has not been told of), `block(pc)`, `mem(&MemAccess)` (non-MMR accesses), `mmr(&MmrEvent)`
   (normally installed on the bus instead), `func_entry(pc)`, and optionally
   `func_entry_repeat(&[pc], k)`: the same as `func_entry` called for each address in order,
   `k` times over, for a consumer that can account a repeated sequence in fewer steps (the OS
@@ -352,6 +353,11 @@ it. The guest cannot tell: the turns are the same turns, with the same ends.
   board looks at between quanta; the OS board's holds the bridge's changes, a burst pending and a
   reset asked for). The access's own turn is then the last of the run. The answer stands to the
   end of the run, and a core that enters code which cannot ask must ask before it does.
+- `Turns::from_stop` is for a machine whose clock goes on from where a turn stopped, not from its
+  end: each turn then ends `step` cycles after that place, and `left` counts cycles. Where such a
+  run would end, the core asks `Bus::next_run`: a machine that can do there what it does between
+  two runs does it, puts the next run into the `Turns` and answers true, and the core goes on
+  without being left. No board of this crate's machine uses either.
 - The waiting cores' turns up to there are passed at once (`Cpu::skip_parked`), and the quantum the
   run ended in goes on as an ordinary one: their turns in it, the clock, the events.
 - The caller allows none (`0`, the default) that it would do something between: the OS board gives

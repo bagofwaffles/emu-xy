@@ -33,6 +33,10 @@ pub enum ServiceOutcome {
     /// Served: the registers (the pc included) and memory are as the trap's owner would have
     /// left them after its own service of the breakpoint, and the core runs on.
     Continue,
+    /// Served as with `Continue`, and it took so many cycles, which the bus has not been told of:
+    /// the core counts them as its own and runs on as a new run would after them. A run whose
+    /// cycles they use up has its next turn, or ends at the budget.
+    Took(u64),
     /// Served, and the owner's service would have ended the run with `Exit::Breakpoint` at the
     /// address (the owner learns why from its own state); the core stops so.
     Stopped,
