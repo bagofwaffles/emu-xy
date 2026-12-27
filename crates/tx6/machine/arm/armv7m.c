@@ -342,13 +342,6 @@ pending_best (armcpu_t *c)
 #define EXC_CYCLES 12
 
 static void
-push32 (armcpu_t *c, uint32_t v)
-{
-  c->SP -= 4;
-  wr (c, c->SP, v, 4);
-}
-
-static void
 exc_enter (armcpu_t *c, int exc)
 {
   uint32_t ret_addr = c->PC;
@@ -1652,7 +1645,7 @@ exec32 (armcpu_t *c, uint32_t hw1, uint32_t hw2, uint32_t pc)
             /* SXTH/UXTH/SXTB/UXTB (+ A variants with rn != 15) */
             int rot = (hw2 >> 4) & 3;
             uint32_t v = r[rm];
-            v = (v >> (rot * 8)) | (v << (32 - rot * 8));
+            v = (v >> (rot * 8)) | (v << (-rot * 8 & 31));
             switch ((hw1 >> 4) & 7)
               {
               case 0: v = sext (v, 16); break;
@@ -1939,8 +1932,7 @@ coproc:
         if ((hw1 & 0xff00) == 0xee00 && !(hw2 & 0x10))
           {
             /* data processing, single precision */
-            int opc1 = (hw1 >> 4) & 0xf;   /* bits 23:20 (D at 22) */
-            int o1 = ((hw1 >> 7) & 1) << 2 | ((hw1 >> 4) & 3);   /* opc1[3],opc1[1:0] -> {bit23, bits21:20} */
+            int o1 = ((hw1 >> 7) & 1) << 2 | ((hw1 >> 4) & 3);   /* bits 23, 21 and 20 */
             int opc3 = (hw2 >> 6) & 3;
             float a = f32 (c->s[sn]), b = f32 (c->s[sm]);
             float res_f;

@@ -53,6 +53,19 @@ fn a_small_program_runs() {
     assert!(n.abs_diff(RATE as usize / 10) <= 1, "{n} frames in 100 ms");
     assert!(frames[..n].iter().flatten().all(|s| *s == 0.0));
 
+    // an action that lacks something is refused, not done
+    assert!(unit.act("usb audio play tone 440 -20"));
+    for bad in [
+        "usb audio play tone",
+        "knob 4.1 0",
+        "tone 7 1000 0",
+        "wave 1",
+        "",
+        "\0",
+    ] {
+        assert!(!unit.act(bad), "{bad:?}");
+    }
+
     let load = unit.load();
     assert!(load.busy < load.idle, "{load:?}: the program only waits");
     let hands = unit.hands();

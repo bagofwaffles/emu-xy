@@ -336,7 +336,7 @@ usb_audio_check (int argc, char **argv)
   if (!strcmp (argv[0], "clock"))
     return argc == 2;
   if (!strcmp (argv[0], "play"))
-    return argc == 2 || (argc == 4 && !strcmp (argv[1], "tone"));
+    return argc == (argc > 1 && !strcmp (argv[1], "tone") ? 4 : 2);
   if (!strcmp (argv[0], "record"))
     return argc == 2;
   return argc == 1 && !strcmp (argv[0], "say");
