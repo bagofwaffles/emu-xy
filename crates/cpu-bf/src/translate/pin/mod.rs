@@ -1624,6 +1624,9 @@ pub unsafe extern "C" fn p_mac(ctx: *mut Ctx, w: u64, kind: u64) -> u64 {
         _ => return 0,
     };
     let w = w as u32;
+    if let Some(h) = tr.pin.as_mut().and_then(|p| p.hist.as_mut()) {
+        *h.entry(format!("mac {kind:?} {w:#010x}")).or_insert(0) += 1;
+    }
     let r = &mut tr.interp.regs;
     let (src0, src1) = (r.r[((w >> 3) & 7) as usize], r.r[(w & 7) as usize]);
     let (a0, a1) = (r.a0, r.a1);

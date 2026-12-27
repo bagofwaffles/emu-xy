@@ -176,15 +176,19 @@ fn flags_of(p: &Plan) -> Option<(u8, u8)> {
         | Plan::PopSys { r: SysReg::Reti }
         | Plan::AccZero { .. }
         | Plan::AccMov { .. }
+        | Plan::AccSet { .. }
         | Plan::AqFromCc { .. }
         | Plan::RdCycles { .. }
         | Plan::Rti
         | Plan::Raise { .. }
         | Plan::Idle => (0, 0),
-        Plan::MinMax16V { .. } | Plan::ShiftBy { .. } | Plan::AShift16Imm { .. } => {
-            (FN | FZ | FV, 0)
-        }
-        Plan::AddSubVec16 { .. } => (FALL, 0),
+        Plan::MinMax16V { .. }
+        | Plan::Abs16V { .. }
+        | Plan::ShiftBy { .. }
+        | Plan::AShift16Imm { .. }
+        | Plan::AShift16By { .. }
+        | Plan::AShift16VImm { .. } => (FN | FZ | FV, 0),
+        Plan::AddSubVec16 { .. } | Plan::Neg16V { .. } | Plan::AddSub32Dual { .. } => (FALL, 0),
         Plan::Extract { .. } => (FALL, 0),
         // Through `p_mac`: the interpreter's `apply_mac` on `Regs`, ASTAT as a word.
         Plan::Mac { .. } | Plan::Mult32 { .. } if mac_callout(p) => (FALL, FALL),
@@ -256,7 +260,8 @@ fn mac16_writes(w: u32) -> bool {
 /// The 16-bit MAC forms taken, in the default mode with no (M) option: a dual-or-single MAC
 /// (`Trad`) with 32-bit register results (P set), or one that writes no register at all (the
 /// accumulator-only form, MMOD0's default row, which assemblers encode with P clear: with W0
-/// and W1 clear, `apply_mac` reads neither P nor the destination field).
+/// and W1 clear, `apply_mac` reads neither P nor the destination field). The multiplies without an
+/// accumulator also with results in halves (P clear, [`E::mult16_half`]).
 fn mac16_ok(w: u32, kind: u8) -> bool {
     let mmod = (w >> 21) & 15;
     let mm = (w >> 20) & 1;
@@ -267,7 +272,8 @@ fn mac16_ok(w: u32, kind: u8) -> bool {
     match kind {
         // At least one unit accumulates: a pure accumulator move also sets AZ/AN.
         1 => (base || acc_only) && mmod == 0 && ((w >> 16) & 3 != 3 || (w >> 11) & 3 != 3),
-        // Mult16: the default, FU and IS modes.
+        // Mult16: the default, FU and IS modes to words, the default and T modes to halves.
+        2 if p == 0 => mm == 0 && mac16_writes(w) && matches!(mmod, 0 | 2),
         2 => base && matches!(mmod, 0 | 4 | 8),
         _ => false,
     }
@@ -1113,6 +1119,58 @@ impl E<'_> {
         } else {
             self.a.tst(false, r, r);
         }
+    }
+
+    /// The flags of the halves of `r`: AZ either 0, AN either negative, V := `v`; AC0 kept, or with
+    /// `c_low` whether the low half is 0. Uses T0 and T1.
+    fn nz_halves(&mut self, r: R, v: bool, c_low: bool) {
+        let old = self.a.set_tag(cat::FLAGS);
+        self.a.lsr_imm(false, T0, r, 16);
+        self.a.clz(false, T0, T0);
+        self.a.ubfx(false, T1, r, 0, 16);
+        self.a.clz(false, T1, T1);
+        self.a.orr(false, T0, T0, T1);
+        self.a.lsr_imm(false, T0, T0, 5);
+        self.a.logic_imm(false, 0, T1, r, 0x8000_8000);
+        self.a.clz(false, T1, T1);
+        self.a.lsr_imm(false, T1, T1, 5);
+        self.a.logic_imm(false, 2, T1, T1, 1);
+        self.a.bfi(false, T0, T1, 1, 1);
+        // T0: Z in bit 0, N in bit 1.
+        self.a.mrs_nzcv(T1);
+        self.a.bfi(true, T1, T0, 30, 2);
+        if c_low {
+            self.a.ubfx(false, T0, r, 0, 16);
+            self.a.clz(false, T0, T0);
+            self.a.lsr_imm(false, T0, T0, 5);
+            self.a.bfi(true, T1, T0, 29, 1);
+        }
+        if v {
+            self.a.logic_imm(true, 1, T1, T1, N_V);
+        } else {
+            self.a.logic_imm(true, 0, T1, T1, !N_V);
+        }
+        self.a.msr_nzcv(T1);
+        self.a.set_tag(old);
+    }
+
+    /// The flags of the results `p` and `m`: AZ either 0, AN either negative, AC0 `c`, V := `v`.
+    /// Uses T0 and T1.
+    fn nz_words(&mut self, p: R, m: R, c: R, v: bool) {
+        let old = self.a.set_tag(cat::FLAGS);
+        self.a.orr(false, T0, p, m);
+        self.a.logic_imm(false, 0, T0, T0, N_N);
+        for r in [p, m] {
+            self.a.clz(false, T1, r);
+            self.a.lsr_imm(false, T1, T1, 5);
+            self.a.logic_sh(false, 1, false, T0, T0, T1, Sh::Lsl, 30);
+        }
+        self.a.bfi(false, T0, c, 29, 1);
+        if v {
+            self.a.logic_imm(false, 1, T0, T0, N_V);
+        }
+        self.a.msr_nzcv(T0);
+        self.a.set_tag(old);
     }
 
     /// V := 0 with N, Z, C kept (the hot path of an operation that defines V only).
@@ -3291,8 +3349,9 @@ impl E<'_> {
                 sub,
                 sat,
             } => {
-                let x = self.rd(a, LAZY)?;
-                let y = self.rd(b, LAZY)?;
+                // Few scratch registers: it sits in bundles with two accesses.
+                let x = self.rd(a, T0)?;
+                let y = self.rd(b, T1)?;
                 let r = self.alloc()?;
                 self.a.lsl_imm(false, T0, x, 16);
                 self.a.addsub_sh(false, sub, true, T0, T0, y, Sh::Lsl, 16);
@@ -3309,12 +3368,10 @@ impl E<'_> {
                     self.a.asr_imm(false, T0, T0, 31);
                     self.a.logic_imm(false, 2, T0, T0, 0x8000_0000);
                     self.a.logic_imm(false, 0, T0, T0, 0xffff_0000);
-                    self.a.mov_w(T1, T0);
                     // `cold_nzcv` uses T0 and T1: N and Z from a copy.
-                    let keep = self.alloc()?;
-                    self.a.mov_w(keep, T1);
-                    self.cold_nzcv(Some(keep), true, None, true);
-                    self.a.mov_w(T0, keep);
+                    self.a.mov_w(r, T0);
+                    self.cold_nzcv(Some(r), true, None, true);
+                    self.a.mov_w(T0, r);
                 }
                 self.set_vs();
                 self.a.b(back);
@@ -3437,6 +3494,116 @@ impl E<'_> {
                 self.a.cold(was);
                 fin!(dst, r);
             }
+            Plan::Abs16V { dst, a } => {
+                // Both halves at once: x ^ s + (s & 1) per half with s its sign, which no half
+                // carries out of (0 ^ 0 + 0, 0x8000 ^ 0xffff + 1).
+                let x = self.rd(a, LAZY)?;
+                self.a.lsr_imm(false, T0, x, 15);
+                self.a.logic_imm(false, 0, T0, T0, 0x0001_0001);
+                self.a.lsl_imm(false, T1, T0, 16);
+                self.a.sub(false, T1, T1, T0);
+                self.a.eor(false, T1, x, T1);
+                let r = res!(dst);
+                self.a.add(false, r, T1, T0);
+                // A half still negative was 0x8000: to 0x7fff.
+                let cold = self.a.label();
+                let back = self.a.label();
+                self.a.logic_imm(false, 0, T0, r, 0x8000_8000);
+                self.a.cb(true, false, T0, cold);
+                let flags = la & (FN | FZ | FV) != 0;
+                if flags {
+                    self.nz_halves(r, false, false);
+                }
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                self.a.addsub_sh(false, true, false, r, r, T0, Sh::Lsr, 15);
+                self.set_vs();
+                if flags {
+                    self.nz_halves(r, true, false);
+                }
+                self.a.b(back);
+                self.a.cold(was);
+                fin!(dst, r);
+            }
+            Plan::Neg16V { dst, a } => {
+                let x = self.rd(a, LAZY)?;
+                self.a.logic_imm(false, 0, T0, x, 0xffff_0000);
+                self.a.neg_w(T0, T0);
+                self.a.neg_w(T1, x);
+                self.a.bfi(false, T0, T1, 0, 16);
+                // Negative before and after: 0x8000, to 0x7fff.
+                self.a.and(false, T1, x, T0);
+                self.a.logic_imm(false, 0, T1, T1, 0x8000_8000);
+                let r = res!(dst);
+                self.a.mov_w(r, T0);
+                let cold = self.a.label();
+                let back = self.a.label();
+                self.a.cb(true, false, T1, cold);
+                if la != 0 {
+                    self.nz_halves(r, false, true);
+                }
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                self.a.addsub_sh(false, true, false, r, r, T1, Sh::Lsr, 15);
+                self.set_vs();
+                if la != 0 {
+                    self.nz_halves(r, true, true);
+                }
+                self.a.b(back);
+                self.a.cold(was);
+                fin!(dst, r);
+            }
+            Plan::AddSub32Dual {
+                sum,
+                diff,
+                a,
+                b,
+                sat,
+            } => {
+                let x = self.rd(a, LAZY)?;
+                let y = self.rd(b, LAZY)?;
+                let p = self.alloc()?;
+                let m = self.alloc()?;
+                let c = self.alloc()?;
+                let cold = self.a.label();
+                let back = self.a.label();
+                self.a.adds(false, p, x, y);
+                self.a.cset(c, Cond::Cs);
+                self.a.bcond(Cond::Vs, cold);
+                self.a.subs(false, m, x, y);
+                self.a.bcond(Cond::Vs, cold);
+                if la != 0 {
+                    self.nz_words(p, m, c, false);
+                }
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                for (r, minus) in [(p, false), (m, true)] {
+                    self.a.addsub_sh(false, minus, true, r, x, y, Sh::Lsl, 0);
+                    if sat {
+                        let fine = self.a.label();
+                        self.a.bcond(Cond::Vc, fine);
+                        self.a.asr_imm(false, r, r, 31);
+                        self.a.logic_imm(false, 2, r, r, 0x8000_0000);
+                        self.a.bind(fine);
+                    }
+                }
+                self.set_vs();
+                if la != 0 {
+                    self.nz_words(p, m, c, true);
+                }
+                self.a.b(back);
+                self.a.cold(was);
+                if deferred {
+                    out.push((sum, p));
+                    out.push((diff, m));
+                } else {
+                    self.wr(sum, p)?;
+                    self.wr(diff, m)?;
+                }
+            }
             Plan::Mult32 { dst, a, b, mmod } if matches!(mmod, 1 | 3 | 9) => {
                 let ro = |n: u8| Opnd::Reg(Loc::Off(rgo(offset_of!(Regs, r), n as usize)));
                 let x = self.rd(ro(a), ZR)?;
@@ -3501,6 +3668,10 @@ impl E<'_> {
                 let w = self.mac16(word, deferred, la)?;
                 out.extend(w);
             }
+            Plan::Mac { word, kind: 2 } if !mac_callout(&p) && (word >> 19) & 1 == 0 => {
+                let w = self.mult16_half(word, deferred, la)?;
+                out.extend(w);
+            }
             Plan::Mac { word, kind: 2 } if !mac_callout(&p) => {
                 let w = self.mult16(word, deferred, la)?;
                 out.extend(w);
@@ -3561,6 +3732,16 @@ impl E<'_> {
             Plan::AccMov { dst, src } => {
                 self.a.mem_imm(Mem::LdrX, T0, REGS, acc_off(src));
                 self.a.mem_imm(Mem::StrX, T0, REGS, acc_off(dst));
+            }
+            Plan::AccSet { acc, src, signed } => {
+                let v = self.rd(src, T0)?;
+                if signed {
+                    self.a.sbfx(true, T0, v, 0, 32);
+                    self.a.ubfx(true, T0, T0, 0, 40);
+                } else {
+                    self.a.ubfx(true, T0, v, 0, 32);
+                }
+                self.a.mem_imm(Mem::StrX, T0, REGS, acc_off(acc));
             }
             Plan::AccShift { acc, n } => {
                 // The image in T0, its bit 39 at bit 63 for the flags.
@@ -3755,6 +3936,113 @@ impl E<'_> {
                     self.wr(dst, r)?;
                 }
             }
+            Plan::AShift16VImm { dst, a, n, .. } if n <= 0 => {
+                let k = n.unsigned_abs();
+                let x = self.rd(a, LAZY)?;
+                self.a.sbfx(false, T1, x, k, 16 - k);
+                self.a.asr_imm(false, T0, x, k);
+                let r = res!(dst);
+                self.a.bfi(false, T0, T1, 0, 16);
+                self.a.mov_w(r, T0);
+                if la & (FN | FZ | FV) != 0 {
+                    self.nz_halves(r, false, false);
+                }
+                fin!(dst, r);
+            }
+            Plan::AShift16VImm { dst, a, n, sat } => {
+                let x = self.rd(a, LAZY)?;
+                // The saturation flag in x8's V bit, as in `mult16`.
+                self.a.logic_imm(true, 0, AST, AST, !(1u64 << B_VSAT));
+                // The low half first: `r` may be the register `x` is in.
+                let r = res!(dst);
+                for at in [0, 16] {
+                    // 16 bits shifted by at most 15: nothing is lost in 32.
+                    self.a.sbfx(false, T0, x, at, 16);
+                    self.a.lsl_imm(false, T0, T0, n as u32);
+                    self.a.sbfx(false, T1, T0, 0, 16);
+                    self.a.sub(false, T1, T0, T1);
+                    let cold = self.a.label();
+                    let back = self.a.label();
+                    self.a.cb(true, false, T1, cold);
+                    self.a.bind(back);
+                    self.a.bfi(false, r, T0, at, 16);
+                    let was = self.a.cold(true);
+                    self.a.bind(cold);
+                    if sat {
+                        self.a.asr_imm(false, T0, T0, 31);
+                        self.a.logic_imm(false, 2, T0, T0, 0x7fff);
+                    }
+                    self.a.logic_imm(true, 1, AST, AST, 1u64 << B_VSAT);
+                    self.a.b(back);
+                    self.a.cold(was);
+                }
+                let cold = self.a.label();
+                let back = self.a.label();
+                self.a.tb(true, AST, B_VSAT, cold);
+                let flags = la & (FN | FZ | FV) != 0;
+                if flags {
+                    self.nz_halves(r, false, false);
+                }
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                self.set_vs();
+                if flags {
+                    self.nz_halves(r, true, false);
+                }
+                self.a.b(back);
+                self.a.cold(was);
+                fin!(dst, r);
+            }
+            Plan::AShift16By { dst, a, n, sat } => {
+                // `shift::ashift16` by -32 to 31, in 64 bits: a left shift loses nothing there, so
+                // it overflows where the low half does not hold it.
+                let m = self.rd(n, T1)?;
+                self.a.sbfx(false, T1, m, 0, 6);
+                let x = self.rd(a, T0)?;
+                self.a.sbfx(true, T0, x, 0, 16);
+                let r = self.alloc()?;
+                let ovf = self.alloc()?;
+                let right = self.a.label();
+                let done = self.a.label();
+                self.a.tb(true, T1, 31, right);
+                self.a.shiftv(true, 0, T0, T0, T1);
+                self.a.sbfx(true, ovf, T0, 0, 16);
+                self.a.sub(true, ovf, T0, ovf);
+                self.a.b(done);
+                self.a.bind(right);
+                self.a.neg_w(T1, T1);
+                self.a.shiftv(true, 2, T0, T0, T1);
+                self.a.mov_x(ovf, ZR);
+                self.a.bind(done);
+                self.a.ubfx(false, r, T0, 0, 16);
+                let cold = self.a.label();
+                let back = self.a.label();
+                self.a.cb(true, true, ovf, cold);
+                if la & (FN | FZ | FV) != 0 {
+                    self.a.lsl_imm(false, T1, r, 16);
+                    self.nz_v0(T1, la, None);
+                }
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(cold);
+                if sat {
+                    self.a.asr_imm(true, T0, T0, 63);
+                    self.mov_k(r, 0x7fff);
+                    self.a.sub(false, r, r, T0);
+                    self.a.ubfx(false, r, r, 0, 16);
+                }
+                self.a.lsl_imm(false, ovf, r, 16);
+                self.cold_nzcv(Some(ovf), true, None, true);
+                self.set_vs();
+                self.a.b(back);
+                self.a.cold(was);
+                if deferred {
+                    out.push((dst, r));
+                } else {
+                    self.wr(dst, r)?;
+                }
+            }
             Plan::AddSubVec16 {
                 dst,
                 a,
@@ -3861,24 +4149,7 @@ impl E<'_> {
                 self.a.ubfx(false, l, l, 0, 16);
                 self.a.logic_sh(false, 1, false, r, l, h, Sh::Lsl, 16);
                 if la & (FN | FZ | FV) != 0 {
-                    // AZ: either half zero; AN: either half negative; V cleared; AC0 kept.
-                    self.a.set_tag(cat::FLAGS);
-                    self.a.ubfx(false, T0, r, 16, 16);
-                    self.a.clz(false, T0, T0);
-                    self.a.clz(false, T1, l);
-                    self.a.orr(false, T0, T0, T1);
-                    self.a.lsr_imm(false, T0, T0, 5);
-                    self.a.logic_imm(false, 0, T1, r, 0x8000_8000);
-                    self.a.clz(false, T1, T1);
-                    self.a.lsr_imm(false, T1, T1, 5);
-                    self.a.logic_imm(false, 2, T1, T1, 1);
-                    self.a.bfi(false, T0, T1, 1, 1);
-                    // T0: Z in bit 0, N in bit 1.
-                    self.a.mrs_nzcv(T1);
-                    self.a.bfi(true, T1, T0, 30, 2);
-                    self.a.logic_imm(true, 0, T1, T1, !N_V);
-                    self.a.msr_nzcv(T1);
-                    self.a.set_tag(cat::OP);
+                    self.nz_halves(r, false, false);
                 }
                 fin!(dst, r);
             }
@@ -4429,6 +4700,84 @@ impl E<'_> {
         Some(out)
     }
 
+    /// A 16-bit multiply with its results in the halves of `dst` (`Mult16`, `apply_mac` with P
+    /// clear), in the default mode (rounded at bit 16 of the doubled product: to even at the exact
+    /// middle unless RND_MOD) or T (truncated): only 0x8000 squared saturates. AZ/AN untouched.
+    fn mult16_half(&mut self, w: u32, deferred: bool, la: u8) -> Option<Vec<(Opnd, R)>> {
+        use crate::interp::alu::RND_MOD;
+        let round = (w >> 21) & 15 == 0;
+        let on1 = (w >> 18) & 1 != 0;
+        let on0 = (w >> 13) & 1 != 0;
+        let ro = |n: u32| Loc::Off(rgo(offset_of!(Regs, r), (n & 7) as usize));
+        let dst = ro(w >> 6);
+        let src0 = self.rd(Opnd::Reg(ro(w >> 3)), ZR)?;
+        let src1 = self.rd(Opnd::Reg(ro(w)), ZR)?;
+        // The saturation flag in x8's V bit, as in `mult16`.
+        self.a.logic_imm(true, 0, AST, AST, !(1u64 << B_VSAT));
+        let mut out = Vec::new();
+        for (on, ha, hb, half) in [
+            (on1, (w >> 15) & 1, (w >> 14) & 1, Opnd::Hi(dst)),
+            (on0, (w >> 10) & 1, (w >> 9) & 1, Opnd::Lo(dst)),
+        ] {
+            if !on {
+                continue;
+            }
+            let r = self.alloc()?;
+            self.a.sbfx(false, T0, src0, 16 * ha, 16);
+            self.a.sbfx(false, T1, src1, 16 * hb, 16);
+            self.a.mul(false, r, T0, T1);
+            if round {
+                let tie = self.a.label();
+                let back = self.a.label();
+                // 0x4000 each: the half that rounds, and the exact middle.
+                self.a.ubfx(false, T1, r, 0, 15);
+                self.a.add_imm12(false, r, r, 4);
+                self.a.asr_imm(false, r, r, 15);
+                self.a.sub_imm12(false, T1, T1, 4);
+                self.a.cb(false, false, T1, tie);
+                self.a.bind(back);
+                let was = self.a.cold(true);
+                self.a.bind(tie);
+                self.a.tb(true, AST, RND_MOD.trailing_zeros(), back);
+                self.a.logic_imm(false, 0, r, r, 0xffff_fffe);
+                self.a.b(back);
+                self.a.cold(was);
+            } else {
+                self.a.asr_imm(false, r, r, 15);
+            }
+            let cold = self.a.label();
+            let back = self.a.label();
+            self.a.logic_imm(false, 2, T0, r, 0x8000);
+            self.a.cb(false, false, T0, cold);
+            self.a.bind(back);
+            let was = self.a.cold(true);
+            self.a.bind(cold);
+            self.mov_k(r, 0x7fff);
+            self.a.logic_imm(true, 1, AST, AST, 1u64 << B_VSAT);
+            self.a.b(back);
+            self.a.cold(was);
+            out.push((half, r));
+        }
+        let cold = self.a.label();
+        let back = self.a.label();
+        self.a.tb(true, AST, B_VSAT, cold);
+        self.v0_keep(la | FV);
+        self.a.bind(back);
+        let was = self.a.cold(true);
+        self.a.bind(cold);
+        self.cold_nzcv(None, true, None, true);
+        self.set_vs();
+        self.a.b(back);
+        self.a.cold(was);
+        // Written after both units have read the sources, one of which may be `dst`.
+        if !deferred {
+            for (o, r) in out.drain(..) {
+                self.wr(o, r)?;
+            }
+        }
+        Some(out)
+    }
+
     /// The 16-bit MAC of [`mac16_ok`] (`apply_mac`'s `Trad` rows with P set or no register
     /// written, the default mode): unit 1 then unit 0, each `acc op= (a.h * b.h) << 1`
     /// saturated to 40 bits (AVn, AVnS), the result of a writing unit extracted to a register
@@ -4587,6 +4936,7 @@ fn op_sets(p: &Plan) -> Option<(u64, u64)> {
         Plan::AccZero { n: 2 } => (0, rid(acc_off(0)) | rid(acc_off(1))),
         Plan::AccZero { n } => (0, rid(acc_off(n))),
         Plan::AccMov { dst, src } => (rid(acc_off(src)), rid(acc_off(dst))),
+        Plan::AccSet { acc, src, .. } => (r(src)?, rid(acc_off(acc))),
         Plan::AccShift { acc, .. } => (rid(acc_off(acc)), rid(acc_off(acc))),
         Plan::AccAdd => (rid(acc_off(0)) | rid(acc_off(1)), rid(acc_off(0))),
         Plan::RdCycles { dst, .. } => (half_reads(dst)?, w(dst)?),
@@ -4594,6 +4944,11 @@ fn op_sets(p: &Plan) -> Option<(u64, u64)> {
             (r(a)? | r(b)? | half_reads(dst)?, w(dst)?)
         }
         Plan::AShift16Imm { dst, a, .. } => (r(a)? | half_reads(dst)?, w(dst)?),
+        Plan::AShift16VImm { dst, a, .. } => (r(a)?, w(dst)?),
+        Plan::AShift16By { dst, a, n, .. } => (r(a)? | r(n)? | half_reads(dst)?, w(dst)?),
+        Plan::AddSub32Dual {
+            sum, diff, a, b, ..
+        } => (r(a)? | r(b)?, w(sum)? | w(diff)?),
         Plan::Extract { dst, a, pat, .. } => (r(a)? | r(pat)? | half_reads(dst)?, w(dst)?),
         Plan::ShiftBy { dst, a, n, .. } => (r(a)? | r(n)? | half_reads(dst)?, w(dst)?),
         Plan::Cli { dst } => (half_reads(dst)?, w(dst)?),
@@ -4614,6 +4969,8 @@ fn op_sets(p: &Plan) -> Option<(u64, u64)> {
         Plan::Not32 { dst, a }
         | Plan::Neg32 { dst, a, .. }
         | Plan::Abs32 { dst, a }
+        | Plan::Abs16V { dst, a }
+        | Plan::Neg16V { dst, a }
         | Plan::PtrShift { dst, a, .. }
         | Plan::ShiftImm { dst, a, .. }
         | Plan::LShift16Imm { dst, a, .. }
@@ -4637,6 +4994,10 @@ fn op_sets(p: &Plan) -> Option<(u64, u64)> {
             let s0 = ((word >> 3) & 7) as u8;
             let s1 = (word & 7) as u8;
             let d = ((word >> 6) & 7) as u8;
+            if mac16_writes(word) && (word >> 19) & 1 == 0 {
+                // Halves of `d`, whose other half stays.
+                return Some((rr(s0) | rr(s1) | rr(d), rr(d)));
+            }
             let mut wr = 0;
             if (word >> 18) & 1 != 0 {
                 wr |= rr(d + 1);

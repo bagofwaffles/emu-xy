@@ -245,15 +245,17 @@ impl Interp {
     }
 
     /// Write an operand: whole registers, halves and bytes of D registers and A0.W/A1.W.
-    fn wop(&mut self, rd: &Regs, o: Operand, v: u32) {
+    fn wop(&mut self, o: Operand, v: u32) {
         match o {
             Operand::Reg(r) => self.wreg(r, v),
+            // The other half as it is now, not as `rd` has it: another slot of the bundle may
+            // have written it (`R0.H = R0.L + R5.L || R0.L = W[P1++]`).
             Operand::Lo(r) => {
-                let cur = self.rreg(rd, r);
+                let cur = self.rreg(&self.regs, r);
                 self.wreg(r, (cur & 0xffff_0000) | (v & 0xffff));
             }
             Operand::Hi(r) => {
-                let cur = self.rreg(rd, r);
+                let cur = self.rreg(&self.regs, r);
                 self.wreg(r, (cur & 0xffff) | (v << 16));
             }
             Operand::Astat => self.regs.astat = v,
@@ -398,7 +400,7 @@ impl Interp {
                 } else {
                     r.value
                 };
-                self.wop(rd, o(0), u32::from(value));
+                self.wop(o(0), u32::from(value));
                 self.flag_zn16(value);
                 self.flag_ac0(r.carry);
                 self.flag_v(r.overflow);
@@ -406,7 +408,7 @@ impl Interp {
             Op::AddSubVec16 => self.exec_vec16(rd, pc, s),
             Op::AddImm => {
                 let r = add32(v(0), v(1));
-                self.wop(rd, o(0), r.value);
+                self.wop(o(0), r.value);
                 self.flag_zn32(r.value);
                 self.flag_ac0(r.carry);
                 self.flag_v(r.overflow);
@@ -425,7 +427,7 @@ impl Interp {
                 } else {
                     r.value
                 };
-                self.wop(rd, o(0), value);
+                self.wop(o(0), value);
                 self.flag_zn32(value);
                 self.flag_ac0(r.carry);
                 self.flag_v(r.overflow);
@@ -442,8 +444,8 @@ impl Interp {
                 } else {
                     (p.value, m.value)
                 };
-                self.wop(rd, o(0), pv);
-                self.wop(rd, o(3), mv);
+                self.wop(o(0), pv);
+                self.wop(o(3), mv);
                 self.flag_zn_any(&[pv, mv]);
                 self.flag_ac0(p.carry);
                 self.flag_v(p.overflow || m.overflow);
@@ -467,7 +469,7 @@ impl Interp {
                 } else {
                     r.value
                 };
-                self.wop(rd, o(0), value);
+                self.wop(o(0), value);
                 self.flag_zn32(value);
                 self.flag_ac0(r.carry);
                 self.flag_v(r.overflow);
@@ -479,13 +481,13 @@ impl Interp {
                 match o(0) {
                     Operand::Reg(_) => {
                         let (r, sv) = sat32(a);
-                        self.wop(rd, o(0), r);
+                        self.wop(o(0), r);
                         self.flag_zn32(r);
                         self.flag_v(sv);
                     }
                     d => {
                         let (r, sv) = mac::extract16(a, mac::MM_DEFAULT, self.biased());
-                        self.wop(rd, d, u32::from(r));
+                        self.wop(d, u32::from(r));
                         self.flag_zn16(r);
                         self.flag_v(sv);
                     }
@@ -533,8 +535,8 @@ impl Interp {
                 } else {
                     (sum as u32, diff as u32)
                 };
-                self.wop(rd, o(0), sv);
-                self.wop(rd, o(1), dv);
+                self.wop(o(0), sv);
+                self.wop(o(1), dv);
                 self.flag_zn_any(&[sv, dv]);
                 self.flag_ac0(
                     (((x as u64) & 0xff_ffff_ffff) + ((y as u64) & 0xff_ffff_ffff)) >> 40 != 0,
@@ -545,21 +547,21 @@ impl Interp {
             Op::AddSubShift => {
                 let n = if s.has(F::EndsShl2) { 2 } else { 1 };
                 let (r, ov) = sat32((i64::from(v(0) as i32) + i64::from(v(1) as i32)) << n);
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_v(ov);
             }
             // ---- bit operations (pp. 8-15 to 8-28) ----
             Op::ShiftOnes => {
                 let c = v(1).count_ones();
-                self.wop(rd, o(0), c);
+                self.wop(o(0), c);
             }
             Op::ShiftSignBits32 => {
                 let r = match o(1) {
                     Operand::Reg(_) => shift::signbits32(v(1)),
                     _ => shift::signbits16(lo(v(1))),
                 };
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
             }
             Op::ShiftSignBitsAcc => {
                 let n = if matches!(o(1), Operand::Acc(1)) {
@@ -568,12 +570,12 @@ impl Interp {
                     0
                 };
                 let r = shift::signbits40(Self::acc(rd, n));
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
             }
             Op::BitMux => {
                 let (x, y, a) = shift::bitmux(v(0), v(1), rd.a0, s.has(F::OptAsr));
-                self.wop(rd, o(0), x);
-                self.wop(rd, o(1), y);
+                self.wop(o(0), x);
+                self.wop(o(1), y);
                 self.regs.a0 = a;
             }
             Op::ShiftBitMod => {
@@ -586,7 +588,7 @@ impl Interp {
                 } else {
                     a ^ bit
                 };
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
@@ -597,14 +599,14 @@ impl Interp {
             }
             Op::ShiftDeposit => {
                 let r = shift::deposit(v(1), v(2), s.has(F::OptX));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
             }
             Op::ShiftExtract => {
                 let r = shift::extract(v(1), v(2), s.has(F::OptX));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
@@ -622,14 +624,14 @@ impl Interp {
                     }
                 };
                 let r = shift::pack(pick(hi(a), hi(b)), pick(lo(a), lo(b)));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn16_any(&[hi(r), lo(r)]);
                 self.flag_v(false);
             }
             Op::Max32 | Op::Min32 => {
                 let (a, b) = (v(1) as i32, v(2) as i32);
                 let r = if (a > b) == (s.op == Op::Max32) { a } else { b } as u32;
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_v(false);
             }
@@ -654,11 +656,11 @@ impl Interp {
                 let (h, l) = (sx16(hi(src)), sx16(lo(src)));
                 if test(h, sx16(lo(rd.a1 as u32))) {
                     self.set_acc(1, i64::from(h));
-                    self.wop(rd, o(0), p0);
+                    self.wop(o(0), p0);
                 }
                 if test(l, sx16(lo(rd.a0 as u32))) {
                     self.set_acc(0, i64::from(l));
-                    self.wop(rd, o(1), p0);
+                    self.wop(o(1), p0);
                 }
             }
             // ---- conversion (pp. 8-36 to 8-49) ----
@@ -668,14 +670,14 @@ impl Interp {
                 let (h, ho) = abs(hi(a));
                 let (l, l_o) = abs(lo(a));
                 let r = shift::pack(h, l);
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn16_any(&[h, l]);
                 self.set_bits(AN, 0);
                 self.flag_v(ho || l_o);
             }
             Op::Abs32 => {
                 let (r, ov) = sat32(i64::from(v(1) as i32).abs());
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.set_bits(AN, 0);
                 self.flag_v(ov);
@@ -706,7 +708,7 @@ impl Interp {
                 let (h, ho) = sat16(-i64::from(hi(a) as i16));
                 let (l, l_o) = sat16(-i64::from(lo(a) as i16));
                 let r = shift::pack(h, l);
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn16_any(&[h, l]);
                 self.flag_ac0(lo(a) == 0);
                 self.flag_v(ho || l_o);
@@ -716,7 +718,7 @@ impl Interp {
                 let exact = -i64::from(a as i32);
                 let (sv, ov) = sat32(exact);
                 let r = if sat() { sv } else { a.wrapping_neg() };
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_v(ov);
             }
@@ -750,7 +752,7 @@ impl Interp {
             }
             Op::Pass32Rnd16 => {
                 let (r, ov) = sat16(round_at(i128::from(v(1) as i32), 16, self.biased()) as i64);
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
                 self.flag_zn16(r);
                 self.flag_v(ov);
             }
@@ -780,14 +782,14 @@ impl Interp {
                 } else {
                     a ^ b
                 };
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
             }
             Op::Not32 => {
                 let r = !v(1);
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
@@ -812,7 +814,7 @@ impl Interp {
                     rd.a0
                 };
                 let r = ((x >> 32) as u8) as i8 as i32 as u32 & 0xffff;
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::MvDregBToDreg => {
                 let b = v(1) & 0xff;
@@ -821,7 +823,7 @@ impl Interp {
                 } else {
                     b
                 };
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
@@ -861,7 +863,7 @@ impl Interp {
                 } else {
                     u32::from(h)
                 };
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.flag_zn32(r);
                 self.flag_ac0(false);
                 self.flag_v(false);
@@ -890,19 +892,19 @@ impl Interp {
             }
             Op::MvRegToReg => {
                 let x = v(1);
-                self.wop(rd, o(0), x);
+                self.wop(o(0), x);
             }
             Op::MvRegToRegCond => {
                 let want = !s.has(F::StartsIfNot);
                 if self.cc(rd) == want {
                     let x = v(1);
-                    self.wop(rd, o(0), x);
+                    self.wop(o(0), x);
                 }
             }
             // ---- multiplication: the 16-bit integer form (p. 8-86) ----
             Op::MultInt => {
                 let r = v(0).wrapping_mul(v(1));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             // ---- pointer math (pp. 8-96 to 8-101) ----
             Op::DagAdd32 => {
@@ -922,19 +924,19 @@ impl Interp {
                     }
                     _ if s.has(F::HasMinusEq) => {
                         let r2 = v(0).wrapping_sub(v(1));
-                        self.wop(rd, o(0), r2);
+                        self.wop(o(0), r2);
                     }
                     _ if brev => {
                         let r2 = dag::brev_add(v(0), v(1));
-                        self.wop(rd, o(0), r2);
+                        self.wop(o(0), r2);
                     }
                     _ if s.has(F::HasSum12) => {
                         let r2 = v(1).wrapping_add(v(2));
-                        self.wop(rd, o(0), r2);
+                        self.wop(o(0), r2);
                     }
                     _ => {
                         let r2 = v(0).wrapping_add(v(1));
-                        self.wop(rd, o(0), r2);
+                        self.wop(o(0), r2);
                     }
                 }
             }
@@ -952,18 +954,18 @@ impl Interp {
                 }
                 _ => {
                     let r2 = v(0).wrapping_add(v(1));
-                    self.wop(rd, o(0), r2);
+                    self.wop(o(0), r2);
                 }
             },
             Op::DagAddSubShift => {
                 let n = if s.has(F::EndsShl2) { 2 } else { 1 };
                 let r2 = v(0).wrapping_add(v(1)) << n;
-                self.wop(rd, o(0), r2);
+                self.wop(o(0), r2);
             }
             Op::PtrOp => {
                 let n = if s.has(F::EndsShl2Paren) { 2 } else { 1 };
                 let r2 = v(1).wrapping_add(v(2) << n);
-                self.wop(rd, o(0), r2);
+                self.wop(o(0), r2);
             }
             Op::LShiftPtr => {
                 let x = v(1);
@@ -973,13 +975,13 @@ impl Interp {
                     "{0} = {1} >> 2" => x >> 2,
                     _ => x >> 1,
                 };
-                self.wop(rd, o(0), r2);
+                self.wop(o(0), r2);
             }
             // ---- rotate (pp. 8-101 to 8-103) ----
             Op::ShiftRot32 => {
                 let n = self.shift_amount(rd, pc, o(2));
                 let (r, c) = shift::rot32(v(1), n, self.cc(rd));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.set_cc(c);
             }
             Op::ShiftRotAcc => {
@@ -1103,7 +1105,7 @@ impl Interp {
             // ---- CC management (pp. 8-134 to 8-141) ----
             Op::CCToDreg => {
                 let c = self.cc(rd) != s.has(F::HasBang);
-                self.wop(rd, o(0), u32::from(c));
+                self.wop(o(0), u32::from(c));
             }
             Op::CCToStat16 => {
                 let c = self.cc(rd);
@@ -1117,7 +1119,7 @@ impl Interp {
                 } else {
                     c
                 };
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
             }
             Op::MvToCC => {
                 let c = if s.has(F::IsCcNotCc) {
@@ -1185,7 +1187,7 @@ impl Interp {
                     // 0 to 4 are enabled by its logic, not by stored bits.
                     // CLI saves the whole register (the corpus: usb/dcache_flush_range case 15,
                     // IMASK 0x8001f saved and restored).
-                    self.wop(rd, o(0), rd.imask);
+                    self.wop(o(0), rd.imask);
                     self.regs.imask = 0;
                 } else {
                     // STI stores the whole register (the PRM defines bits 15:5 and leaves the
@@ -1235,7 +1237,7 @@ impl Interp {
                 let sp = rd.sp;
                 let x = self.load(bus, pc, sp, Width::B4)? as u32;
                 self.regs.sp = sp.wrapping_add(4);
-                self.wop(rd, o(0), x);
+                self.wop(o(0), x);
             }
             Op::Push => {
                 let sp = rd.sp.wrapping_sub(4);
@@ -1260,7 +1262,7 @@ impl Interp {
                 }
                 if s.has(F::HasIncr) {
                     let r2 = a.wrapping_add(32);
-                    self.wop(rd, o(0), r2);
+                    self.wop(o(0), r2);
                 }
             }
             Op::Sync => {
@@ -1295,7 +1297,7 @@ impl Interp {
             }
             Op::LdImmToAxW | Op::LdImmToAxX | Op::LdImmToDregHL | Op::LdImmToReg => {
                 let x = v(1);
-                self.wop(rd, o(0), x);
+                self.wop(o(0), x);
             }
             // ---- loads and stores (pp. 8-169 to 8-203) ----
             Op::LdM08bitToDreg
@@ -1321,17 +1323,17 @@ impl Interp {
             // ---- pack (pp. 8-185 to 8-189) ----
             Op::BytePack => {
                 let r = video::bytepack(v(1), v(2));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::ByteUnPack => {
                 let (l, h) = self.pair(rd, o(2), s.has(F::OptParenR));
                 let (d_lo, d_hi) = video::byteunpack(video::bytes(l, h, rd.i[0]));
-                self.wop(rd, o(0), d_hi);
-                self.wop(rd, o(1), d_lo);
+                self.wop(o(0), d_hi);
+                self.wop(o(1), d_lo);
             }
             Op::Pack16Vec => {
                 let r = shift::pack(lo(v(1)), lo(v(2)));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             // ---- specialized compute (pp. 8-204 to 8-242) ----
             Op::ShiftExpAdj32 => {
@@ -1344,7 +1346,7 @@ impl Interp {
                     Operand::Reg(_) => shift::signbits32(x),
                     _ => shift::signbits16(lo(x)),
                 };
-                self.wop(rd, o(0), u32::from(shift::expadj(sb, thr)));
+                self.wop(o(0), u32::from(shift::expadj(sb, thr)));
             }
             Op::AddSubRnd12 | Op::AddSubRnd20 => {
                 let (a, b) = (i64::from(v(1) as i32), i64::from(v(2) as i32));
@@ -1355,7 +1357,7 @@ impl Interp {
                 };
                 let sum = if s.has(F::HasPlus) { a + b } else { a - b };
                 let (r, ov) = sat16(round_at(i128::from(sum), 16, true) as i64);
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
                 self.flag_zn16(r);
                 self.flag_v(ov);
             }
@@ -1364,7 +1366,7 @@ impl Interp {
                 let y = lo(v(1));
                 if s.has(F::StartsDivs) {
                     let aq = (d >> 31) ^ u32::from(y >> 15);
-                    self.wop(rd, o(0), (d << 1) | aq);
+                    self.wop(o(0), (d << 1) | aq);
                     self.set_bits(AQ, if aq != 0 { AQ } else { 0 });
                 } else {
                     let aq = rd.astat & AQ != 0;
@@ -1376,14 +1378,14 @@ impl Interp {
                     };
                     let aq_new = ((r >> 15) ^ (y >> 15)) & 1 != 0;
                     let nd = ((u32::from(r) << 16) | u32::from(lo(d))) << 1 | u32::from(!aq_new);
-                    self.wop(rd, o(0), nd);
+                    self.wop(o(0), nd);
                     self.set_bits(AQ, if aq_new { AQ } else { 0 });
                 }
             }
             Op::Bxor => {
                 let c = shift::parity40(rd.a0 & rd.a1) ^ self.cc(rd);
                 self.set_cc(c);
-                self.wop(rd, o(0), u32::from(c));
+                self.wop(o(0), u32::from(c));
             }
             Op::BxorShiftNf => {
                 let bit = shift::parity40(rd.a0 & rd.a1) ^ self.cc(rd);
@@ -1404,7 +1406,7 @@ impl Interp {
                     self.regs.a0 = a0;
                 }
                 self.set_cc(c);
-                self.wop(rd, o(0), u32::from(c));
+                self.wop(o(0), u32::from(c));
             }
             Op::AddClip => {
                 let (bl, bh) = self.pair(rd, o(2), false);
@@ -1412,7 +1414,7 @@ impl Interp {
                 let (al, ah) = self.pair(rd, o(1), false);
                 let halves = if s.has(F::OptParenR) { ah } else { al };
                 let r = video::byteop3p(halves, b, s.has(F::OptHi));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::AddSub4x8 => {
                 let (a, b) = self.video_sources(rd, o(2), o(3), s.has(F::OptParenR));
@@ -1421,8 +1423,8 @@ impl Interp {
                 } else {
                     video::byteop16m(a, b)
                 };
-                self.wop(rd, o(1), r0);
-                self.wop(rd, o(0), r1);
+                self.wop(o(1), r0);
+                self.wop(o(0), r1);
             }
             Op::ShiftAlign => {
                 let n = if s.has(F::HasAlign8) {
@@ -1433,7 +1435,7 @@ impl Interp {
                     24
                 };
                 let r = shift::align(v(1), v(2), n);
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::Avg4x8Vec => {
                 let (a, b) = self.video_sources(rd, o(1), o(2), s.has(F::OptCommaR));
@@ -1443,17 +1445,17 @@ impl Interp {
                     s.has(F::HasParenT),
                     s.has(F::HasRndh) || s.has(F::HasParenTh),
                 );
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::Avg8Vec => {
                 let (a, b) = self.video_sources(rd, o(1), o(2), s.has(F::OptLetterR));
                 let r = video::byteop1p(a, b, s.has(F::HasParenT));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
             }
             Op::AddAccHalf => {
                 let sum = |acc: u64| (sx16(lo(acc as u32)) + sx16(hi(acc as u32))) as u32;
-                self.wop(rd, o(0), sum(rd.a1));
-                self.wop(rd, o(1), sum(rd.a0));
+                self.wop(o(0), sum(rd.a1));
+                self.wop(o(1), sum(rd.a0));
             }
             Op::Sad8Vec => {
                 let (a, b) = self.video_sources(rd, o(0), o(1), s.has(F::OptParenR));
@@ -1463,20 +1465,17 @@ impl Interp {
             }
             Op::AddOnSign => {
                 let r = video::add_on_sign(lo(v(2)), lo(v(4)), lo(v(3)), lo(v(5)));
-                let cur = v(0) << 16 | v(1);
-                let _ = cur;
-                self.wop(rd, o(0), u32::from(r));
-                let rd2 = self.regs.clone();
-                self.wop(&rd2, o(1), u32::from(r));
+                self.wop(o(0), u32::from(r));
+                self.wop(o(1), u32::from(r));
             }
             Op::ShiftDualVitMax => {
                 let (r, a0) = shift::vit_max_dual(v(1), v(2), rd.a0, s.has(F::OptAsr));
-                self.wop(rd, o(0), r);
+                self.wop(o(0), r);
                 self.regs.a0 = a0;
             }
             Op::ShiftVitMax => {
                 let (r, a0) = shift::vit_max(v(1), rd.a0, s.has(F::OptAsr));
-                self.wop(rd, o(0), u32::from(r));
+                self.wop(o(0), u32::from(r));
                 self.regs.a0 = a0;
             }
             // MAC-syntax operations never arrive here (handled above); listed for completeness.
@@ -1609,7 +1608,7 @@ impl Interp {
             } else {
                 (shift::lshift32(x, -n), false)
             };
-            self.wop(rd, o(0), r);
+            self.wop(o(0), r);
             self.flag_zn32(r);
             self.flag_v(if arith { ov } else { false });
             return;
@@ -1625,7 +1624,7 @@ impl Interp {
         } else {
             (shift::lshift32(x, n), false)
         };
-        self.wop(rd, o(0), r);
+        self.wop(o(0), r);
         self.flag_zn32(r);
         self.flag_v(if arith { ov } else { false });
     }
@@ -1648,12 +1647,12 @@ impl Interp {
             let (h, ho) = one(hi(x));
             let (l, lo_o) = one(lo(x));
             let r = shift::pack(h, l);
-            self.wop(rd, o(0), r);
+            self.wop(o(0), r);
             self.flag_zn16_any(&[h, l]);
             self.flag_v(arith && (ho || lo_o));
         } else {
             let (r, ov) = one(lo(x));
-            self.wop(rd, o(0), u32::from(r));
+            self.wop(o(0), u32::from(r));
             self.flag_zn16(r);
             self.flag_v(arith && ov);
         }
@@ -1711,8 +1710,8 @@ impl Interp {
             } else {
                 (shift::pack(h1, l1), shift::pack(h2, l2))
             };
-            self.wop(rd, o(0), r1);
-            self.wop(rd, o(3), r2);
+            self.wop(o(0), r1);
+            self.wop(o(3), r2);
             self.flag_zn16_any(&[h1, l1, h2, l2]);
             self.flag_v(o1 || o2 || o3 || o4);
             return;
@@ -1739,7 +1738,7 @@ impl Interp {
         } else {
             shift::pack(h, l)
         };
-        self.wop(rd, o(0), r);
+        self.wop(o(0), r);
         self.flag_zn16_any(&[h, l]);
         self.flag_ac0(rl.carry);
         self.flag_ac1(rh.carry);
@@ -1922,9 +1921,9 @@ impl Interp {
         ) {
             self.excl = Some(addr);
         }
-        self.wop(rd, dest, value);
+        self.wop(dest, value);
         if let Some((ptr, nv)) = post {
-            self.wop(rd, ptr, nv);
+            self.wop(ptr, nv);
         }
         Ok(())
     }
@@ -1957,7 +1956,7 @@ impl Interp {
         }
         self.store(bus, pc, addr, width_of(width as u8), u64::from(value))?;
         if let Some((ptr, nv)) = post {
-            self.wop(rd, ptr, nv);
+            self.wop(ptr, nv);
         }
         Ok(())
     }

@@ -792,6 +792,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     // ---- registers ------------------------------------------------------------------------
 
+    /// The register at `l` as the slots of a bundle before this one left it ([`Self::load_loc`]
+    /// reads it as it was before the bundle).
+    fn load_now(&mut self, l: Loc) -> Value {
+        match l {
+            Loc::Off(o) => self.ld(I32, o as i32),
+            _ => self.load_loc(l),
+        }
+    }
+
     fn load_loc(&mut self, l: Loc) -> Value {
         match l {
             Loc::Off(o) => {
@@ -890,15 +899,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
     fn wr(&mut self, o: Opnd, v: Value) {
         match o {
             Opnd::Reg(l) => self.store_loc(l, v),
+            // The other half as it is now: another slot of the bundle may have written it.
             Opnd::Lo(l) => {
-                let cur = self.load_loc(l);
+                let cur = self.load_now(l);
                 let cur = self.b.ins().band_imm_s(cur, 0xffff_0000);
                 let v = self.b.ins().band_imm_s(v, 0xffff);
                 let r = self.b.ins().bor(cur, v);
                 self.store_loc(l, r);
             }
             Opnd::Hi(l) => {
-                let cur = self.load_loc(l);
+                let cur = self.load_now(l);
                 let cur = self.b.ins().band_imm_s(cur, 0xffff);
                 let v = self.b.ins().ishl_imm_s(v, 16);
                 let r = self.b.ins().bor(cur, v);
@@ -2377,6 +2387,137 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.set_flag_const(F_AN, false);
                 self.set_v_bool(ov);
             }
+            Plan::AccSet { acc, src, signed } => {
+                let x = self.rd(src);
+                let v = if signed {
+                    let v = self.b.ins().sextend(I64, x);
+                    self.b.ins().band_imm_u(v, ACC_BITS)
+                } else {
+                    self.b.ins().uextend(I64, x)
+                };
+                self.st(v, Self::acc_off(acc));
+            }
+            Plan::AShift16VImm { dst, a, n, sat } => {
+                // `shift::ashift16` for a constant `n`, on each half.
+                let x = self.rd(a);
+                let one = |e: &mut Self, v: Value| {
+                    if n <= 0 {
+                        let r = e.b.ins().sshr_imm_s(v, i64::from(-n));
+                        return (r, None);
+                    }
+                    // 16 bits shifted by at most 15: nothing is lost in 32.
+                    let w = e.b.ins().ishl_imm_s(v, i64::from(n));
+                    let r = e.b.ins().ireduce(types::I16, w);
+                    let r = e.b.ins().sextend(I32, r);
+                    let ov = e.b.ins().icmp(IntCC::NotEqual, r, w);
+                    if !sat {
+                        return (r, Some(ov));
+                    }
+                    let s = e.b.ins().sshr_imm_s(v, 31);
+                    let lim = e.b.ins().bxor_imm_s(s, 0x7fff);
+                    (e.b.ins().select(ov, lim, r), Some(ov))
+                };
+                let (h, l) = self.halves_signed(x);
+                let (h, oh) = one(self, h);
+                let (l, ol) = one(self, l);
+                self.wr_halves(dst, h, l);
+                let z = self.either_zero(h, l);
+                self.set_flag_bool(F_AZ, z);
+                let neg = self.b.ins().bor(h, l);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, neg, 0);
+                self.set_flag_bool(F_AN, neg);
+                match (oh, ol) {
+                    (Some(a), Some(b)) => {
+                        let ov = self.b.ins().bor(a, b);
+                        self.set_v_bool(ov);
+                    }
+                    _ => {
+                        let zero = self.c32(0);
+                        self.set_v(zero);
+                    }
+                }
+            }
+            Plan::Abs16V { dst, a } => {
+                let x = self.rd(a);
+                let zero = self.c32(0);
+                let (h, l) = self.halves_signed(x);
+                let one = |e: &mut Self, v: Value| {
+                    let v = e.b.ins().iabs(v);
+                    e.sat16_top(v)
+                };
+                let (h, oh) = one(self, h);
+                let (l, ol) = one(self, l);
+                self.wr_halves(dst, h, l);
+                let z = self.either_zero(h, l);
+                self.set_flag_bool(F_AZ, z);
+                self.set_flag(F_AN, zero);
+                let ov = self.b.ins().bor(oh, ol);
+                self.set_v_bool(ov);
+            }
+            Plan::Neg16V { dst, a } => {
+                let x = self.rd(a);
+                let (h, l) = self.halves_signed(x);
+                let carry = self.b.ins().icmp_imm_s(IntCC::Equal, l, 0);
+                let one = |e: &mut Self, v: Value| {
+                    let v = e.b.ins().ineg(v);
+                    e.sat16_top(v)
+                };
+                let (h, oh) = one(self, h);
+                let (l, ol) = one(self, l);
+                self.wr_halves(dst, h, l);
+                let z = self.either_zero(h, l);
+                self.set_flag_bool(F_AZ, z);
+                let n = self.b.ins().bor(h, l);
+                let n = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                self.set_flag_bool(F_AN, n);
+                self.set_flag_bool(F_AC0, carry);
+                let ov = self.b.ins().bor(oh, ol);
+                self.set_v_bool(ov);
+            }
+            Plan::AddSub32Dual {
+                sum,
+                diff,
+                a,
+                b,
+                sat,
+            } => {
+                let x = self.rd(a);
+                let y = self.rd(b);
+                let p = self.b.ins().iadd(x, y);
+                let m = self.b.ins().isub(x, y);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, p, x);
+                // Overflow: the sum unlike both operands; the difference unlike `x` where the
+                // operands differ.
+                let px = self.b.ins().bxor(p, x);
+                let py = self.b.ins().bxor(p, y);
+                let op = self.b.ins().band(px, py);
+                let op = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, op, 0);
+                let mx = self.b.ins().bxor(m, x);
+                let xy = self.b.ins().bxor(x, y);
+                let om = self.b.ins().band(mx, xy);
+                let om = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, om, 0);
+                let (p, m) = if sat {
+                    // The sign of the exact result is that of `x`.
+                    let s = self.b.ins().sshr_imm_s(x, 31);
+                    let lim = self.b.ins().bxor_imm_s(s, 0x7fff_ffff);
+                    (
+                        self.b.ins().select(op, lim, p),
+                        self.b.ins().select(om, lim, m),
+                    )
+                } else {
+                    (p, m)
+                };
+                self.wr(sum, p);
+                self.wr(diff, m);
+                let z = self.either_zero(p, m);
+                self.set_flag_bool(F_AZ, z);
+                let n = self.b.ins().bor(p, m);
+                let n = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                self.set_flag_bool(F_AN, n);
+                self.set_flag_bool(F_AC0, carry);
+                let ov = self.b.ins().bor(op, om);
+                self.set_v_bool(ov);
+            }
             Plan::AccZero { n } => {
                 let z = self.b.ins().iconst(I64, 0);
                 if n == 2 {
@@ -2650,6 +2791,37 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.wr(dst, r);
                 self.set_zn16(r);
                 self.set_v(ov);
+            }
+            Plan::AShift16By { dst, a, n, sat } => {
+                // `shift::ashift16` by -32 to 31, in 64 bits: a left shift loses nothing there,
+                // so it overflows where the low half does not hold it.
+                let x = self.rd(a);
+                let m = self.rd(n);
+                let x = self.b.ins().ireduce(types::I16, x);
+                let x = self.b.ins().sextend(I64, x);
+                let m = self.b.ins().ishl_imm_s(m, 26);
+                let m = self.b.ins().sshr_imm_s(m, 26);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, m, 0);
+                let zero = self.c32(0);
+                let k = self.b.ins().isub(zero, m);
+                let left = self.b.ins().ishl(x, m);
+                let right = self.b.ins().sshr(x, k);
+                let r = self.b.ins().select(neg, right, left);
+                let low = self.b.ins().ireduce(types::I16, r);
+                let back = self.b.ins().sextend(I64, low);
+                let ov = self.b.ins().icmp(IntCC::NotEqual, r, back);
+                let r = self.b.ins().uextend(I32, low);
+                let r = if sat {
+                    let s = self.b.ins().ushr_imm_s(x, 63);
+                    let s = self.b.ins().ireduce(I32, s);
+                    let lim = self.b.ins().iadd_imm_s(s, 0x7fff);
+                    self.b.ins().select(ov, lim, r)
+                } else {
+                    r
+                };
+                self.wr(dst, r);
+                self.set_zn16(r);
+                self.set_v_bool(ov);
             }
             Plan::AddSubVec16 {
                 dst,
@@ -3073,6 +3245,35 @@ impl<'a, 'b> Emitter<'a, 'b> {
     /// to the old sign's limit with `sat`; right by min(-k, 31) with sign fill. `lshift32`:
     /// left by k, right by -k (32 gives 0). AZ/AN of the result; V the overflow (VS sticky) or
     /// cleared; AC0 untouched.
+    /// The halves of `x`, high then low, each sign-extended.
+    fn halves_signed(&mut self, x: Value) -> (Value, Value) {
+        let h = self.b.ins().sshr_imm_s(x, 16);
+        let l = self.b.ins().ishl_imm_s(x, 16);
+        (h, self.b.ins().sshr_imm_s(l, 16))
+    }
+
+    /// `v`, at most 0x8000, saturated to 0x7fff, and whether it was.
+    fn sat16_top(&mut self, v: Value) -> (Value, Value) {
+        let ov = self.b.ins().icmp_imm_s(IntCC::Equal, v, 0x8000);
+        let top = self.c32(0x7fff);
+        (self.b.ins().select(ov, top, v), ov)
+    }
+
+    /// Whether `a` or `b` is 0.
+    fn either_zero(&mut self, a: Value, b: Value) -> Value {
+        let a = self.b.ins().icmp_imm_s(IntCC::Equal, a, 0);
+        let b = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+        self.b.ins().bor(a, b)
+    }
+
+    /// Write the halves `h` and the low 16 bits of `l` to the register `dst`.
+    fn wr_halves(&mut self, dst: Opnd, h: Value, l: Value) {
+        let h = self.b.ins().ishl_imm_s(h, 16);
+        let l = self.b.ins().band_imm_s(l, 0xffff);
+        let r = self.b.ins().bor(h, l);
+        self.wr(dst, r);
+    }
+
     fn shift_by(&mut self, dst: Opnd, a: Opnd, n: Opnd, arith: bool, sat: bool) {
         let x = self.rd(a);
         let m = self.rd(n);

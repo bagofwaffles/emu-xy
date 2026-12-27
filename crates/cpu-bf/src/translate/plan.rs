@@ -10,7 +10,7 @@ use std::mem::offset_of;
 
 use cpu_api::Regs;
 
-use crate::decode::{Flow, Insn, MacKind, Op, Operand, Reg, Slot, Syntax, Target, F};
+use crate::decode::{Flow, Insn, MacKind, Op, Operand, Reg, ResSet, Slot, Syntax, Target, F};
 use crate::interp::exec::{addr_form, astat_bit, Addr};
 
 /// A 32-bit register location in [`Regs`], or an accumulator part.
@@ -171,6 +171,34 @@ pub enum Plan {
         dst: Opnd,
         a: Opnd,
     },
+    /// `A0 = Dreg` / `A1 = Dreg` (MvDregToAx, PRM p. 8-63): sign-extended to the 40 bits, or
+    /// zero-extended with (Z); no flags.
+    AccSet {
+        acc: u8,
+        src: Opnd,
+        signed: bool,
+    },
+    /// `Dreg = ABS Dreg (V)` (Abs2x16, PRM p. 8-36): each half on its own, 0x8000 saturated; AZ
+    /// on either half, AN cleared, V on either saturation.
+    Abs16V {
+        dst: Opnd,
+        a: Opnd,
+    },
+    /// `Dreg = -Dreg (V)` (Neg16Vec, PRM p. 8-42): each half on its own, 0x8000 saturated; AZ/AN
+    /// on either half, AC0 a low half of 0, V on either saturation.
+    Neg16V {
+        dst: Opnd,
+        a: Opnd,
+    },
+    /// `Dreg = Dreg + Dreg, Dreg = Dreg - Dreg` with (S) (AddSub32Dual, PRM p. 8-9): the sum to
+    /// `sum`, the difference to `diff`; AZ/AN and V on either, AC0 the sum's carry.
+    AddSub32Dual {
+        sum: Opnd,
+        diff: Opnd,
+        a: Opnd,
+        b: Opnd,
+        sat: bool,
+    },
     /// `Dreg = ROT Dreg BY Dreg_lo / imm6` (ShiftRot32, PRM p. 8-102): a 33-bit rotate through
     /// CC; `n` is the immediate (sign-extended) or the register whose low six bits, signed, give
     /// the count, as `Interp::shift_amount`.
@@ -299,6 +327,24 @@ pub enum Plan {
         dst: Opnd,
         a: Opnd,
         n: i32,
+        sat: bool,
+    },
+    /// `Dreg = Dreg >>> / << imm (V)` with (S) (AShift16Vec by an immediate, PRM p. 8-108):
+    /// `shift::ashift16` of each half by `n`, -15 to 15, left when positive; AZ/AN and V on
+    /// either half, AC0 untouched.
+    AShift16VImm {
+        dst: Opnd,
+        a: Opnd,
+        n: i32,
+        sat: bool,
+    },
+    /// `Dreg_lo_hi = ASHIFT Dreg_lo_hi BY Dreg_lo` with (S) (AShift16 by a register, PRM
+    /// p. 8-105): `shift::ashift16` by `shift::magnitude6` of `n`, -32 to 31, left when
+    /// positive; the flags as [`Plan::AShift16Imm`]'s.
+    AShift16By {
+        dst: Opnd,
+        a: Opnd,
+        n: Opnd,
         sat: bool,
     },
     /// `Dreg = Dreg +|+ Dreg` and the other three operator pairs, with (S), (CO) or (SCO)
@@ -649,15 +695,20 @@ pub fn terminates(s: &Slot) -> bool {
 /// A multi-issue bundle (PRM "Issuing Parallel Instructions", p. 8-351) the emitter compiles:
 /// slot 0 a plain data operation, slots 1 and 2 loads, stores, DAG modifies or NOPs, and no
 /// two slots writing the same resource. The emitter runs the slots in the interpreter's order
-/// (`exec_insn`) with every read seeing the registers as they were before the bundle; with
-/// overlapping writes the interpreter's merge order would matter, so those stay `Slow`.
+/// (`exec_insn`) with every read seeing the registers as they were before the bundle. Two slots
+/// may write the two halves of one D register (`R0.H = R0.L + R5.L || R0.L = W[P1++]`): each
+/// leaves the other's half alone. With any other overlap the interpreter's order would matter, so
+/// those stay `Slow`.
 pub fn plan_bundle(insn: &Insn, pc: u32, sup: bool) -> Option<(Plan, [Plan; 2])> {
     let slots = insn.slots();
     if slots.len() < 2 || slots.len() > 3 {
         return None;
     }
     for (k, a) in slots.iter().enumerate() {
-        if slots[k + 1..].iter().any(|b| a.writes.0 & b.writes.0 != 0) {
+        if slots[k + 1..].iter().any(|b| {
+            let both = a.writes.0 & b.writes.0;
+            both != 0 && !other_halves(a, b, both)
+        }) {
             return None;
         }
     }
@@ -673,6 +724,9 @@ pub fn plan_bundle(insn: &Insn, pc: u32, sup: bool) -> Option<(Plan, [Plan; 2])>
             | Plan::MinMax16V { .. }
             | Plan::AddAc0 { .. }
             | Plan::Abs32 { .. }
+            | Plan::Abs16V { .. }
+            | Plan::Neg16V { .. }
+            | Plan::AddSub32Dual { .. }
             | Plan::AccZero { .. }
             | Plan::Rot32 { .. }
             | Plan::Extract { .. }
@@ -686,6 +740,9 @@ pub fn plan_bundle(insn: &Insn, pc: u32, sup: bool) -> Option<(Plan, [Plan; 2])>
             | Plan::Pack { .. }
             | Plan::LShift16Imm { .. }
             | Plan::AShift16Imm { .. }
+            | Plan::AShift16By { .. }
+            | Plan::AShift16VImm { .. }
+            | Plan::AccSet { .. }
             | Plan::AddSubVec16 { .. }
             | Plan::ShiftBy { .. }
             | Plan::SignBits { .. }
@@ -705,6 +762,30 @@ pub fn plan_bundle(insn: &Insn, pc: u32, sup: bool) -> Option<(Plan, [Plan; 2])>
         }
     }
     Some((p0, par))
+}
+
+/// Whether the registers `both` that slots `a` and `b` write are one D register, of which each
+/// writes another half.
+fn other_halves(a: &Slot, b: &Slot, both: u128) -> bool {
+    let (Some((ra, ha)), Some((rb, hb))) = (half_write(a), half_write(b)) else {
+        return false;
+    };
+    ra == rb && ha != hb && both == ResSet::of(ra).0
+}
+
+/// The one register half a slot writes as its result, and whether it is the high one.
+fn half_write(s: &Slot) -> Option<(Reg, bool)> {
+    if let Syntax::Mac(m) = s.syntax {
+        let w = m.word;
+        let (p, w1, w0) = ((w >> 19) & 1, (w >> 18) & 1, (w >> 13) & 1);
+        let halves = matches!(m.kind, MacKind::Trad | MacKind::Mult16) && p == 0;
+        return (halves && w1 != w0).then(|| (Reg::d((w >> 6) & 7), w1 == 1));
+    }
+    match s.operands[0]? {
+        Operand::Lo(r) => Some((r, false)),
+        Operand::Hi(r) => Some((r, true)),
+        _ => None,
+    }
 }
 
 /// The `kind` code of [`Plan::Mac`] (`h_mac` maps it back).
@@ -834,6 +915,42 @@ fn plan_inner(s: &Slot, pc: u32, sup: bool) -> Option<Plan> {
         Op::Abs32 => Plan::Abs32 {
             dst: v(0)?,
             a: v(1)?,
+        },
+        Op::MvDregToAx => Plan::AccSet {
+            acc: u8::from(matches!(o(0), Some(Operand::Acc(1)))),
+            src: v(1)?,
+            signed: !s.has(F::OptZ),
+        },
+        Op::AShift16Vec if !s.has(F::HasBy) => {
+            // The operator text and the magnitude, as `Interp::shift_dir_amount` reads them.
+            let (Some(Operand::Text(op)), Some(Operand::Imm(m))) = (o(2), o(3)) else {
+                return None;
+            };
+            let n = if op.starts_with(">>") { -m } else { m } as i32;
+            if !(-15..=15).contains(&n) {
+                return None;
+            }
+            Plan::AShift16VImm {
+                dst: v(0)?,
+                a: v(1)?,
+                n,
+                sat: s.has(F::HasSat) || s.has(F::HasCommaS),
+            }
+        }
+        Op::Abs2x16 => Plan::Abs16V {
+            dst: v(0)?,
+            a: v(1)?,
+        },
+        Op::Neg16Vec => Plan::Neg16V {
+            dst: v(0)?,
+            a: v(1)?,
+        },
+        Op::AddSub32Dual => Plan::AddSub32Dual {
+            sum: v(0)?,
+            a: v(1)?,
+            b: v(2)?,
+            diff: v(3)?,
+            sat,
         },
         Op::ShiftRot32 => Plan::Rot32 {
             dst: v(0)?,
@@ -1076,6 +1193,18 @@ fn plan_inner(s: &Slot, pc: u32, sup: bool) -> Option<Plan> {
                 dst: v(0)?,
                 a: v(1)?,
                 n: if dir.starts_with(">>") { -m } else { m },
+                sat: s.has(F::HasSat) || s.has(F::HasCommaS),
+            }
+        }
+        Op::AShift16 => {
+            let n = v(2)?;
+            if matches!(n, Opnd::Imm(_)) {
+                return None;
+            }
+            Plan::AShift16By {
+                dst: v(0)?,
+                a: v(1)?,
+                n,
                 sat: s.has(F::HasSat) || s.has(F::HasCommaS),
             }
         }
