@@ -362,6 +362,40 @@ impl PacedChannel {
         m
     }
 
+    /// A memory-read channel, by the peripheral's side: `bytes` bytes into `out`, whatever the
+    /// program's element size. What an `MSIZE` element holds past them stays in the channel's
+    /// FIFO for the next call (HRM p. 19-14: `MSIZE / PSIZE` peripheral transfers per memory
+    /// transfer). Fewer bytes at the program's end.
+    pub fn read_bytes(
+        &mut self,
+        ctx: &mut DeviceCtx<'_>,
+        bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Moved {
+        let start = out.len();
+        let held = self.carry.len().min(bytes);
+        out.extend(self.carry.drain(..held));
+        let mut m = Moved::default();
+        while out.len() < start + bytes {
+            let Some(p) = &self.prog else {
+                break;
+            };
+            let elems = (start + bytes - out.len()).div_ceil(p.msize());
+            let had = out.len();
+            let k = self.read(ctx, elems, out);
+            m.bytes += k.bytes;
+            m.irqs += k.irqs;
+            m.finished |= k.finished;
+            if out.len() == had || k.finished {
+                break;
+            }
+        }
+        if out.len() > start + bytes {
+            self.carry.extend(out.drain(start + bytes..));
+        }
+        m
+    }
+
     /// A memory-write channel: store `data` (whole elements) following the program. Returns
     /// what was moved; bytes past the program's end are dropped.
     pub fn write(&mut self, ctx: &mut DeviceCtx<'_>, input: &[u8]) -> Moved {

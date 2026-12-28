@@ -101,6 +101,16 @@ fn the_op1_field_boots_and_plays_and_a_snapshot_continues() {
     assert!(leds[lit..14].iter().all(|&l| l == 0), "{:?}", &leds[..17]);
     assert!(leds[14..17].iter().any(|&c| c != 0), "{:?}", &leds[..17]);
     assert_ne!(a.io().screen().map(|s| s.rgb), Some(screen.rgb));
+    // the audio runs at its real rate: a unit counts 689 blocks of 64 frames a second, both ways
+    let report = a.report().to_string();
+    for ch in ["dma2 done:", "dma3 done:"] {
+        let hz: f64 = report
+            .lines()
+            .find(|l| l.trim_start().starts_with(ch))
+            .and_then(|l| l.rsplit(", ").next()?.strip_suffix(" Hz")?.parse().ok())
+            .unwrap_or_else(|| panic!("no rate for {ch}\n{report}"));
+        assert!((hz - 44_100.0 / 64.0).abs() < 1.0, "{ch} {hz} Hz");
+    }
 
     let mut b = new_board();
     b.restore(&mut &snap[..]).expect("restore");

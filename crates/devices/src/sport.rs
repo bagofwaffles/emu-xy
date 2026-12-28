@@ -34,7 +34,9 @@
 //!   (the two data lines' words interleaved per slot, *HRM unverified*; the slave's 12-slot
 //!   receive stream of 6 slots × 2 lines is what the OS's `core_input_select` consumes). The
 //!   primary words go to the codec port (the DAC side), the secondary words to the TDM link;
-//!   with the DMA not running the frame is zeros (underrun).
+//!   with the DMA not running the frame is zeros (underrun). The words are the stream's
+//!   whatever the channel's `MSIZE`, and with `MCTL.MCPDE` only the slots that `CS0` enables
+//!   have any, in both directions.
 //! - **A receive half** builds its frame from the codec port (the ADC side, primary line) and
 //!   the link's last frame from the other core (secondary line), and writes it to its paced
 //!   DMA channel; with the DMA not running the frame is dropped.
@@ -88,6 +90,8 @@ pub const HALF_B: u32 = 0x80;
 pub const CTL: u32 = 0x00;
 pub const MCTL: u32 = 0x08;
 pub const CS0: u32 = 0x0c;
+/// `MCTL.MCPDE`: the DMA stream carries the enabled slots only (Table 31-29).
+pub const MCTL_MCPDE: u32 = 1 << 2;
 pub const CTL2: u32 = 0x28;
 /// `CTL` bits.
 pub const CTL_SPENPRI: u32 = 1;
@@ -480,6 +484,18 @@ impl Sport {
         }
     }
 
+    /// The slots of the window that the DMA stream carries: with `MCTL.MCPDE` (packing) only the
+    /// ones `CS0` enables, else all of them (HRM "Multichannel (TDM) Mode", Table 31-29).
+    fn carried(&self, ctx: &mut DeviceCtx<'_>, half: usize) -> u32 {
+        let n = self.slots(half).min(32) as u32;
+        let all = if n == 32 { u32::MAX } else { (1 << n) - 1 };
+        if self.mctl[half] & 1 != 0 && self.mctl[half] & MCTL_MCPDE != 0 {
+            ctx.backing_u32(self.cfg.base + HALF_B * half as u32 + CS0) & all
+        } else {
+            all
+        }
+    }
+
     fn schedule_tick(&mut self, ctx: &mut DeviceCtx<'_>) {
         if let Some(hz) = self.cfg.frame_hz {
             let due = self.t0
@@ -502,14 +518,17 @@ impl Sport {
                 continue;
             }
             let lines = usize::from(pri) + usize::from(sec);
-            let n = slots * lines;
+            let carried = self.carried(ctx, half);
+            let on = |s: &usize| *s >= 32 || carried & (1 << s) != 0;
+            let n = (0..slots).filter(on).count() * lines;
+            let nth = |s: usize| (carried & ((1u64 << s.min(32)) - 1) as u32).count_ones() as usize;
             // The frame's buffers are kept from frame to frame: they hold nothing
             // between frames.
             let mut buf = std::mem::take(&mut self.buf);
             let mut pri_w = std::mem::take(&mut self.pri_w);
             buf.clear();
             if ctl & CTL_SPTRAN != 0 {
-                self.chans[half].read(ctx, n, &mut buf);
+                self.chans[half].read_bytes(ctx, n * 4, &mut buf);
                 buf.resize(n * 4, 0);
                 let word = |k: usize| {
                     u32::from_le_bytes([buf[4 * k], buf[4 * k + 1], buf[4 * k + 2], buf[4 * k + 3]])
@@ -517,7 +536,9 @@ impl Sport {
                 if pri {
                     if let Some(c) = &self.codec {
                         pri_w.clear();
-                        pri_w.extend((0..slots).map(|s| word(s * lines)));
+                        pri_w.extend(
+                            (0..slots).map(|s| if on(&s) { word(nth(s) * lines) } else { 0 }),
+                        );
                         c.borrow_mut().dac_frame(&pri_w);
                     }
                 }
@@ -533,7 +554,13 @@ impl Sport {
                         &mut l.s2m
                     };
                     v.clear();
-                    v.extend((0..slots).map(|s| word(s * lines + off)));
+                    v.extend((0..slots).map(|s| {
+                        if on(&s) {
+                            word(nth(s) * lines + off)
+                        } else {
+                            0
+                        }
+                    }));
                 }
             } else {
                 pri_w.clear();
@@ -557,7 +584,7 @@ impl Sport {
                     v.clear();
                     sec_w.resize(slots, 0);
                 }
-                for s in 0..slots {
+                for s in (0..slots).filter(on) {
                     if pri {
                         buf.extend_from_slice(&pri_w[s].to_le_bytes());
                     }
@@ -831,6 +858,61 @@ mod tests {
         assert_eq!(codec.borrow().dac_frames, 44_099);
         run_events(&mut b, 1_000_000_000);
         assert_eq!(codec.borrow().dac_frames, 44_100);
+    }
+
+    /// The OP-1 Field's shape: both halves 8 slots long with `MCPDE`, the receive one with 6 of
+    /// them enabled, so its DMA stream has 6 words a frame; the transmit list in 8-byte
+    /// elements, two slots each, 4 of them a frame. Both blocks are 64 frames, no sample is
+    /// left out, and the slots that are not enabled reach memory in neither place.
+    #[test]
+    fn packed_slots_and_wide_elements_keep_the_frame_rate() {
+        let (mut b, log, codec, _link) = setup();
+        let (a, bb) = (SPORT0_BASE, SPORT0_BASE + HALF_B);
+        for h in [a, bb] {
+            w32(&mut b, h + MCTL, (7 << 8) | 0x15);
+        }
+        w32(&mut b, a + CS0, 0x3f);
+        w32(&mut b, bb + CS0, 0xff);
+        w32(&mut b, dma::reg(0, XCNT), 64 * 6);
+        w32(&mut b, dma::reg(1, XCNT), 4);
+        w32(&mut b, dma::reg(1, XMOD), 0x200);
+        w32(&mut b, dma::reg(1, YCNT), 64);
+        w32(&mut b, dma::reg(1, YMOD), 8u32.wrapping_sub(0x200 * 3));
+        w32(&mut b, dma::reg(1, CFG), 0x04a1_4324);
+        // slots 2p and 2p + 1 of frame r next to each other at 0x200 p + 8 r
+        for (p, r, k) in (0..4).flat_map(|p| (0..64).flat_map(move |r| [(p, r, 0), (p, r, 1)])) {
+            let v = ((2 * p + k) << 8) | r;
+            b.write(OUT + 0x200 * p + 8 * r + 4 * k, Width::B4, u64::from(v))
+                .unwrap();
+        }
+        let adc: Vec<u32> = (0..64 * 8).map(|i| 0xa000 + i).collect();
+        codec.borrow_mut().inject(&adc);
+        w32(&mut b, dma::reg(0, CFG), 0x0011_4227);
+        w32(&mut b, dma::reg(1, CFG), 0x04a1_4325);
+        w32(&mut b, a + CTL, 0x0008_11f0 | CTL_SPENPRI);
+        w32(&mut b, bb + CTL, 0x0208_11f0 | CTL_SPENPRI);
+        let _ = model_lines(&log);
+        let frame_at = |k: u64| k * 1_000_000_000 / u64::from(DEFAULT_FRAME_HZ);
+        run_events(&mut b, frame_at(63));
+        assert_eq!(model_lines(&log), Vec::<String>::new(), "neither block yet");
+        run_events(&mut b, frame_at(64));
+        let done = model_lines(&log);
+        for d in ["dma0 done", "dma1 done"] {
+            assert!(done.iter().any(|l| l == d), "{d} at 64 frames: {done:?}");
+        }
+        let c = codec.borrow();
+        for (r, s) in (0..64u32).flat_map(|r| (0..8u32).map(move |s| (r, s))) {
+            assert_eq!(
+                c.dac[(r * 8 + s) as usize],
+                (s << 8) | r,
+                "frame {r} slot {s}"
+            );
+        }
+        drop(c);
+        for (r, s) in (0..64u32).flat_map(|r| (0..6u32).map(move |s| (r, s))) {
+            let got = b.read(IN_A + 4 * (r * 6 + s), Width::B4).unwrap() as u32;
+            assert_eq!(got, 0xa000 + r * 8 + s, "frame {r} slot {s}");
+        }
     }
 
     /// A block of 64 frames: the transmit buffer (channel c's 64 samples contiguous at

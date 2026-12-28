@@ -9,13 +9,16 @@ and keep nothing either, as a unit's SPORT0 showed in mask tier 2, [measured.md]
 `0x2004d000` (the slave's, the codec's port, DMA0 receive / DMA1 transmit), SPORT1 at
 `0x2004e000` (the master's, the inter-core port, DMA2 receive / DMA3 transmit).
 
-**Modelled:** half A/B `CTL` (SPENPRI, SPENSEC, SPTRAN), `MCTL` (MCE, WSIZE = slots − 1),
-`CS0`, `CTL2` (stored); one device owns the frame clock (the slave's SPORT0 at
-`DEFAULT_FRAME_HZ` = 48 kHz: frame `k` at `t0 + k × 10^9 / hz` exactly) and tells the other
+**Modelled:** half A/B `CTL` (SPENPRI, SPENSEC, SPTRAN), `MCTL` (MCE, WSIZE = slots − 1,
+MCPDE), `CS0`, `CTL2` (stored); one device owns the frame clock (the slave's SPORT0 at
+`DEFAULT_FRAME_HZ` = 44.1 kHz: frame `k` at `t0 + k × 10^9 / hz` exactly) and tells the other
 core's device each frame (`schedule_for`, delay 0); per frame a transmit half reads
 `slots × lines` words from its paced DMA channel (a slot's primary word before its secondary),
 sends the primary words to the codec port and the secondary ones to the `TdmLink`; a receive
-half builds its frame from the codec port and the link and writes it to its channel; the DMA
+half builds its frame from the codec port and the link and writes it to its channel. With
+`MCTL.MCPDE` a frame's DMA words are those of the slots `CS0` enables, in slot order; without it,
+those of every slot. A frame is a number of 32-bit words whatever the channel's `MSIZE`: a wider
+element's rest stays in the channel's FIFO for the next words ([stream.md](stream.md)). The DMA
 engine's list/2-D semantics and block interrupts ([stream.md](stream.md)); the sources DMA0 `0x1d`, DMA1
 `0x1f`, DMA2 `0x21`, DMA3 `0x23` assigned by the board; traces `sport0 a enabled`.
 `CodecPort` captures every DAC word and feeds queued ADC words (zeros when empty), and holds
@@ -45,7 +48,11 @@ chains in the LDR's L1 scratch image (`0x11b007d0` self-linked for transmit, `0x
 `0x11b007e0` for receive), `XCNT = 64·n·s` / `n·s`, `XMOD = 4` / `0x100`, `YCNT = 64`,
 `YMOD = 4 − 0x100·(n·s − 1)`, `CFG = 0x00114226` / `0x04214224`, `CTL = 0x000811f0` (+
 `0x02000000` transmitting), `MCTL = (slots − 1) << 8 | 0x11`; `sport_dma_isr` on `0x1f`
-reading `DMA1_STAT` (BFS) and on `0x21` reading `DMA2_STAT` (BFM).
+reading `DMA1_STAT` (BFS) and on `0x21` reading `DMA2_STAT` (BFM). The OP-1 Field's OS, whose one
+core has the codec on SPORT1: both halves 8 slots with `MCTL = 0x715` (MCPDE set), primary line
+only; receive `CS0 = 0x3f`, `XCNT = 384` words (64 frames of 6 slots); transmit `CS0 = 0xff` in
+8-byte elements, `XCNT = 4`, `XMOD = 0x200`, `YCNT = 64` (64 frames of 8 slots). Both end a block
+689 times a second.
 
 **Assumptions:** the source numbers (inferred from the priorities the OS sets and the ISR's
 channel); the two data lines' words interleaved per slot in the DMA stream; the frame rate
@@ -64,7 +71,8 @@ taken to select the SPORT's function).
 **Not modelled:** the serial clock pins, the frame-sync pins' `PORT_MUX` selection, the master's
 SPORT1 frame-sync pins (not wired: its frames always arrive), internally generated frame syncs'
 own timing, `DIV`, SLEN ≠ 32, `CS1`–`CS3`, the
-SPORT's own status and error sources, justification, companding, packing, the receive FIFO.
+SPORT's own status and error sources, justification, companding, packing of slots past the
+first 32, the receive FIFO.
 
 **Tests:** `sport::tests` (a 64-frame block from the transmit buffer to the codec port and the
 link, injected ADC words into the receive buffer interleaved with the link's words, one
@@ -74,8 +82,9 @@ words in the master's receive buffer of the same frame, the master's in the slav
 the four block interrupts, identical traces across runs; the link align: the master's ramp in
 slot 2, the slave holding PA12 off for 22.7 µs after each block whose ramp runs on from a value
 other than 0, converging from 40, 1 and 0 with exactly `64 − v` hold-offs and none after).
-`sport::tests` also hold the frames held off while PA12 is a GPIO (the codec's clock runs on, both
-halves resume where they stopped, the block ends three frames later) and the halves not on the
+`sport::tests` also hold the OP-1 Field's shape (packed slots, 8-byte elements: 64 frames a block on
+both halves, every sample) and the frames held off while PA12 is a GPIO (the codec's clock runs
+on, both halves resume where they stopped, the block ends three frames later) and the halves not on the
 pin (`FSMUXSEL` clear, an internal sync) running on.
 
 ## Identification words
