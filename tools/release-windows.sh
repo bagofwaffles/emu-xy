@@ -104,8 +104,8 @@ python3 -I "$ROOT/tools/notices.py" "$TARGET" "$STAGE/THIRD-PARTY-NOTICES.txt"
 {
   printf '\n\n==== mingw-w64 and GCC runtime ====\n\n'
   printf 'The programs are linked statically with the start-up code and support libraries of the\n'
-  printf 'mingw-w64 runtime (crt2.o, libmingw32, libmingwex), under the licence below, and with\n'
-  printf "pieces of GCC's runtime (crtbegin.o, crtend.o, libgcc, libgcc_eh), under the GNU GPL\n"
+  printf 'mingw-w64 runtime (crt2.o, libmingw32, libmingwex, libucrt), under the licence below, and\n'
+  printf "with pieces of GCC's runtime (crtbegin.o, crtend.o, libgcc, libgcc_eh), under the GNU GPL\n"
   printf 'version 3 with the GCC Runtime Library Exception, version 3.1.\n\n'
   cat "$MINGW_COPYING"
 } >> "$STAGE/THIRD-PARTY-NOTICES.txt"

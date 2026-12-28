@@ -1,6 +1,6 @@
 # TX-6
 
-emu-xy also runs the firmware of the TX-6 mixer. The TX-6 is available on a Mac only. It needs a version after 0.3.214. If there is no such release yet, [build emu-xy from the source](Building-from-Source).
+emu-xy also runs the firmware of the TX-6 mixer. It needs a version after 0.3.214. If there is no such release yet, [build emu-xy from the source](Building-from-Source).
 
 ## Set it up
 
@@ -11,6 +11,8 @@ emu-xy also runs the firmware of the TX-6 mixer. The TX-6 is available on a Mac 
 The unit starts with the default settings of a new unit. To start with the memory of a real TX-6, select **Flash dump from a unit** and choose its 2 MiB flash dump.
 
 To go back to another unit, import its firmware again. Each unit keeps its own memory.
+
+On Windows, the TX-6 can start one time in each window. If you change its firmware, or select it again after another unit, close the window and start emu-xy again.
 
 ## Controls
 
@@ -56,7 +58,7 @@ The top of the **Monitors** tab shows what is connected to the unit:
 | battery | The charge of the battery |
 | finish | The silver unit or the black unit |
 
-When you select **computer**, your Mac gets a MIDI port with the name **TX-6 (emu)**. Music programs can use it to send MIDI to the unit and to receive MIDI from it.
+When you select **computer**, your Mac gets a MIDI port with the name **TX-6 (emu)**. Music programs can use it to send MIDI to the unit and to receive MIDI from it. Windows has no virtual MIDI ports, so this port is not available there.
 
 ## Memory
 
@@ -74,4 +76,4 @@ If you import a different firmware version, the unit starts as a new unit. emu-x
 - Runs without a window
 - Bluetooth to other units
 - The CPU monitor
-- Windows
+- The MIDI port **TX-6 (emu)** on Windows

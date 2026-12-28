@@ -1,12 +1,16 @@
 //! Builds the machine, which is in C (`machine/`), and sets `machine` where it runs: on a 64-bit
-//! Unix, for its memories are one reservation of 4 GiB.
+//! system, for its memories are one reservation of 4 GiB. That is a Unix, or Windows with the GNU
+//! target, which the releases are built for. The C code is written for GCC and Clang, so with the
+//! MSVC target `src/nothing.rs` is in its place.
 
 use std::path::Path;
 
 fn main() {
     println!("cargo::rerun-if-changed=machine");
     let is = |key: &str, value: &str| std::env::var(key).is_ok_and(|v| v == value);
-    if !is("CARGO_CFG_TARGET_FAMILY", "unix") || !is("CARGO_CFG_TARGET_POINTER_WIDTH", "64") {
+    let unix = is("CARGO_CFG_TARGET_FAMILY", "unix");
+    let windows = is("CARGO_CFG_TARGET_OS", "windows") && is("CARGO_CFG_TARGET_ENV", "gnu");
+    if !(unix || windows) || !is("CARGO_CFG_TARGET_POINTER_WIDTH", "64") {
         return;
     }
     println!("cargo::rustc-cfg=machine");

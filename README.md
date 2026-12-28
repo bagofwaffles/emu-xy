@@ -12,7 +12,7 @@ emu-xy is an emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It
 - **Debug firmware.** Set breakpoints and watchpoints, step both processors, go back in time, or attach GDB.
 - **Automate it.** The command-line runner runs the same machine without a window, from an input script.
 
-Many of the hardware models follow measurements from a real OP-XY. The OP-1 Field support is newer: it follows the OP-1 Field firmware, and nothing in it has been measured on a real OP-1 Field. The TX-6 support is the newest, for the Mac only, and does less: it has no snapshots, no debugger and no storage browser. [How It Works](https://github.com/bagofwaffles/emu-xy/wiki/How-It-Works) gives the details.
+Many of the hardware models follow measurements from a real OP-XY. The OP-1 Field support is newer: it follows the OP-1 Field firmware, and nothing in it has been measured on a real OP-1 Field. The TX-6 support is the newest and does less: it has no snapshots, no debugger and no storage browser. [How It Works](https://github.com/bagofwaffles/emu-xy/wiki/How-It-Works) gives the details.
 
 ## You need
 

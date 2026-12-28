@@ -463,9 +463,10 @@ Choices:
   `winmm`, `shell32`, `ole32`, `oleaut32`, `combase`, `dwmapi`, `uxtheme` and `imm32`.
   Homebrew's mingw-w64 builds against the Universal C Runtime, part of Windows 10 and later.
 - **Licences of the linked runtime.** A link map shows what comes from the toolchain: the
-  mingw-w64 runtime's start-up code (`crt2.o`) and members of `libmingw32` and `libmingwex`, and
-  GCC's `crtbegin.o`, `crtend.o`, `libgcc` (`_ctors.o`) and `libgcc_eh` (`unwind-seh.o`);
-  nothing from `libwinpthread`. The mingw-w64 licence (the `COPYING` in Homebrew's package, the
+  mingw-w64 runtime's start-up code (`crt2.o`) and members of `libmingw32`, `libmingwex` and
+  `libucrt_extra` (`fprintf` and its like, for the C code of `crates/tx6`), and GCC's
+  `crtbegin.o`, `crtend.o`, `libgcc` (`_ctors.o`) and `libgcc_eh` (`unwind-seh.o`); nothing from
+  `libwinpthread`. The mingw-w64 licence (the `COPYING` in Homebrew's package, the
   Zope Public License 2.1 apart from parts marked public domain, BSD or LGPL) asks binary
   distributions to reproduce its copyright notice, conditions and disclaimer, so the script
   appends that file to `THIRD-PARTY-NOTICES.txt` (`EMU_XY_MINGW_COPYING` names another copy).

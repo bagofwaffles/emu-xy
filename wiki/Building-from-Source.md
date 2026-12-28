@@ -21,6 +21,12 @@ The programs are in `target/release/`.
 
 Do not make a shallow clone. The build counts the commits to make the version number.
 
+On Windows, these commands make programs without the TX-6. To include the TX-6:
+
+1. Install a mingw-w64 GCC, for example from [MSYS2](https://www.msys2.org), and put its `bin` folder in `PATH`.
+2. Run `rustup target add x86_64-pc-windows-gnu`.
+3. Add `--target x86_64-pc-windows-gnu` to the `cargo build` command. The programs are then in `target/x86_64-pc-windows-gnu/release/`.
+
 ## Build and start the window
 
 On a Mac, this script builds the programs and starts the window:

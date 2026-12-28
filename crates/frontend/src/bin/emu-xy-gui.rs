@@ -2883,9 +2883,7 @@ impl Gui {
             None => None,
         };
         if file.as_ref().is_some_and(|f| f.tx6.is_some()) && frontend::tx6::machine::spent() {
-            return Err(
-                "with --single-process the TX-6 starts once; start the window again".into(),
-            );
+            return Err("a TX-6 starts once in this window; close it and start it again".into());
         }
         let Some(Emu::Thread(h)) = self.emu.take() else {
             return Err("the emulator is not a thread of this window".into());

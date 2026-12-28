@@ -1,10 +1,10 @@
-//! In the machine's place where it does not run yet: it does not open.
+//! In the machine's place where it is not built (`build.rs`): it does not open.
 
 use std::ffi::{c_char, c_int, c_uint, CStr};
 
 use crate::machine::{CConfig, Hands, Load, Shown};
 
-const WHY: &CStr = c"the TX-6 does not run on this system yet";
+const WHY: &CStr = c"this build of emu-xy has no TX-6 in it (on Windows the releases have it)";
 
 /// # Safety
 /// `error` has room for `size` bytes, more than the text's.
@@ -55,3 +55,16 @@ pub unsafe fn tx6_nordic_flash(_: *mut c_uint) -> *const u8 {
     std::ptr::null()
 }
 pub unsafe fn tx6_load(_: *mut Load) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it_does_not_open_and_says_why() {
+        let c = crate::Config {
+            flash: vec![0; crate::FLASH_SIZE],
+            ..crate::Config::default()
+        };
+        let why = crate::Machine::open(&c).err().unwrap();
+        assert!(why.starts_with("this build of emu-xy has no TX-6"), "{why}");
+    }
+}

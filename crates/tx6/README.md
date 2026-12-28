@@ -6,6 +6,7 @@ firmware. The window and the drawing are elsewhere (`crates/frontend`, `crates/t
 | Path | What it holds |
 | --- | --- |
 | `machine/sys/` | The BF703's peripherals, the functions of its boot ROM, the loader, the board's parts behind SPI, I2C and the audio ports, and the computer or device at the USB port |
+| `machine/sys/host.c` | What the machine takes from the computer it runs on: addresses, time, files and a second thread, for Unix and for Windows |
 | `machine/arm/` | The nRF52840: its processor (ARMv7-M with the FPU), its peripherals, its radio, the USB-C port controller |
 | `machine/api/` | The C interface for a program around it |
 | `machine/fast/fast.h` | What the machine wants of a Blackfin core |
@@ -29,8 +30,15 @@ FOLDER holds `blackfin/bin` (`bootloader.ldr`, `os.ldr`) and `ble/bin` (`nordic_
 it goes on with the bootloader that the selector at 0xD000 names, or with the other when that one is missing.
 
 One machine to a process, on one thread, for its memories lie at fixed places of one reservation of 4 GiB. It runs on
-64-bit Unix; elsewhere the crate builds and `Machine::open` is an error. It has been tried on macOS
-only, on Apple silicon and as an Intel program there.
+64-bit Unix and on 64-bit Windows with the target `x86_64-pc-windows-gnu`, which the releases are built for. The C code
+is written for GCC and Clang, so with `x86_64-pc-windows-msvc` the crate builds without it and `Machine::open` is an
+error.
+
+It has been tried on macOS, on Apple silicon and as an Intel program there. For Windows only the tests that need no
+firmware exist as a check (`.github/workflows/ci.yml`); nobody has run a firmware on a PC yet.
+
+The files that a script or a `Config` names have the same bytes on every system, with `\n` at the end of a line, and
+their names may have any letters. A script's own lines may end with `\r\n`.
 
 ## Time
 

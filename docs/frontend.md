@@ -674,7 +674,8 @@ new settings start a new emulator process, and with `--single-process` they need
   again and again), what is in the USB-C socket (nothing, a charger or a computer), the battery's
   charge, and the finish, which is the setting `tx6_finish`.
 - **A computer in the socket** gets the unit's MIDI: while it is chosen the window has the ports
-  `TX-6 (emu)`, unless MIDI input is off in the settings.
+  `TX-6 (emu)`, unless MIDI input is off in the settings. Windows has no virtual ports, so there is
+  none there.
 - **Its memories** are kept in a folder of their own beside the other units' storage files
   (`tx6::kept`): written when the unit has changed them, at most every two seconds and at the end,
   with the places of the knobs and faders. The folder also says which firmware or flash dump they

@@ -380,4 +380,34 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<Hands>(), 18 + 6 + 12 + 2 + 2 + 4);
     }
+
+    #[cfg(machine)]
+    extern "C" {
+        fn host_open(path: *const c_char, mode: *const c_char) -> *mut c_void;
+        fn host_seek(f: *mut c_void, at: i64, whence: c_int) -> c_int;
+        fn host_tell(f: *mut c_void) -> i64;
+        fn fclose(f: *mut c_void) -> c_int;
+    }
+
+    /// `machine/sys/host.c`: a disk's image may be larger than a C `long` counts on Windows.
+    #[cfg(machine)]
+    #[test]
+    fn a_file_goes_on_after_two_gibibytes() {
+        const SIZE: i64 = (1 << 31) + 1000;
+        let path = std::env::temp_dir().join(format!("emu-xy-tx6-large-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(SIZE as u64).unwrap();
+        drop(file);
+        let name = text(&path).unwrap();
+        // SAFETY: the texts end with a zero, and the file is open until `fclose`. 0 and 2 are
+        // SEEK_SET and SEEK_END on every system.
+        unsafe {
+            let f = host_open(name.as_ptr(), c"rb".as_ptr());
+            assert!(!f.is_null());
+            assert_eq!((host_seek(f, 0, 2), host_tell(f)), (0, SIZE));
+            assert_eq!((host_seek(f, SIZE - 1, 0), host_tell(f)), (0, SIZE - 1));
+            assert_eq!(fclose(f), 0);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

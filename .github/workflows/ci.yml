@@ -97,7 +97,8 @@ jobs:
           rustup target add x86_64-pc-windows-gnu
           rustc -Vv
 
-      # A mingw-w64 gcc to link with: the image's, else MSYS2's (installed with its pacman).
+      # A mingw-w64 gcc to link with and for the C code of crates/tx6: the image's, else MSYS2's
+      # (installed with its pacman).
       - name: mingw-w64
         run: |
           for d in /c/mingw64/bin /c/msys64/mingw64/bin /c/msys64/ucrt64/bin; do
@@ -110,6 +111,8 @@ jobs:
           "$bin/gcc.exe" --version | head -1
           cygpath -w "$bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$(cygpath -w "$bin/gcc.exe")" >> "$GITHUB_ENV"
+          echo "CC_x86_64_pc_windows_gnu=$(cygpath -w "$bin/gcc.exe")" >> "$GITHUB_ENV"
+          echo "AR_x86_64_pc_windows_gnu=$(cygpath -w "$bin/ar.exe")" >> "$GITHUB_ENV"
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast --target x86_64-pc-windows-gnu
