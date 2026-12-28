@@ -47,7 +47,7 @@ looked at.
 | Category | Rows | On the command line |
 | --- | --- | --- |
 | Devices | each device, its firmware and what it starts with | `--board`, `--flash`, `--bootloader` |
-| Display | the theme; the large display under the device and its direction; the audio view; the text size; swap red and blue; invert; for a TX-6 its finish | `--display-zoom`, `--orientation`, `--ui-scale`, `--swap-rb`, `--invert` |
+| Display | the theme; the large display under the device and its direction; the audio view; the text size; swap red and blue; invert; what the bar under the device shows while the panel is hidden; for a TX-6 its finish | `--display-zoom`, `--orientation`, `--ui-scale`, `--swap-rb`, `--invert` |
 | Audio and MIDI | sound and its delay; the MIDI input; the USB MIDI port | `--no-audio`, `--audio-lead-ms`, `--no-midi`, `--midi-in`, `--usb-midi` |
 | Keys | the key map in use, with a button to the Keys tab; the key legend; the shortcuts (the menus' own list) | `--config` |
 | Folders | where screenshots and videos go; the saves; emu-xy's own folder | `--capture-dir`, `--snapshot` |
@@ -176,7 +176,7 @@ Always build `--release`; a debug build runs roughly 30 times slower again.
 Options (`--help` lists them all): `--scale S` (the face's starting width, 500 × S points),
 `--ui-scale N` (the panel's), `--display-zoom Z` (the display under the face at 1, 1.5 or 2 ×
 its 480 × 222 points, or `off`, the default, or as last set; "The window"), `--density N` (device pixels per point, 1 to
-3; "Pixel density"), `--no-panel`, `--orientation landscape|panel` (the panel's
+3; "Pixel density"), `--panel` and `--no-panel`, `--orientation landscape|panel` (the panel's
 display), `--swap-rb`,
 `--invert`, `--config PATH` (key/MIDI map, below), `--dump-config`, `--no-audio`,
 `--audio-lead-ms N` (the audio cushion, under "Speed" below; default 80), `--no-midi`, `--window-shot-after S` ("Screenshots and video"),
@@ -235,8 +235,8 @@ program running (`frontend::update`; the HTTP side, shared with waffle-boot's do
   archive, a shallow clone) shows the plain version of `Cargo.toml`, which every release is newer
   than, so it never checks by itself; **Check now** tells it what the latest release is. A
   developer's build past the last release is newer than it and hears nothing.
-- **The notice** is a strip under the device, above the panel's tabs (above the foot when
-  the panel is hidden), so it covers nothing; the panel gives up the room, not the face
+- **The notice** is a strip between the device and the tabs, so it covers nothing; the panel or the
+  window gives the room, not the face ("The window's size")
   (`gui::update`). **Download** gets the package, **What's new** opens the release's page in the
   browser, **Skip this version** is remembered (`skipped` in `update.txt`: silent up to that
   version, a newer one is said), **Close** puts it away until the next day's check.
@@ -483,10 +483,15 @@ The window is egui on winit (eframe, the glow renderer;
   storage changed, a newer release. Its buttons are beside its text;
 - **the tabs** of the panel, in the middle of a strip: **Monitors** ("The panel"), **Storage**
   ("Storage"), **Debugger** (Ctrl+E, "The debugger") and **Keys** (Ctrl+K, "The key editor"); a
-  TX-6 has **Connections** and **Keys**. At its right is the button that hides the panel; a click on
-  the open tab does the same;
-- **the panel**, the window's width and the rest of its height (its text at `--ui-scale N`); beside a
-  TX-6 it is at the right, 440 points wide;
+  TX-6 has **Connections** and **Keys**. At its right is the button that shows and hides the panel;
+  a click on the open tab hides it too. At its left, while the panel is hidden, are the monitors in
+  small (`gui::strips::Bar`): each processor's load (not of a TX-6), the speed and the audio level,
+  each a setting ("In the bar while the panel is hidden"). The tabs move to the right for them; in
+  a narrow window the audio goes first, then the speed. The toolbar says the speed when the bar
+  does not;
+- **the panel**, hidden until it is asked for, the window's width and the rest of its height (its
+  text at `--ui-scale N`); beside a TX-6 it is at the right, 440 points wide. What is missing for a
+  start is always shown;
 - **the foot** (26 points): what was just done, for 5 s, with a button that shows the file it is
   about in the Finder or Explorer; where the typing goes; the guest time.
 
@@ -525,19 +530,34 @@ less a gap each side and the height under the face less the gaps, or a fit below
 (`view::fit_in`) when not even 1x fits, centred a gap under the face. A click on it does
 nothing. The panel takes the rest of the window under them.
 
-Ctrl+D (View > Panel) hides the panel (the column takes the whole window) and shows it
-again; `--no-panel` starts hidden; opening the debugger or the key editor shows it. The window
-keeps its size either way; resize it by hand (the green button, or Ctrl+Cmd+F on macOS, goes
-full screen). It opens at `--scale S` (the face 500 × S points wide). Without `--scale` the
-face is 1200 points wide and 437 high (`ui::default_face_w`), at which a 2x screen draws the
-glass 1:1 (a 1x screen 1:2), with the margin round it and the panel `ui::PANEL_H` = 278 points
-(times the UI scale) under it (`ui::natural_size`); the toolbar, the tabs and the foot add 110
-points (`window::CHROME_H`, times the UI scale): 1252 × 877 points at UI scale 1, which fits a
-14-inch MacBook's screen. With the display under the
-face on, the face and display are never taller than `ui::SCREEN_H` = 1000 points (times the UI
-scale): the zoom comes down first, to 1x, then the face is made smaller (the window opens
-before it knows the screen's size); the panel then has what is left, its least height at
-least.
+**The window's size** (`gui::size`). Ctrl+D (View > Panel) shows the panel and hides it again; so do
+a tab, the debugger and the key editor. The window gets higher by the panel (wider, beside a TX-6)
+and lower again, its top left corner where it was, and the device stays as it is. The display under
+the face does the same. A new window opens with the panel hidden, later as it was left
+(`--panel` and `--no-panel` say it for a run).
+
+- **How it comes**: the face 1200 points wide and 437 high (`ui::default_face_w`), at which a 2x
+  screen draws the glass 1:1 (a 1x screen 1:2), with the margin round it; the toolbar, the tabs and
+  the foot add 110 points (`window::CHROME_H`, times the UI scale): 1252 × 599 points at UI scale 1,
+  and 877 high with the panel's `ui::PANEL_H` = 278 points (times the UI scale), which fits a 14-inch
+  MacBook's screen. A TX-6 has 840 × 877, 1280 wide with its panel. `--scale S` makes the face
+  500 × S points wide for a run.
+- **What is kept** is the user's own size, for both states alike: the device's part of the window
+  (without the bars, the panel and the display under the face), the panel's height, and a TX-6's
+  part for itself (`device_size`, `panel_height`, `tx6_size` in `settings.txt`). So a window made
+  larger with the panel hidden is as much larger with it. Only a size the user made counts, once it
+  has stood still for half a second or the window closes; not one the program asked for, nor a
+  window that fills the screen (the green button, or Ctrl+Cmd+F on macOS). **View > Default window
+  size** goes back to how it comes.
+- **A higher or lower window, made by hand** with the panel shown: lower, the background the device
+  does not need goes first, then the panel gives way to its least height, then the device; higher,
+  the device takes what it can use and the panel the rest.
+- **A message** under the device has its room from the panel, or without one from the background.
+  Where the device would get smaller for it, the window gets higher instead, until it is gone.
+- **The screen** has the last word. A window that would go past its end is moved up, and back down
+  when it gets lower, unless it was moved in between. Where it cannot get as high as it is to be,
+  the panel is lower, which is not kept. Where the system does not say where a window is (Wayland),
+  it is not moved.
 
 ### Settings
 
@@ -549,7 +569,7 @@ lines. Only what is not the default is written (and `audio_view`, always):
 
 | Name | Values (the default first) |
 | --- | --- |
-| `theme` | `system`, `light`, `dark` |
+| `theme` | `dark`, `light`, `system` |
 | `audio_view` | `waveform`, `spectrum` |
 | `display_under` | `off`, `1`, `1.5`, `2` |
 | `display_direction` | `landscape`, `panel` |
@@ -563,6 +583,10 @@ lines. Only what is not the default is written (and `audio_view`, always):
 | `real_time`, `fast_start` | `on`, `off` |
 | `check_for_updates` | `on`, `off` ("Updates") |
 | `settings_page` | `setup`, `display`, `audio`, `keys`, `folders`, `advanced` |
+| `panel` | `off`, `on` |
+| `bar_load`, `bar_speed`, `bar_audio` | `on`, `off` |
+| `device_size`, `tx6_size` | a width and a height in points, as `1252 x 489`; without the line, as it comes ("The window's size") |
+| `panel_height` | `278`; 100 to 8000 points |
 
 A missing file or line is the default. A name or a value the window does not know is the default
 too, said in the foot and on stderr; the window opens all the same. An older `display_zoom`
@@ -573,7 +597,7 @@ options (`--window-settings`, internal), so a restart takes up what changed; one
 
 ### The look
 
-Light or dark, as the computer is or as the setting says (`settings::Theme`; `gui::follow` at the
+Dark, or as the setting says: light, or as the computer is (`theme::Theme`; `gui::follow` at the
 start of each frame of either window). A colour in the code is a role, such as the panel's text or a
 line between rows (`theme::palette`), and the theme in use says what it looks like
 (`theme::shade`); the background of the device is the one grey in both. Text on what it stands on
@@ -1884,7 +1908,8 @@ quit
 | `dialog PATH...`, `dialog cancel` | what the next file dialog answers; it is not opened. Paths are relative to the script's folder |
 | `shot NAME` | a shot of the window the script is in, `NAME.png` in the screenshots folder (`--capture-dir`) |
 | `window main`, `window settings` | the lines from here on are for that window; the Settings window is waited for until it is open |
-| `list` | print every text in the window with its place, to write scripts by |
+| `resize W H` | make the window W × H points large, as if by its edge |
+| `list` | print the window's place and every text in it with its own, to write scripts by |
 | `quit` | close the window, as the end of the file does |
 
 - **W** is `"TEXT"`, `"TEXT" #N` (the Nth, from the top) or `X Y` in points from the window's top

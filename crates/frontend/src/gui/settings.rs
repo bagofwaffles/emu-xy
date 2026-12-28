@@ -716,22 +716,63 @@ fn display(ui: &mut Ui, v: &SettingsView, out: &mut Vec<SettingsEvent>) {
         },
         out,
     );
-    for (name, key, line, now, set) in [
-        (
-            "Swap red and blue",
-            Key::SwapRb,
-            "For checking panel code (Ctrl+B)",
-            p.swap_rb,
-            Change::SwapRb as fn(bool) -> Change,
-        ),
-        (
-            "Invert colors",
-            Key::Invert,
-            "For checking panel code (Ctrl+I)",
-            p.invert,
-            Change::Invert,
-        ),
-    ] {
+    switches(
+        ui,
+        v,
+        &[
+            (
+                "Swap red and blue",
+                Key::SwapRb,
+                "For checking panel code (Ctrl+B)",
+                p.swap_rb,
+                Change::SwapRb,
+            ),
+            (
+                "Invert colors",
+                Key::Invert,
+                "For checking panel code (Ctrl+I)",
+                p.invert,
+                Change::Invert,
+            ),
+        ],
+        out,
+    );
+    heading(ui, "In the bar while the panel is hidden");
+    switches(
+        ui,
+        v,
+        &[
+            (
+                "Processor load",
+                Key::BarLoad,
+                "Not for a TX-6",
+                p.bar_load,
+                Change::BarLoad,
+            ),
+            (
+                "Speed",
+                Key::BarSpeed,
+                "When off, it is beside Pause",
+                p.bar_speed,
+                Change::BarSpeed,
+            ),
+            (
+                "Audio level",
+                Key::BarAudio,
+                "Left and right",
+                p.bar_audio,
+                Change::BarAudio,
+            ),
+        ],
+        out,
+    );
+}
+
+/// A setting that is on or off: its name, its line, its value and what sets it.
+type Switch = (&'static str, Key, &'static str, bool, fn(bool) -> Change);
+
+fn switches(ui: &mut Ui, v: &SettingsView, all: &[Switch], out: &mut Vec<SettingsEvent>) {
+    for &(name, key, line, now, set) in all {
         let options = &[(false, "Off"), (true, "On")];
         few(
             ui,

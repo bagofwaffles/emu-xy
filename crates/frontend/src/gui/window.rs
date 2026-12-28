@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
 
 use super::panel::{self, Metric, PanelEvent};
+use super::size::{Share, Shows};
 use super::{rgb, strips, toolbar};
 use crate::runner::Status;
 use crate::ui::{palette as pal, DisplayZoom, Hotkey, Section};
@@ -85,6 +86,8 @@ pub enum UiEvent {
     CheckUpdates,
     /// Show what this program is, or no more.
     About(bool),
+    /// The window as large as one that nobody resized.
+    DefaultSize,
 }
 
 /// The view's switches the menus show checked.
@@ -146,6 +149,8 @@ pub struct Chrome<'a> {
     pub startup_elapsed: std::time::Duration,
     /// The meter drawn live and the audio view.
     pub live: panel::Live<'a>,
+    /// What the bar under the device shows while the panel is hidden.
+    pub bar: strips::Bar<'a>,
     /// The menu bar drawn in the window (not on macOS: the menus are the system's,
     /// `crate::gui::native_menu`).
     pub menu_bar: bool,
@@ -165,6 +170,8 @@ pub struct Drawn {
     pub events: Vec<UiEvent>,
     pub column: egui::Rect,
     pub spare: Option<(Tab, f32, f32)>,
+    /// The height of the message under the device (none: 0).
+    pub message: f32,
 }
 
 /// The menus' state from what the chrome draws.
@@ -312,49 +319,51 @@ fn about(ctx: &egui::Context, out: &mut Vec<UiEvent>) {
     }
 }
 
-/// Draw the chrome around the column; the column's rectangle is in [`Drawn::column`]. The
-/// panel goes under the column, which keeps the height the face (and the display under it)
-/// takes in a window of the default geometry ([`draw_with`] takes the window's).
+/// What the window shows, as far as its size goes.
+pub fn shows(c: &Chrome) -> Shows {
+    Shows {
+        beside: c.unit.is_some() && !c.first,
+        // what is missing for the start is always shown
+        panel: c.panel || !c.ready,
+        ui: c.scale,
+        zoom: c.switches.zoom,
+        orientation: c.switches.orientation,
+        message: 0.0,
+    }
+}
+
+/// Draw the chrome around the column; the column's rectangle is in [`Drawn::column`]. The device
+/// and the panel share the window as in one that nobody resized ([`draw_with`]: as told).
 pub fn draw(ui: &mut Ui, c: &mut Chrome) -> Drawn {
-    let geo = crate::ui::Geometry::new(c.switches.orientation);
-    draw_with(ui, c, &|w, h| column_points(&geo, 1.0, w, h))
+    let share = Share::plain(&shows(c), 1.0, ui.max_rect().size());
+    draw_with(ui, c, &share)
 }
 
-/// The column's height in points for the room `w` × `h` points that the device and its panel
-/// share, at density `d`: what the face and the display under it take with the panel's
-/// least height kept under them ([`crate::ui::column_h`]).
-pub fn column_points(geo: &crate::ui::Geometry, d: f32, w: f32, h: f32) -> f32 {
-    let g = crate::ui::Geometry { density: d, ..*geo };
-    let px = |v: f32| (v * d).round().max(1.0) as u32;
-    let min = g.px(crate::ui::PANEL_MIN_H);
-    crate::ui::column_h(&g, (px(w), px(h)), min) as f32 / d
-}
-
-/// [`draw`], the column's height from `column_h` (points: the room's width and height).
-pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32) -> Drawn {
+/// [`draw`], the device and the panel sharing the window as `share` says.
+pub fn draw_with(ui: &mut Ui, c: &mut Chrome, share: &Share) -> Drawn {
     let mut d = Drawn {
         events: Vec::new(),
         column: egui::Rect::NOTHING,
         spare: None,
+        message: 0.0,
     };
     let ctx = ui.ctx().clone();
     super::follow(&ctx);
     let message = strips::message_of(c);
-    // what is missing for the start is always shown
-    let panel = c.panel || !c.ready;
-    let beside = c.unit.is_some() && !c.first;
+    let Shows { beside, panel, .. } = shows(c);
+    let s = Metric::of(ui).s;
     let z = zones(
         ui.max_rect(),
         &Asked {
             s: Metric::of(ui).s,
             message: strips::message_height(ui, message),
             tabs: !c.first,
-            panel,
             beside,
         },
-        column_h,
+        share,
     );
     d.column = z.stage;
+    d.message = z.message.height();
     let mut part = |name: &str, r: Rect, fill: u32| {
         let mut u = ui.new_child(UiBuilder::new().max_rect(r).id_salt(name));
         u.shrink_clip_rect(r);
@@ -384,7 +393,11 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
         strips::tabs(&mut part("tabs", z.tabs, pal::BAR), c, &mut d.events);
     }
     strips::foot(&mut part("foot", z.foot, pal::BAR), c, &mut d.events);
-    if panel {
+    if z.panel.is_positive() {
+        part("panel", z.panel, pal::PANEL_BG);
+    }
+    // not in what there is of it while the window is getting larger
+    if panel && z.panel.width() > 100.0 * s && z.panel.height() > 60.0 * s {
         let mut u = part("panel", z.panel, pal::PANEL_BG);
         let p = u.painter();
         if beside {
@@ -392,7 +405,6 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
         } else if c.first {
             p.hline(z.panel.x_range(), z.panel.top() + 0.5, line);
         }
-        let s = Metric::of(&u).s;
         let inner = z.panel.shrink2(egui::vec2(18.0, 14.0) * s);
         let mut u = u.new_child(UiBuilder::new().max_rect(inner));
         side(&mut u, c, &mut d);
@@ -452,7 +464,12 @@ const STAGE_LEAST_MARGIN: f32 = 20.0;
 const UNIT_MARGIN: f32 = 20.0;
 
 /// How wide the panel beside the TX-6 is, points at UI scale 1.
-const BESIDE_W: f32 = 440.0;
+pub(super) const BESIDE_W: f32 = 440.0;
+
+/// Its width in a window `w` wide.
+pub(super) fn beside_w(w: f32, s: f32) -> f32 {
+    (BESIDE_W * s).min(w * 0.55).round()
+}
 
 /// What the window's parts are laid out from.
 struct Asked {
@@ -461,7 +478,6 @@ struct Asked {
     message: f32,
     /// There are tabs.
     tabs: bool,
-    panel: bool,
     /// The panel goes beside the device, which is taller than wide.
     beside: bool,
 }
@@ -480,35 +496,32 @@ struct Zones {
 
 /// The parts of a window's inside `all`: the toolbar at the top and the foot at the bottom,
 /// between them the device, the message and the tabs under it, and the panel under those, or
-/// beside all three. `column_h`: the height the device takes of the room it and the panel share.
-fn zones(all: Rect, a: &Asked, column_h: &dyn Fn(f32, f32) -> f32) -> Zones {
+/// beside all three. `share`: how much of it the device gets.
+fn zones(all: Rect, a: &Asked, share: &Share) -> Zones {
     let y = |from: f32, h: f32| Rect::from_min_size(pos2(all.left(), from), vec2(all.width(), h));
     let tools = y(all.top(), toolbar::HEIGHT * a.s);
     let foot_h = strips::FOOT_H * a.s;
     let foot = y(all.bottom() - foot_h, foot_h);
     let mid = Rect::from_min_max(tools.left_bottom(), foot.right_top());
-    let (left, panel) = if a.beside && a.panel {
-        let w = (BESIDE_W * a.s).min(mid.width() * 0.55).round();
-        mid.split_left_right_at_x(mid.right() - w)
+    let (left, side) = if a.beside {
+        mid.split_left_right_at_x(mid.left() + share.stage.x.min(mid.width()))
     } else {
         (mid, Rect::NOTHING)
     };
     let tabs_h = if a.tabs { strips::TABS_H * a.s } else { 0.0 };
-    let room = (left.height() - tabs_h - a.message).max(1.0);
-    let h = if a.panel && !a.beside {
-        column_h(left.width(), room).min(room)
-    } else {
-        room
-    };
+    let takes = share.message.map_or(a.message, |most| a.message.min(most));
+    let room = left.height() - tabs_h - takes;
+    let h = share.stage.y.min(room - share.least).max(1.0);
     let (stage, rest) = left.split_top_bottom_at_y(left.top() + h);
-    let (message, rest) = rest.split_top_bottom_at_y(rest.top() + a.message);
+    let (_, rest) = rest.split_top_bottom_at_y(rest.top() + takes);
+    let message = y(rest.top() - a.message, a.message).with_max_x(left.right());
     let (tabs, under) = rest.split_top_bottom_at_y(rest.top() + tabs_h);
     Zones {
         tools,
         stage,
         message,
         tabs,
-        panel: if a.beside { panel } else { under },
+        panel: if a.beside { side } else { under },
         foot,
     }
 }
@@ -540,8 +553,9 @@ pub fn frame_beside(
     view: &mut super::unit_view::UnitView,
     shown: super::unit_view::Shown,
     mapper: &mut crate::keymap::Mapper,
+    share: &Share,
 ) -> (Drawn, super::unit_view::Done) {
-    let drawn = draw_with(ui, c, &|_, h| h);
+    let drawn = draw_with(ui, c, share);
     let room = drawn.column.shrink(UNIT_MARGIN);
     let mut over = ui.new_child(
         egui::UiBuilder::new()
@@ -572,8 +586,9 @@ pub fn frame(
     col: &super::face_view::Column,
     geo: crate::ui::Geometry,
     d: f32,
+    share: &Share,
 ) -> (Drawn, crate::ui::Layout) {
-    let drawn = draw_with(ui, c, &|w, h| column_points(&geo, d, w, h));
+    let drawn = draw_with(ui, c, share);
     let column = drawn.column;
     let size = (
         (column.width() * d).round().max(1.0) as u32,
@@ -639,6 +654,10 @@ mod tests {
         ready: bool,
         switch: Option<images::Model>,
         restart_why: Option<&'static str>,
+        panel: bool,
+        bar: bool,
+        loads: Vec<(String, Option<f32>)>,
+        meter: crate::meter::MeterView,
         /// The display column's width and height on the last frame.
         column: f32,
         column_h: f32,
@@ -667,6 +686,10 @@ mod tests {
             ready: true,
             switch: None,
             restart_why: None,
+            panel: true,
+            bar: true,
+            loads: vec![("Master".into(), Some(0.5)), ("Slave".into(), None)],
+            meter: crate::meter::MeterView::new(),
             column: 0.0,
             column_h: 0.0,
         };
@@ -687,7 +710,7 @@ mod tests {
                     let mut c = Chrome {
                         status: &s.status,
                         tab: s.tab,
-                        panel: true,
+                        panel: s.panel,
                         scale: 1,
                         monitors: &s.monitors,
                         debugger: &s.debugger,
@@ -711,7 +734,15 @@ mod tests {
                         switches: Switches::default(),
                         debugger_to_top: false,
                         startup_elapsed: std::time::Duration::ZERO,
-                        live: panel::Live::default(),
+                        live: panel::Live {
+                            meter: Some(&s.meter),
+                            ..panel::Live::default()
+                        },
+                        bar: strips::Bar {
+                            loads: &s.loads,
+                            speed: s.bar,
+                            audio: s.bar,
+                        },
                         menu_bar: s.menu_bar,
                         update: &s.update,
                         unit: None,
@@ -868,11 +899,67 @@ mod tests {
         h.state_mut().status.video = None;
         h.run();
         assert!(is(&row(&h), "Paused"));
+        // as with larger text on a small screen: what is in the menus too goes
+        h.set_size(vec2(560.0, 480.0));
+        h.run();
+        let v = row(&h);
+        assert!(is(&v, "Resume") && !is(&v, "Restart"), "{v:?}");
+        h.set_size(LEAST + vec2(16.0, 16.0));
         h.state_mut().menu_bar = false;
         h.state_mut().status.video = None;
         h.run();
         let v = row(&h);
         assert!(is(&v, "Screenshot") && is(&v, "Record video"), "{v:?}");
+    }
+
+    /// With the panel hidden the bar has the monitors in small, beside the tabs and never under
+    /// them; in the narrowest window what does not fit goes, the audio first.
+    #[test]
+    fn the_bar_has_the_monitors_while_the_panel_is_hidden() {
+        let parts = [
+            "Master load: 50 %",
+            "Slave load: –",
+            "Speed: 0.98x",
+            "Left audio level",
+            "Right audio level",
+        ];
+        let mut h = harness(Tab::Monitors, Vec::new());
+        h.state_mut().status.speed = Some(0.98);
+        h.state_mut().status.throttled = true;
+        h.run();
+        assert!(parts.iter().all(|p| h.query_by_label(p).is_none()));
+        h.get_by_label("Running, 0.98x");
+        h.state_mut().panel = false;
+        for w in [1600.0, 1200.0, LEAST.x + 16.0] {
+            h.set_size(vec2(w, 700.0));
+            h.run();
+            let tabs = h.get_by_label("Monitors").rect();
+            for p in parts {
+                let r = h.get_by_label(p).rect();
+                assert!(r.right() + 8.0 < tabs.left(), "{w}, {p}: {r:?} {tabs:?}");
+                assert!((r.center().y - tabs.center().y).abs() < 10.0, "{p}");
+            }
+            let hide = h.get_by_label("Show panel").rect();
+            assert!(h.get_by_label("Keys").rect().right() < hide.left(), "{w}");
+            // it says the speed, so the toolbar does not
+            h.get_by_label("Running");
+            // and the tabs stay where they are when the panel is shown
+            h.state_mut().panel = true;
+            h.run();
+            let shown = h.get_by_label("Monitors").rect();
+            assert_eq!(shown.x_range(), tabs.x_range(), "{w}");
+            h.state_mut().panel = false;
+        }
+        h.set_size(vec2(656.0, 700.0));
+        h.run();
+        assert!(h.query_by_label(parts[4]).is_none() && h.query_by_label(parts[0]).is_some());
+        // nothing of it wanted: the tabs are in the middle again
+        h.state_mut().bar = false;
+        h.state_mut().loads.clear();
+        h.set_size(vec2(1200.0, 700.0));
+        h.run();
+        assert!(parts.iter().all(|p| h.query_by_label(p).is_none()));
+        h.get_by_label("Running, 0.98x");
     }
 
     /// Of the messages under the device one is shown, the most pressing.
@@ -1233,26 +1320,34 @@ mod tests {
             s: 1.0,
             message: 44.0,
             tabs: true,
-            panel: true,
             beside: true,
         };
-        let z = zones(all, &a, &|_, h| h);
+        let of = |x, y, least| Share {
+            stage: vec2(x, y),
+            least,
+            message: None,
+        };
+        let z = zones(all, &a, &of(560.0, f32::INFINITY, 0.0));
         assert_eq!(z.panel.width(), BESIDE_W);
         assert_eq!((z.panel.top(), z.panel.bottom()), (44.0, 700.0 - 26.0));
         assert_eq!((z.stage.right(), z.tabs.right()), (560.0, 560.0));
         assert_eq!(z.stage.bottom(), z.message.top());
         assert_eq!(z.message.bottom(), z.tabs.top());
         assert_eq!(z.tabs.bottom(), z.foot.top());
-        a.panel = false;
-        let z = zones(all, &a, &|_, h| h);
+        let z = zones(all, &a, &Share::ALL);
         assert_eq!(z.stage.right(), 1000.0);
         // under the device it has what the device leaves
-        (a.panel, a.beside) = (true, false);
-        let z = zones(all, &a, &|_, _| 300.0);
+        a.beside = false;
+        let z = zones(all, &a, &of(f32::INFINITY, 300.0, 160.0));
         assert_eq!(
             (z.stage.height(), z.panel.top()),
             (300.0, 44.0 + 300.0 + 84.0)
         );
         assert_eq!((z.panel.width(), z.panel.bottom()), (1000.0, 674.0));
+        // and never less than its least: a message takes its room from the device then
+        let z = zones(all, &a, &of(f32::INFINITY, 500.0, 160.0));
+        assert_eq!((z.panel.height(), z.stage.height()), (160.0, 386.0));
+        let z = zones(all, &a, &Share::ALL);
+        assert_eq!((z.panel.height(), z.tabs.bottom()), (0.0, z.foot.top()));
     }
 }

@@ -53,7 +53,9 @@ enum Step {
     Shot(String),
     /// The lines after this one are for this window.
     Window(ViewportId),
-    /// Print every text in the window (to write scripts by).
+    /// The window made this large, points, as if by its edge.
+    Resize(f32, f32),
+    /// Print the window's place and every text in it (to write scripts by).
     List,
     Quit,
 }
@@ -239,6 +241,14 @@ fn step(text: &str, dir: &Path) -> Result<Step, String> {
             "settings" => Step::Window(settings_window::id()),
             n => return Err(format!("{n}: not main or settings")),
         },
+        "resize" => {
+            let mut side = || {
+                let n = word(w)?;
+                let n = n.parse().ok().filter(|n| (1.0..10_000.0).contains(n));
+                n.ok_or("not a size in points".to_string())
+            };
+            Step::Resize(side()?, side()?)
+        }
         "list" => Step::List,
         "quit" => Step::Quit,
         _ => return Err(format!("{verb}: no such command")),
@@ -780,6 +790,18 @@ impl Script {
             match self.look(&line.step, since) {
                 Now::Done(_) if matches!(line.step, Step::Quit) => self.end(ctx, Ok(())),
                 Now::Done(beats) => {
+                    match line.step {
+                        Step::Resize(w, h) => {
+                            let size = egui::ViewportCommand::InnerSize(egui::vec2(w, h));
+                            ctx.send_viewport_cmd_to(self.window, size);
+                        }
+                        Step::List => {
+                            let (size, outer) =
+                                ctx.input(|i| (i.content_rect().size(), i.viewport().outer_rect));
+                            eprintln!("ui-script:   window {size:?}, {outer:?}");
+                        }
+                        _ => {}
+                    }
                     self.lines.pop_front();
                     (self.since, self.last) = (None, None);
                     self.beats = beats.into();
@@ -893,7 +915,7 @@ impl Script {
                 Now::Done(Vec::new())
             }
             // done elsewhere ([`Script::beat`], [`Script::go`])
-            Step::Quit | Step::Window(_) => Now::Done(Vec::new()),
+            Step::Quit | Step::Window(_) | Step::Resize(..) => Now::Done(Vec::new()),
         }
     }
 

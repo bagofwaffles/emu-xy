@@ -285,7 +285,7 @@ fn main() {
     let raw = args.iter().any(|a| a == "--raw");
     let ui_scale: u32 = arg(&args, "--ui-scale").map_or(1, |s| s.parse().expect("--ui-scale"));
     let density: f32 = arg(&args, "--density").map_or(1.0, |s| s.parse().expect("--density"));
-    let theme = arg(&args, "--theme").map_or(Theme::Light, |s| {
+    let theme = arg(&args, "--theme").map_or(Theme::default(), |s| {
         let all = Theme::ALL.into_iter();
         let mut of = all.filter(|t| t.name() == s);
         of.next().expect("--theme: light or dark")
@@ -593,6 +593,8 @@ fn main() {
             meter: Some(&meter),
         };
         let monitors = ui::panel_with(&c, &mon, where_n).sections;
+        let cores = mon.now.cores.iter().zip(&mon.cores);
+        let loads: Vec<_> = cores.map(|(c, r)| (ui::capital(&c.name), r.load)).collect();
         let debugger = match &dbg {
             Some((d, v, s)) => d.sections(Some(v), s, &mon.now.watches),
             None => Vec::new(),
@@ -658,6 +660,11 @@ fn main() {
                         now_s: None,
                         more,
                     },
+                    bar: gui::strips::Bar {
+                        loads: if device.on_the_board() { &loads } else { &[] },
+                        speed: true,
+                        audio: true,
+                    },
                     menu_bar,
                     update: &update,
                     unit: (!device.on_the_board()).then(|| gui::unit_panel::UnitPanel {
@@ -672,6 +679,8 @@ fn main() {
                     gui::settings::show(ui, v, &keys, &mut Vec::new());
                     return;
                 }
+                let points = egui::vec2(size.0 as f32, size.1 as f32);
+                let share = gui::size::Share::plain(&window::shows(&chrome), density, points);
                 if chrome.unit.is_some() {
                     let shown = gui::unit_view::Shown {
                         finish: Default::default(),
@@ -679,10 +688,18 @@ fn main() {
                         editing: false,
                         selected: None,
                     };
-                    window::frame_beside(ui, &mut chrome, &mut unit_view, shown, &mut mapper);
+                    window::frame_beside(
+                        ui,
+                        &mut chrome,
+                        &mut unit_view,
+                        shown,
+                        &mut mapper,
+                        &share,
+                    );
                     return;
                 }
-                let (drawn, l) = window::frame(ui, &mut chrome, &mut view, &col, g, density);
+                let (drawn, l) =
+                    window::frame(ui, &mut chrome, &mut view, &col, g, density, &share);
                 spare = drawn.spare;
                 lay = Some(l);
             },

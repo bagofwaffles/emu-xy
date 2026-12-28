@@ -17,6 +17,7 @@ pub mod script;
 pub mod settings;
 pub mod settings_window;
 pub mod setup;
+pub mod size;
 pub mod soft;
 pub mod startup;
 pub mod storage;

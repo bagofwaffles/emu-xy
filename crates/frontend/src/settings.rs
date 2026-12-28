@@ -103,6 +103,19 @@ impl Category {
     }
 }
 
+/// The sizes the user gave the window's parts, points; `None`: as they come
+/// (`crate::gui::size`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The OP-XY or the OP-1 Field on its background: the window's width, and its height without
+    /// the bars, the panel and the large display.
+    pub device: Option<(u32, u32)>,
+    /// The panel's height under it, at text size 1.
+    pub panel: Option<u32>,
+    /// The TX-6 on its background, without the panel beside it.
+    pub tx6: Option<(u32, u32)>,
+}
+
 /// The settings, with their defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -134,6 +147,13 @@ pub struct Settings {
     pub tx6_finish: Finish,
     /// The Settings window's category last viewed.
     pub category: Category,
+    /// The panel is shown.
+    pub panel: bool,
+    /// What the bar under the device shows while it is not.
+    pub bar_load: bool,
+    pub bar_speed: bool,
+    pub bar_audio: bool,
+    pub kept: Kept,
 }
 
 impl Default for Settings {
@@ -157,6 +177,11 @@ impl Default for Settings {
             update_check: true,
             tx6_finish: Finish::default(),
             category: Category::default(),
+            panel: false,
+            bar_load: true,
+            bar_speed: true,
+            bar_audio: true,
+            kept: Kept::default(),
         }
     }
 }
@@ -166,7 +191,7 @@ pub const MAX_TEXT_SIZE: u32 = 4;
 pub const MAX_AUDIO_DELAY_MS: u64 = 2000;
 
 /// The names of the settings file, in its order.
-pub const FILE_KEYS: [&str; 18] = [
+pub const FILE_KEYS: [&str; 25] = [
     "audio_view",
     "theme",
     "display_under",
@@ -185,6 +210,13 @@ pub const FILE_KEYS: [&str; 18] = [
     "check_for_updates",
     "tx6_finish",
     "settings_page",
+    "panel",
+    "bar_load",
+    "bar_speed",
+    "bar_audio",
+    "device_size",
+    "panel_height",
+    "tx6_size",
 ];
 
 /// One setting's new value: what the page, a menu item or a hotkey asks for, and what a
@@ -209,6 +241,13 @@ pub enum Change {
     UpdateCheck(bool),
     Finish(Finish),
     Category(Category),
+    Panel(bool),
+    BarLoad(bool),
+    BarSpeed(bool),
+    BarAudio(bool),
+    DeviceSize(Option<(u32, u32)>),
+    PanelHeight(Option<u32>),
+    Tx6Size(Option<(u32, u32)>),
 }
 
 /// A setting, without its value.
@@ -232,6 +271,13 @@ pub enum Key {
     UpdateCheck,
     Finish,
     Category,
+    Panel,
+    BarLoad,
+    BarSpeed,
+    BarAudio,
+    DeviceSize,
+    PanelHeight,
+    Tx6Size,
 }
 
 impl Change {
@@ -256,6 +302,13 @@ impl Change {
             Change::UpdateCheck(_) => Key::UpdateCheck,
             Change::Finish(_) => Key::Finish,
             Change::Category(_) => Key::Category,
+            Change::Panel(_) => Key::Panel,
+            Change::BarLoad(_) => Key::BarLoad,
+            Change::BarSpeed(_) => Key::BarSpeed,
+            Change::BarAudio(_) => Key::BarAudio,
+            Change::DeviceSize(_) => Key::DeviceSize,
+            Change::PanelHeight(_) => Key::PanelHeight,
+            Change::Tx6Size(_) => Key::Tx6Size,
         }
     }
 }
@@ -268,6 +321,17 @@ fn value(v: &str) -> &str {
         return q.rfind('"').map_or(q, |end| &q[..end]);
     }
     v.split('#').next().unwrap_or("").trim()
+}
+
+/// The sides a window's part can have, points.
+const SIDES: std::ops::RangeInclusive<u32> = 100..=8000;
+
+/// A size as `WIDTH x HEIGHT`.
+fn size(v: &str) -> Result<(u32, u32), &'static str> {
+    let side = |v: &str| v.trim().parse().ok().filter(|n| SIDES.contains(n));
+    v.split_once('x')
+        .and_then(|(w, h)| Some((side(w)?, side(h)?)))
+        .ok_or("a size in points, as 1252 x 489")
 }
 
 fn on_off(v: &str) -> Result<bool, &'static str> {
@@ -300,6 +364,13 @@ impl Settings {
             Change::UpdateCheck(b) => self.update_check = b,
             Change::Finish(f) => self.tx6_finish = f,
             Change::Category(c) => self.category = c,
+            Change::Panel(b) => self.panel = b,
+            Change::BarLoad(b) => self.bar_load = b,
+            Change::BarSpeed(b) => self.bar_speed = b,
+            Change::BarAudio(b) => self.bar_audio = b,
+            Change::DeviceSize(s) => self.kept.device = s,
+            Change::PanelHeight(h) => self.kept.panel = h,
+            Change::Tx6Size(s) => self.kept.tx6 = s,
         }
     }
 
@@ -400,6 +471,18 @@ impl Settings {
                     .find(|c| c.name() == v)
                     .ok_or("a page of the Settings window")?,
             ),
+            "panel" => Change::Panel(on_off(v)?),
+            "bar_load" => Change::BarLoad(on_off(v)?),
+            "bar_speed" => Change::BarSpeed(on_off(v)?),
+            "bar_audio" => Change::BarAudio(on_off(v)?),
+            "device_size" => Change::DeviceSize(Some(size(v)?)),
+            "panel_height" => Change::PanelHeight(Some(
+                v.parse()
+                    .ok()
+                    .filter(|n| SIDES.contains(n))
+                    .ok_or("a height in points, 100 to 8000")?,
+            )),
+            "tx6_size" => Change::Tx6Size(Some(size(v)?)),
             "display_zoom" => return Ok(true),
             _ => return Ok(false),
         };
@@ -414,6 +497,7 @@ impl Settings {
         let differs = |a: bool, d: bool| (a != d).then(|| onoff(a));
         // a line is one line: a name with a line end in it cannot be kept
         let quoted = |s: String| (!s.contains(['\n', '\r'])).then(|| format!("\"{s}\""));
+        let sides = |(w, h): (u32, u32)| format!("{w} x {h}");
         let folder = |p: &Option<PathBuf>| p.as_ref().and_then(|p| quoted(p.display().to_string()));
         let values: [Option<String>; FILE_KEYS.len()] = [
             Some(self.audio_view.name().into()),
@@ -439,6 +523,13 @@ impl Settings {
             differs(self.update_check, d.update_check),
             (self.tx6_finish != d.tx6_finish).then(|| self.tx6_finish.name().into()),
             (self.category != d.category).then(|| self.category.name().into()),
+            differs(self.panel, d.panel),
+            differs(self.bar_load, d.bar_load),
+            differs(self.bar_speed, d.bar_speed),
+            differs(self.bar_audio, d.bar_audio),
+            self.kept.device.map(sides),
+            self.kept.panel.map(|h| h.to_string()),
+            self.kept.tx6.map(sides),
         ];
         let mut t = String::from("# emu-xy window settings (written by the window)\n");
         for (k, v) in FILE_KEYS.iter().zip(values) {
@@ -672,6 +763,13 @@ mod tests {
             Change::UpdateCheck(false),
             Change::Finish(Finish::Black),
             Change::Category(Category::Folders),
+            Change::Panel(true),
+            Change::BarLoad(false),
+            Change::BarSpeed(false),
+            Change::BarAudio(false),
+            Change::DeviceSize(Some((1400, 600))),
+            Change::PanelHeight(Some(333)),
+            Change::Tx6Size(Some((900, 700))),
         ]
     }
 
@@ -752,6 +850,10 @@ mod tests {
             ("swap_red_blue = maybe", "on or off"),
             ("invert_colours = 1", "on or off"),
             ("text_size = 9", "1 to 4"),
+            ("panel = 1", "on or off"),
+            ("device_size = 1252", "a size in points, as 1252 x 489"),
+            ("tx6_size = 9 x 700", "a size in points, as 1252 x 489"),
+            ("panel_height = tall", "a height in points, 100 to 8000"),
             ("sound =", "on or off"),
             ("audio_delay_ms = -3", "0 to 2000"),
             ("audio_delay_ms = 99999", "0 to 2000"),

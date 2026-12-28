@@ -39,8 +39,9 @@ use frontend::gui::panel::{self, PanelEvent};
 use frontend::gui::script::Script;
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
 use frontend::gui::settings_window::SettingsWindow;
+use frontend::gui::size;
 use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
-use frontend::gui::strips::Note;
+use frontend::gui::strips::{Bar, Note};
 use frontend::gui::toolbar::DeviceRow;
 use frontend::gui::unit_panel::{UnitEvent, UnitPanel};
 use frontend::gui::unit_view::{self, UnitView};
@@ -96,9 +97,10 @@ here wins for this run and is not remembered.
                          points (default off, or as last set; also Ctrl+Z)
   --density N            device pixels per point the face is drawn at, 1 to 3 (default: the
                          screen's scale factor, followed as the window moves)
-  --no-panel             start with the debug panel collapsed (Ctrl+D shows it)
-  --tab T                the panel's first tab: monitors (default) or storage; settings: with the
-                         Settings window open
+  --panel, --no-panel    start with the panel shown, or hidden (default: hidden, or as last
+                         left; also Ctrl+D)
+  --tab T                start with the panel shown on this tab: monitors or storage; settings:
+                         with the Settings window open
   --orientation O        the display under the face: landscape (the UI as drawn, default) or panel
                          (the raw portrait GRAM); also Ctrl+O
   --swap-rb, --invert    colour toggles (also Ctrl+B, Ctrl+I)
@@ -189,7 +191,6 @@ struct Args {
     ui_scale: u32,
     /// `--density`; `None`: the screen's.
     density: Option<u32>,
-    no_panel: bool,
     /// `--tab storage`: the panel starts on the Storage tab.
     start_storage: bool,
     /// `--tab settings`.
@@ -271,7 +272,6 @@ fn parse_args() -> Result<Args, String> {
         scale: None,
         ui_scale: 1,
         density: None,
-        no_panel: false,
         start_storage: false,
         start_settings: false,
         config: None,
@@ -352,10 +352,13 @@ fn parse_args() -> Result<Args, String> {
                         format!("--display-zoom: off, 1, 1.5 or 2, not {v}"),
                     )?));
             }
-            "--no-panel" => a.no_panel = true,
+            "--panel" => a.given.push(Change::Panel(true)),
+            "--no-panel" => a.given.push(Change::Panel(false)),
             "--tab" => match val("--tab")?.as_str() {
-                "monitors" => (a.start_storage, a.start_settings) = (false, false),
-                "storage" => (a.start_storage, a.start_settings) = (true, false),
+                tab @ ("monitors" | "storage") => {
+                    (a.start_storage, a.start_settings) = (tab == "storage", false);
+                    a.given.push(Change::Panel(true));
+                }
                 "settings" => (a.start_storage, a.start_settings) = (false, true),
                 t => return Err(format!("--tab: monitors, storage or settings, not {t}")),
             },
@@ -843,11 +846,18 @@ fn run(t0: Instant) -> Result<(), String> {
         ui: prefs.now().text_size,
         density: args.density.unwrap_or(1) as f32,
         zoom: prefs.now().zoom(),
-        panel: !args.no_panel,
+        panel: prefs.now().panel,
     };
-    // the same for each device: the window stays as it is when another is chosen
-    let w = args.scale.map(|s| (500.0 * s) as u32);
-    let (w0, h0) = ui::natural_size(&geo, w.unwrap_or(ui::default_face_w(geo.ui)));
+    // the device's part of the window as `--scale` has it
+    let scaled = args.scale.map(|s| {
+        let plain = ui::Geometry {
+            zoom: ui::DisplayZoom::Off,
+            panel: false,
+            ..geo
+        };
+        ui::natural_size(&plain, (500.0 * s) as u32)
+    });
+    let sizer = size::Sizer::new(prefs.now().kept, scaled);
     let board_name = args
         .board
         .as_ref()
@@ -974,7 +984,10 @@ fn run(t0: Instant) -> Result<(), String> {
         display_lay: None,
         first_shown: false,
         drawn_once: false,
-        opens_at: None,
+        sizer,
+        place: Default::default(),
+        loads: Vec::new(),
+        message: 0.0,
         phase_logged: String::new(),
         stop_emulator: false,
         keys: keys.clone(),
@@ -985,9 +998,9 @@ fn run(t0: Instant) -> Result<(), String> {
         press_in_column: false,
         stop_waker: stop_waker.clone(),
     };
-    let (w0, h0) = (w0, h0 + window::CHROME_H as u32 * geo.ui);
-    eprintln!("emu-xy-gui: window {w0} x {h0} points");
-    run_window(gui, keys, (w0, h0), shared, [stop_waker, meter_shown])?;
+    let opens = gui.sizer.target(&gui.shows(), geo.density);
+    eprintln!("emu-xy-gui: window {} x {} points", opens.x, opens.y);
+    run_window(gui, keys, opens, shared, [stop_waker, meter_shown])?;
     match outcome.map(|o| o.lock().ok().and_then(|mut o| o.take())) {
         None => Ok(()),
         Some(Some(r)) => r,
@@ -1000,7 +1013,7 @@ fn run(t0: Instant) -> Result<(), String> {
 fn run_window(
     gui: Gui,
     keys: Keys,
-    size: (u32, u32),
+    size: egui::Vec2,
     shared: Arc<Shared>,
     [stop_waker, meter_shown]: [Arc<std::sync::atomic::AtomicBool>; 2],
 ) -> Result<(), String> {
@@ -1019,7 +1032,7 @@ fn run_window(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("emu-xy")
-            .with_inner_size([size.0 as f32, size.1 as f32])
+            .with_inner_size(size)
             .with_min_inner_size(window::LEAST)
             .with_active(!scripted)
             .with_drag_and_drop(true),
@@ -1028,8 +1041,6 @@ fn run_window(
     };
     let (scale, midi) = (gui.geo.ui, gui.midi.clone());
     let theme = gui.desk.prefs.now().theme;
-    let mut gui = gui;
-    gui.opens_at = Some(egui::vec2(size.0 as f32, size.1 as f32));
     let gui = Rc::new(RefCell::new(gui));
     let view = Window(gui.clone());
     let app = eframe::create_native(
@@ -1188,8 +1199,10 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
 struct Window(Rc<RefCell<Gui>>);
 
 impl eframe::App for Window {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.borrow_mut().ui(ui);
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let mut gui = self.0.borrow_mut();
+        gui.place = place(ui.ctx(), frame);
+        gui.ui(ui);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -1202,7 +1215,34 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.0.borrow_mut().finish();
+        let mut gui = self.0.borrow_mut();
+        gui.save_window(true);
+        gui.finish();
+    }
+}
+
+/// Where the window is and on which screen, where the system says.
+fn place(ctx: &egui::Context, frame: &eframe::Frame) -> size::Place {
+    let screen = frame
+        .winit_window()
+        .and_then(|w| w.current_monitor())
+        .map(|m| {
+            let per = m.scale_factor();
+            let (at, size) = (m.position(), m.size());
+            egui::Rect::from_min_size(
+                egui::pos2(
+                    (f64::from(at.x) / per) as f32,
+                    (f64::from(at.y) / per) as f32,
+                ),
+                egui::vec2(
+                    (f64::from(size.width) / per) as f32,
+                    (f64::from(size.height) / per) as f32,
+                ),
+            )
+        });
+    size::Place {
+        screen,
+        outer: ctx.input(|i| i.viewport().outer_rect),
     }
 }
 
@@ -1334,8 +1374,14 @@ struct Gui {
     first_shown: bool,
     /// The first frame was drawn (its time logged).
     drawn_once: bool,
-    /// The size the window was asked to open at, until its first frame has seen the screen's.
-    opens_at: Option<egui::Vec2>,
+    /// The window's size, and what is kept of it.
+    sizer: size::Sizer,
+    /// Where the window is, as of this frame.
+    place: size::Place,
+    /// Each processor's load for the bar while the panel is hidden.
+    loads: Vec<(String, Option<f32>)>,
+    /// The height of the message under the device, as last drawn (none: 0).
+    message: f32,
     /// The last start-up phase logged.
     phase_logged: String,
     /// Ctrl+Shift+Q: a window attached to a listening emulator stops it too.
@@ -1360,19 +1406,6 @@ impl Gui {
         let ctx = ui.ctx().clone();
         if self.quitting {
             return;
-        }
-        // before the window is on the screen
-        if let Some(want) = self.opens_at.take() {
-            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
-                let size = window::fit_screen(want, m);
-                if size != want {
-                    eprintln!(
-                        "emu-xy-gui: window {} x {} points, for the screen",
-                        size.x, size.y
-                    );
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                }
-            }
         }
         if std::mem::take(&mut self.args.start_settings) {
             self.settings_win.open(&ctx);
@@ -1402,6 +1435,7 @@ impl Gui {
         let hint = hint.filter(|_| ready);
         let attached = self.emu.as_ref().is_some_and(Emu::attached);
         let d = self.density(&ctx);
+        let share = self.window_size(&ctx, ui.max_rect().size(), d);
         let (legend, selected, blink_on) = self.face_look(&ctx);
         let volume = lock(&self.mapper).knob(face::VOLUME).unwrap_or(0);
         let fs = FaceState {
@@ -1489,6 +1523,14 @@ impl Gui {
                 now_s: Some(self.start.elapsed().as_secs_f64()),
                 more: self.more,
             },
+            bar: Bar {
+                loads: match self.desk.prefs.now().bar_load && !is_tx6 {
+                    true => &self.loads,
+                    false => &[],
+                },
+                speed: self.desk.prefs.now().bar_speed,
+                audio: self.desk.prefs.now().bar_audio,
+            },
             menu_bar: self.native_menu.is_none(),
             update: &update,
             unit: is_tx6.then(|| UnitPanel {
@@ -1510,11 +1552,12 @@ impl Gui {
                 selected: self.editor.selected.filter(|_| self.editor.on),
             };
             let (drawn, done) =
-                window::frame_beside(ui, &mut chrome, &mut self.unit, shown, &mut mapper);
+                window::frame_beside(ui, &mut chrome, &mut self.unit, shown, &mut mapper, &share);
             worked = done;
             (drawn, None)
         } else {
-            let (drawn, lay) = window::frame(ui, &mut chrome, &mut self.column, &col, self.geo, d);
+            let (drawn, lay) =
+                window::frame(ui, &mut chrome, &mut self.column, &col, self.geo, d, &share);
             (drawn, Some(lay))
         };
         #[cfg(target_os = "macos")]
@@ -1567,6 +1610,7 @@ impl Gui {
         }
         self.storage_poll();
         self.fit(drawn.spare);
+        self.message = drawn.message;
         self.display_lay = lay;
         let mut inputs = worked.inputs;
         if let Some(lay) = &lay {
@@ -1585,6 +1629,9 @@ impl Gui {
         for a in actions {
             self.action(&ctx, a);
         }
+        // at once, so that the next frame has it
+        self.fit_window(&ctx, d);
+        self.save_window(quit);
         if quit {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1604,6 +1651,8 @@ impl Gui {
         // window for a new picture or state); no slower than the graphs' samples can stand
         // when they are not on screen; a note goes after 5 s
         let shown = self.geo.panel && tab == Tab::Monitors;
+        // the level bars in the bar under the device
+        let small = !self.geo.panel && self.ready() && self.desk.prefs.now().bar_audio;
         let status = &self.snap.status;
         if status.stopped.is_none() || self.note.is_some() {
             let values = shown || (self.geo.panel && tab == Tab::Debugger);
@@ -1617,9 +1666,11 @@ impl Gui {
         // hold, a lit clip box) and is on screen; still when silent. The delay holds it to a
         // rate when the display is asleep and does not.
         self.meter_shown
-            .store(shown, std::sync::atomic::Ordering::Relaxed);
+            .store(shown || small, std::sync::atomic::Ordering::Relaxed);
         if shown && self.meter.active(ui::LEVEL_FLOOR_DB) {
             ctx.request_repaint_after(Duration::from_millis(4));
+        } else if small && self.meter.active(ui::LEVEL_FLOOR_DB) {
+            ctx.request_repaint_after(GRAPH_STEP);
         } else if shown && self.graphs_moving() {
             // the graphs slide less than a pixel in a 30th of a second
             ctx.request_repaint_after(GRAPH_STEP);
@@ -1664,6 +1715,76 @@ impl Gui {
             egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line,
             _ => true,
         });
+    }
+
+    /// What the window shows, as far as its size goes.
+    fn shows(&self) -> size::Shows {
+        size::Shows {
+            beside: self.model() == Model::Tx6 && !self.first_start(),
+            // what is missing for the start is always shown
+            panel: self.geo.panel || !self.ready(),
+            ui: self.geo.ui,
+            zoom: self.geo.zoom,
+            orientation: self.geo.orientation,
+            message: self.message,
+        }
+    }
+
+    /// Give the window the size for what it shows, if that changed.
+    fn fit_window(&mut self, ctx: &egui::Context, d: f32) {
+        let size = ctx.content_rect().size();
+        let go = self.sizer.turn(&self.shows(), d, &self.place, size);
+        self.go(ctx, go);
+    }
+
+    fn go(&self, ctx: &egui::Context, go: Option<size::Go>) {
+        let Some(go) = go else { return };
+        eprintln!(
+            "emu-xy-gui: window {} x {} points for what it shows{}",
+            go.size.x,
+            go.size.y,
+            if go.to.is_some() { ", moved" } else { "" }
+        );
+        if let Some(p) = go.to {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(go.size));
+        ctx.request_repaint();
+    }
+
+    /// How the device and the panel share the window, `size` large in this frame.
+    fn window_size(&mut self, ctx: &egui::Context, size: egui::Vec2, d: f32) -> size::Share {
+        self.fit_window(ctx, d);
+        let big = ctx.input(|i| {
+            let v = i.viewport();
+            v.fullscreen == Some(true) || v.maximized == Some(true)
+        });
+        let (share, go) = self.sizer.see(size, big, d, &self.place);
+        self.go(ctx, go);
+        if let Some(t) = self.sizer.waits() {
+            ctx.request_repaint_after(t);
+        }
+        share
+    }
+
+    /// Keep the size the user gave the window, once it stands still (or the window closes:
+    /// `end`), and whether the panel is shown.
+    fn save_window(&mut self, end: bool) {
+        let mut all = Vec::new();
+        if let Some(k) = self.sizer.to_save(end) {
+            all.push(Change::DeviceSize(k.device));
+            all.push(Change::PanelHeight(k.panel));
+            all.push(Change::Tx6Size(k.tx6));
+        }
+        if self.geo.panel != self.desk.prefs.now().panel {
+            all.push(Change::Panel(self.geo.panel));
+        }
+        for c in &all {
+            if let Err(e) = self.desk.prefs.set(c) {
+                eprintln!("emu-xy-gui: {e}");
+                self.say(e);
+            }
+        }
     }
 
     fn refresh(&mut self) {
@@ -2161,7 +2282,7 @@ impl Gui {
             Some(Hotkey::Replay) => self.send(Command::StartReplay(self.record_path.clone())),
             Some(Hotkey::TogglePause) => self.send(Command::TogglePause),
             Some(Hotkey::TogglePanel) => {
-                // the window keeps its size: the face takes the panel's room, or gives it back
+                // the window gets lower or higher (`Gui::fit_window`); the device stays as it is
                 self.geo.panel = !self.geo.panel;
                 self.refresh();
             }
@@ -2283,6 +2404,10 @@ impl Gui {
                 self.say("Checking for a newer version");
             }
             UiEvent::About(on) => self.about = on,
+            UiEvent::DefaultSize => {
+                let go = self.sizer.reset(&self.place);
+                self.go(ctx, go);
+            }
             UiEvent::ShowFile(p) => {
                 if self.script.is_some() {
                     eprintln!("emu-xy-gui: would show {}", p.display());
@@ -3358,6 +3483,8 @@ impl Gui {
         {
             self.note = None;
         }
+        let cores = self.mon.now.cores.iter().zip(&self.mon.cores);
+        self.loads = cores.map(|(c, r)| (ui::capital(&c.name), r.load)).collect();
         match tab {
             Some(Tab::Monitors) => self.monitor_sections(),
             Some(Tab::Debugger) => {

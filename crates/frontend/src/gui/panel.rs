@@ -542,7 +542,7 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
     let lg = line(ui, label, FontId::proportional(mt.px), dim, r.width());
     p.galley(egui::pos2(r.left(), text_y(r, &lg)), lg, dim);
     let v = format!("{} dB", db_text(l.peak_db));
-    let tip = format!("Peak {v}, average {} dB", db_text(l.rms_db));
+    let tip = level_text(l);
     let l = needles;
     let vg = line(ui, &v, font.clone(), rgb(pal::TEXT), r.width());
     p.galley(
@@ -558,7 +558,21 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
     let bw = (r.right() - room - 8.0 * mt.s - bx).max(1.0);
     let bh = (8.0 * mt.s).round();
     let bar = Rect::from_min_size(egui::pos2(bx, r.center().y - bh / 2.0), egui::vec2(bw, bh));
-    p.rect_filled(bar, CornerRadius::same(2), rgb(pal::GRAPH_BG));
+    level_bar(ui, bar, mt.s, l, pal::GRAPH_BG);
+    resp.on_hover_text(tip);
+}
+
+/// What the figures of a level say.
+pub(super) fn level_text(l: &Level) -> String {
+    let (peak, avg) = (db_text(l.peak_db), db_text(l.rms_db));
+    format!("Peak {peak} dB, average {avg} dB")
+}
+
+/// A level's bar in all of `bar`, on `ground`.
+pub(super) fn level_bar(ui: &Ui, bar: Rect, s: f32, l: &Level, ground: u32) {
+    let p = ui.painter();
+    let (bw, bh) = (bar.width(), bar.height());
+    p.rect_filled(bar, CornerRadius::same(2), rgb(ground));
     let at = |db: f32| ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0) * bw;
     let color = if l.peak_db > -1.0 {
         pal::RED
@@ -575,7 +589,7 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
             rgb(color).gamma_multiply(0.8),
         );
     }
-    let lw = mt.s.max(1.0);
+    let lw = s.max(1.0);
     for (x, c) in [(at(l.peak_db), pal::TEXT), (at(l.hold_db), pal::AMBER)] {
         if x > 0.0 {
             p.rect_filled(
@@ -596,7 +610,6 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
             rgb(pal::RED_FILL),
         );
     }
-    resp.on_hover_text(tip);
 }
 
 /// The audio trace: per column the span of each channel's samples in it (left blue, right

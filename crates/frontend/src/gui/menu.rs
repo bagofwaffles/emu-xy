@@ -37,6 +37,7 @@ pub enum Action {
     Settings,
     CheckUpdates,
     About,
+    DefaultSize,
 }
 
 /// One item: an id (stable; the native menu's), what it says, its hotkey as text
@@ -357,6 +358,13 @@ fn every(s: &State) -> Vec<Menu> {
             Some(s.panel),
             hk(Hotkey::TogglePanel),
         ),
+        item(
+            "view.size",
+            "Default window size",
+            "",
+            None,
+            Action::DefaultSize,
+        ),
         Separator,
     ];
     for (id, z, name) in [
@@ -521,6 +529,7 @@ pub fn events(a: Action, zoom: DisplayZoom) -> Vec<UiEvent> {
         Action::Settings => one(UiEvent::OpenSettings),
         Action::CheckUpdates => one(UiEvent::CheckUpdates),
         Action::About => one(UiEvent::About(true)),
+        Action::DefaultSize => one(UiEvent::DefaultSize),
         Action::SaveSnapshotAs => pick(
             dialog::save_file(
                 rfd::FileDialog::new()

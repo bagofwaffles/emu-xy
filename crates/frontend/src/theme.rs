@@ -11,9 +11,9 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
     /// The computer's.
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
 }
 

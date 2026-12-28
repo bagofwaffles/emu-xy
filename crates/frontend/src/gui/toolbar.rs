@@ -18,6 +18,8 @@ use crate::ui::{palette as pal, Hotkey};
 
 /// The toolbar's height, points at UI scale 1.
 pub const HEIGHT: f32 = 44.0;
+/// What the speed is.
+pub(super) const SPEED_TIP: &str = "Device seconds per real second, over the last second";
 const PAD: f32 = 12.0;
 const GAP: f32 = 6.0;
 /// A line between two groups, with the room at its sides.
@@ -35,8 +37,9 @@ pub struct DeviceRow {
     pub current: bool,
 }
 
-/// How the device runs, in a word or two, and its colour.
-pub fn state_text(s: &Status, ready: bool) -> (String, u32) {
+/// How the device runs, in a word or two, and its colour; its speed too, unless `speed` is said
+/// elsewhere.
+pub fn state_text(s: &Status, ready: bool, speed: bool) -> (String, u32) {
     if !ready {
         return ("Not set up".into(), pal::DIM);
     }
@@ -52,7 +55,7 @@ pub fn state_text(s: &Status, ready: bool) -> (String, u32) {
     if s.recording {
         return ("Recording inputs".into(), pal::RED);
     }
-    let speed = s.speed.map(|v| format!("{v:.2}x"));
+    let speed = s.speed.filter(|_| speed).map(|v| format!("{v:.2}x"));
     match speed {
         Some(v) if !s.throttled => (format!("Unpaced, {v}"), pal::AMBER),
         None if !s.throttled => ("Unpaced".into(), pal::AMBER),
@@ -106,7 +109,7 @@ pub fn show(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
     };
     let device = Push::new(name).strong().menu(false).least(128.0);
     let pause = Push::new(if st.paused { "Resume" } else { "Pause" }).enabled(runs);
-    let (state, colour) = state_text(st, ready);
+    let (state, colour) = state_text(st, ready, c.panel || !c.bar.speed);
     let shot = Push::new("Screenshot").look(Look::Quiet).enabled(runs);
     let length = st.video.map(|ns| {
         let t = ns / 1_000_000_000;
@@ -142,8 +145,9 @@ pub fn show(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
         (shot.width(ui), 1),
         (video.width(ui), if st.video.is_some() { 0 } else { 2 }),
         (RULE_W * s, 0),
-        (restart.width(ui), 0),
-        (settings.width(ui), 0),
+        // in the menus too: only for a text size too large for the window
+        (restart.width(ui), 4),
+        (settings.width(ui), 5),
     ];
     let shown = fits(&parts, GAP * s, all.width() - 2.0 * PAD * s);
 
@@ -171,7 +175,7 @@ pub fn show(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
         let (r, resp) = l.allocate_exact_size(state_g.size(), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &state));
         l.painter().galley(r.min, state_g, rgb(colour));
-        resp.on_hover_text("Device seconds per real second, over the last second");
+        resp.on_hover_text(SPEED_TIP);
     }
 
     let mut r = ui.new_child(
@@ -181,11 +185,13 @@ pub fn show(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
             .layout(Layout::right_to_left(Align::Center)),
     );
     r.spacing_mut().item_spacing.x = GAP * s;
-    if r.add(settings).clicked() {
+    if shown[8] && r.add(settings).clicked() {
         out.push(UiEvent::OpenSettings);
     }
-    restarts(&mut r, restart, &tree, c, out);
-    rule(&mut r);
+    if shown[7] {
+        restarts(&mut r, restart, &tree, c, out);
+        rule(&mut r);
+    }
     if shown[5] {
         let b = r.add(video).on_hover_text("Ctrl+V");
         if b.clicked() {
@@ -300,7 +306,7 @@ fn picker(ui: &mut Ui, b: Push, c: &Chrome, ready: bool, out: &mut Vec<UiEvent>)
         let w = 328.0 * s;
         for d in c.devices {
             let now = d.current.then(|| {
-                let (t, _) = state_text(c.status, ready);
+                let (t, _) = state_text(c.status, ready, true);
                 t.split(',').next().unwrap_or_default().to_string()
             });
             if device_row(ui, d, now.as_deref(), c.finish, w) {
@@ -403,7 +409,7 @@ mod tests {
             throttled: true,
             ..Status::default()
         };
-        let say = |s: &Status, ready| state_text(s, ready);
+        let say = |s: &Status, ready| state_text(s, ready, true);
         assert_eq!(say(&run, true), ("Running, 1.00x".into(), pal::DIM));
         assert_eq!(say(&run, false).0, "Not set up");
         let slow = Status {

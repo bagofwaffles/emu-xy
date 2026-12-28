@@ -11,11 +11,11 @@ use eframe::egui::{
 };
 use images::Model;
 
-use super::controls::{segmented, segmented_width, slot, Look, Push};
-use super::panel::Metric;
+use super::controls::{segmented, segmented_width, slot, text_w, Look, Push};
+use super::panel::{level_bar, level_text, Metric};
 use super::update::NoticeView;
 use super::window::{Chrome, Tab, UiEvent};
-use super::{rgb, semibold, startup, SMALL};
+use super::{rgb, semibold, startup, values, SMALL};
 use crate::runner::{Startup, Status};
 use crate::ui::{palette as pal, Hotkey};
 use crate::update::Notice;
@@ -205,8 +205,133 @@ pub fn tabs_of(model: Model) -> Vec<(Tab, &'static str)> {
         .collect()
 }
 
+/// What the tabs' strip shows of the monitors while the panel is hidden (Settings > Display).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bar<'a> {
+    /// Each processor's name and load, 0 to 1 (none: not wanted, or not to be had).
+    pub loads: &'a [(String, Option<f32>)],
+    pub speed: bool,
+    pub audio: bool,
+}
+
+/// A part of it.
+#[derive(Clone, Copy)]
+enum Meter {
+    Load,
+    Speed,
+    Audio,
+}
+
+/// The monitors in small, from the left end of `room`, as many as fit it: where they end. With
+/// the panel shown nothing is drawn, only their room is said.
+fn meters(ui: &mut Ui, c: &Chrome, room: Rect) -> f32 {
+    let s = Metric::of(ui).s;
+    let size = SMALL * s;
+    let (font, figures) = (FontId::proportional(size), values(size));
+    let wide = |t: &str, f: &FontId| text_w(ui.painter(), t, f.clone()).ceil();
+    let (gap, between) = (7.0 * s, 24.0 * s);
+    let (load_w, level_w) = (56.0 * s, 72.0 * s);
+    let names = c.bar.loads.iter().map(|(n, _)| wide(n, &font));
+    let name_w = names.fold(0.0, f32::max);
+    let (per_cent, times) = (wide("100 %", &figures), wide("88.88x", &figures));
+    let (speed, side) = (wide("Speed", &font), wide("R", &font));
+    let levels = c.live.meter.filter(|_| c.bar.audio).map(|m| m.levels);
+    // how soon each goes where there is no room for all
+    let all = [
+        (Meter::Load, name_w + load_w + per_cent + 2.0 * gap, 3),
+        (Meter::Speed, speed + gap + times, 2),
+        (Meter::Audio, side + gap + level_w, 1),
+    ];
+    let wanted: Vec<_> = all
+        .into_iter()
+        .filter(|(m, ..)| match m {
+            Meter::Load => !c.bar.loads.is_empty(),
+            Meter::Speed => c.bar.speed,
+            Meter::Audio => levels.is_some(),
+        })
+        .collect();
+    let parts: Vec<(f32, u8)> = wanted.iter().map(|&(_, w, goes)| (w, goes)).collect();
+    let fits = super::toolbar::fits(&parts, between, room.width());
+    let (text, dim) = (rgb(pal::TEXT), rgb(pal::DIM));
+    let put = |ui: &Ui, t: &str, f: &FontId, x: f32, y: f32, right: bool, c: Color32| {
+        let g = ui.painter().layout_no_wrap(t.into(), f.clone(), c);
+        let x = if right { x - g.size().x } else { x };
+        ui.painter().galley(pos2(x, y - g.size().y / 2.0), g, c);
+    };
+    let mut x = room.left();
+    let mut end = x;
+    for ((meter, w, _), _) in wanted.into_iter().zip(fits).filter(|(_, on)| *on) {
+        if c.panel {
+            end = x + w;
+            x = end + between;
+            continue;
+        }
+        // a row to each processor and each side, one over the other
+        let rows = match meter {
+            Meter::Load => c.bar.loads.len(),
+            Meter::Speed => 1,
+            Meter::Audio => 2,
+        };
+        let high = 14.0 * s;
+        let top = room.center().y - rows as f32 * high / 2.0;
+        for i in 0..rows {
+            let r = Rect::from_min_size(pos2(x, top + i as f32 * high), vec2(w, high));
+            let y = r.center().y;
+            let id = ui.scope_id().with(("meter", meter as u8, i));
+            let resp = ui.interact(r, id, Sense::hover());
+            let (name, tip) = match meter {
+                Meter::Load => {
+                    let (n, v) = &c.bar.loads[i];
+                    put(ui, n, &font, x, y, false, dim);
+                    let v = v.map(|v| v.clamp(0.0, 1.0));
+                    let t = v.map_or("–".into(), |v| format!("{:.0} %", v * 100.0));
+                    put(ui, &t, &figures, r.right(), y, true, text);
+                    let at = pos2(x + name_w + gap, (y - 3.0 * s).round());
+                    let bar = Rect::from_min_size(at, vec2(load_w, 6.0 * s));
+                    let p = ui.painter();
+                    p.rect_filled(bar, CornerRadius::same(2), rgb(pal::TRACK));
+                    let full = bar.with_max_x(bar.left() + load_w * v.unwrap_or(0.0));
+                    if full.is_positive() {
+                        p.rect_filled(full, CornerRadius::same(2), rgb(pal::GRAPH_LINE));
+                    }
+                    let tip = "How much of its time the processor is busy";
+                    (format!("{n} load: {t}"), tip.to_string())
+                }
+                Meter::Speed => {
+                    let v = c.status.speed;
+                    let t = v.map_or("–".into(), |v| format!("{v:.2}x"));
+                    let slow = v.is_some_and(|v| v < crate::ui::SPEED_OK);
+                    let colour = if slow || !c.status.throttled {
+                        rgb(pal::AMBER)
+                    } else {
+                        text
+                    };
+                    put(ui, "Speed", &font, x, y, false, dim);
+                    put(ui, &t, &figures, r.right(), y, true, colour);
+                    (format!("Speed: {t}"), super::toolbar::SPEED_TIP.into())
+                }
+                Meter::Audio => {
+                    let l = levels.map_or(Default::default(), |l| l[i]);
+                    let (short, long) = [("L", "Left"), ("R", "Right")][i];
+                    put(ui, short, &font, x, y, false, dim);
+                    let at = pos2(x + side + gap, (y - 3.0 * s).round());
+                    let bar = Rect::from_min_size(at, vec2(level_w, 6.0 * s));
+                    level_bar(ui, bar, s, &l, pal::TRACK);
+                    (format!("{long} audio level"), level_text(&l))
+                }
+            };
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+            resp.on_hover_text(tip);
+        }
+        end = x + w;
+        x = end + between;
+    }
+    end
+}
+
 /// The panel's tabs in the middle of the strip under the device, and the button that hides the
-/// panel; the open tab hides it too.
+/// panel; the open tab hides it too. At the left, while the panel is hidden, the monitors in
+/// small ([`Bar`]); the tabs make room for them.
 pub fn tabs(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
     let s = Metric::of(ui).s;
     let all = ui.max_rect();
@@ -226,9 +351,17 @@ pub fn tabs(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
     // in the middle, or as far to the left as the button asks
     let both = all.left() + pad + w + pad <= right;
     let end = if both { right - pad } else { all.right() - pad };
-    let x = (all.center().x - w / 2.0)
-        .min(end - w)
-        .max(all.left() + pad);
+    // the tabs are at one place whether the panel is shown or not: the same click opens and hides it
+    let mut least = all.left() + pad;
+    if c.ready {
+        let room = all.with_min_x(all.left() + 14.0 * s);
+        let used = meters(ui, c, room.with_max_x(end - w - 2.0 * pad));
+        if used > room.left() {
+            least = used + 2.0 * pad;
+        }
+    }
+    let x = (all.center().x - w / 2.0).max(least).min(end - w);
+    let x = x.max(all.left() + pad);
     let y = all.center().y - h / 2.0;
     let place = Rect::from_min_size(pos2(x.round(), y), vec2(w, h));
     let mut u = ui.new_child(UiBuilder::new().max_rect(place).id_salt("tabs"));

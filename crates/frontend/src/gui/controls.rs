@@ -229,7 +229,7 @@ pub fn field_ring(ui: &Ui, r: &Response) {
     }
 }
 
-fn text_w(p: &Painter, t: &str, font: FontId) -> f32 {
+pub(super) fn text_w(p: &Painter, t: &str, font: FontId) -> f32 {
     p.layout_no_wrap(t.into(), font, Color32::WHITE).size().x
 }
 
