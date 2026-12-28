@@ -2327,14 +2327,14 @@ nrf_flash_blank (struct nrf *n, uint32_t addr)
 int
 nrf_load_image (struct nrf *n, const char *path, uint32_t addr)
 {
-  FILE *f = fopen (path, "rb");
+  FILE *f = host_open (path, "rb");
   size_t len;
   if (!f)
     return -1;
   len = fread (n->flash + addr, 1, NRF_FLASH_SIZE - addr, f);
   fclose (f);
   arm_flash_changed (&n->cpu, addr, len);
-  sim_log (n->sd, "NRF: loaded %s at %08x (%zu bytes)", path, addr, len);
+  sim_log (n->sd, "NRF: loaded %s at %08x (%u bytes)", path, addr, (unsigned)len);
   return 0;
 }
 

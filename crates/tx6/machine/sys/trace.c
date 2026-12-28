@@ -43,7 +43,7 @@ symset (bfsim_t *sd, const char *tag)
 int
 syms_load (bfsim_t *sd, const char *path)
 {
-  FILE *f = fopen (path, "r");
+  FILE *f = host_open (path, "rb");
   char line[4096];
   symset_t *s;
   int total = 0;

@@ -296,10 +296,10 @@ static int
 number (const char *s, int lo, int hi, int *v)
 {
   char *end;
-  long n;
+  long long n;
   if (!s)
     return 0;
-  n = strtol (s, &end, 10);
+  n = strtoll (s, &end, 10);
   if (end == s || *end || n < lo || n > hi)
     return 0;
   *v = (int)n;
@@ -456,7 +456,7 @@ parse (struct step *s, char **w, int n)
   if (!strcmp (w[0], "peek") && n == 3)
     {
       s->what = PEEK;
-      s->index = (int)strtoul (w[1], NULL, 16);
+      s->index = (int)strtoull (w[1], NULL, 16);
       return number (w[2], 1, 256, &s->value);
     }
   if (!strcmp (w[0], "pass") && n >= 3 && number (w[1], 0, 15, &s->value))
@@ -468,7 +468,7 @@ parse (struct step *s, char **w, int n)
   if ((!strcmp (w[0], "send") || !strcmp (w[0], "ask") || !strcmp (w[0], "poke") || !strcmp (w[0], "wire")) && n >= 2)
     {
       s->what = w[0][0] == 's' ? SEND : w[0][0] == 'a' ? ASK : w[0][0] == 'p' ? POKE : WIRE;
-      s->index = s->what == WIRE ? 0 : (int)strtoul (w[1], NULL, 16);
+      s->index = s->what == WIRE ? 0 : (int)strtoull (w[1], NULL, 16);
       for (i = s->what == WIRE ? 1 : 2; i < n; i++)
         {
           const char *p = w[i];
@@ -477,7 +477,7 @@ parse (struct step *s, char **w, int n)
               char b[3] = { p[0], p[1], 0 };
               if (s->len == (int)sizeof s->data)
                 return 0;
-              s->data[s->len++] = (uint8_t)strtoul (b, NULL, 16);
+              s->data[s->len++] = (uint8_t)strtoull (b, NULL, 16);
             }
           if (*p)
             return 0;
@@ -536,7 +536,7 @@ parse (struct step *s, char **w, int n)
 int
 input_script (bfsim_t *sd, const char *path)
 {
-  FILE *f = fopen (path, "r");
+  FILE *f = host_open (path, "rb");
   char line[1024], copy[1024];
   int nr = 0;
   double at = 0;

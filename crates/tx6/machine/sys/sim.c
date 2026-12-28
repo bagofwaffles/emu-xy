@@ -1,7 +1,6 @@
 /* Simulation kernel: scheduler, device registry, run loop glue.  */
 #include "sim.h"
 #include <stdarg.h>
-#include <time.h>
 
 /* ---------------- scheduler ---------------- */
 
@@ -54,14 +53,6 @@ void
 sched_in (bfsim_t *sd, ev_t *ev, uint64_t delta)
 {
   sched_at (sd, ev, sd->cycles + delta);
-}
-
-uint64_t
-host_time (void)
-{
-  struct timespec t;
-  clock_gettime (CLOCK_MONOTONIC, &t);
-  return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
 }
 
 /* One event of MEASURED is measured and stands for them all.  */

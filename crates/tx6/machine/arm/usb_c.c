@@ -806,7 +806,7 @@ static int
 hex (const char *w, uint32_t *v)
 {
   char *end;
-  *v = strtoul (w, &end, 16);
+  *v = strtoull (w, &end, 16);
   return isxdigit ((unsigned char)w[0]) && !*end;
 }
 
@@ -826,11 +826,11 @@ static int
 offer (const char *w, uint32_t *object)
 {
   char *end;
-  long ma = strtol (w, &end, 10), mv = 5000;
+  long long ma = strtoll (w, &end, 10), mv = 5000;
   if (!isdigit ((unsigned char)w[0]) || (*end && *end != '@'))
     return 0;
   if (*end)
-    mv = strtol (end + 1, &end, 10);
+    mv = strtoll (end + 1, &end, 10);
   *object = (uint32_t)(mv / 50 << 10 | ma / 10);
   return !*end;
 }

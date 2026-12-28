@@ -150,7 +150,7 @@ make (struct device *d, int argc, char **argv)
   s->any = device_has (argc, argv, "any");
   for (w = w ? w : "48000"; *w && s->count < RATES; w = *end ? end + 1 : end)
     {
-      s->rate[s->count++] = (uint32_t)strtoul (w, &end, 10);
+      s->rate[s->count++] = (uint32_t)strtoull (w, &end, 10);
       if (end == w)
         return 0;
     }
@@ -241,9 +241,9 @@ header (struct sound *s)
   le (h + 34, (uint32_t)s->bits, 2);
   memcpy (h + 36, "data", 4);
   le (h + 40, size, 4);
-  fseek (s->record, 0, SEEK_SET);
+  host_seek (s->record, 0, SEEK_SET);
   fwrite (h, 1, sizeof h, s->record);
-  fseek (s->record, 0, SEEK_END);
+  host_seek (s->record, 0, SEEK_END);
 }
 
 static void
@@ -255,7 +255,7 @@ record (struct sound *s, const char *path)
       fclose (s->record);
     }
   s->recorded = 0;
-  s->record = path ? fopen (path, "wb") : NULL;
+  s->record = path ? host_open (path, "wb") : NULL;
   if (s->record)
     header (s);
 }

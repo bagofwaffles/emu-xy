@@ -489,7 +489,7 @@ list (void)
 static int
 save (const char *path, const uint8_t *b, int len)
 {
-  FILE *f = fopen (path, "wb");
+  FILE *f = host_open (path, "wb");
   int good = f && (int)fwrite (b, 1, len, f) == len;
   if (f && fclose (f))
     good = 0;
@@ -526,13 +526,13 @@ get (const char *name, const char *to)
 static uint8_t *
 load (const char *path, int *len)
 {
-  FILE *f = fopen (path, "rb");
+  FILE *f = host_open (path, "rb");
   uint8_t *b;
-  long size;
+  int64_t size;
   if (!f)
     return NULL;
-  fseek (f, 0, SEEK_END);
-  size = ftell (f);
+  host_seek (f, 0, SEEK_END);
+  size = host_tell (f);
   rewind (f);
   b = calloc (1, size + 0x10000);       /* room to fill the last cluster */
   *len = (int)fread (b, 1, size, f);
@@ -725,7 +725,7 @@ disk_request (int argc, char **argv)
   else if (!strcmp (argv[0], "put"))
     put (argv[1], argc == 3 ? argv[2] : NULL);
   else if (!strcmp (argv[0], "read"))
-    read_sectors ((uint32_t)strtoul (argv[1], NULL, 0), atoi (argv[2]), argv[3]);
+    read_sectors ((uint32_t)strtoull (argv[1], NULL, 0), atoi (argv[2]), argv[3]);
   else if (!strcmp (argv[0], "write"))
-    write_sectors ((uint32_t)strtoul (argv[1], NULL, 0), argv[2]);
+    write_sectors ((uint32_t)strtoull (argv[1], NULL, 0), argv[2]);
 }

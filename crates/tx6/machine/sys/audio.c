@@ -68,15 +68,15 @@ write_header (void)
   le (h + 34, 32, 2);
   memcpy (h + 36, "data", 4);
   le (h + 40, bytes, 4);
-  fseek (out, 0, SEEK_SET);
+  host_seek (out, 0, SEEK_SET);
   fwrite (h, 1, sizeof h, out);
-  fseek (out, 0, SEEK_END);
+  host_seek (out, 0, SEEK_END);
 }
 
 int
 audio_record (const char *path)
 {
-  out = fopen (path, "wb");
+  out = host_open (path, "wb");
   if (!out)
     return -1;
   write_header ();
@@ -292,7 +292,7 @@ wave_read (const char *path)
   for (i = 0; i < 32 && known[i].path; i++)
     if (!strcmp (known[i].path, path))
       return &known[i].w;
-  if (i == 32 || !(f = fopen (path, "rb")))
+  if (i == 32 || !(f = host_open (path, "rb")))
     return NULL;
   if (fread (h, 1, 12, f) == 12 && !memcmp (h, "RIFF", 4) && !memcmp (h + 8, "WAVE", 4))
     while (!w.data && fread (h, 1, 8, f) == 8)
@@ -315,7 +315,7 @@ wave_read (const char *path)
             size = (uint32_t)fread (w.data, 1, size, f);
             w.frames = size / (w.channels * w.bytes);
           }
-        else if (fseek (f, size + (size & 1), SEEK_CUR))
+        else if (host_seek (f, (int64_t)size + (size & 1), SEEK_CUR))
           break;
       }
   fclose (f);

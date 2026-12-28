@@ -1,6 +1,5 @@
 /* Memory bus: RAM regions, flash XIP window, ROM, MMR dispatch.  */
 #include "sim.h"
-#include <sys/mman.h>
 
 /* The memories lie in one reserved piece of the host's address space, each at
    the distance that its address says, so that the fast core finds all of them
@@ -10,16 +9,9 @@ static uint8_t *space;
 uint8_t *                       /* NULL = there is no room */
 bus_memory (uint32_t base, uint32_t size)
 {
-  if (!space)
-    {
-      space = mmap (NULL, (size_t)1 << 32, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-      if (space == MAP_FAILED)
-        {
-          space = NULL;
-          return NULL;
-        }
-    }
-  if (mprotect (space + base, size, PROT_READ | PROT_WRITE))
+  if (!space && !(space = host_addresses ((size_t)1 << 32)))
+    return NULL;
+  if (host_memory (space + base, size))
     return NULL;
   return space + base;
 }

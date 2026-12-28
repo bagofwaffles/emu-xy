@@ -6,7 +6,7 @@
 int
 ev_open (bfsim_t *sd, const char *path)
 {
-  sd->evlog = fopen (path, "w");
+  sd->evlog = host_open (path, "wb");
   if (!sd->evlog)
     return -1;
   setvbuf (sd->evlog, NULL, _IOFBF, 1 << 16);

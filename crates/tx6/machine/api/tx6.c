@@ -40,7 +40,7 @@ tx6_open (const struct tx6_config *c, char *error, unsigned size)
       m.nordic[m.n_nordic] = c->nordic[m.n_nordic];
       m.n_nordic++;
     }
-  if (c->messages && !(sim_messages = fopen (c->messages, "w")))
+  if (c->messages && !(sim_messages = host_open (c->messages, "wb")))
     {
       snprintf (error, size, "cannot write %s", c->messages);
       return -1;

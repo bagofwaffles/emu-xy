@@ -16,13 +16,13 @@ machine_defaults (bfsim_t *sd)
 static int
 load_file (const char *path, uint8_t **buf, uint32_t *size)
 {
-  FILE *f = fopen (path, "rb");
-  long n;
+  FILE *f = host_open (path, "rb");
+  int64_t n;
   if (!f)
     return -1;
-  fseek (f, 0, SEEK_END);
-  n = ftell (f);
-  fseek (f, 0, SEEK_SET);
+  host_seek (f, 0, SEEK_END);
+  n = host_tell (f);
+  host_seek (f, 0, SEEK_SET);
   *buf = n > 0 ? malloc (n) : NULL;
   if (!*buf || fread (*buf, 1, n, f) != (size_t)n)
     {
@@ -98,7 +98,7 @@ nordic_setup (bfsim_t *sd, const struct machine_setup *m, char *error, size_t si
   for (i = 0; i < m->n_nordic; i++)
     {
       const char *eq = strchr (m->nordic[i], '=');
-      if (!eq || nrf_load_image (n, eq + 1, (uint32_t)strtoul (m->nordic[i], NULL, 0)) < 0)
+      if (!eq || nrf_load_image (n, eq + 1, (uint32_t)strtoull (m->nordic[i], NULL, 0)) < 0)
         {
           snprintf (error, size, "cannot load the Nordic image %s", m->nordic[i]);
           return -1;
@@ -115,7 +115,7 @@ nordic_setup (bfsim_t *sd, const struct machine_setup *m, char *error, size_t si
       char *w = strdup (sd->nrf_watch), *tok = strtok (w, ",");
       while (tok)
         {
-          nrf_add_watch (n, (uint32_t)strtoul (tok, NULL, 0));
+          nrf_add_watch (n, (uint32_t)strtoull (tok, NULL, 0));
           tok = strtok (NULL, ",");
         }
     }

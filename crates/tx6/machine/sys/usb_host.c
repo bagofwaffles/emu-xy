@@ -9,7 +9,6 @@
    until it waits for time or for the device, so a run repeats exactly.  */
 #include "usb.h"
 #include <ctype.h>
-#include <pthread.h>
 #include <stdarg.h>
 
 enum { ADDRESS = 5, CONFIG_MAX = 2048, SERIAL_MS = 5, ANSWER_MS = 10000 };
@@ -17,10 +16,7 @@ enum { ADDRESS = 5, CONFIG_MAX = 2048, SERIAL_MS = 5, ANSWER_MS = 10000 };
 static struct host
 {
   bfsim_t *sd;
-  pthread_t thread;
-  pthread_mutex_t lock;
-  pthread_cond_t turn;
-  int hosts_turn, started;
+  int started, hosts_turn;
   int listens;                  /* the wait ends early when the device changes */
   int changed;                  /* it did since the last look at it, or during one */
   int idle;                     /* the wait of a computer that has nothing to do (work) */
@@ -61,17 +57,6 @@ phone_start (int in, int out)
 
 /* ---- taking turns ---- */
 
-static void
-give_turn (int to_host)
-{
-  pthread_mutex_lock (&h.lock);
-  h.hosts_turn = to_host;
-  pthread_cond_broadcast (&h.turn);
-  while (h.hosts_turn == to_host)
-    pthread_cond_wait (&h.turn, &h.lock);
-  pthread_mutex_unlock (&h.lock);
-}
-
 enum { LOOK_MS = 5 };            /* how often a computer looks that has nothing to do */
 
 /* The device changes with every packet of sound, and a change of thread takes
@@ -95,7 +80,8 @@ host_event (bfsim_t *sd, void *arg)
       h.listens = 1;
       return;
     }
-  give_turn (1);
+  h.hosts_turn = 1;
+  host_turn (1);
 }
 
 static void
@@ -103,7 +89,8 @@ wait_for (uint64_t time, int listen)
 {
   sched_in (h.sd, &h.ev, time);
   h.listens = listen;
-  give_turn (0);
+  h.hosts_turn = 0;
+  host_turn (0);
   h.listens = 0;
 }
 
@@ -625,12 +612,12 @@ usb_bytes_of (int argc, char **argv, int *len)
   *len = 0;
   if (argc == 1 && argv[0][0] == '@')
     {
-      FILE *f = fopen (argv[0] + 1, "rb");
-      long size;
+      FILE *f = host_open (argv[0] + 1, "rb");
+      int64_t size;
       if (!f)
         return NULL;
-      fseek (f, 0, SEEK_END);
-      size = ftell (f);
+      host_seek (f, 0, SEEK_END);
+      size = host_tell (f);
       rewind (f);
       b = malloc (size + 1);
       *len = (int)fread (b, 1, size, f);
@@ -644,7 +631,7 @@ usb_bytes_of (int argc, char **argv, int *len)
         {
           char two[3] = { s[0], s[1], 0 };
           b = realloc (b, *len + 1);
-          b[(*len)++] = (uint8_t)strtoul (two, NULL, 16);
+          b[(*len)++] = (uint8_t)strtoull (two, NULL, 16);
         }
       if (*s)
         {
@@ -831,7 +818,7 @@ raw_control (int argc, char **argv)
   int v[5], i, n = 0, r;
   uint8_t *b;
   for (i = 0; i < 5; i++)
-    v[i] = (int)strtoul (argv[i], NULL, 16);
+    v[i] = (int)strtoull (argv[i], NULL, 16);
   memset (data, 0, sizeof data);
   if ((b = usb_bytes_of (argc - 5, argv + 5, &n)))
     memcpy (data, b, n < (int)sizeof data ? n : (int)sizeof data);
@@ -958,14 +945,9 @@ work (void)
   usb_say ("gone");
 }
 
-static void *
-host_main (void *arg)
+static void
+host_main (void)
 {
-  (void)arg;
-  pthread_mutex_lock (&h.lock);
-  while (!h.hosts_turn)
-    pthread_cond_wait (&h.turn, &h.lock);
-  pthread_mutex_unlock (&h.lock);
   for (;;)
     {
       int r;
@@ -984,7 +966,6 @@ host_main (void *arg)
         }
       work ();
     }
-  return NULL;
 }
 
 /* ---- from the script ---- */
@@ -995,10 +976,8 @@ start (bfsim_t *sd)
   h.sd = sd;
   h.ev.fn = host_event;
   h.ev.name = "usb host";
-  pthread_mutex_init (&h.lock, NULL);
-  pthread_cond_init (&h.turn, NULL);
   h.started = 1;
-  if (pthread_create (&h.thread, NULL, host_main, NULL))
+  if (host_second (host_main))
     {
       sim_log (sd, "usb: no thread for the host");
       h.started = 0;

@@ -71,9 +71,9 @@ record_header (void)
   le (h + 34, (uint32_t)(8 * a.in.bytes), 2);
   memcpy (h + 36, "data", 4);
   le (h + 40, size, 4);
-  fseek (a.record, 0, SEEK_SET);
+  host_seek (a.record, 0, SEEK_SET);
   fwrite (h, 1, sizeof h, a.record);
-  fseek (a.record, 0, SEEK_END);
+  host_seek (a.record, 0, SEEK_END);
 }
 
 void
@@ -90,7 +90,7 @@ usb_audio_end (void)
 static int
 load (const char *path)
 {
-  FILE *f = fopen (path, "rb");
+  FILE *f = host_open (path, "rb");
   uint8_t h[44];
   uint32_t size;
   if (!f)
@@ -406,7 +406,7 @@ usb_audio_request (int argc, char **argv)
     {
       usb_audio_end ();
       a.recorded = 0;
-      a.record = strcmp (argv[1], "off") ? fopen (argv[1], "wb") : NULL;
+      a.record = strcmp (argv[1], "off") ? host_open (argv[1], "wb") : NULL;
       if (a.record)
         record_header ();
     }

@@ -58,14 +58,14 @@ make (struct device *d, int argc, char **argv)
   s->medium = !device_has (argc, argv, "empty");
   s->each = device_word (argc, argv, "each") ? atoi (device_word (argc, argv, "each")) : 0;
   s->changed = 1;
-  s->f = fopen (argv[0], s->locked ? "rb" : "r+b");
+  s->f = host_open (argv[0], s->locked ? "rb" : "r+b");
   if (!s->f)
     {
       sim_print ("cannot open %s\n", argv[0]);
       return 0;
     }
-  fseek (s->f, 0, SEEK_END);
-  s->sectors = (uint32_t)(ftell (s->f) / SECTOR);
+  host_seek (s->f, 0, SEEK_END);
+  s->sectors = (uint32_t)(host_tell (s->f) / SECTOR);
   s->data = malloc (16u << 20);
   device_is (d, vendor, product, 0, "Bench", "Stick", "0001");
   device_config (d, 1, 100);
@@ -165,7 +165,7 @@ transfer (struct device *d, const uint8_t *c, int writes)
       return 0;
     }
   s->reads += n / SECTOR;
-  fseek (s->f, (long)lba * SECTOR, SEEK_SET);
+  host_seek (s->f, (int64_t)lba * SECTOR, SEEK_SET);
   return (int)fread (s->data, 1, n, s->f);
 }
 
@@ -336,7 +336,7 @@ out (struct device *d, int ep, const struct usb_packet *p)
   s->at += p->len;
   if (s->at >= s->len)
     {
-      fseek (s->f, (long)s->lba * SECTOR, SEEK_SET);
+      host_seek (s->f, (int64_t)s->lba * SECTOR, SEEK_SET);
       fwrite (s->data, 1, s->len, s->f);
       s->stage = STATUS;
       usb_device_changed (d->sd);

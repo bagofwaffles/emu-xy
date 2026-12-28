@@ -450,7 +450,7 @@ static void rom_u32_recip (bfsim_t *sd)
 {
   uint32_t d = R (0), l = d > 1 ? 32 - __builtin_clz (d - 1) : 0;
   R (1) = d ? l : 0xffffffff;
-  ret32 (sd, d ? (uint32_t)(((((unsigned __int128)1 << l) - d) << 32) / d + 1) : 2);
+  ret32 (sd, d ? (uint32_t)((((1ull << l) - d) << 32) / d + 1) : 2);
 }
 
 /* The same for signed numbers: R0 = 1 + floor (2^(31 + l) / |d|) - 2^32,

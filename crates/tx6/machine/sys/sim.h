@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 #include "../fast/fast.h"
+#include "host.h"
 #include "messages.h"
 
 #define CCLK_HZ    400000000ULL
@@ -286,7 +287,6 @@ void sim_log (bfsim_t *sd, const char *fmt, ...) PRINTF_LIKE (2, 3);
 void sim_halt (bfsim_t *sd, const char *why);
 void sim_request_reset (bfsim_t *sd, const char *why);
 uint32_t sim_pc (bfsim_t *sd);
-uint64_t host_time (void);        /* ns */
 #define KEEP_RESET 0              /* put back at every reset of the chip */
 #define KEEP_POWER 1              /* only when the supply goes off */
 void sim_keep (void *state, size_t size, int what);
