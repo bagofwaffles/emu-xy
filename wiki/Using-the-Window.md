@@ -13,12 +13,12 @@ From top to bottom, the window has these parts:
 
 A [TX-6](TX-6) is taller than it is wide. Its panel is at the right.
 
-The window is light or dark, as your computer is. To change this, open **Settings > Display > Theme**.
+The window is dark. For a light window, or for one that changes with your computer, open **Settings > Display > Theme**.
 
 ## The toolbar
 
 - **The name of the device**, at the left, opens the list of the devices. Select one to switch to it. emu-xy asks first, because the device that runs turns off. Each device keeps its own memory. For a device without firmware, the window then shows how to set it up.
-- **Pause** stops the device until you click **Resume**. The text beside it shows the state and the speed. A speed of `1.00x` is real time.
+- **Pause** stops the device until you click **Resume**. The text beside it shows the state. It also shows the speed when the bar below the device does not. A speed of `1.00x` is real time.
 - **Screenshot** saves the display of the device. **Record video** starts a video, and the same button then stops it.
 - **Restart** starts the device again. The arrow on the button opens the other ways to start it.
 - **Settings** opens the [Settings](Settings) window.
@@ -29,7 +29,7 @@ On Windows and Linux, the menus are in the toolbar. When the window is narrow, t
 
 - Click a key to press it. Drag a knob to turn it. See [Keys and Knobs](Keys-and-Knobs).
 - The display shows what the OS draws. Press Ctrl+Z to show a larger copy below the device.
-- Change the size of the window to change the size of the device.
+- Change the size of the window to change the size of the device. emu-xy remembers the size. To go back to the first size, select **View > Default window size**.
 
 ## The tabs
 
@@ -42,7 +42,11 @@ On Windows and Linux, the menus are in the toolbar. When the window is narrow, t
 
 A TX-6 has two tabs: **Connections**, with what is plugged into it, and **Keys**.
 
-To hide the panel, click **Hide panel**, click the open tab, or press Ctrl+D. Do the same to show it again.
+The panel is hidden at first. To show it, click a tab, click **Show panel**, or press Ctrl+D. The window becomes larger and the device keeps its size. To hide the panel, click **Hide panel**, click the open tab, or press Ctrl+D.
+
+![The window with the panel: the monitors below the device](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/panel.png)
+
+While the panel is hidden, the bar with the tabs shows the load of each processor, the speed and the audio level. To select what it shows, open **Settings > Display**. A TX-6 shows no processor load.
 
 ## Messages
 

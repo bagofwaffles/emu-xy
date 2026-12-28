@@ -2,7 +2,7 @@
 
 emu-xy is an emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It runs the operating system of the device on your computer.
 
-![The emu-xy window: the device with the OS on its display, and the monitors below it](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/window.png)
+![The emu-xy window: the device with the OS on its display, and the bar with the tabs below it](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/window.png)
 
 > **No firmware is included.** You supply your own copy of the OP-XY, OP-1 Field or TX-6 firmware.
 

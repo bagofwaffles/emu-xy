@@ -17,7 +17,16 @@ emu-xy runs the operating system of a teenage engineering device on a Mac or a P
 
 You choose the device in the window, and each keeps its own firmware, files and key map.
 
-![The emu-xy window: the device with the OS on its display, and the monitors below it](docs/ui/window.png)
+![The emu-xy window with an OP-XY: the device with the OS on its display, and the monitors in the panel below it](docs/ui/panel.png)
+
+The window opens in its compact form. The panel shows when you need it.
+
+<table>
+<tr>
+<td align="center" valign="top" width="68%"><img src="docs/ui/op-1-field.png" width="100%" alt="The compact window with an OP-1 Field: the bar below the device shows the processor load, the speed and the audio level"></td>
+<td align="center" valign="top" width="32%"><img src="docs/ui/tx-6.png" width="100%" alt="The compact window with a TX-6"></td>
+</tr>
+</table>
 
 ## What it does
 

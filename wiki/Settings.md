@@ -22,14 +22,15 @@ Each device keeps its own firmware, storage and key map. To switch to another de
 
 | Setting | Use |
 | --- | --- |
-| Theme | Light, dark, or as your computer is |
+| Theme | Dark, light, or as your computer is |
 | Large display under the device | Shows the display again, at 1x, 1.5x or 2x |
 | Its direction | As the device shows it, or as the raw portrait panel |
 | Audio view | A waveform or a spectrum in the Monitors tab |
 | Text size | The size of the text in the window |
 | Swap red and blue, Invert colors | Checks for people who write display code |
+| Processor load, Speed, Audio level | What the bar below the device shows while the panel is hidden |
 
-A TX-6 has one display, so the rows for the large display do not show for it.
+A TX-6 has one display, so the rows for the large display do not show for it. The bar shows no processor load for it.
 
 ## Audio and MIDI
 
