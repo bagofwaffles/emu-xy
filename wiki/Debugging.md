@@ -1,12 +1,12 @@
 # Debugging
 
-emu-xy can stop and inspect any code that runs on the unit, also your own firmware. It has a debugger in the window, and a server for GDB.
+emu-xy can stop and inspect any code that runs on the device, also your own firmware. It has a debugger in the window, and a server for GDB.
 
 On a Mac, `emu-xy-gui` in these commands is `/Applications/emu-xy.app/Contents/MacOS/emu-xy-gui`.
 
 ## Open the debugger
 
-Press Ctrl+E. The **Debugger** tab opens and its command line gets the keyboard. Escape gives the keyboard back to the unit.
+Press Ctrl+E. The **Debugger** tab opens and its command line gets the keyboard. Escape gives the keyboard back to the device.
 
 The tab shows the registers of both processors, the code at the current address, the call stack and the memory. The OP-XY has two processors, with the names `master` and `slave`. The OP-1 Field has only `master`.
 
@@ -21,16 +21,16 @@ Enter `help` for the full list.
 | `s [CORE] [N]` | Run one instruction, or N instructions |
 | `b [CORE] LOC` | Set a breakpoint |
 | `d [CORE] LOC` | Delete a breakpoint. `d` without an address deletes all |
-| `w [CORE] LOC [LEN] [r\|w\|rw]` | Set a watchpoint. The unit stops when the code writes (`w`) or reads (`r`) the memory. The default is `w` on 4 bytes |
+| `w [CORE] LOC [LEN] [r\|w\|rw]` | Set a watchpoint. The device stops when the code writes (`w`) or reads (`r`) the memory. The default is `w` on 4 bytes |
 | `dw [CORE] LOC` | Delete a watchpoint. `dw` without an address deletes all |
 | `x [CORE] LOC` | Show the memory at an address or a register |
 | `master`, `slave` | Select the processor. The Tab key changes between the two |
-| `watch NAME LOC` | Show a value in the side panel all the time |
+| `watch NAME LOC` | Show a value in the **Monitors** tab all the time |
 | `reload` | Load the image files again and boot |
 
 `CORE` is `master` or `slave`. `LOC` is a hexadecimal address, a function name, or a name with an offset, such as `main+0x10`.
 
-While a watchpoint is set, the unit runs much slower. Delete the watchpoints that you do not need.
+While a watchpoint is set, the device runs much slower. Delete the watchpoints that you do not need.
 
 ### Function names
 
@@ -43,7 +43,7 @@ elf = "build/os.elf"
 
 ## Go back in time
 
-Start the window with `--rewind`. emu-xy then keeps the last 10 seconds of the unit in memory.
+Start the window with `--rewind`. emu-xy then keeps the last 10 seconds of the device in memory.
 
 ```sh
 emu-xy-gui --rewind
@@ -52,12 +52,12 @@ emu-xy-gui --rewind
 | Command | Action |
 | --- | --- |
 | Ctrl+Shift+Left | Go back one second |
-| `rewind SECONDS` | Go back that many seconds of unit time |
+| `rewind SECONDS` | Go back that many seconds of device time |
 | `goto TIME` | Go back to a time, in seconds |
 | `rc` | Go back to the last breakpoint or watchpoint |
 | `rs [CORE]` | Go back one instruction |
 
-The unit pauses at the earlier moment. When you continue, the run goes on from there.
+The device pauses at the earlier moment. When you continue, the run goes on from there.
 
 `--rewind-every-ms`, `--rewind-keep` and `--rewind-mb` change how far back you can go and how much memory this uses.
 
@@ -65,7 +65,7 @@ The unit pauses at the earlier moment. When you continue, the run goes on from t
 
 ## See how the code got here
 
-`--history N` keeps the last N instructions of each processor. The **History** section shows them, with the newest first. This option needs `--board`, and the unit runs about 12 times slower.
+`--history N` keeps the last N instructions of each processor. The **History** section shows them, with the newest first. This option needs `--board`, and the device runs about 12 times slower.
 
 ```sh
 emu-xy-gui --board my-board.toml --history 100000
@@ -87,7 +87,7 @@ GDB must support the `bfin` architecture. The project tests with GNU GDB 18.1 fr
    gdb firmware.elf
    ```
 
-3. In GDB, connect to the unit:
+3. In GDB, connect to the device:
 
    ```text
    target remote :2331

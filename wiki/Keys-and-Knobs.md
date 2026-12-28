@@ -1,6 +1,6 @@
 # Keys and Knobs
 
-Press Ctrl+H to see the computer key for each key on the unit.
+Press Ctrl+H to see the computer key for each key on the device.
 
 ## Mouse
 
@@ -12,7 +12,7 @@ Press Ctrl+H to see the computer key for each key on the unit.
 | Click a knob | Clicks the encoder |
 | Hold a knob still for 0.3 seconds | Holds the encoder down until you release the button |
 | Turn the wheel over a knob | Turns that knob |
-| Turn the wheel in another place on the unit | Turns encoder 1 |
+| Turn the wheel in another place on the device | Turns encoder 1 |
 | Drag the volume knob | Sets the volume |
 
 ## Computer keyboard
@@ -79,11 +79,11 @@ The light bar at the right of the case is the same as on the OP-XY. It shows lev
 ## Change the key map
 
 1. Press Ctrl+K, or open the **Keys** tab.
-2. Click a key or a knob on the unit. To select a knob direction, click its entry in the list.
+2. Click a key or a knob on the device. To select a knob direction, click its entry in the list.
 3. Press the computer key that you want. emu-xy saves the change immediately.
 4. Click **Done**.
 
-**Clear key** removes the computer key from the selection. **Reset to defaults** restores the default map. While the key editor is open, no key goes to the unit.
+**Clear key** removes the computer key from the selection. **Reset to defaults** restores the default map. While the key editor is open, no key goes to the device.
 
 emu-xy keeps your map in `keymap.txt` in [its own folder](Settings#folders). The map for the OP-1 Field is in `keymap-op-1-field.txt`, and the map for the TX-6 is in `keymap-tx-6.txt`. To print the map as text, use this command:
 
@@ -93,6 +93,6 @@ emu-xy-gui --dump-config
 
 To use a different map file for one run, add `--config FILE`.
 
-## The keyboard does not play the unit
+## The keyboard does not play the device
 
-The unit does not get your keys while a different part of the window has the keyboard. The Storage tab then shows "Typing goes here, not to the unit". Click the unit, or press Escape.
+The device does not get your keys while a different part of the window has the keyboard. The bar at the bottom of the window then shows where your typing goes, for example "Typing goes to the file list, not to the device". Click the device, or press Escape.

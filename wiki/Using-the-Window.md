@@ -1,34 +1,52 @@
 # Using the Window
 
-The top part of the window is the unit. The bottom part is the side panel, with five tabs. The status bar is at the bottom.
+From top to bottom, the window has these parts:
 
-A [TX-6](TX-6) is taller than it is wide. Its side panel is at the right, and has three tabs.
+| Part | Use |
+| --- | --- |
+| Toolbar | Choose the device, pause it, take a screenshot, record a video, restart it, and open Settings |
+| Device | Play it with the mouse, the computer keyboard or MIDI |
+| Message | Shows only when there is something to tell or to ask |
+| Tabs | Select what the panel shows |
+| Panel | The monitors, the files, the debugger or the keys |
+| Foot | What emu-xy did last, where your typing goes, and the device time |
 
-## The unit
+A [TX-6](TX-6) is taller than it is wide. Its panel is at the right.
+
+The window is light or dark, as your computer is. To change this, open **Settings > Display > Theme**.
+
+## The toolbar
+
+- **The name of the device**, at the left, opens the list of the devices. Select one to switch to it. emu-xy asks first, because the device that runs turns off. Each device keeps its own memory. For a device without firmware, the window then shows how to set it up.
+- **Pause** stops the device until you click **Resume**. The text beside it shows the state and the speed. A speed of `1.00x` is real time.
+- **Screenshot** saves the display of the device. **Record video** starts a video, and the same button then stops it.
+- **Restart** starts the device again. The arrow on the button opens the other ways to start it.
+- **Settings** opens the [Settings](Settings) window.
+
+On Windows and Linux, the menus are in the toolbar. When the window is narrow, the toolbar leaves out **Screenshot** and **Record video**. They stay in the menus.
+
+## The device
 
 - Click a key to press it. Drag a knob to turn it. See [Keys and Knobs](Keys-and-Knobs).
-- The display shows what the OS draws. Press Ctrl+Z to show a larger copy below the unit.
-- Change the size of the window to change the size of the unit.
+- The display shows what the OS draws. Press Ctrl+Z to show a larger copy below the device.
+- Change the size of the window to change the size of the device.
 
 ## The tabs
 
 | Tab | Use |
 | --- | --- |
-| Monitors | See the speed, the audio level, the load of the processors, the memory and the input and output |
+| Monitors | See the load of the processors, where the time goes, the memory and the audio level. The button under them shows more: the translator, the input and output, and the display |
+| Storage | Manage the files on the device. See [Storage](Storage) |
 | Debugger | Stop and inspect the firmware. See [Debugging](Debugging) |
 | Keys | See and change the key map. See [Keys and Knobs](Keys-and-Knobs#change-the-key-map) |
-| Storage | Manage the files on the unit. See [Storage](Storage) |
-| Settings | Set up emu-xy. See [Settings](Settings) |
 
-Press Ctrl+D to hide or show the side panel. Click the header of a section to fold it.
+A TX-6 has two tabs: **Connections**, with what is plugged into it, and **Keys**.
 
-## The status bar
+To hide the panel, click **Hide panel**, click the open tab, or press Ctrl+D. Do the same to show it again.
 
-The status bar shows the state, the unit time and the speed. A speed of `1.00x` is real time. Messages also show here, for example the name of a file that emu-xy saved.
+## Messages
 
-## The update bar
-
-When a new release of emu-xy is available, a bar shows between the unit and the side panel. See [Updates](Settings#updates).
+One message at a time shows below the device. For example, it tells you that the device stopped, that you changed the storage, or that a [new release](Settings#updates) is available. The buttons for it are beside the text.
 
 ## Shortcuts
 
@@ -36,12 +54,12 @@ The shortcuts use the Control key on all systems, also on a Mac. Each shortcut i
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+H | Show which computer key is which key of the unit |
+| Ctrl+H | Show which computer key is which key of the device |
 | Ctrl+K | Open the key editor |
-| Ctrl+D | Show or hide the side panel |
+| Ctrl+D | Show or hide the panel |
 | Ctrl+Space | Pause or resume |
 | Ctrl+T | Turn real-time speed on or off |
-| Ctrl+Z | Change the display below the unit: off, 1x, 1.5x, 2x |
+| Ctrl+Z | Change the display below the device: off, 1x, 1.5x, 2x |
 | Ctrl+O | Show that display as the raw portrait panel |
 | Ctrl+B | Exchange red and blue |
 | Ctrl+I | Invert the colors |
@@ -52,8 +70,8 @@ The shortcuts use the Control key on all systems, also on a Mac. Each shortcut i
 | Ctrl+G | Save a screenshot of the display |
 | Ctrl+Shift+G | Save a screenshot of the window |
 | Ctrl+V | Start or stop a video |
-| Ctrl+Shift+R | Restart the unit |
-| Ctrl+Shift+U | Restart the unit into the bootloader |
+| Ctrl+Shift+R | Restart the device |
+| Ctrl+Shift+U | Restart the device into the bootloader |
 | Ctrl+Shift+B | Load the image files again and boot |
 | Ctrl+E | Open the debugger |
 | Ctrl+N | Step one instruction |
@@ -64,6 +82,6 @@ Escape does not quit.
 
 ## Restart
 
-**Restart** starts the unit again. It uses the saved fast-start state if there is one.
+**Restart** starts the device again. It uses the saved fast-start state if there is one.
 
-**Restart into bootloader** starts the unit as if you hold the bootloader key at power-on. Use it to open the menu of the bootloader.
+**Restart into bootloader** starts the device as if you hold the bootloader key at power-on. Use it to open the menu of the bootloader.

@@ -6,7 +6,7 @@
 - [Using the Window](Using-the-Window)
 - [Troubleshooting](Troubleshooting)
 
-**Use the unit**
+**Use the device**
 
 - [Keys and Knobs](Keys-and-Knobs)
 - [TX-6](TX-6)

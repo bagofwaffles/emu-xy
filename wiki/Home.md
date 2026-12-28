@@ -1,6 +1,6 @@
 # emu-xy
 
-emu-xy is an emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It runs the operating system of the unit on your computer.
+emu-xy is an emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It runs the operating system of the device on your computer.
 
 ![The emu-xy window: the device with the OS on its display, and the monitors below it](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/window.png)
 
@@ -16,7 +16,7 @@ The OP-1 Field and the TX-6 need a version after 0.3.214. If there is no such re
 - [Using the Window](Using-the-Window): the device, the tabs, the menus and the shortcuts.
 - [Troubleshooting](Troubleshooting): problems, causes and answers.
 
-## Use the unit
+## Use the device
 
 - [Keys and Knobs](Keys-and-Knobs): the mouse, the computer keyboard and the key editor.
 - [TX-6](TX-6): the mixer, its controls, its inputs and its outputs.
@@ -40,8 +40,8 @@ The OP-1 Field and the TX-6 need a version after 0.3.214. If there is no such re
 
 | Word | Meaning |
 | --- | --- |
-| Unit | The OP-XY, OP-1 Field or TX-6 that emu-xy emulates |
+| Device | The OP-XY, OP-1 Field or TX-6 that emu-xy emulates |
 | Real OP-XY | The hardware |
 | Window | The program `emu-xy-gui`, or the app on a Mac |
 | Runner | The program `emu-xy`, which has no window |
-| Unit time | The time that the unit has run. It can be slower or faster than the clock on your wall |
+| Device time | The time that the device has run. It can be slower or faster than the clock on your wall |

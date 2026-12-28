@@ -1,6 +1,6 @@
 # Command Line
 
-The runner, `emu-xy`, runs the unit without a window. Use it for tests and for measurements.
+The runner, `emu-xy`, runs the device without a window. Use it for tests and for measurements.
 
 The runner is part of the download:
 
@@ -11,15 +11,15 @@ The runner is part of the download:
 
 **Settings > Advanced** shows the exact path.
 
-## Run the unit
+## Run the device
 
-The runner needs a [board file](Board-Files). The Setup page writes one that you can use:
+The runner needs a [board file](Board-Files). The window writes one that you can use:
 
 ```sh
 emu-xy run ~/Library/Application\ Support/emu-xy/board.toml --out out
 ```
 
-The run boots from power-on, stops after 10 seconds of unit time, and writes its files to `out`.
+The run boots from power-on, stops after 10 seconds of device time, and writes its files to `out`.
 
 | Option | Use |
 | --- | --- |
@@ -39,7 +39,7 @@ The run boots from power-on, stops after 10 seconds of unit time, and writes its
 | `os_report.txt` | A summary of the run |
 | `screen.txt` | The times at which the display changed |
 | `display.txt` | The commands that the display got |
-| `inputs.txt` | The input that the unit got, as an input script |
+| `inputs.txt` | The input that the device got, as an input script |
 | `link.log` | The bytes on the two serial links |
 | `flash.bin` | The SPI flash after the run |
 
@@ -64,7 +64,7 @@ An input script is a text file with one event on each line. Each line has a time
 | `enc 0..3 STEPS` | Turn an encoder. A negative number turns it back |
 | `ctl 5 VALUE` | Set the volume, 0 to 32767 |
 | `usb midi HEX` | Send MIDI bytes to the USB port. The board file needs `[usb] host = true` |
-| `reset system` | Reset the unit |
+| `reset system` | Reset the device |
 | `power cycle` | Turn the power off and on |
 
 These are the key numbers:

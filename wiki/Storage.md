@@ -1,6 +1,6 @@
 # Storage
 
-The **Storage** tab shows the files on the unit. Use it to add samples, make backups and organize your files.
+The **Storage** tab shows the files on the device. Use it to add samples, make backups and organize your files.
 
 ![The Storage tab with the menu of a folder](https://raw.githubusercontent.com/bagofwaffles/emu-xy/main/docs/ui/storage.png)
 
@@ -11,16 +11,16 @@ The **Storage** tab shows the files on the unit. Use it to add samples, make bac
 | Your files | Samples, projects and presets |
 | System files | The factory content, the settings and the logs |
 
-> **Be careful with System files.** A change there can stop the unit from starting. If this occurs, use [Reset to factory](#reset-to-factory).
+> **Be careful with System files.** A change there can stop the device from starting. If this occurs, use [Reset to factory](#reset-to-factory).
 
 ## Add files
 
 1. Open the folder that you want.
 2. Click **Add files…** or **Add folder…**, or drop the files on the window.
-3. If the window asks, confirm that the unit stops.
-4. Click **Restart unit** when all of your changes are done.
+3. If the window asks, confirm that the device stops.
+4. Click **Restart** in the message below the device when all of your changes are done.
 
-The running OS keeps its own copy of the file list. For this reason, the first change stops the unit until you restart it. Save your work on the unit before you change files.
+The running OS keeps its own copy of the file list. For this reason, the first change stops the device until you restart it. Save your work on the device before you change files.
 
 ## Work with files
 
@@ -42,7 +42,7 @@ If a name exists already, emu-xy asks what to do: replace the file, keep both, o
 
 ## Keyboard
 
-After a click in the list, the keyboard controls the list and not the unit. On a Mac, use Cmd in place of Ctrl.
+After a click in the list, the keyboard controls the list and not the device. On a Mac, use Cmd in place of Ctrl.
 
 | Key | Action |
 | --- | --- |
@@ -52,9 +52,9 @@ After a click in the list, the keyboard controls the list and not the unit. On a
 | Ctrl+A, Ctrl+C, Ctrl+V | Select all, copy, paste |
 | Ctrl+F | Search |
 | Ctrl+Up | Go to the folder above |
-| Escape | Cancel, then give the keyboard back to the unit |
+| Escape | Cancel, then give the keyboard back to the device |
 
-## What the unit saves
+## What the device saves
 
 emu-xy keeps the projects, presets and settings that the OS saves. It writes them to a storage file some seconds after the change, and again when you quit. The status bar shows `storage: saved` and the name.
 
