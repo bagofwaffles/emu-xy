@@ -18,7 +18,6 @@ use super::rgb;
 use crate::keymap::{Action, Bind, KeyMap, Mapper};
 use crate::platform::Input;
 use crate::tx6::{self, control_of, works, Control, Finish, Look, State, Works};
-use crate::ui::palette as pal;
 
 /// How far the mouse goes for all of a knob, in points.
 const KNOB_WAY: f32 = 200.0;
@@ -45,6 +44,9 @@ const TURN_EVERY: f32 = 0.06;
 
 /// The buttons, the encoder's included.
 const BUTTONS: usize = tx6::MAIN_PLUG as usize;
+/// The device's body in the drawing (`crates/tx6-face/art`), without what is plugged into it: left,
+/// top, width, height and the corners' radius.
+const BODY: (f32, f32, f32, f32, f32) = (1150.4, 575.4, 1795.4, 2586.7, 92.0);
 
 /// What the mouse has got hold of.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -142,6 +144,11 @@ fn image(p: &Picture, area: Area) -> ColorImage {
             .map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
             .collect(),
     )
+}
+
+/// All of a picture, as egui takes it.
+pub(super) fn whole(p: &Picture) -> ColorImage {
+    image(p, p.area())
 }
 
 /// The drawing's own size, in its units.
@@ -367,6 +374,11 @@ impl UnitView {
             }
         }
         if let Some(d) = &drawn {
+            let v = self.face(finish).view();
+            let k = rect.width() / v.width();
+            let min = rect.min + vec2(BODY.0 - v.x0, BODY.1 - v.y0) * k;
+            let body = Rect::from_min_size(min, vec2(BODY.2, BODY.3) * k);
+            super::face_view::shadow(ui.painter(), body, BODY.4 * k);
             let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             ui.painter()
                 .image(d.texture.id(), rect, whole, Color32::WHITE);
@@ -379,7 +391,7 @@ impl UnitView {
         let p = ui.painter();
         let latched = (0..BUTTONS)
             .filter(|&i| self.latched[i])
-            .map(|i| (control_of(Works::Key(i as u8)), pal::ACCENT));
+            .map(|i| (control_of(Works::Key(i as u8)), 0x00e2_412b));
         let chosen = selected.map(|b| (control_of_bind(b), 0x00ff_d060));
         for (c, colour) in latched.chain(chosen) {
             let Some(r) = c.and_then(|c| self.place(rect, c)) else {
@@ -397,7 +409,7 @@ impl UnitView {
             if let Some(r) = self.place(rect, Control::Main) {
                 // below the unit's edge
                 let r = r.with_min_y(r.top() + 0.12 * r.height()).shrink(4.0);
-                let c = rgb(pal::GREY);
+                let c = Color32::WHITE;
                 p.rect_stroke(r, 4.0, Stroke::new(1.0, c), StrokeKind::Inside);
                 let font = FontId::proportional(12.0);
                 p.text(r.center(), Align2::CENTER_CENTER, "main", font, c);
@@ -413,9 +425,11 @@ impl UnitView {
                 continue;
             };
             let at = r.center() + vec2(off.0 * r.width(), off.1 * r.height()) / 2.0;
-            let g = ui
-                .painter()
-                .layout_no_wrap(words, FontId::proportional(size), rgb(pal::WHITE));
+            let g = ui.painter().layout_no_wrap(
+                words,
+                FontId::proportional(size),
+                Color32::from_gray(0xf0),
+            );
             let least = size * 1.7;
             let tag = Rect::from_center_size(at, vec2((g.size().x + size).max(least), least));
             // the tags of what is at the edge stay in the picture
@@ -423,7 +437,7 @@ impl UnitView {
             ui.painter()
                 .rect_filled(tag, size * 0.4, Color32::from_rgb(0x2a, 0x2c, 0x30));
             let to = tag.center() - g.size() / 2.0;
-            ui.painter().galley(to, g, rgb(pal::WHITE));
+            ui.painter().galley(to, g, Color32::from_gray(0xf0));
         }
     }
 

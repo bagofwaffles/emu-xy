@@ -339,7 +339,10 @@ fn the_call_stack_follows_the_link_frame() {
     let text = format!("{rows:?}");
     assert!(text.contains("idle_loop+0x4"), "{text}");
     assert!(text.contains("below"), "{text}");
-    assert!(text.contains("best effort"), "{text}");
+    assert!(
+        text.contains("Ends: saved RETS not a code address"),
+        "{text}"
+    );
 }
 
 /// A watchpoint on the stack slot the idle loop's `LINK 0` saves RETS in: the master stops after

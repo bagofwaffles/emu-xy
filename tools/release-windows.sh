@@ -112,14 +112,14 @@ python3 -I "$ROOT/tools/notices.py" "$TARGET" "$STAGE/THIRD-PARTY-NOTICES.txt"
 cat > "$STAGE/README.txt" <<EOF
 emu-xy $VERSION for Windows on x86-64 (64-bit Windows 10 or later)
 
-An emulator for the teenage engineering OP-XY. It is an independent project, not affiliated
-with, endorsed by or supported by teenage engineering.
+An emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It is an independent
+project, not affiliated with, endorsed by or supported by teenage engineering.
 
 emu-xy-gui.exe is the window; emu-xy.exe is the command-line runner (emu-xy.exe --help). Both
-run from this folder and need nothing else installed. On a new install the window opens on its
-Settings tab, which asks for a firmware folder (one that holds blackfin\\bin\\os.ldr and
-blackfin\\content, as a firmware package unpacks) and a bootloader. No firmware is included: the
-emulator runs images you supply.
+run from this folder and need nothing else installed. On a new install the window shows the
+three devices and asks for a firmware folder of any of them (one that holds
+blackfin\\bin\\os.ldr, as a firmware package unpacks), then for a bootloader. No firmware is
+included: the emulator runs images you supply.
 
 emu-xy-gui.exe opens a console window beside the main window; it shows the log.
 

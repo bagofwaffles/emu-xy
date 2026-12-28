@@ -28,11 +28,14 @@ use Action::*;
 type Groups = &'static [&'static [Action]];
 
 /// The toolbar, and its More menu.
-pub const TOOLBAR: Groups = &[
-    &[AddFiles, AddFolder, NewFolder],
-    &[Rename, Duplicate, MoveTo, Save, Delete],
+pub const TOOLBAR: &[Action] = &[AddFiles, NewFolder, Save, Rename, Delete];
+pub const MORE: Groups = &[
+    &[AddFolder],
+    &[Duplicate, MoveTo],
+    &[Copy, Paste, SelectAll],
+    &[CopyPath, Info],
+    &[Reset],
 ];
-pub const MORE: Groups = &[&[Copy, Paste, SelectAll], &[CopyPath, Info], &[Reset]];
 /// The right-click menus: on a file or folder, on the empty part of the page, on a place.
 pub const ON_ENTRY: Groups = &[
     &[Open],
@@ -80,7 +83,7 @@ pub struct Facts {
 
 const NOTHING: Why = "Select a file or folder first";
 const UNREADABLE: Why = "This place can't be read yet";
-const FIXED: Why = "The unit's file system needs this folder";
+const FIXED: Why = "The device's file system needs this folder";
 const LINK: Why = "This is a link, not a file";
 
 impl Action {
@@ -133,13 +136,13 @@ impl Action {
             Duplicate => "Make a copy beside it".into(),
             MoveTo => "Move the selection to another folder".into(),
             Save => format!("Copy the selection to a folder on the {COMPUTER}"),
-            Delete => "Delete the selection from the unit".into(),
+            Delete => "Delete the selection from the device".into(),
             Copy => "Copy the selection, to paste it in another folder here".into(),
             Paste => format!("Put what was copied into {here}"),
-            CopyPath => "Copy where it is on the unit, as text".into(),
+            CopyPath => "Copy where it is on the device, as text".into(),
             Info => "Size, date and where it is".into(),
             SelectAll => "Select everything shown".into(),
-            Reset => "Delete everything you and the unit have saved".into(),
+            Reset => "Delete everything you and the device have saved".into(),
         }
     }
 
@@ -299,16 +302,9 @@ mod tests {
     #[test]
     fn the_menus_and_the_toolbar_offer_the_same() {
         let flat = |g: Groups| g.iter().flat_map(|x| x.iter().copied()).collect::<Vec<_>>();
-        let bar: Vec<Action> = [flat(TOOLBAR), flat(MORE)].concat();
+        let bar: Vec<Action> = [TOOLBAR.to_vec(), flat(MORE)].concat();
         assert_eq!(bar.len(), EVERY.len() - 1, "all but Open");
-        for m in [
-            TOOLBAR,
-            MORE,
-            ON_ENTRY,
-            ON_EMPTY,
-            ON_YOUR_FILES,
-            ON_SYSTEM_FILES,
-        ] {
+        for m in [MORE, ON_ENTRY, ON_EMPTY, ON_YOUR_FILES, ON_SYSTEM_FILES] {
             let m = flat(m);
             for (i, a) in m.iter().enumerate() {
                 assert!(!m[..i].contains(a), "{a:?} twice");

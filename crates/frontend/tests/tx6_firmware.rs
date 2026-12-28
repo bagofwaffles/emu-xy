@@ -5,7 +5,7 @@
 use board::BoardFile;
 use devices::script::Input;
 use frontend::platform::Platform;
-use frontend::tx6::{machine, platform::Tx6Platform, Plug, Socket, FADER, POWER, SOCKET, SOURCE};
+use frontend::tx6::{machine, platform::Tx6Platform, Plug, Socket, FADER, SOCKET, SOURCE};
 
 const MS: u64 = 1_000_000;
 
@@ -61,15 +61,9 @@ fn a_unit_is_heard_and_keeps_its_memories() {
     p.step(1500 * MS).unwrap();
     assert!(p.power().battery.current_ma > 0);
 
-    // it writes its settings down when it is switched off
-    set(&mut p, SOCKET, Socket::Empty as u16);
-    p.push_input(Input::Key {
-        index: POWER,
-        down: true,
-    });
-    p.step(2000 * MS).unwrap();
-    assert!(!p.unit_state().unwrap().look.display_on);
+    // it writes its settings down when it is switched off, which it is before it is left
     assert_eq!(p.leave(true), None);
+    assert!(!p.unit_state().unwrap().look.display_on);
     let flash = std::fs::read(kept.join("flash.bin")).unwrap();
     assert_eq!(flash.len(), new.len());
     assert!(flash != new);

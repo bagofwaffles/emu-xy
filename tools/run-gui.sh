@@ -2,7 +2,7 @@
 # run-gui.sh [BOARD.toml] [emu-xy-gui options...]: rebuild the emulator window (release) and run
 # it.
 # With a board file it runs the OP-XY OS board that file describes (docs/board.md). Without one it
-# uses target/os-content.toml when that exists, and otherwise runs what the window's Settings tab
+# uses target/os-content.toml when that exists, and otherwise runs what the window's set-up
 # set up: the imported firmware and the chosen bootloader (docs/frontend.md, "Settings"); on a new
 # install the window opens on Settings to import them. Any other arguments go to emu-xy-gui (for
 # example --flash FILE to boot a unit's flash dump instead, --bootloader FILE, --usb-midi,
@@ -42,7 +42,7 @@ cargo build --release --manifest-path "$ROOT/Cargo.toml" -p frontend --bin emu-x
 # translates the image ahead of time before its board starts (`--precompile`: what `emu-xy
 # precompile BOARD --if-missing --prune` does), so that the window does not compile on its
 # emulation thread. The window is up meanwhile and shows the progress on its start-up card; a
-# failure goes to its status bar and leaves it to compile as it goes. It needs a board file.
+# failure goes to its foot and leaves it to compile as it goes. It needs a board file.
 if [ -z "$BOARD" ]; then exec "$ROOT/target/release/emu-xy-gui" "$@"; fi
 PRECOMPILE=
 if [ "$EMU_XY_CODE_CACHE" != off ]; then PRECOMPILE=--precompile; fi

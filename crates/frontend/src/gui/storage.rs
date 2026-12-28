@@ -1,4 +1,4 @@
-//! The side panel's Storage tab (`docs/frontend.md` "Storage"): a file browser for the emulated
+//! The panel's Storage tab (`docs/frontend.md` "Storage"): a file browser for the emulated
 //! unit's internal storage. Two places at the left ("Your files", the FAT volume the unit keeps
 //! samples, projects and presets on; "System files", its yaffs2 volume), the open folder at the
 //! right with its path, a search, a toolbar, right-click menus and the usual keys.
@@ -40,8 +40,6 @@ pub use page::show;
 /// What the tab asks the window for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageEvent {
-    /// The bar's Restart unit: restart it on the changed storage.
-    Restart,
     /// Look again: list the storage now.
     Look,
     /// Add files, Add folder: a file dialog, then [`StorageView::ask_add`].
@@ -293,7 +291,7 @@ impl StorageView {
     }
 
     /// Whether the change that waits is a reset to factory (there is nothing to list then).
-    fn reset_waits(&self) -> bool {
+    pub fn reset_waits(&self) -> bool {
         self.changed() && !self.trees.is_empty() && self.trees.values().all(Result::is_err)
     }
 
@@ -492,16 +490,16 @@ impl StorageView {
     fn change_state(&self) -> Result<(), Why> {
         let Some(l) = &self.listing else {
             return Err(if self.none {
-                "This unit has no storage"
+                "This device has no storage"
             } else {
                 "The storage is still being read"
             });
         };
         if l.stored.is_none() {
-            return Err("This unit starts from a saved state, which keeps no storage of its own");
+            return Err("This device starts from a saved state, which keeps no storage of its own");
         }
         if self.reset_waits() {
-            return Err("Restart the unit first: it was reset to factory");
+            return Err("Restart the device first: it was reset to factory");
         }
         if self.saving.is_some_and(|t| t.elapsed() < SAVING_MAX) {
             return Err("The last change is still being saved");

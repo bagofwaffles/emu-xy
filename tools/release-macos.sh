@@ -111,13 +111,13 @@ cp "$STAGE/LICENSE" "$STAGE/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
 cat > "$STAGE/README.txt" <<EOF
 emu-xy $VERSION for macOS on Apple silicon (macOS $MACOSX_DEPLOYMENT_TARGET or later)
 
-An emulator for the teenage engineering OP-XY. It is an independent project, not affiliated
-with, endorsed by or supported by teenage engineering.
+An emulator for the teenage engineering OP-XY, OP-1 Field and TX-6. It is an independent
+project, not affiliated with, endorsed by or supported by teenage engineering.
 
-emu-xy.app is the window. Move it to Applications and open it. On a new install it opens on its
-Settings tab, which asks for a firmware folder (one that holds blackfin/bin/os.ldr and
-blackfin/content, as a firmware package unpacks) and a bootloader. No firmware is included: the
-emulator runs images you supply.
+emu-xy.app is the window. Move it to Applications and open it. On a new install it shows
+the three devices and asks for a firmware folder of any of them (one that holds
+blackfin/bin/os.ldr, as a firmware package unpacks), then for a bootloader. No firmware is
+included: the emulator runs images you supply.
 
 The command-line runner is inside the app:
 

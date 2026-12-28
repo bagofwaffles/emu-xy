@@ -2,7 +2,7 @@
 //! so they can be tested without opening a window (the egui side is `crate::gui`).
 //!
 //! The window's column (at the top, the panel under it: `crate::gui::window`) holds the device
-//! face ([`crate::face`]), top-aligned and centred, its glass showing the display, and under it,
+//! face ([`crate::face`]), centred on its background with a margin ([`STAGE_MARGIN`]), its glass showing the display, and under it,
 //! when shown, the display enlarged (landscape, or the raw portrait GRAM after Ctrl+O) at the
 //! zoom set ([`DisplayZoom`]: off by default, 1x, 1.5x or 2x). The rule ([`layout`]): the
 //! panel's least height and, when shown, the enlarged display's room at 1x with a gap
@@ -36,12 +36,18 @@ use crate::view::{fit_in, screen_size, Orientation, UI_H, UI_W};
 /// fit; three under the default face.
 pub const PANEL_W: u32 = 420;
 /// The panel's starting height under the face at UI scale 1, points.
-pub const PANEL_H: u32 = 420;
+pub const PANEL_H: u32 = 278;
 /// The panel's least height under the face at UI scale 1, points: a short window shrinks the
 /// face before the panel goes below it.
 pub const PANEL_MIN_H: u32 = 160;
 /// The gap above and below the enlarged display (and beside it), points at UI scale 1.
 pub const DISPLAY_GAP: u32 = 8;
+/// The room round the device on its background, points: what a window opens with, and the most
+/// above and below it while the panel is shown. It gives way before the device gets smaller.
+pub const STAGE_MARGIN: u32 = 26;
+/// What is left of it round a device drawn as large as fits (one below 1:2, [`snap_k`], which
+/// has no size that it would lose by a margin).
+pub const STAGE_LEAST: u32 = 8;
 /// The usable screen height a starting window keeps within, points at UI scale 1 (the window
 /// opens before it knows the screen's size): about a laptop's.
 pub const SCREEN_H: u32 = 1000;
@@ -58,25 +64,7 @@ pub const WHERE_MAX: usize = 24;
 /// At or above this fraction of real time the speed shows green.
 pub const SPEED_OK: f64 = 0.97;
 
-/// The panel's colours, `0x00RRGGBB`.
-pub mod palette {
-    pub const PANEL_BG: u32 = 0x0014_1517;
-    pub const HEAD: u32 = 0x0020_2225;
-    /// The shading behind each of the panel's sections (between the panel and the headers).
-    pub const GROUP_BG: u32 = 0x001a_1b1e;
-    /// The strip behind each shaded section's title.
-    pub const TITLE_BG: u32 = 0x002a_2c31;
-    pub const RULE: u32 = 0x002c_2e32;
-    pub const GREY: u32 = 0x0090_9398;
-    pub const WHITE: u32 = 0x00e4_e4e2;
-    pub const ACCENT: u32 = 0x00e2_412b;
-    pub const GRAPH_BG: u32 = 0x000d_0e10;
-    pub const GRAPH_LINE: u32 = 0x0060_b0f0;
-    pub const GLASS_BG: u32 = 0x0005_0506;
-    pub const GREEN: u32 = 0x0050_d070;
-    pub const AMBER: u32 = 0x00e0_b040;
-    pub const RED: u32 = 0x00e0_5050;
-}
+pub use crate::theme::palette;
 use palette::*;
 
 /// A rectangle, pixels: x, y, w, h.
@@ -159,8 +147,8 @@ pub struct Geometry {
     pub orientation: Orientation,
     /// The UI scale (`--ui-scale`): the panel, its text and the gaps.
     pub ui: u32,
-    /// Device pixels per point (1 to [`MAX_DENSITY`]).
-    pub density: u32,
+    /// Device pixels per point (1 to [`MAX_DENSITY`]; 1.5 on a Windows screen at 150 %).
+    pub density: f32,
     /// The enlarged display's zoom set.
     pub zoom: DisplayZoom,
     /// The panel shown.
@@ -173,20 +161,30 @@ impl Geometry {
         Geometry {
             orientation,
             ui: 1,
-            density: 1,
+            density: 1.0,
             zoom: DisplayZoom::default(),
             panel: true,
         }
     }
 
     /// The density, kept in range.
-    pub fn d(&self) -> u32 {
-        self.density.clamp(1, MAX_DENSITY)
+    pub fn d(&self) -> f32 {
+        self.density.clamp(1.0, MAX_DENSITY as f32)
     }
 
     /// Device pixels per point at UI scale 1: the UI scale times the density.
-    pub fn unit(&self) -> u32 {
-        self.ui.max(1) * self.d()
+    pub fn unit(&self) -> f32 {
+        self.ui.max(1) as f32 * self.d()
+    }
+
+    /// [`STAGE_MARGIN`] in device pixels.
+    fn margin(&self) -> u32 {
+        (STAGE_MARGIN as f32 * self.d()).round() as u32
+    }
+
+    /// `points` at UI scale 1 in device pixels.
+    pub fn px(&self, points: u32) -> u32 {
+        (points as f32 * self.unit()).round() as u32
     }
 }
 
@@ -197,9 +195,9 @@ pub struct Layout {
     pub width: u32,
     pub height: u32,
     /// The panel's scale in device pixels: the UI scale times the density.
-    pub ui: u32,
+    pub ui: f32,
     /// Device pixels per point.
-    pub density: u32,
+    pub density: f32,
     /// The face: pixels per drawing unit, its origin and size.
     pub k: f32,
     pub face_at: (u32, u32),
@@ -219,8 +217,7 @@ pub struct Layout {
 impl Layout {
     /// A position in points (the mouse's) in device pixels (this layout's).
     pub fn from_points(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let d = self.density as f32;
-        (x * d, y * d)
+        (x * self.density, y * self.density)
     }
 }
 
@@ -273,6 +270,7 @@ pub fn natural_size(g: &Geometry, face_w: u32) -> (u32, u32) {
     let ui = g.ui.max(1);
     let src = screen_size(g.orientation);
     let gaps = 2 * DISPLAY_GAP * ui;
+    let margins = 2 * STAGE_MARGIN;
     let cap = SCREEN_H * ui;
     let shown = g.zoom.shown();
     let room = if shown { src.1 + gaps } else { 0 };
@@ -295,35 +293,32 @@ pub fn natural_size(g: &Geometry, face_w: u32) -> (u32, u32) {
         let ph = (PANEL_H * ui)
             .min(cap.saturating_sub(col_h))
             .max(PANEL_MIN_H * ui);
-        (fw, col_h + ph)
+        (fw + margins, col_h + margins + ph)
     } else {
-        (fw, col_h)
+        (fw + margins, col_h + margins)
     }
 }
 
-/// The height the column (the face, and the display under it if shown) takes at the top of
-/// `size` device pixels when the panel under it keeps at least `panel_min` device pixels.
+/// The height the column (the device on its background, and the display under it if shown) takes
+/// at the top of `size` device pixels when the panel under it keeps at least `panel_min` device
+/// pixels: with the margin a window opens with, or what there is of it.
 pub fn column_h(g: &Geometry, size: (u32, u32), panel_min: u32) -> u32 {
-    let g = Geometry { panel: false, ..*g };
-    let l = layout(&g, (size.0, size.1.saturating_sub(panel_min)));
-    if g.zoom.shown() && l.display.3 > 0 {
-        l.display.1 + l.display.3 + DISPLAY_GAP * g.unit()
-    } else {
-        l.face_wh.1
-    }
+    let area = (size.0, size.1.saturating_sub(panel_min));
+    let s = Stack::new(g, area);
+    s.h + 2 * s.top(area.1, g.margin())
 }
 
 /// The enlarged display's size in `avail` device pixels: `src` at the zoom set if it fits,
 /// else at the largest lower one of 2x, 1.5x and 1x that does, else a fit below 1x
 /// (`view::fit_in`: the largest whole number of device pixels, or below one). Nothing without
 /// room.
-fn display_size(avail: (u32, u32), src: (u32, u32), d: u32, zoom: DisplayZoom) -> (u32, u32) {
+fn display_size(avail: (u32, u32), src: (u32, u32), d: f32, zoom: DisplayZoom) -> (u32, u32) {
     if avail.0 == 0 || avail.1 == 0 || !zoom.shown() {
         return (0, 0);
     }
     for h in (2..=zoom.halves()).rev() {
-        // 480 and 222 are even, so every half zoom is a whole number of pixels
-        let (w, hh) = (src.0 * h * d / 2, src.1 * h * d / 2);
+        let z = |n: u32| ((n * h / 2) as f32 * d).round() as u32;
+        let (w, hh) = (z(src.0), z(src.1));
         if w <= avail.0 && hh <= avail.1 {
             return (w, hh);
         }
@@ -332,50 +327,87 @@ fn display_size(avail: (u32, u32), src: (u32, u32), d: u32, zoom: DisplayZoom) -
     (w, h)
 }
 
+/// What stands in the column, one over the other, in device pixels.
+struct Stack {
+    k: f32,
+    face: (u32, u32),
+    /// The enlarged display (nothing: not shown).
+    display: (u32, u32),
+    gap: u32,
+    /// The height of it all.
+    h: u32,
+}
+
+impl Stack {
+    /// As large as fits `area`: the face over the enlarged display's room at 1x, brought down to
+    /// a scale that draws the display in the glass without filtering ([`snap_k`]); then the
+    /// enlarged display in what is left.
+    fn new(g: &Geometry, area: (u32, u32)) -> Stack {
+        let d = g.d();
+        let src = screen_size(g.orientation);
+        let gap = g.px(DISPLAY_GAP);
+        let room = if g.zoom.shown() {
+            (src.1 as f32 * d).round() as u32 + 2 * gap
+        } else {
+            0
+        };
+        let fit = |m: u32| {
+            let (w, h) = (area.0.saturating_sub(m), area.1.saturating_sub(room + m));
+            (w as f32 / face::VIEW_W).min(h as f32 / face::VIEW_H)
+        };
+        let snapped = snap_k(fit(0));
+        let k = if snapped >= k_one() * 0.5 {
+            snapped
+        } else {
+            fit(2 * (STAGE_LEAST as f32 * d).round() as u32)
+        }
+        .max(MIN_K * d);
+        let face = face::size_at(k);
+        let avail = (
+            area.0.saturating_sub(2 * gap),
+            area.1.saturating_sub(face.1 + 2 * gap),
+        );
+        let display = display_size(avail, src, d, g.zoom);
+        let h = face.1 + if display.1 > 0 { gap + display.1 } else { 0 };
+        Stack {
+            k,
+            face,
+            display,
+            gap,
+            h,
+        }
+    }
+
+    /// The margin over it in a column `height` high: as much as under it, `most` at most.
+    fn top(&self, height: u32, most: u32) -> u32 {
+        (height.saturating_sub(self.h) / 2).min(most)
+    }
+}
+
 /// The layout of a window `size` device pixels (its size in points times `g.density`).
 ///
-/// The column at the top holds the face, top-aligned and centred, and under it the display
-/// enlarged in `g.orientation` when shown; the panel, when shown, takes the rest of the window
-/// under the column, [`PANEL_MIN_H`] at least. The face is fitted to the window's width and to
-/// the height left after reserving the panel's least height and, when the display under it is
-/// shown, its room at 1x and a gap ([`DISPLAY_GAP`]) above and below it, so a smaller window
-/// shrinks the face (down to [`MIN_K`]) first; its scale is then brought down to one that
-/// draws the display in the glass without filtering ([`snap_k`]). The display under it takes
-/// the zoom set, or the largest lower one that fits the window (less a gap each side) and the
-/// height under the face (less the gaps), or a fit below 1x ([`display_size`]), centred, a
-/// gap under the face.
+/// The column at the top holds the face, centred, and under it the display enlarged in
+/// `g.orientation` when shown; the panel, when shown, takes the rest of the window under the
+/// column, [`PANEL_MIN_H`] at least. The face is fitted to the window's width and to the height
+/// left after reserving the panel's least height and, when the display under it is shown, its
+/// room at 1x and a gap ([`DISPLAY_GAP`]) above and below it, so a smaller window shrinks the
+/// face (down to [`MIN_K`]) first; its scale is then brought down to one that draws the display
+/// in the glass without filtering ([`snap_k`]). The display under it takes the zoom set, or the
+/// largest lower one that fits the window (less a gap each side) and the height under the face
+/// (less the gaps), or a fit below 1x ([`display_size`]), centred, a gap under the face. The
+/// margin above and below them ([`STAGE_MARGIN`]) comes out of what the panel does not need, so
+/// it goes before the face gets smaller; without the panel they are in the middle.
 pub fn layout(g: &Geometry, size: (u32, u32)) -> Layout {
     let (width, height) = (size.0.max(1), size.1.max(1));
-    let d = g.d();
-    let u = g.unit();
-    let pmin = if g.panel { PANEL_MIN_H * u } else { 0 };
+    let pmin = if g.panel { g.px(PANEL_MIN_H) } else { 0 };
     let area = (width, height.saturating_sub(pmin));
-    let src = screen_size(g.orientation);
-    let gap = DISPLAY_GAP * u;
-    let room = if g.zoom.shown() {
-        src.1 * d + 2 * gap
-    } else {
-        0
-    };
-    let k = snap_k(
-        (area.0 as f32 / face::VIEW_W).min(area.1.saturating_sub(room) as f32 / face::VIEW_H),
-    )
-    .max(MIN_K * d as f32);
-    let face_wh = face::size_at(k);
-    let face_at = (area.0.saturating_sub(face_wh.0) / 2, 0);
-    let avail = (
-        area.0.saturating_sub(2 * gap),
-        area.1.saturating_sub(face_wh.1 + 2 * gap),
-    );
-    let (dw, dh) = display_size(avail, src, d, g.zoom);
-    let dx = avail.0.saturating_sub(dw) / 2;
-    let display = (gap + dx, face_wh.1 + gap, dw, dh);
-    let col_h = if dh > 0 {
-        face_wh.1 + 2 * gap + dh
-    } else {
-        face_wh.1
-    }
-    .min(height);
+    let s = Stack::new(g, area);
+    let top = s.top(area.1, if g.panel { g.margin() } else { u32::MAX });
+    let (k, face_wh, (dw, dh)) = (s.k, s.face, s.display);
+    let face_at = (area.0.saturating_sub(face_wh.0) / 2, top);
+    let dx = area.0.saturating_sub(2 * s.gap).saturating_sub(dw) / 2;
+    let display = (s.gap + dx, top + face_wh.1 + s.gap, dw, dh);
+    let col_h = (s.h + 2 * top).min(height);
     let (lx, ly, lw, lh) = lit();
     // the lit area in whole pixels, rounded (at a snapped scale, `snap_k`, exactly the
     // display's size or twice or half it)
@@ -387,8 +419,8 @@ pub fn layout(g: &Geometry, size: (u32, u32)) -> Layout {
     Layout {
         width,
         height,
-        ui: u,
-        density: d,
+        ui: g.unit(),
+        density: g.d(),
         k,
         face_at,
         face_wh,
@@ -412,12 +444,8 @@ pub fn hit(l: &Layout, model: images::Model, x: f32, y: f32) -> Option<Target> {
 /// The window's title: the program, the platform and the board file's name. Nothing that
 /// changes while it runs (time, speed and audio are in the panel), so it is set only when the
 /// platform's name changes.
-pub fn title(s: &Status, board: Option<&str>) -> String {
+pub fn title(board: Option<&str>) -> String {
     let mut t = String::from("emu-xy");
-    if !s.platform.is_empty() {
-        t.push_str("  ");
-        t.push_str(&s.platform);
-    }
     if let Some(b) = board {
         t.push_str("  ");
         t.push_str(b);
@@ -433,38 +461,64 @@ pub fn title(s: &Status, board: Option<&str>) -> String {
 pub enum Row {
     /// A label at the left and a value right-aligned, in the value's colour.
     Kv(String, String, u32),
-    /// A "where" entry: a name and the place inside it (kept whole: the name is cut to fit),
-    /// and a value right-aligned.
-    Where(String, String, String),
     /// A line of text in a colour (cut with "…" to the width).
     Text(String, u32),
-    /// A heading in the accent colour, with a value right-aligned.
-    Head(String, String),
-    /// A history graph: values oldest first, the full scale, its colour, and when the newest
-    /// was taken (wall seconds, [`crate::metrics::Monitor::sampled_s`]): the panel slides the
-    /// graph by the time since, every frame ([`crate::gui::panel::Live::now_s`]).
-    Graph(Vec<f32>, f32, u32, Option<f64>),
-    /// Columns side by side (one per core), each a list of rows.
-    Columns(Vec<Vec<Row>>),
     /// An audio level bar ([`crate::meter`]): the channel's label and its levels, from
     /// [`LEVEL_FLOOR_DB`] to 0 dBFS.
     Level(String, Level),
     /// An oscilloscope trace of both channels (left, right), oldest first, from -1 to 1.
     Scope(Vec<[f32; 2]>),
-    /// Equal cells side by side, each a label and a value (the debugger's registers).
+    /// A label and a value, one or more to a line, in fixed-width cells (the debugger's
+    /// registers).
     Cells(Vec<(String, String)>),
     /// A disassembly line: a mark (pc, breakpoint), the address, the instruction, its colour
     /// (the pc's line is drawn on a highlight).
     Asm(String, String, String, u32),
     /// Text in fixed-width cells (the debugger's memory rows).
     Mono(String, u32),
-    /// A command line: the prompt, the text, whether it has the keyboard.
-    Input(String, String, bool),
     /// The rewind ring against guest time (the debugger's Timeline): its checkpoints, the
     /// stops met, now; a click goes there.
     Timeline(crate::rewind::Timeline),
-    /// Buttons side by side, equal widths; a click on one is [`button_at`]'s.
-    Buttons(Vec<Button>),
+    Table(Table),
+}
+
+/// A table: a name for each row, and its values in columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    /// What it is of, and what each column of values is.
+    pub head: Vec<String>,
+    pub rows: Vec<Line>,
+    /// How wide each column of values is, points at UI scale 1; with one column it takes what
+    /// it needs.
+    pub col: f32,
+}
+
+impl Table {
+    /// One with a single column of values.
+    fn one(name: &str, rows: Vec<Line>) -> Table {
+        Table {
+            head: vec![name.into(), String::new()],
+            rows,
+            col: 0.0,
+        }
+    }
+}
+
+/// A row of a [`Table`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub name: String,
+    pub cells: Vec<Cell>,
+}
+
+/// A value in a [`Table`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Text(String, u32),
+    /// Values oldest first, the full scale, and when the newest was taken (wall seconds,
+    /// [`crate::metrics::Monitor::sampled_s`]): the panel slides the graph by the time since,
+    /// every frame ([`crate::gui::panel::Live::now_s`]).
+    Graph(Vec<f32>, f32, Option<f64>),
 }
 
 /// What a panel button does (the window acts on it).
@@ -488,111 +542,42 @@ pub enum PanelButton {
     ResetKeys,
 }
 
-/// A panel button.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Button {
-    /// What it does.
-    pub what: PanelButton,
-    /// Its text.
-    pub label: String,
-    /// Clickable (a greyed button does nothing).
-    pub enabled: bool,
-    /// Drawn lit (a toggle that is on).
-    pub lit: bool,
-}
-
-impl Button {
-    /// A button, not lit.
-    pub fn new(what: PanelButton, label: &str, enabled: bool) -> Button {
-        Button {
-            what,
-            label: label.to_string(),
-            enabled,
-            lit: false,
-        }
-    }
-
-    /// Lit or not.
-    pub fn lit(mut self, on: bool) -> Button {
-        self.lit = on;
-        self
-    }
-}
-
-/// The window's Controls section ([`More::controls`]): the restart buttons, the screenshots
-/// and the video, the key editor, the last file saved and the hotkeys. `restart_why`: why the
-/// restarts are greyed (`None`: they work); `video`: the length of the video being recorded,
-/// guest ns.
-pub fn control_rows(
-    model: images::Model,
-    restart_why: Option<&str>,
-    video: Option<u64>,
-    keys_on: bool,
-    last_saved: Option<&str>,
-) -> Vec<Row> {
-    let r = restart_why.is_none();
-    let (second, into) = if model.on_the_board() {
-        ("Restart into bootloader", "into the bootloader")
-    } else {
-        ("Restart in update mode", "in update mode")
-    };
-    let rec = match video {
-        Some(ns) => {
-            let s = ns / 1_000_000_000;
-            format!("Stop  REC {:02}:{:02}", s / 60, s % 60)
-        }
-        None => "Record video".into(),
-    };
-    let mut rows = vec![
-        Row::Buttons(vec![
-            Button::new(PanelButton::Restart, "Restart", r),
-            Button::new(PanelButton::RestartBootloader, second, r),
-        ]),
-        Row::Buttons(vec![
-            Button::new(PanelButton::ShotDisplay, "Screenshot", true),
-            Button::new(PanelButton::ShotWindow, "Window shot", true),
-            Button::new(PanelButton::Video, &rec, true).lit(video.is_some()),
-            Button::new(PanelButton::EditKeys, "Edit key map", true).lit(keys_on),
-        ]),
-    ];
-    if let Some(w) = restart_why {
-        rows.push(Row::Text(w.to_string(), AMBER));
-    }
-    if let Some(l) = last_saved {
-        rows.push(kv("last saved", l));
-    }
-    rows.push(Row::Text(
-        format!("Ctrl+Shift+R restart, Ctrl+Shift+U {into}"),
-        GREY,
-    ));
-    rows.push(Row::Text(
-        "Ctrl+G screenshot (Shift: the window), Ctrl+V video, Ctrl+K keys".into(),
-        GREY,
-    ));
-    rows
-}
-
 /// The level bars' left end, dBFS.
 pub const LEVEL_FLOOR_DB: f32 = -60.0;
 
 /// A titled section.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Section {
     pub title: String,
     pub rows: Vec<Row>,
-    /// Drawn beside the section before it, sharing its band of the panel.
-    pub beside: bool,
+    /// Under the section before it, in its column.
+    pub under: bool,
     /// Folded by a click on its header (the debugger's sections): `Some(true)` folded, only
     /// the header drawn; `Some(false)` open; `None` not foldable.
     pub fold: Option<bool>,
+    /// How wide its column is where there is little room (0: what most take), and the widest it
+    /// gets (0: any), points at UI scale 1.
+    pub basis: f32,
+    pub most: f32,
+    /// Shown only when more is asked for.
+    pub more: bool,
+}
+
+/// A section that is one table, which has its name.
+fn table(t: Table, basis: f32) -> Section {
+    Section {
+        title: t.head[0].clone(),
+        rows: vec![Row::Table(t)],
+        basis,
+        ..Section::default()
+    }
 }
 
 fn section(title: &str, rows: Vec<Row>) -> Section {
     Section {
         title: title.to_string(),
         rows,
-        beside: false,
-        fold: None,
+        ..Section::default()
     }
 }
 
@@ -600,9 +585,6 @@ fn section(title: &str, rows: Vec<Row>) -> Section {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Panel {
     pub sections: Vec<Section>,
-    /// Rows kept at the panel's bottom, outside the scrolling sections (the debugger's
-    /// command line).
-    pub footer: Vec<Row>,
 }
 
 /// Audio figures.
@@ -616,16 +598,6 @@ pub struct AudioReport {
     pub underruns: u64,
     /// Frames dropped on a full ring.
     pub overrun_frames: u64,
-}
-
-/// The speed's colour: green at real time, amber above half, red below.
-pub fn speed_color(speed: Option<f64>) -> u32 {
-    match speed {
-        Some(v) if v >= SPEED_OK => GREEN,
-        Some(v) if v >= 0.5 => AMBER,
-        Some(_) => RED,
-        None => GREY,
-    }
 }
 
 /// The display's state for the panel.
@@ -642,7 +614,7 @@ pub struct DisplayInfo {
     /// is drawn at in device pixels (`Layout::display`), the density and the zoom set.
     pub src: (u32, u32),
     pub shown: (u32, u32),
-    pub density: u32,
+    pub density: f32,
     pub zoom: DisplayZoom,
     /// The display in the face's glass, device pixels (`Layout::screen`'s size).
     pub glass: (u32, u32),
@@ -690,20 +662,18 @@ fn zoom_text(d: &DisplayInfo) -> String {
     if src.0 == 0 || src.1 == 0 {
         return "-".into();
     }
-    let dens = d.density.max(1);
+    let dens = f64::from(d.density.max(1.0));
     let pts = (
-        (f64::from(shown.0) / f64::from(dens)).round(),
-        (f64::from(shown.1) / f64::from(dens)).round(),
+        (f64::from(shown.0) / dens).round(),
+        (f64::from(shown.1) / dens).round(),
     );
-    let one = src.0 * dens;
-    let halves = (shown.0 * 2)
-        .is_multiple_of(one)
-        .then(|| shown.0 * 2 / one)
-        .filter(|&h| src.1 * h * dens == shown.1 * 2)
+    let one = f64::from(src.0) * dens;
+    let halves = (2..=4)
+        .find(|&h| (f64::from(src.0 * h) * dens / 2.0).round() == f64::from(shown.0))
         .and_then(DisplayZoom::of_halves);
     let mut z = match halves {
         Some(h) => h.name().to_string(),
-        None => format!("{:.2}x", f64::from(shown.0) / f64::from(one)),
+        None => format!("{:.2}x", f64::from(shown.0) / one),
     };
     if halves != Some(d.zoom) {
         z.push_str(&format!(" ({} set)", d.zoom.name()));
@@ -720,41 +690,10 @@ pub struct Context<'a> {
     pub status: &'a Status,
     pub audio: Option<&'a AudioReport>,
     pub midi_ins: usize,
-    /// A window-side message, which wins over the platform's.
-    pub note: Option<&'a str>,
     pub volume: u16,
     pub display: DisplayInfo,
-    /// The rest, each with a default of nothing to show.
-    pub more: More<'a>,
-}
-
-/// The panel's optional parts ([`Context::more`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct More<'a> {
-    /// A hint under the Run section's message (amber): what a key does now, such as restarting
-    /// an emulator that ended.
-    pub hint: Option<&'a str>,
-    /// The audio meter (the Audio section's level bars and trace).
+    /// The audio meter (the level bars and the trace).
     pub meter: Option<&'a MeterView>,
-    /// The debugger's sections (`crate::debugger`), shown under Run in place of the monitors
-    /// while the debugger is open.
-    pub debug: Option<&'a [Section]>,
-    /// Rows at the panel's bottom that do not scroll with the sections (the debugger's
-    /// command line), with [`More::debug`].
-    pub footer: Option<&'a [Row]>,
-    /// The Controls section's rows ([`control_rows`]), after Run and Audio.
-    pub controls: Option<&'a [Row]>,
-    /// The key editor's sections (`crate::keyedit`), in the monitors' place while it is on
-    /// (the debugger's win when both are open).
-    pub keys: Option<&'a [Section]>,
-}
-
-fn kv(l: &str, v: impl Into<String>) -> Row {
-    Row::Kv(l.to_string(), v.into(), WHITE)
-}
-
-fn kvc(l: &str, v: impl Into<String>, c: u32) -> Row {
-    Row::Kv(l.to_string(), v.into(), c)
 }
 
 /// The volume as shown: the knob's position as a share of its travel (control 5 over 0x7fff),
@@ -771,351 +710,378 @@ pub fn volume_text(v: u16) -> String {
 }
 
 /// The panel's sections from the status, the audio, the monitors and the display's state, with
-/// [`WHERE_MIN`] entries in each core's "where" list.
+/// [`WHERE_MIN`] places in the list of where the time goes.
 pub fn panel(c: &Context, mon: &Monitor) -> Panel {
     panel_with(c, mon, WHERE_MIN)
 }
 
-/// The panel with `where_n` entries in each core's "where" list (fewer places than that leave
-/// blank rows, so both cores' lists keep the same length and the sections under them stay put).
-pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
-    let s = c.status;
-    let m = &mon.now;
-    // the TX-6 has no volume of the window's, and its machine shows less of itself
-    let board = s.model.on_the_board();
-    let mut sections = Vec::new();
+fn text(v: impl Into<String>) -> Cell {
+    Cell::Text(v.into(), TEXT)
+}
 
-    // Run
-    let speed = s
-        .speed
-        .map_or_else(|| "-".to_string(), |v| format!("{v:.2}x"));
-    let mut flags = Vec::new();
-    if s.paused {
-        flags.push("PAUSED");
+fn row(name: impl Into<String>, cells: Vec<Cell>) -> Line {
+    Line {
+        name: name.into(),
+        cells,
     }
-    if !s.throttled {
-        flags.push("UNTHROTTLED");
-    }
-    if s.recording {
-        flags.push("REC");
-    }
-    let state = if s.stopped.is_some() {
-        "STOPPED".to_string()
-    } else if flags.is_empty() {
-        "running".to_string()
+}
+
+/// A value of the window's, the only one in its row.
+fn one(name: &str, v: impl Into<String>, colour: u32) -> Line {
+    row(name, vec![Cell::Text(v.into(), colour)])
+}
+
+/// `t` with its first letter a capital.
+pub fn capital(t: &str) -> String {
+    let mut c = t.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// What the window's foot shows of a platform's message: not the fast start's, which are for
+/// the log.
+pub fn foot_text(m: &str) -> String {
+    let m = match m.strip_prefix("reloaded: ") {
+        Some(l) if l.starts_with(FAST_START) => "reloaded",
+        _ => m,
+    };
+    if m.starts_with(FAST_START) {
+        String::new()
     } else {
-        flags.join(" ")
-    };
-    let state_c = if s.stopped.is_some() || s.recording {
-        RED
-    } else if flags.is_empty() {
-        WHITE
-    } else {
-        AMBER
-    };
-    let smax = mon.speed_hist.max().max(1.0);
-    let message = match (&s.stopped, c.note) {
-        (Some(e), _) => Row::Text(format!("STOPPED: {e}"), RED),
-        (None, Some(n)) => Row::Text(n.to_string(), WHITE),
-        (None, None) => Row::Text(s.message.clone(), GREY),
-    };
-    let mut run = vec![
-        kv("platform", s.platform.clone()),
-        kv("guest time", format!("{:.3} s", s.guest_ns as f64 / 1e9)),
-        kvc("speed", speed, speed_color(s.speed)),
-        Row::Graph(
-            mon.speed_hist.values().collect(),
-            smax,
-            speed_color(s.speed),
-            mon.sampled_s,
-        ),
-        kvc("state", state, state_c),
+        capital(m)
+    }
+}
+
+const FAST_START: &str = "fast start: ";
+
+/// A memory region's name (`bus::MemoryMap`'s) as the panel writes it.
+fn region(name: &str) -> &str {
+    match name {
+        "l2" => "L2",
+        "l1da" => "L1 data A",
+        "l1db" => "L1 data B",
+        "l1i" => "L1 code",
+        "l1scr" => "L1 scratch",
+        "ddr" => "DDR",
+        _ => name,
+    }
+}
+
+/// The panel's sections with `where_n` places in the list of where the time goes (blank rows for
+/// those there are not, so that what is under it stays put).
+pub fn panel_with(c: &Context, mon: &Monitor, where_n: usize) -> Panel {
+    // the TX-6's machine shows less of itself
+    let board = c.status.model.on_the_board();
+    let cores = &mon.now.cores;
+    let mut sections = Vec::new();
+    if !cores.is_empty() {
+        let processor = table(processor(mon, board), 300.0);
         if board {
-            kv("power", power_mode_name(s.power.mode))
+            sections.push(processor);
+            sections.push(table(places(mon, where_n), 250.0));
+            sections.push(table(memory(mon), 250.0));
         } else {
-            let b = s.power.battery;
-            kv("battery", format!("{} %, {} mA", b.charge, b.current_ma))
-        },
-        message,
+            sections.push(Section {
+                more: true,
+                ..processor
+            });
+        }
+    }
+    if let Some(m) = c.meter {
+        let rows = vec![
+            Row::Level("L".into(), m.levels[0]),
+            Row::Level("R".into(), m.levels[1]),
+            Row::Scope(m.scope.clone()),
+        ];
+        sections.push(Section {
+            basis: 180.0,
+            // as wide as the panel beside the TX-6
+            most: if board { 320.0 } else { 0.0 },
+            ..section("Audio", rows)
+        });
+    }
+    if !mon.now.watches.is_empty() {
+        let of = mon.now.watches.iter();
+        let rows = of.map(|(n, v)| one(n, v.clone(), TEXT)).collect();
+        sections.push(Section {
+            // a value not too far from its name
+            most: 340.0,
+            ..table(Table::one("Watches", rows), 200.0)
+        });
+    }
+    let more = |t: Table| Section {
+        more: true,
+        ..table(t, 250.0)
+    };
+    if cores.iter().any(|c| c.translator.is_some()) {
+        sections.push(more(translator(mon)));
+    }
+    sections.push(more(io(c, mon)));
+    if board {
+        sections.push(more(display(&c.display)));
+    }
+    Panel { sections }
+}
+
+fn processor(mon: &Monitor, board: bool) -> Table {
+    let cores = &mon.now.cores;
+    let each = |f: &dyn Fn(usize) -> Cell| (0..cores.len()).map(f).collect::<Vec<_>>();
+    let dash = || "–".to_string();
+    let rate = |v: Option<f64>| text(v.map_or_else(dash, metrics::rate_fixed));
+    let mode = |i: usize| {
+        let (mode, level) = metrics::mode_of(cores[i].ipend);
+        text(match (cores[i].run, level) {
+            (CoreRun::Halted, _) => "halted".to_string(),
+            (CoreRun::Idle, Some(l)) => format!("idle, {mode} {}", metrics::level_name(l)),
+            (CoreRun::Idle, None) => format!("idle, {mode}"),
+            (_, Some(l)) => format!("{mode} {}", metrics::level_name(l)),
+            (_, None) => mode.to_string(),
+        })
+    };
+    let graph = |i: usize| {
+        let load = &mon.cores[i].load_hist;
+        Cell::Graph(load.values().collect(), 1.0, mon.sampled_s)
+    };
+    let load = |i: usize| {
+        let l = mon.cores[i].load;
+        text(l.map_or_else(dash, |l| format!("{:.0} %", l * 100.0)))
+    };
+    let mut rows = vec![
+        row(format!("Load, last {} s", metrics::HISTORY_S), each(&graph)),
+        row("Load", each(&load)),
+        row("Guest, per second", each(&|i| rate(mon.cores[i].ips_guest))),
+        row("Host, per second", each(&|i| rate(mon.cores[i].ips_host))),
     ];
+    if board {
+        let pc = |i: usize| text(format!("{:08x}", cores[i].pc));
+        rows.push(row("Program counter", each(&pc)));
+        rows.push(row("Mode", each(&mode)));
+    } else {
+        rows.truncate(2);
+    }
+    Table {
+        head: heads("Processor", mon),
+        rows,
+        col: 84.0,
+    }
+}
+
+/// A table's heads: its name, and each core's.
+fn heads(name: &str, mon: &Monitor) -> Vec<String> {
+    let cores = mon.now.cores.iter().map(|c| capital(&c.name));
+    std::iter::once(name.to_string()).chain(cores).collect()
+}
+
+/// Where the cores spend their time: the places that took most of the last second of either.
+fn places(mon: &Monitor, n: usize) -> Table {
+    let cores = &mon.now.cores;
+    let mut all: Vec<(String, Vec<f64>)> = Vec::new();
+    for (i, core) in cores.iter().enumerate() {
+        for p in core.top.iter().filter(|p| p.samples > 0) {
+            let name = match p.name.as_str() {
+                "(idle)" => "Idle".to_string(),
+                n => format!("{n}{}", p.at),
+            };
+            let part = f64::from(p.samples) * 100.0 / f64::from(core.samples.max(p.samples));
+            match all.iter_mut().find(|a| a.0 == name) {
+                Some(a) => a.1[i] += part,
+                None => {
+                    let mut parts = vec![0.0; cores.len()];
+                    parts[i] = part;
+                    all.push((name, parts));
+                }
+            }
+        }
+    }
+    let most = |a: &(String, Vec<f64>)| a.1.iter().copied().fold(0.0, f64::max);
+    all.sort_by(|a, b| most(b).total_cmp(&most(a)));
+    let share = |p: &f64| match *p {
+        p if p <= 0.0 => Cell::Text("–".into(), DIM),
+        // seen, but less than one time in a hundred
+        p if p < 1.0 => text("<1 %"),
+        p => text(format!("{p:.0} %")),
+    };
+    let mut rows: Vec<Line> = all
+        .into_iter()
+        .take(n)
+        .map(|(name, parts)| row(name, parts.iter().map(share).collect()))
+        .collect();
+    rows.resize(n, Line::default());
+    Table {
+        head: heads("Where the time goes", mon),
+        rows,
+        col: 44.0,
+    }
+}
+
+/// What of each memory has been written.
+fn memory(mon: &Monitor) -> Table {
+    let cores = &mon.now.cores;
+    let mut names: Vec<(&str, u32)> = Vec::new();
+    for r in cores.iter().flat_map(|c| &c.regions) {
+        if !names.iter().any(|n| n.0 == r.name) {
+            names.push((&r.name, r.size));
+        }
+    }
+    let written = |core: &metrics::CoreMetrics, name: &str| match core
+        .regions
+        .iter()
+        .find(|r| r.name == name)
+    {
+        Some(r) => text(r.written.map_or_else(|| "?".to_string(), metrics::bytes)),
+        None => Cell::Text("–".into(), DIM),
+    };
+    let mut rows: Vec<Line> = names
+        .into_iter()
+        .map(|(name, size)| {
+            let cells = cores.iter().map(|c| written(c, name)).collect();
+            // `256 K`, not `256.0 K`
+            let size = metrics::bytes(size.into())
+                .replacen(".00", "", 1)
+                .replacen(".0 ", " ", 1);
+            row(format!("{}, of {size}", region(name)), cells)
+        })
+        .collect();
+    let sp = cores.iter().map(|c| text(format!("{:08x}", c.sp)));
+    rows.push(row("Stack pointer", sp.collect()));
+    Table {
+        head: heads("Memory written", mon),
+        rows,
+        col: 66.0,
+    }
+}
+
+fn translator(mon: &Monitor) -> Table {
+    let cores = &mon.now.cores;
+    let each = |f: &dyn Fn(usize, &metrics::TranslatorFigures) -> Cell| {
+        let of = cores.iter().enumerate().map(|(i, c)| match &c.translator {
+            Some(t) => f(i, t),
+            None => Cell::Text("–".into(), DIM),
+        });
+        of.collect::<Vec<_>>()
+    };
+    let last = |i: usize, t: &metrics::TranslatorFigures| {
+        let r = &mon.cores[i];
+        let busy = r.compiled_1s > 200 || r.compile_ms_1s > 50.0;
+        // the time is measured only under EMU_XY_STATS
+        let v = if t.compile_us > 0 {
+            format!("{} in {:.1} ms", r.compiled_1s, r.compile_ms_1s)
+        } else {
+            r.compiled_1s.to_string()
+        };
+        Cell::Text(v, if busy { AMBER } else { TEXT })
+    };
+    let all = |_: usize, t: &metrics::TranslatorFigures| {
+        text(if t.compile_us > 0 {
+            format!("{} in {:.2} s", t.compiled, t.compile_us as f64 / 1e6)
+        } else {
+            t.compiled.to_string()
+        })
+    };
+    // nothing looked up: no cache, or every block in the pinned tier, whose code is not kept
+    // (docs/translator.md)
+    let cache = |_: usize, t: &metrics::TranslatorFigures| {
+        text(if t.cache_hits + t.cache_misses == 0 {
+            "not used".to_string()
+        } else {
+            format!("{} of {}", t.cache_hits, t.cache_hits + t.cache_misses)
+        })
+    };
+    let rows = vec![
+        row("Blocks", each(&|_, t| text(t.blocks.to_string()))),
+        row(
+            "Host code",
+            each(&|_, t| text(metrics::bytes(t.code_bytes as u64))),
+        ),
+        row("Compiled, last second", each(&last)),
+        row("Compiled", each(&all)),
+        row("Found in the code cache", each(&cache)),
+        row(
+            "Invalidated",
+            each(&|_, t| text(t.invalidations.to_string())),
+        ),
+    ];
+    Table {
+        head: heads("Translator", mon),
+        rows,
+        col: 84.0,
+    }
+}
+
+/// What goes in and out: the speed, the sound, the device's own figures, the inputs.
+fn io(c: &Context, mon: &Monitor) -> Table {
+    let s = c.status;
+    let speed: Vec<f32> = mon.speed_hist.values().collect();
+    let most = mon.speed_hist.max().max(1.0);
+    let mut rows = vec![row(
+        format!("Speed, last {} s", metrics::HISTORY_S),
+        vec![Cell::Graph(speed, most, mon.sampled_s)],
+    )];
     if let Some(g) = &s.gdb {
-        run.insert(
-            run.len() - 1,
-            kvc("gdb", format!("{g} (it has the cores)"), AMBER),
-        );
+        rows.push(one("GDB", format!("{g}, it has the cores"), AMBER));
     }
     if let Some((n, oldest, bytes)) = s.rewind {
-        run.insert(
-            run.len() - 1,
-            kv(
-                "rewind",
-                format!(
-                    "{n} checkpoint{} back to {:.3} s, {}",
-                    if n == 1 { "" } else { "s" },
-                    oldest as f64 / 1e9,
-                    crate::metrics::bytes(bytes)
-                ),
-            ),
+        let v = format!(
+            "{n} checkpoint{} back to {:.3} s, {}",
+            if n == 1 { "" } else { "s" },
+            oldest as f64 / 1e9,
+            metrics::bytes(bytes)
         );
+        rows.push(one("Rewind", v, TEXT));
     }
-    if let Some(ns) = s.video {
-        let t = ns / 1_000_000_000;
-        run.insert(
-            run.len() - 1,
-            kvc("video", format!("REC {:02}:{:02}", t / 60, t % 60), RED),
-        );
+    if s.model.on_the_board() {
+        rows.push(one("Power", power_mode_name(s.power.mode), TEXT));
+        rows.push(one("Volume", volume_text(c.volume), TEXT));
+    } else {
+        let b = s.power.battery;
+        let v = format!("{} %, {} mA", b.charge, b.current_ma);
+        rows.push(one("Battery", v, TEXT));
     }
-    if let Some(h) = c.more.hint {
-        run.push(Row::Text(h.to_string(), AMBER));
-    }
-    sections.push(section("Run", run));
-    let controls = c.more.controls.map(|r| section("Controls", r.to_vec()));
-    // the debugger open (Ctrl+E), or the key editor (Ctrl+K): its sections in the monitors'
-    // place
-    if let Some(d) = c.more.debug.or(c.more.keys) {
-        sections.extend(controls);
-        sections.extend(d.iter().cloned());
-        return Panel {
-            sections,
-            footer: c.more.footer.map(<[Row]>::to_vec).unwrap_or_default(),
-        };
-    }
-
-    // Audio
-    let mut rows = match c.audio {
+    match c.audio {
         Some(a) => {
-            let warn = if a.underruns + a.overrun_frames > 0 {
-                AMBER
-            } else {
-                WHITE
-            };
-            vec![
-                kv("rate", format!("{} Hz", a.rate)),
-                kv("latency", format!("{:.0} ms", a.latency_ms)),
-                kvc("underruns", a.underruns.to_string(), warn),
-                kvc("overrun frames", a.overrun_frames.to_string(), warn),
-                // the audio queued ahead of the device (`pacing::Cushion`), and whether the
-                // emulation thread is pacing on it rather than on the wall clock
-                kvc(
-                    "cushion",
-                    format!(
-                        "{:.0} ms{}",
-                        s.audio_fill_ms,
-                        if s.audio_paced { ", paced" } else { "" }
-                    ),
-                    if s.audio_paced { WHITE } else { GREY },
-                ),
-                kv("volume", volume_text(c.volume)),
-            ]
+            let of = |n: u64| if n > 0 { AMBER } else { TEXT };
+            rows.push(one("Sound", format!("{} Hz", a.rate), TEXT));
+            let delay = format!("{:.0} ms", a.latency_ms);
+            rows.push(one("Sound delay", delay, TEXT));
+            // what is queued ahead of the device (`pacing::Cushion`), and whether the emulator
+            // goes by it rather than by the clock
+            let by = if s.audio_paced { ", sets the pace" } else { "" };
+            let ahead = format!("{:.0} ms{by}", s.audio_fill_ms);
+            rows.push(one("Sound ahead", ahead, TEXT));
+            rows.push(one(
+                "Gaps in the sound",
+                a.underruns.to_string(),
+                of(a.underruns),
+            ));
+            let lost = a.overrun_frames;
+            rows.push(one("Sound frames lost", lost.to_string(), of(lost)));
         }
-        None => vec![
-            kvc("device", "off", GREY),
-            kv("volume", volume_text(c.volume)),
-        ],
-    };
-    if !board {
-        rows.pop();
+        None => rows.push(one("Sound", "off", DIM)),
     }
-    // what is played, per channel: peak and RMS in dBFS with the held peak, the clip
-    // indicator, the trace (`crate::meter`)
-    if let Some(m) = c.more.meter {
-        rows.push(Row::Head(
-            "level".into(),
-            if m.seen {
-                "peak, rms dBFS".into()
-            } else {
-                "no audio yet".into()
-            },
-        ));
-        rows.push(Row::Level("L".into(), m.levels[0]));
-        rows.push(Row::Level("R".into(), m.levels[1]));
-        rows.push(Row::Scope(m.scope.clone()));
-    }
-    sections.push(Section {
-        beside: true,
-        ..section("Audio", rows)
-    });
-    sections.extend(controls);
+    let own = mon.now.io.iter();
+    rows.extend(own.map(|(l, v)| one(&capital(l), v.clone(), TEXT)));
+    rows.push(one("MIDI inputs", c.midi_ins.to_string(), TEXT));
+    rows.push(one("Inputs applied", s.inputs.to_string(), TEXT));
+    Table::one("I/O", rows)
+}
 
-    // Display
-    let d = c.display;
-    let panel_state = match (d.seen, d.on, d.sleeping) {
-        (false, ..) => "no frame yet".to_string(),
-        (_, _, true) => "sleeping".to_string(),
-        (_, false, _) => "off".to_string(),
-        _ => "on".to_string(),
+fn display(d: &DisplayInfo) -> Table {
+    let state = match (d.seen, d.on, d.sleeping) {
+        (false, ..) => "no picture yet",
+        (_, _, true) => "asleep",
+        (_, false, _) => "off",
+        _ => "on",
     };
-    let display = section(
+    Table::one(
         "Display",
         vec![
-            kv(
-                "panel",
-                format!("{panel_state}, TE {}, MADCTL {:02x}", d.te_pulses, d.madctl),
-            ),
-            kv("in the face", glass_text(&d)),
-            kv("under the face", zoom_text(&d)),
+            one("Panel", state, TEXT),
+            one("Pictures scanned out", d.te_pulses.to_string(), TEXT),
+            one("MADCTL", format!("{:02x}", d.madctl), TEXT),
+            one("On the device", glass_text(d), TEXT),
+            one("Large display", zoom_text(d), TEXT),
         ],
-    );
-    sections.extend(board.then_some(display));
-
-    // CPU, memory, translator: a column per core
-    let cores = &m.cores;
-    if !cores.is_empty() {
-        let cpu: Vec<Vec<Row>> = cores
-            .iter()
-            .zip(&mon.cores)
-            .map(|(cm, r)| {
-                let (mode, level) = metrics::mode_of(cm.ipend);
-                let mode = match (cm.run, level) {
-                    (CoreRun::Halted, _) => "halted".to_string(),
-                    (CoreRun::Idle, Some(l)) => format!("idle, {mode} {}", metrics::level_name(l)),
-                    (CoreRun::Idle, None) => format!("idle, {mode}"),
-                    (_, Some(l)) => format!("{mode} {}", metrics::level_name(l)),
-                    (_, None) => mode.to_string(),
-                };
-                let load = r
-                    .load
-                    .map_or_else(|| "-".to_string(), |l| format!("{:.0} %", l * 100.0));
-                let ips = |v: Option<f64>| v.map_or_else(|| "-".to_string(), metrics::rate_fixed);
-                let mut rows = vec![
-                    Row::Head(cm.name.to_uppercase(), format!("load {load}")),
-                    Row::Graph(
-                        r.load_hist.values().collect(),
-                        1.0,
-                        GRAPH_LINE,
-                        mon.sampled_s,
-                    ),
-                    // instructions a second, guest and host, each in a cell of its own
-                    // (label left, figure right, tabular digits): neither moves the other
-                    Row::Cells(vec![
-                        ("guest /s".into(), ips(r.ips_guest)),
-                        ("host /s".into(), ips(r.ips_host)),
-                    ]),
-                ];
-                if !board {
-                    rows.remove(2);
-                    return rows;
-                }
-                rows.extend([
-                    kv("pc", format!("{:08x}", cm.pc)),
-                    kv("mode", mode),
-                    Row::Text(format!("where, of {} samples (1 s)", cm.samples), GREY),
-                ]);
-                let places = cm.top.iter().filter(|p| p.samples > 0).take(where_n);
-                let mut shown = 0;
-                for p in places {
-                    let pct = if cm.samples > 0 {
-                        f64::from(p.samples) * 100.0 / f64::from(cm.samples)
-                    } else {
-                        0.0
-                    };
-                    // a place seen, but in fewer than one sample in a hundred
-                    let pct = if pct < 1.0 {
-                        "<1 %".to_string()
-                    } else {
-                        format!("{pct:.0} %")
-                    };
-                    rows.push(Row::Where(p.name.clone(), p.at.clone(), pct));
-                    shown += 1;
-                }
-                rows.extend((shown..where_n).map(|_| Row::Text(String::new(), GREY)));
-                rows
-            })
-            .collect();
-        let mem: Vec<Vec<Row>> = cores
-            .iter()
-            .map(|cm| {
-                let mut rows = vec![Row::Head(
-                    cm.name.to_uppercase(),
-                    "written / size".to_string(),
-                )];
-                for r in &cm.regions {
-                    let w = r.written.map_or_else(|| "?".to_string(), metrics::bytes);
-                    rows.push(kv(
-                        &r.name,
-                        format!("{w} / {}", metrics::bytes(u64::from(r.size))),
-                    ));
-                }
-                rows.push(kv("sp", format!("{:08x}", cm.sp)));
-                rows
-            })
-            .collect();
-        // CPU, then Memory: under the face Memory heads the column with I/O
-        sections.push(section("CPU", vec![Row::Columns(cpu)]));
-        if board {
-            sections.push(section("Memory", vec![Row::Columns(mem)]));
-        }
-    }
-
-    // I/O
-    let mut io: Vec<Row> = m.io.iter().map(|(l, v)| kv(l, v.clone())).collect();
-    io.push(kv("MIDI inputs", c.midi_ins.to_string()));
-    io.push(kv("inputs applied", s.inputs.to_string()));
-    sections.push(section("I/O", io));
-
-    // Translator
-    if cores.iter().any(|c| c.translator.is_some()) {
-        let tr: Vec<Vec<Row>> = cores
-            .iter()
-            .zip(&mon.cores)
-            .map(|(cm, r)| match &cm.translator {
-                Some(t) => vec![
-                    Row::Head(cm.name.to_uppercase(), String::new()),
-                    kv(
-                        "blocks, host code",
-                        format!("{}, {}", t.blocks, metrics::bytes(t.code_bytes as u64)),
-                    ),
-                    // compile time is measured by the translator only under EMU_XY_STATS
-                    kvc(
-                        "compiled, last s",
-                        if t.compile_us > 0 {
-                            format!("{} in {:.1} ms", r.compiled_1s, r.compile_ms_1s)
-                        } else {
-                            r.compiled_1s.to_string()
-                        },
-                        if r.compiled_1s > 200 || r.compile_ms_1s > 50.0 {
-                            AMBER
-                        } else {
-                            WHITE
-                        },
-                    ),
-                    kv(
-                        "compiled",
-                        if t.compile_us > 0 {
-                            format!("{} in {:.2} s", t.compiled, t.compile_us as f64 / 1e6)
-                        } else {
-                            t.compiled.to_string()
-                        },
-                    ),
-                    // nothing looked up: no cache, or every block in the pinned tier, whose
-                    // code is not cached (docs/translator.md)
-                    kv(
-                        "code cache",
-                        if t.cache_hits + t.cache_misses == 0 {
-                            "not used".to_string()
-                        } else {
-                            format!("{} hit, {} missed", t.cache_hits, t.cache_misses)
-                        },
-                    ),
-                    kv("invalidated", t.invalidations.to_string()),
-                ],
-                None => vec![Row::Text(format!("{}: interpreter", cm.name), GREY)],
-            })
-            .collect();
-        sections.push(section("Translator", vec![Row::Columns(tr)]));
-    }
-
-    // Watches
-    if !m.watches.is_empty() {
-        sections.push(section(
-            "Watches",
-            m.watches.iter().map(|(n, v)| kv(n, v.clone())).collect(),
-        ));
-    }
-    Panel {
-        sections,
-        ..Panel::default()
-    }
+    )
 }
 
 /// The TX-6's help: its machine does less than the board's.
@@ -1127,9 +1093,9 @@ const TX6_HELP: [&str; 20] = [
     "Double-click a knob: its middle.",
     "Drag or scroll on the encoder to turn it; click to press, a long press holds it.",
     "Shift while dragging: finer.",
-    "Click the power switch, or the main plug below the unit, to change it.",
+    "Click the power switch, or the main plug below the device, to change it.",
     "MIDI CCs 70-75 set the faders, 76-93 the knobs.",
-    "Ctrl+D  the side panel on/off",
+    "Ctrl+D  the panel on/off",
     "Ctrl+Space  pause",
     "Ctrl+T  real-time pacing on/off",
     "Ctrl+G / Ctrl+Shift+G  screenshot of the display / the window",
@@ -1139,7 +1105,7 @@ const TX6_HELP: [&str; 20] = [
     "Ctrl+Shift+U  restart in update mode",
     "Ctrl+Q  quit",
     "What is plugged in, and which output you hear:",
-    "the Monitors tab, Connections.",
+    "the panel beside the device.",
 ];
 
 /// The help text shown with the legend (Ctrl+H), from the live map.
@@ -1172,7 +1138,7 @@ pub fn help_lines(map: &KeyMap) -> Vec<String> {
     }
     v.extend(
         [
-            "Ctrl+D  the debug panel on/off",
+            "Ctrl+D  the panel on/off",
             "Ctrl+Space  pause",
             "Ctrl+T  real-time pacing on/off",
             "Ctrl+S / Ctrl+L  save / load snapshot",
@@ -1338,11 +1304,14 @@ mod tests {
         Geometry {
             orientation: o,
             ui,
-            density,
+            density: density as f32,
             zoom,
             panel,
         }
     }
+
+    /// Both margins of a window as it opens, points.
+    const M: u32 = 2 * STAGE_MARGIN;
 
     /// The landscape geometry at UI scale `ui`, density `d`, the default zoom.
     fn land(ui: u32, d: u32, panel: bool) -> Geometry {
@@ -1408,10 +1377,9 @@ mod tests {
             status: st,
             audio: None,
             midi_ins: 0,
-            note: None,
             volume: 0x7fff,
             display: DisplayInfo::default(),
-            more: More::default(),
+            meter: None,
         }
     }
 
@@ -1433,7 +1401,8 @@ mod tests {
                 // the panel under the face, the window's width, to its foot
                 let p = l.panel.expect("panel");
                 assert_eq!((p.0, p.2, p.1 + p.3), (0, size.0, size.1), "{why}");
-                assert_eq!(p.1, l.face_wh.1.min(size.1), "{why}");
+                assert_eq!(p.1, (l.face_wh.1 + 2 * l.face_at.1).min(size.1), "{why}");
+                assert!(l.face_at.1 <= STAGE_MARGIN * d, "{why}");
                 if l.k > MIN_K * d as f32 {
                     assert!(!overlap(face, p), "{why}");
                     assert!(p.3 >= PANEL_MIN_H * ui * d, "{why}");
@@ -1442,9 +1411,10 @@ mod tests {
                 let (lx, ly, lw, lh) = lit();
                 let s = l.screen;
                 assert!(s.0 as f32 >= l.face_at.0 as f32 + lx * l.k - 0.5, "{why}");
-                assert!(s.1 as f32 >= ly * l.k - 0.5, "{why}");
+                let top = l.face_at.1 as f32;
+                assert!(s.1 as f32 >= top + ly * l.k - 0.5, "{why}");
                 assert!((s.0 + s.2) as f32 <= l.face_at.0 as f32 + (lx + lw) * l.k + 1.0);
-                assert!((s.1 + s.3) as f32 <= (ly + lh) * l.k + 1.0, "{why}");
+                assert!((s.1 + s.3) as f32 <= top + (ly + lh) * l.k + 1.0, "{why}");
                 // collapsed: no panel, the face larger or the same
                 let c = layout(&land(ui, d, false), size);
                 assert!(c.panel.is_none());
@@ -1454,11 +1424,14 @@ mod tests {
         }
         // The natural size shows the face at the width asked and the panel under it.
         let (w, h) = natural_size(&land(1, 1, true), 900);
-        assert_eq!((w, h), (900, 328 + PANEL_H));
+        assert_eq!((w, h), (900 + M, 328 + M + PANEL_H));
+        // one drawn at any size takes most of the margin at its sides
         let l = layout(&land(1, 1, true), (w, h));
-        assert_eq!((l.k, l.face_wh), (0.9, (900, 328)));
-        assert_eq!(l.panel, Some((0, 328, 900, PANEL_H)));
-        assert_eq!(natural_size(&land(1, 1, false), 1000), (1000, 364));
+        assert_eq!((l.face_at.0, l.face_at.1), (STAGE_LEAST, STAGE_MARGIN));
+        assert_eq!(l.face_wh.0, w - 2 * STAGE_LEAST);
+        let y = l.face_wh.1 + M;
+        assert_eq!(l.panel, Some((0, y, w, h - y)));
+        assert_eq!(natural_size(&land(1, 1, false), 1000), (1000 + M, 364 + M));
         // with the display under the face: the face and the display at the zoom set, with
         // the gaps
         let g = DISPLAY_GAP;
@@ -1470,28 +1443,28 @@ mod tests {
             let o = Orientation::Landscape;
             assert_eq!(
                 natural_size(&geo(o, 1, 1, z, false), 1000),
-                (1000, 364 + 2 * g + dh)
+                (1000 + M, 364 + 2 * g + dh + M)
             );
         }
         // a face too narrow for the zoom set: the largest lower zoom that fits it
         let o = Orientation::Landscape;
         assert_eq!(
             natural_size(&geo(o, 1, 1, DisplayZoom::X2, false), 900),
-            (900, 328 + 2 * g + 333)
+            (900 + M, 328 + 2 * g + 333 + M)
         );
         assert_eq!(
             natural_size(&geo(o, 1, 1, DisplayZoom::X2, false), 600),
-            (600, 218 + 2 * g + UI_H)
+            (600 + M, 218 + 2 * g + UI_H + M)
         );
         // the panel takes what the face and the display leave of the screen, its least
         // height at least
         assert_eq!(
             natural_size(&geo(o, 1, 1, DisplayZoom::X2, true), 1000).1,
-            SCREEN_H
+            SCREEN_H + M
         );
         assert_eq!(
             natural_size(&geo(o, 1, 1, DisplayZoom::X2, true), 1200).1,
-            437 + 2 * g + 444 + PANEL_MIN_H
+            437 + 2 * g + 444 + PANEL_MIN_H + M
         );
     }
 
@@ -1534,17 +1507,17 @@ mod tests {
         for d in 1..=MAX_DENSITY {
             let g = land(1, d, true);
             let size = natural_size(&g, default_face_w(1));
-            assert_eq!(size, (1200, 437 + PANEL_H), "d {d}");
+            assert_eq!(size, (1200 + M, 437 + M + PANEL_H), "d {d}");
             let l = layout(&g, px(size, d));
-            assert_eq!((l.width, l.height), (1200 * d, (437 + PANEL_H) * d));
+            assert_eq!((l.width, l.height), px(size, d));
             assert_eq!(l.display.2, 0, "no display under the face");
             let p = l.panel.unwrap();
             assert_eq!((p.0, p.1 + p.3, p.2), (0, l.height, l.width));
-            assert_eq!(p.1, l.face_wh.1);
+            assert_eq!(p.1, l.face_wh.1 + M * d);
         }
         assert_eq!(
             natural_size(&land(2, 1, true), default_face_w(2)),
-            (1200, 437 + 2 * PANEL_H)
+            (1200 + M, 437 + M + 2 * PANEL_H)
         );
     }
 
@@ -1561,12 +1534,10 @@ mod tests {
                 let (w, h) = (src.0 * z.halves() / 2, src.1 * z.halves() / 2);
                 let gap = DISPLAY_GAP * d;
                 let x = gap + (1480 * d - 2 * gap - w * d) / 2;
-                assert_eq!(
-                    l.display,
-                    (x, l.face_wh.1 + gap, w * d, h * d),
-                    "d {d} {z:?}"
-                );
-                assert_eq!(l.panel.unwrap().1, l.face_wh.1 + 2 * gap + h * d);
+                let (top, foot) = (l.face_at.1, l.face_at.1 + l.face_wh.1);
+                assert!(top <= STAGE_MARGIN * d, "d {d} {z:?}");
+                assert_eq!(l.display, (x, foot + gap, w * d, h * d), "d {d} {z:?}");
+                assert_eq!(l.panel.unwrap().1, foot + gap + h * d + top);
                 let info = DisplayInfo::default().of(&l);
                 let filtered = (z.halves() * d) % 2 == 1;
                 assert_eq!(
@@ -1684,7 +1655,7 @@ mod tests {
         // A default window is never taller than the assumed screen: the face shrinks.
         let g = geo(Orientation::Landscape, 1, 1, DisplayZoom::X2, false);
         let (_, h) = natural_size(&g, 3000);
-        assert!(h <= SCREEN_H, "{h}");
+        assert!(h <= SCREEN_H + M, "{h}");
         // laid out, the face snaps down to draw its glass 1:2, which leaves the display 2x
         let l = layout(&g, (3000, h));
         assert_eq!((l.screen.2, l.screen.3), (UI_W / 2, UI_H / 2));
@@ -1737,45 +1708,32 @@ mod tests {
     }
 
     #[test]
-    fn where_lists_follow_the_panel_height() {
+    fn the_list_of_places_follows_the_panels_height() {
         let mon = busy_monitor_with(30);
         let st = Status::default();
         let ctx = context(&st);
-        // CPU, Memory, I/O: Memory heads the column with I/O under the face
-        let p = panel_with(&ctx, &mon, WHERE_MIN);
-        let at = |t: &str| p.sections.iter().position(|s| s.title == t).unwrap();
-        assert_eq!((at("CPU") + 1, at("Memory") + 1), (at("Memory"), at("I/O")));
-        // the entries shown in each core's list, and the rows each list takes
-        let lists = |p: &Panel| -> Vec<(usize, usize)> {
-            let cpu = p.sections.iter().find(|s| s.title == "CPU").unwrap();
-            let Row::Columns(cols) = &cpu.rows[0] else {
-                panic!("columns")
-            };
-            cols.iter()
-                .map(|c| {
-                    let at = c
-                        .iter()
-                        .position(|r| matches!(r, Row::Text(t, _) if t.starts_with("where")))
-                        .unwrap();
-                    let n = c[at + 1..]
-                        .iter()
-                        .filter(|r| matches!(r, Row::Where(..)))
-                        .count();
-                    (n, c.len() - at - 1)
-                })
-                .collect()
+        // the names of the places shown, and the rows the list takes
+        let list = |p: &Panel| -> (Vec<String>, usize) {
+            let t = table_of(p, "Where the time goes");
+            let of = t.rows.iter().filter(|r| !r.name.is_empty());
+            (of.map(|r| r.name.clone()).collect(), t.rows.len())
         };
-        // each list as long as asked (the window fits it to the panel's room: `gui::window`)
+        // as long as asked (the window fits it to the panel's room: `gui::window`)
         for n in WHERE_MIN..=WHERE_MAX {
-            assert_eq!(lists(&panel_with(&ctx, &mon, n)), [(n, n), (n, n)]);
+            let (names, rows) = list(&panel_with(&ctx, &mon, n));
+            assert_eq!((names.len(), rows), (n, n));
         }
-        assert_eq!(lists(&panel(&ctx, &mon)), [(5, 5), (5, 5)]);
-        // few places: the lists keep their length with blank rows; no entry without samples
-        let few = busy_monitor_with(4);
-        let p = panel_with(&ctx, &few, 12);
-        let ls = lists(&p);
-        assert_eq!(ls[0], ls[1]);
-        assert_eq!(ls[0], (2, 12));
+        assert_eq!(list(&panel(&ctx, &mon)).1, WHERE_MIN);
+        // few places: it keeps its length with blank rows; no entry without samples; one that
+        // both cores were in is one row
+        let p = panel_with(&ctx, &busy_monitor_with(4), 12);
+        let (names, rows) = list(&p);
+        assert_eq!((names.len(), rows), (2, 12));
+        assert_eq!(names[1], "f1+0x194");
+        let t = table_of(&p, "Where the time goes");
+        assert_eq!(t.head, ["Where the time goes", "Master", "Slave"]);
+        let part = Cell::Text("25 %".into(), TEXT);
+        assert_eq!(t.rows[1].cells, [part.clone(), part]);
         // a place with a few samples is "<1 %", not "0 %"
         let mut rare = Monitor::new();
         let core = CoreMetrics {
@@ -1797,23 +1755,58 @@ mod tests {
             None,
         );
         let p = panel(&ctx, &rare);
-        let pcts: Vec<&str> = p
-            .sections
-            .iter()
-            .flat_map(|s| &s.rows)
-            .filter_map(|r| match r {
-                Row::Columns(c) => Some(c),
-                _ => None,
-            })
-            .flatten()
-            .flatten()
-            .filter_map(|r| match r {
-                Row::Where(_, _, v) => Some(v.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(pcts, ["<1 %"]);
-        assert!(ls[0].1 > WHERE_MIN);
+        let t = table_of(&p, "Where the time goes");
+        assert_eq!(t.rows[0].cells, [Cell::Text("<1 %".into(), TEXT)]);
+    }
+
+    /// The section of `p` that is one table, by its name.
+    fn table_of(p: &Panel, title: &str) -> Table {
+        let s = p.sections.iter().find(|s| s.title == title);
+        match &s.unwrap_or_else(|| panic!("no {title}")).rows[..] {
+            [Row::Table(t)] => t.clone(),
+            r => panic!("{title}: {r:?}"),
+        }
+    }
+
+    #[test]
+    fn the_foot_leaves_the_fast_start_to_the_log() {
+        assert_eq!(foot_text("fast start: saved x"), "");
+        assert_eq!(foot_text("reloaded: fast start: no x yet"), "Reloaded");
+        assert_eq!(foot_text("reloaded"), "Reloaded");
+        assert_eq!(foot_text("storage: added 1 file"), "Storage: added 1 file");
+        assert_eq!(foot_text(""), "");
+    }
+
+    /// What most need is shown first; the rest only when more is asked for. The TX-6's machine
+    /// tells less of itself.
+    #[test]
+    fn the_sections_for_each_device() {
+        let mon = busy_monitor_with(4);
+        let mut st = Status::default();
+        let meter = MeterView::new();
+        let titles = |st: &Status, more: bool| -> Vec<String> {
+            let c = Context {
+                meter: Some(&meter),
+                ..context(st)
+            };
+            let p = panel(&c, &mon);
+            let of = p.sections.into_iter().filter(|s| s.more == more);
+            of.map(|s| s.title).collect()
+        };
+        assert_eq!(
+            titles(&st, false),
+            [
+                "Processor",
+                "Where the time goes",
+                "Memory written",
+                "Audio",
+                "Watches"
+            ]
+        );
+        assert_eq!(titles(&st, true), ["Translator", "I/O", "Display"]);
+        st.model = images::Model::Tx6;
+        assert_eq!(titles(&st, false), ["Audio", "Watches"]);
+        assert_eq!(titles(&st, true), ["Processor", "Translator", "I/O"]);
     }
 
     #[test]
@@ -1830,34 +1823,14 @@ mod tests {
         }
     }
 
-    /// The title names the program, the platform and the board, and nothing that changes as
-    /// the machine runs.
     #[test]
-    fn the_title_is_quiet() {
-        let a = Status {
-            platform: "OS BOARD (translator)".into(),
-            ..Status::default()
-        };
-        let b = Status {
-            guest_ns: 12_345_000_000,
-            speed: Some(0.97),
-            paused: true,
-            throttled: false,
-            recording: true,
-            audio_fill_ms: 85.0,
-            audio_paced: true,
-            audio_underruns: 7,
-            inputs: 40,
-            ..a.clone()
-        };
-        let t = title(&a, Some("board.toml"));
-        assert_eq!(t, "emu-xy  OS BOARD (translator)  board.toml");
-        assert_eq!(title(&b, Some("board.toml")), t);
-        assert_eq!(title(&Status::default(), None), "emu-xy");
+    fn the_title_is_the_programs_and_the_board_files() {
+        assert_eq!(title(Some("board.toml")), "emu-xy  board.toml");
+        assert_eq!(title(None), "emu-xy");
     }
 
     #[test]
-    fn the_audio_meter_and_the_hint_are_in_the_panel() {
+    fn the_audio_meter_is_in_the_panel() {
         use crate::meter::{Meter, MeterTap};
         let s = Status::default();
         let mut tap = MeterTap::new();
@@ -1874,23 +1847,12 @@ mod tests {
         view.add(m);
         view.refresh(0.0);
         let ctx = Context {
-            more: More {
-                hint: Some("Ctrl+Shift+R starts the emulator again"),
-                meter: Some(&view),
-                ..More::default()
-            },
+            meter: Some(&view),
             ..context(&s)
         };
         let p = panel(&ctx, &Monitor::new());
-        let run = &p.sections[0].rows;
-        assert_eq!(
-            run.last(),
-            Some(&Row::Text(
-                "Ctrl+Shift+R starts the emulator again".into(),
-                AMBER
-            ))
-        );
-        let audio = &p.sections[1].rows;
+        let audio = p.sections.iter().find(|s| s.title == "Audio");
+        let audio = &audio.expect("the audio").rows;
         let levels: Vec<&Level> = audio
             .iter()
             .filter_map(|r| match r {
@@ -1913,11 +1875,8 @@ mod tests {
     #[test]
     fn the_panel_shows_the_status() {
         let s = Status {
-            platform: "fake".into(),
             guest_ns: 1_234_500_000,
             speed: Some(1.0 / 28.0),
-            paused: true,
-            stopped: Some("x".into()),
             ..Status::default()
         };
         let a = AudioReport {
@@ -1927,38 +1886,36 @@ mod tests {
             overrun_frames: 0,
         };
         let ctx = Context {
-            status: &s,
             audio: Some(&a),
             midi_ins: 2,
-            note: Some("saved shot.png"),
             volume: 0x4000,
-            display: DisplayInfo::default(),
-            more: More::default(),
+            ..context(&s)
         };
         let p = panel(&ctx, &Monitor::new());
-        let all: Vec<&Row> = p.sections.iter().flat_map(|s| &s.rows).collect();
+        let io = table_of(&p, "I/O");
         let find = |l: &str| {
-            all.iter().find_map(|r| match r {
-                Row::Kv(k, v, c) if k == l => Some((v.clone(), *c)),
-                _ => None,
-            })
+            let r = io.rows.iter().find(|r| r.name == l);
+            match r.map(|r| &r.cells[..]) {
+                Some([Cell::Text(v, c)]) => (v.clone(), *c),
+                r => panic!("{l}: {r:?}"),
+            }
         };
-        assert_eq!(find("guest time"), Some(("1.234 s".into(), WHITE)));
-        assert_eq!(find("speed"), Some(("0.04x".into(), RED)));
-        assert_eq!(find("state").map(|v| v.1), Some(RED));
-        assert_eq!(find("underruns"), Some(("3".into(), AMBER)));
-        assert_eq!(find("overrun frames"), Some(("0".into(), AMBER)));
-        assert_eq!(find("volume").map(|v| v.0), Some("50% (-12.0 dB)".into()));
-        assert_eq!(find("MIDI inputs").map(|v| v.0), Some("2".into()));
-        assert!(all
-            .iter()
-            .any(|r| matches!(r, Row::Text(t, c) if t == "STOPPED: x" && *c == RED)));
-        // no cores, no CPU section
-        assert!(!p.sections.iter().any(|s| s.title == "CPU"));
-        let info = |shown, density, zoom| DisplayInfo {
+        assert_eq!(find("Gaps in the sound"), ("3".into(), AMBER));
+        assert_eq!(find("Sound frames lost"), ("0".into(), TEXT));
+        assert_eq!(find("Sound delay"), ("85 ms".into(), TEXT));
+        assert_eq!(find("Volume").0, "50% (-12.0 dB)");
+        assert_eq!(find("MIDI inputs").0, "2");
+        // without a sound device it says so, and no cores, no processor
+        let p = panel(&context(&s), &Monitor::new());
+        let off = one("Sound", "off", DIM);
+        assert!(table_of(&p, "I/O").rows.contains(&off));
+        assert!(!p.sections.iter().any(|s| s.title == "Processor"));
+        assert_eq!(volume_text(crate::keymap::DEFAULT_VOLUME), "70% (-6.2 dB)");
+        assert_eq!(volume_text(0), "0% (silent)");
+        let info = |shown, density: u32, zoom| DisplayInfo {
             src: (480, 222),
             shown,
-            density,
+            density: density as f32,
             zoom,
             ..DisplayInfo::default()
         };
@@ -1995,9 +1952,6 @@ mod tests {
         assert_eq!(glass_text(&glass(240, 111)), "1:2, 240 x 111");
         assert_eq!(glass_text(&glass(183, 85)), "0.38, 183 x 85");
         assert_eq!(glass_text(&DisplayInfo::default()), "-");
-        assert_eq!(speed_color(Some(0.99)), GREEN);
-        assert_eq!(speed_color(Some(0.8)), AMBER);
-        assert_eq!(speed_color(None), GREY);
         assert_eq!(hotkey("D"), Some(Hotkey::TogglePanel));
         assert_eq!(hotkey("H"), Some(Hotkey::ToggleHelp));
         assert_eq!(hotkey("Z"), Some(Hotkey::CycleZoom));
@@ -2047,32 +2001,20 @@ mod tests {
     }
 
     #[test]
-    fn the_debugger_folds_and_keeps_the_command_line() {
-        let st = Status::default();
-        let view = nop_view();
+    fn a_section_of_the_debugger_folds_by_its_name_and_by_a_click() {
+        let (st, view) = (Status::default(), nop_view());
         let mut dbg = crate::debugger::DebuggerUi::new();
         (dbg.open, dbg.focused) = (true, true);
-        let mon = Monitor::new();
-        // the command line is the footer (the window's text field at the panel's foot)
-        assert!(matches!(dbg.footer().last(), Some(Row::Input(..))));
         // folded: the header only (`gui::panel` draws no rows of a folded section)
-        let c = context(&st);
-        let open = dbg.sections_sized(Some(&view), &st, &[], (2, 4));
+        let fold = |dbg: &crate::debugger::DebuggerUi| {
+            let all = dbg.sections(Some(&view), &st, &[]);
+            let of = all.iter().find(|s| s.title.starts_with("Registers"));
+            of.expect("the registers").fold
+        };
+        assert_eq!(fold(&dbg), Some(false));
         dbg.run("fold reg");
         assert!(dbg.is_folded("Registers"));
-        let folded = dbg.sections_sized(Some(&view), &st, &[], (2, 4));
-        let regs = |v: &[Section]| v.iter().find(|s| s.title == "Registers").cloned();
-        assert_eq!(regs(&open).map(|s| s.fold), Some(Some(false)));
-        assert_eq!(regs(&folded).map(|s| s.fold), Some(Some(true)));
-        let more = More {
-            debug: Some(&folded),
-            ..c.more
-        };
-        let p = panel_with(&Context { more, ..c }, &mon, WHERE_MIN);
-        assert!(p
-            .sections
-            .iter()
-            .any(|s| s.title == "Registers" && s.fold == Some(true)));
+        assert_eq!(fold(&dbg), Some(true));
         dbg.set_fold("Registers", None);
         assert!(!dbg.is_folded("Registers"), "toggled open");
     }
@@ -2130,90 +2072,5 @@ mod tests {
         assert!(!help_lines(&KeyMap::default_map(images::Model::OpXy))
             .iter()
             .any(|l| l.contains("Escape  quit") || l.contains("or Escape")));
-    }
-
-    #[test]
-    fn the_controls_are_buttons_in_the_panel() {
-        let rows = control_rows(
-            images::Model::OpXy,
-            None,
-            Some(75_000_000_000),
-            true,
-            Some("/p/x.png"),
-        );
-        let Row::Buttons(b) = &rows[0] else {
-            panic!("{:?}", rows[0])
-        };
-        let what = |b: &[Button]| b.iter().map(|b| b.what).collect::<Vec<_>>();
-        assert_eq!(
-            what(b),
-            [PanelButton::Restart, PanelButton::RestartBootloader]
-        );
-        assert!(b.iter().all(|b| b.enabled));
-        let Row::Buttons(b) = &rows[1] else {
-            panic!("{:?}", rows[1])
-        };
-        assert_eq!(b[2].label, "Stop  REC 01:15");
-        assert!(b[2].lit && b[3].lit);
-        assert_eq!(
-            what(b),
-            [
-                PanelButton::ShotDisplay,
-                PanelButton::ShotWindow,
-                PanelButton::Video,
-                PanelButton::EditKeys
-            ]
-        );
-        assert!(rows.contains(&kv("last saved", "/p/x.png")));
-        // greyed with the reason
-        let rows = control_rows(images::Model::OpXy, Some("no"), None, false, None);
-        let Row::Buttons(b) = &rows[0] else {
-            panic!("{:?}", rows[0])
-        };
-        assert!(b.iter().all(|b| !b.enabled));
-        assert!(rows.contains(&Row::Text("no".into(), AMBER)));
-        // in the panel after Run and Audio, the video in Run (drawn and clicked: `gui::window`)
-        let mut s = Status {
-            platform: "FAKE".into(),
-            ..Status::default()
-        };
-        s.video = Some(3_000_000_000);
-        let rows = control_rows(images::Model::OpXy, None, s.video, false, None);
-        let ctx = Context {
-            more: More {
-                controls: Some(&rows),
-                ..More::default()
-            },
-            ..context(&s)
-        };
-        let p = panel(&ctx, &Monitor::new());
-        let titles: Vec<&str> = p.sections.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(&titles[..4], ["Run", "Audio", "Controls", "Display"]);
-        assert!(p.sections[0].rows.contains(&kvc("video", "REC 00:03", RED)));
-    }
-
-    #[test]
-    fn the_key_editor_takes_the_monitors_place() {
-        let s = Status {
-            platform: "FAKE".into(),
-            ..Status::default()
-        };
-        let mut e = crate::keyedit::KeyEditor::default();
-        e.set_on(true);
-        let keys = e.sections(&KeyMap::default_map(images::Model::OpXy), "/c/keymap.txt");
-        let rows = control_rows(images::Model::OpXy, None, None, true, None);
-        let ctx = Context {
-            more: More {
-                controls: Some(&rows),
-                keys: Some(&keys),
-                ..More::default()
-            },
-            ..context(&s)
-        };
-        let p = panel(&ctx, &Monitor::new());
-        let titles: Vec<&str> = p.sections.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["Run", "Controls", "Keys", "Key map"]);
-        assert_eq!(volume_text(crate::keymap::DEFAULT_VOLUME), "70% (-6.2 dB)");
-        assert_eq!(volume_text(0), "0% (silent)");
     }
 }

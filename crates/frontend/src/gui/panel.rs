@@ -1,12 +1,12 @@
-//! The panel model (`crate::ui::Section`, `crate::ui::Row`) drawn with egui: each section a
-//! collapsing header, sections marked `beside` in columns with the one before, and each row as
-//! its kind asks. The model is what the tests of the panel's content check (`ui::tests`); this
-//! is only how it looks, and what a click on it asks for ([`PanelEvent`]).
+//! The panel model (`crate::ui::Section`, `crate::ui::Row`) drawn with egui: the sections in
+//! columns side by side, as many as fit, and each row as its kind asks. The model is what the
+//! tests of the panel's content check (`ui::tests`); this is only how it looks, and what a click
+//! on it asks for ([`PanelEvent`]).
 //!
 //! Rows of text are drawn one line each, the label at the left and the value at the right in
 //! the values font (tabular figures: `crate::gui::VALUES`), cut with "…" when they do not fit,
-//! the whole text in a tooltip then. Graphs, level bars, the audio trace and the Timeline are
-//! painted; buttons are egui buttons.
+//! the whole text in a tooltip then. Tables, graphs, level bars, the audio trace and the Timeline
+//! are painted.
 
 use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, TextFormat,
@@ -16,7 +16,7 @@ use eframe::egui::{
 use super::{rgb, values};
 use crate::meter::{Level, MeterView};
 use crate::settings::AudioView;
-use crate::ui::{palette as pal, PanelButton, Row, Section, LEVEL_FLOOR_DB};
+use crate::ui::{palette as pal, Cell, PanelButton, Row, Section, Table, LEVEL_FLOOR_DB};
 
 /// The panel's live parts, drawn every frame from the window's state rather than from the
 /// model (which is built ten times a second): the level bars' needles and the trace or the
@@ -29,6 +29,8 @@ pub struct Live<'a> {
     pub audio_view: AudioView,
     /// The wall time now, on the clock of [`crate::metrics::Monitor::update`].
     pub now_s: Option<f64>,
+    /// The Monitors tab's further sections are shown.
+    pub more: bool,
 }
 
 /// What a click on the panel asks for.
@@ -41,10 +43,12 @@ pub enum PanelEvent {
     /// The Timeline at `fx` of its width; `room`: 5 points as a fraction of its width (a stop
     /// within it is the one clicked).
     Timeline { fx: f32, room: f32 },
-    /// Row `row` of the key editor's list, at `fx` of its width.
-    ListEntry { row: usize, fx: f32 },
+    /// The Keys tab's entry of this number (`crate::keyedit::KeysView::entries`): set it.
+    Bind(usize),
     /// A click on the audio trace or spectrum: show this view instead.
     AudioView(AudioView),
+    /// Show the Monitors tab's further sections, or not.
+    More(bool),
 }
 
 /// The panel's sizes at the UI scale: text, code, row height.
@@ -57,11 +61,11 @@ pub struct Metric {
 }
 
 impl Metric {
-    /// The metric of `ui`'s style ([`crate::gui::style`]: text 11.5 points times the UI scale).
+    /// The metric of `ui`'s style ([`crate::gui::style`]: text [`super::TEXT`] points times the UI scale).
     pub fn of(ui: &Ui) -> Metric {
         let px = egui::TextStyle::Body.resolve(ui.style()).size;
         let mono = egui::TextStyle::Monospace.resolve(ui.style()).size;
-        let s = px / 11.5;
+        let s = px / super::TEXT;
         let h = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.text_style_height(&egui::TextStyle::Monospace));
@@ -74,230 +78,196 @@ impl Metric {
     }
 }
 
-/// Draw `sections`; clicks go to `out`. `salt` keeps the headers' state apart between tabs.
-pub fn sections(
-    ui: &mut Ui,
-    sections: &[Section],
-    salt: &str,
-    live: Live,
-    out: &mut Vec<PanelEvent>,
-) {
+/// The room between two columns of sections, and between two lines of them, points at UI scale 1.
+const APART: egui::Vec2 = egui::vec2(36.0, 20.0);
+/// The room over a section that is under another.
+const UNDER: f32 = 12.0;
+/// A column's basis where its section has none.
+const BASIS: f32 = 250.0;
+
+/// How sections with these bases and largest widths (0: any) stand in `room` points: for each
+/// line of them, how many and how wide each is. As many as fit side by side, the rest of the
+/// line shared out alike.
+pub fn lines_of(sizes: &[(f32, f32)], room: f32, gap: f32) -> Vec<Vec<f32>> {
+    let mut lines: Vec<Vec<(f32, f32)>> = Vec::new();
+    for &(basis, most) in sizes {
+        let basis = basis.min(room);
+        let fits =
+            |l: &Vec<(f32, f32)>| l.iter().map(|s| s.0 + gap).sum::<f32>() + basis <= room + 0.5;
+        match lines.last_mut().filter(|l| fits(l)) {
+            Some(l) => l.push((basis, most)),
+            None => lines.push(vec![(basis, most)]),
+        }
+    }
+    let share = |l: Vec<(f32, f32)>| {
+        let over = room - l.iter().map(|s| s.0 + gap).sum::<f32>() + gap;
+        let mut ws: Vec<f32> = l.iter().map(|s| s.0).collect();
+        let mut left = over.max(0.0);
+        // what one cannot take goes to the others
+        for _ in 0..l.len() {
+            let open: Vec<usize> = (0..l.len())
+                .filter(|&i| l[i].1 <= 0.0 || ws[i] < l[i].1 - 0.01)
+                .collect();
+            if open.is_empty() || left < 0.01 {
+                break;
+            }
+            let each = left / open.len() as f32;
+            left = 0.0;
+            for i in open {
+                let w = ws[i] + each;
+                let most = if l[i].1 > 0.0 { l[i].1 } else { w };
+                left += (w - most).max(0.0);
+                ws[i] = w.min(most);
+            }
+        }
+        ws
+    };
+    lines.into_iter().map(share).collect()
+}
+
+/// `sections` in columns, as many side by side as fit.
+pub fn sections(ui: &mut Ui, sections: &[Section], live: Live, out: &mut Vec<PanelEvent>) {
+    let all: Vec<&Section> = sections.iter().collect();
+    flow(ui, &all, live, out);
+}
+
+/// The Monitors tab: its sections side by side as far as they fit, those that are only shown when
+/// more is asked for under them, and the button that asks.
+pub fn monitors(ui: &mut Ui, sections: &[Section], live: Live, out: &mut Vec<PanelEvent>) {
+    let s = Metric::of(ui).s;
+    let (main, more): (Vec<&Section>, Vec<&Section>) = sections.iter().partition(|s| !s.more);
+    flow(ui, &main, live, out);
+    if more.is_empty() {
+        return;
+    }
+    if live.more {
+        ui.add_space(APART.y * s);
+        flow(ui, &more, live, out);
+    }
+    ui.add_space(8.0 * s);
+    let names: Vec<String> = more
+        .iter()
+        .enumerate()
+        // `translator`, but `I/O`
+        .map(|(i, s)| match (i, s.title.as_str()) {
+            (_, "I/O") => "I/O".to_string(),
+            (_, t) => t.to_lowercase(),
+        })
+        .collect();
+    let of = match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    let t = format!("{} {of}", if live.more { "Hide" } else { "Show" });
+    // its text in line with the tables
+    let at = ui.cursor().min - egui::vec2(11.0 * s, 0.0);
+    let b = super::controls::Push::new(&t).look(super::controls::Look::Quiet);
+    let r = Rect::from_min_size(at, egui::vec2(b.width(ui), super::BUTTON_H * s));
+    if ui.put(r, b).clicked() {
+        out.push(PanelEvent::More(!live.more));
+    }
+}
+
+fn flow(ui: &mut Ui, sections: &[&Section], live: Live, out: &mut Vec<PanelEvent>) {
+    let s = Metric::of(ui).s;
+    // a column: a section, and those under it
+    let mut columns: Vec<&[&Section]> = Vec::new();
     let mut i = 0;
     while i < sections.len() {
-        let n = 1 + sections[i + 1..].iter().take_while(|s| s.beside).count();
-        let band = &sections[i..i + n];
-        if n == 1 {
-            section(ui, &band[0], salt, live, out);
-        } else {
-            ui.columns(n, |cols| {
-                for (c, s) in cols.iter_mut().zip(band) {
-                    section(c, s, salt, live, out);
-                }
-            });
-        }
+        let n = 1 + sections[i + 1..].iter().take_while(|s| s.under).count();
+        columns.push(&sections[i..i + n]);
         i += n;
     }
-}
-
-/// `sections` in `n` columns side by side (the panel under the face is wide): the bands of
-/// [`sections`] (a section and those drawn beside it) kept whole and in order, cut into `n`
-/// runs of about the same number of rows.
-pub fn sections_in_columns(
-    ui: &mut Ui,
-    sections: &[Section],
-    n: usize,
-    salt: &str,
-    live: Live,
-    out: &mut Vec<PanelEvent>,
-) {
-    let runs = split_runs(sections, n);
-    if runs.len() <= 1 {
-        self::sections(ui, sections, salt, live, out);
-        return;
-    }
-    ui.columns(runs.len(), |cols| {
-        for (c, r) in cols.iter_mut().zip(&runs) {
-            self::sections(c, &sections[r.clone()], salt, live, out);
+    let basis = |b: f32| if b > 0.0 { b } else { BASIS };
+    let sizes: Vec<(f32, f32)> = columns
+        .iter()
+        .map(|c| (basis(c[0].basis) * s, c[0].most * s))
+        .collect();
+    let gap = APART.x * s;
+    let mut next = columns.iter();
+    let lines = lines_of(&sizes, ui.available_width(), gap);
+    for (n, line) in lines.into_iter().enumerate() {
+        if n > 0 {
+            ui.add_space(APART.y * s);
         }
-    });
-}
-
-/// The rows a section takes: its header, and its rows (a row of columns, its longest column;
-/// a folded section, the header only). A CPU's "where" list counts as its least,
-/// [`crate::ui::WHERE_MIN`] rows: it grows to fill the room the columns leave, so counting all
-/// of it would put the sections after it into another column, and the list grow again.
-fn weight(s: &Section) -> usize {
-    fn rows(r: &[Row]) -> usize {
-        let list = r
-            .iter()
-            .filter(|r| match r {
-                Row::Where(..) => true,
-                Row::Text(t, _) => t.is_empty(),
-                _ => false,
-            })
-            .count();
-        let others: usize = r
-            .iter()
-            .map(|r| match r {
-                Row::Columns(c) => c.iter().map(|c| rows(c)).max().unwrap_or(0),
-                Row::Where(..) => 0,
-                Row::Text(t, _) if t.is_empty() => 0,
-                _ => 1,
-            })
-            .sum();
-        others + list.min(crate::ui::WHERE_MIN)
-    }
-    1 + if s.fold == Some(true) {
-        0
-    } else {
-        rows(&s.rows)
-    }
-}
-
-/// `sections` cut into at most `n` runs of whole bands, in order, each about as many rows as
-/// the others: a band starts a new run when it would take the run so far more than half of
-/// itself past its share (`total / n`), so the runs come out near their share either side,
-/// or when the band before it holds a list that grows (a CPU's "where" list), which then fills
-/// its column to the bottom.
-pub fn split_runs(sections: &[Section], n: usize) -> Vec<std::ops::Range<usize>> {
-    let mut bands = Vec::new();
-    let mut i = 0;
-    while i < sections.len() {
-        let k = 1 + sections[i + 1..].iter().take_while(|s| s.beside).count();
-        let w = sections[i..i + k].iter().map(weight).max().unwrap_or(0);
-        let grows = sections[i..i + k].iter().any(|s| grows(&s.rows));
-        bands.push((i..i + k, w, grows));
-        i += k;
-    }
-    let total: usize = bands.iter().map(|b| b.1).sum();
-    let n = n.max(1).min(bands.len().max(1));
-    let share = total.div_ceil(n);
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut acc = 0;
-    // the run ends after a band whose list grows: the list fills the rest of that column
-    let mut closed = false;
-    for (r, w, g) in bands {
-        let full = runs.len() == n;
-        match runs.last_mut() {
-            Some(last) if (!closed && 2 * acc + w <= 2 * share) || full => {
-                last.end = r.end;
-                acc += w;
-            }
-            _ => {
-                runs.push(r);
-                acc = w;
-            }
-        }
-        closed = g;
-    }
-    runs
-}
-
-/// Whether `rows` hold a list that grows to fill its column: a CPU's "where" list, in the
-/// cores' columns, its entries and the blank rows that pad it to its length (a blank row
-/// elsewhere, such as Run's empty message, is not one).
-fn grows(rows: &[Row]) -> bool {
-    rows.iter().any(|r| match r {
-        Row::Columns(c) => c.iter().flatten().any(|r| match r {
-            Row::Where(..) => true,
-            Row::Text(t, _) => t.is_empty(),
-            _ => false,
-        }),
-        _ => false,
-    })
-}
-
-/// The tab (its salt) whose sections are drawn on shading: the Monitors tab's groups (Run,
-/// Audio, CPU, ...).
-pub const SHADED: &str = "monitors";
-
-/// One section: its header (a click folds a foldable one) and rows; on the Monitors tab
-/// ([`SHADED`]) on its shading (`GROUP_BG`, the project's small corner radius).
-pub fn section(ui: &mut Ui, s: &Section, salt: &str, live: Live, out: &mut Vec<PanelEvent>) {
-    let title = egui::RichText::new(&s.title)
-        .strong()
-        .color(rgb(pal::WHITE));
-    let mut h = egui::CollapsingHeader::new(title)
-        .id_salt((salt, &s.title))
-        .default_open(true);
-    if let Some(folded) = s.fold {
-        h = h.open(Some(!folded));
-    }
-    // on the Monitors tab each section on its own shading, the panel's background showing
-    // between them; the other tabs' sections plain
-    if salt != SHADED {
-        let r = h.show_unindented(ui, |ui| rows(ui, &s.rows, &s.title, live, out));
-        if s.fold.is_some() && r.header_response.clicked() {
-            out.push(PanelEvent::Fold(s.title.clone()));
-        }
-        return;
-    }
-    let m = Metric::of(ui).s;
-    let r = egui::Frame::new()
-        .fill(rgb(pal::GROUP_BG))
-        .corner_radius(CornerRadius::same(super::RADIUS))
-        .inner_margin(egui::Margin::symmetric((5.0 * m) as i8, (3.0 * m) as i8))
-        .outer_margin(egui::Margin {
-            bottom: (4.0 * m) as i8,
-            ..egui::Margin::ZERO
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // the title on a strip of its own across the top of the shading, painted under it
-            let strip = ui.painter().add(egui::Shape::Noop);
-            let (mx, my) = ((5.0 * m).trunc(), (3.0 * m).trunc());
-            // a little room between the title's strip and the first row
-            let r = h.show_unindented(ui, |ui| {
-                ui.add_space(4.0 * m);
-                rows(ui, &s.rows, &s.title, live, out)
-            });
-            let hr = r.header_response.rect;
-            let area = ui.min_rect();
-            let rect = Rect::from_min_max(
-                egui::pos2(area.left() - mx, hr.top() - my),
-                egui::pos2(area.right() + mx, hr.bottom() + my / 2.0),
+        let from = ui.cursor().min;
+        let (mut x, mut bottom) = (from.x, from.y);
+        for w in line {
+            let Some(column) = next.next() else { break };
+            let r = Rect::from_min_size(egui::pos2(x, from.y), egui::vec2(w, f32::INFINITY));
+            let mut u = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(r)
+                    .id_salt(&column[0].title)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            let cr = if r.body_returned.is_some() {
-                CornerRadius {
-                    nw: super::RADIUS,
-                    ne: super::RADIUS,
-                    ..CornerRadius::ZERO
+            u.set_width(w);
+            for (k, s_) in column.iter().enumerate() {
+                if k > 0 {
+                    u.add_space(UNDER * s);
                 }
+                section(&mut u, s_, live, out);
+            }
+            bottom = bottom.max(u.min_rect().bottom());
+            x += w + gap;
+        }
+        ui.advance_cursor_after_rect(Rect::from_min_max(from, egui::pos2(x - gap, bottom)));
+    }
+}
+
+/// A section's title.
+pub(super) fn title(ui: &mut Ui, t: &str) {
+    let m = Metric::of(ui);
+    let (r, resp) = row_rect(ui, m.row + 6.0 * m.s, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, t));
+    let c = rgb(pal::TEXT);
+    let g = line(ui, t, super::semibold(m.px), c, r.width());
+    ui.painter().galley(r.min, g, c);
+}
+
+/// One section: its title (a click folds a foldable one) and its rows.
+fn section(ui: &mut Ui, s: &Section, live: Live, out: &mut Vec<PanelEvent>) {
+    let m = Metric::of(ui);
+    match s.fold {
+        // a table has its name in its first row
+        None if matches!(s.rows[..], [Row::Table(_)]) => {}
+        None => title(ui, &s.title),
+        Some(folded) => {
+            let (r, resp) = row_rect(ui, m.row + 6.0 * m.s, Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, !folded, &s.title)
+            });
+            let c = rgb(pal::TEXT);
+            let room = r.width() - 16.0 * m.s;
+            let g = line(ui, &s.title, super::semibold(m.px), c, room);
+            let at = r.min + egui::vec2(g.size().x + 9.0 * m.s, g.size().y / 2.0);
+            let p = ui.painter();
+            p.galley(r.min, g, c);
+            let c = rgb(pal::DIM);
+            if folded {
+                super::controls::chevron_right(p, at, m.s, c);
             } else {
-                CornerRadius::same(super::RADIUS)
-            };
-            ui.painter().set(
-                strip,
-                egui::Shape::rect_filled(rect, cr, rgb(pal::TITLE_BG)),
-            );
-            r
-        })
-        .inner;
-    if s.fold.is_some() && r.header_response.clicked() {
-        out.push(PanelEvent::Fold(s.title.clone()));
+                super::controls::chevron(p, at, m.s, c);
+            }
+            super::controls::ring(ui, &resp);
+            if resp.clicked() {
+                out.push(PanelEvent::Fold(s.title.clone()));
+            }
+        }
+    }
+    if s.fold != Some(true) {
+        ui.push_id(&s.title, |ui| rows(ui, &s.rows, live, out));
     }
 }
 
 /// `rows` in the width there is.
-pub fn rows(ui: &mut Ui, rows: &[Row], title: &str, live: Live, out: &mut Vec<PanelEvent>) {
+pub fn rows(ui: &mut Ui, rows: &[Row], live: Live, out: &mut Vec<PanelEvent>) {
     let mt = Metric::of(ui);
-    let in_list = title == crate::keyedit::LIST_TITLE;
-    for (i, r) in rows.iter().enumerate() {
+    for r in rows {
         match r {
             Row::Kv(l, v, c) => kv(ui, &mt, l, v, rgb(*c)),
-            Row::Where(name, at, v) => where_row(ui, &mt, name, at, v),
             Row::Text(t, c) => text(ui, &mt, t, rgb(*c)),
-            Row::Head(t, v) => head(ui, &mt, t, v),
-            Row::Graph(v, max, c, at) => {
-                graph(ui, &mt, v, *max, rgb(*c), graph_shift(*at, live.now_s))
-            }
-            Row::Columns(cols) => {
-                ui.columns(cols.len().max(1), |uis| {
-                    for (u, c) in uis.iter_mut().zip(cols) {
-                        self::rows(u, c, title, live, out);
-                    }
-                });
-            }
             Row::Level(label, l) => {
                 // the needles live (the right channel's row is labelled R), the figures as
                 // the model has them
@@ -312,25 +282,15 @@ pub fn rows(ui: &mut Ui, rows: &[Row], title: &str, live: Live, out: &mut Vec<Pa
                     AudioView::Spectrum => spectrum(ui, &mt, live.meter),
                 };
                 let other = live.audio_view.other();
-                if r.on_hover_text(format!("click: the {}", other.name()))
+                if r.on_hover_text(format!("Click for the {}", other.name()))
                     .clicked()
                 {
                     out.push(PanelEvent::AudioView(other));
                 }
             }
-            Row::Cells(cells) => {
-                let r = cells_row(ui, &mt, cells, in_list);
-                if in_list {
-                    if let Some(p) = r.interact_pointer_pos().filter(|_| r.clicked()) {
-                        let fx = ((p.x - r.rect.left()) / r.rect.width()).clamp(0.0, 1.0);
-                        out.push(PanelEvent::ListEntry { row: i, fx });
-                    }
-                }
-            }
+            Row::Cells(cells) => cells_row(ui, &mt, cells),
             Row::Asm(mark, addr, insn, c) => asm(ui, &mt, mark, addr, insn, rgb(*c)),
             Row::Mono(t, c) => mono(ui, &mt, t, rgb(*c)),
-            // the command line is the window's own text field (`crate::gui::window`)
-            Row::Input(..) => {}
             Row::Timeline(t) => {
                 let r = timeline(ui, &mt, t);
                 if let Some(p) = r.interact_pointer_pos().filter(|_| r.clicked()) {
@@ -341,25 +301,87 @@ pub fn rows(ui: &mut Ui, rows: &[Row], title: &str, live: Live, out: &mut Vec<Pa
                     });
                 }
             }
-            Row::Buttons(bs) => {
-                ui.add_space(2.0 * mt.s);
-                ui.columns(bs.len().max(1), |uis| {
-                    for (u, b) in uis.iter_mut().zip(bs) {
-                        let w = u.available_width();
-                        let mut btn = egui::Button::new(&b.label)
-                            .min_size(egui::vec2(w, mt.row + 4.0 * mt.s))
-                            .truncate();
-                        if b.lit {
-                            btn = btn.fill(rgb(pal::ACCENT));
-                        }
-                        let r = u.add_enabled(b.enabled, btn);
-                        if r.clicked() {
-                            out.push(PanelEvent::Button(b.what));
-                        }
-                    }
-                });
-                ui.add_space(2.0 * mt.s);
+            Row::Table(t) => table(ui, &mt, t, live),
+        }
+    }
+}
+
+/// A table: its name and its columns' at the top, then a row each.
+fn table(ui: &mut Ui, mt: &Metric, t: &Table, live: Live) {
+    let pad = 14.0 * mt.s;
+    let n = t.head.len().saturating_sub(1).max(1);
+    let (w, single) = (ui.available_width(), n == 1);
+    let col = (t.col * mt.s)
+        .min((w * 0.7 - pad * n as f32) / n as f32)
+        .max(1.0);
+    let names = if single {
+        w
+    } else {
+        (w - n as f32 * (col + pad)).max(1.0)
+    };
+    // where the values of a column end
+    let end = |r: Rect, i: usize| r.right() - (n - 1 - i) as f32 * (col + pad);
+    let put = |ui: &Ui, g: std::sync::Arc<egui::Galley>, x: f32, r: Rect, c: Color32| {
+        ui.painter().galley(egui::pos2(x, text_y(r, &g)), g, c);
+    };
+    let (r, resp) = row_rect(ui, mt.row + 4.0 * mt.s, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, &t.head[0]));
+    let r = r.with_max_y(r.top() + mt.row);
+    let c = rgb(pal::TEXT);
+    put(
+        ui,
+        line(ui, &t.head[0], super::semibold(mt.px), c, names),
+        r.left(),
+        r,
+        c,
+    );
+    let c = rgb(pal::DIM);
+    for (i, h) in t.head.iter().skip(1).enumerate() {
+        let g = line(ui, h, FontId::proportional(mt.px), c, col);
+        put(ui, g.clone(), end(r, i) - g.size().x, r, c);
+    }
+    let tall = 30.0 * mt.s;
+    for l in &t.rows {
+        let graph = l.cells.iter().any(|c| matches!(c, Cell::Graph(..)));
+        let h = if graph { tall } else { mt.row };
+        let (r, resp) = row_rect(ui, h + 4.0 * mt.s, Sense::hover());
+        let all = || {
+            let texts = l.cells.iter().filter_map(|c| match c {
+                Cell::Text(t, _) => Some(t.as_str()),
+                Cell::Graph(..) => None,
+            });
+            let texts: Vec<&str> = texts.collect();
+            format!("{}: {}", l.name, texts.join(", "))
+        };
+        named(&resp, all);
+        let r = r.shrink2(egui::vec2(0.0, 2.0 * mt.s));
+        let mut cut = false;
+        let mut taken = 0.0;
+        for (i, cell) in l.cells.iter().enumerate() {
+            match cell {
+                Cell::Text(v, c) => {
+                    let most = if single { w * 0.75 } else { col + pad * 0.6 };
+                    let g = line(ui, v, values(mt.px), rgb(*c), most);
+                    cut |= g.elided;
+                    taken = g.size().x + pad;
+                    put(ui, g.clone(), end(r, i) - g.size().x, r, rgb(*c));
+                }
+                Cell::Graph(v, most, at) => {
+                    let gw = (76.0 * mt.s).min(if single { w } else { col });
+                    let x = end(r, i);
+                    let place = Rect::from_x_y_ranges(x - gw..=x, r.y_range());
+                    let shift = graph_shift(*at, live.now_s);
+                    graph_in(ui, place, v, *most, rgb(pal::GRAPH_LINE), shift);
+                    taken = gw + pad;
+                }
             }
+        }
+        let room = if single { w - taken } else { names };
+        let g = line(ui, &l.name, values(mt.px), rgb(pal::DIM), room);
+        cut |= g.elided;
+        put(ui, g, r.left(), r, rgb(pal::DIM));
+        if cut {
+            resp.on_hover_text(all());
         }
     }
 }
@@ -382,6 +404,11 @@ fn row_rect(ui: &mut Ui, h: f32, sense: Sense) -> (Rect, egui::Response) {
     ui.allocate_exact_size(egui::vec2(w, h), sense)
 }
 
+/// What a screen reader says of a row that is painted.
+fn named(r: &egui::Response, t: impl Fn() -> String) {
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, t()));
+}
+
 /// The vertical position text of `size` sits at in `r`, centred.
 fn text_y(r: Rect, g: &egui::Galley) -> f32 {
     r.center().y - g.size().y / 2.0
@@ -389,14 +416,15 @@ fn text_y(r: Rect, g: &egui::Galley) -> f32 {
 
 fn kv(ui: &mut Ui, mt: &Metric, l: &str, v: &str, c: Color32) {
     let (r, resp) = row_rect(ui, mt.row, Sense::hover());
+    named(&resp, || format!("{l}: {v}"));
     let vg = line(ui, v, values(mt.px), c, r.width() * 0.75);
     let lw = (r.width() - vg.size().x - mt.px * 0.6).max(0.0);
-    let lg = line(ui, l, FontId::proportional(mt.px), rgb(pal::GREY), lw);
+    let lg = line(ui, l, FontId::proportional(mt.px), rgb(pal::DIM), lw);
     let p = ui.painter();
     p.galley(
         egui::pos2(r.left(), text_y(r, &lg)),
         lg.clone(),
-        rgb(pal::GREY),
+        rgb(pal::DIM),
     );
     p.galley(
         egui::pos2(r.right() - vg.size().x, text_y(r, &vg)),
@@ -408,68 +436,15 @@ fn kv(ui: &mut Ui, mt: &Metric, l: &str, v: &str, c: Color32) {
     }
 }
 
-fn where_row(ui: &mut Ui, mt: &Metric, name: &str, at: &str, v: &str) {
-    let (r, resp) = row_rect(ui, mt.row, Sense::hover());
-    let font = values(mt.px);
-    let vg = line(ui, v, font.clone(), rgb(pal::WHITE), r.width());
-    let room = (r.width() - vg.size().x - mt.px * 0.6).max(0.0);
-    // the offset is kept whole and the name cut, unless not even the offset fits
-    let tg = line(ui, at, font.clone(), rgb(pal::GREY), room);
-    let ng = line(
-        ui,
-        name,
-        font,
-        rgb(pal::GREY),
-        (room - tg.size().x).max(0.0),
-    );
-    let p = ui.painter();
-    p.galley(
-        egui::pos2(r.left(), text_y(r, &ng)),
-        ng.clone(),
-        rgb(pal::GREY),
-    );
-    p.galley(
-        egui::pos2(r.left() + ng.size().x, text_y(r, &tg)),
-        tg.clone(),
-        rgb(pal::GREY),
-    );
-    p.galley(
-        egui::pos2(r.right() - vg.size().x, text_y(r, &vg)),
-        vg,
-        rgb(pal::WHITE),
-    );
-    if ng.elided || tg.elided {
-        resp.on_hover_text(format!("{name}{at}"));
-    }
-}
-
 fn text(ui: &mut Ui, mt: &Metric, t: &str, c: Color32) {
     let (r, resp) = row_rect(ui, mt.row, Sense::hover());
+    named(&resp, || t.to_string());
     let g = line(ui, t, FontId::proportional(mt.px), c, r.width());
     ui.painter()
         .galley(egui::pos2(r.left(), text_y(r, &g)), g.clone(), c);
     if g.elided {
         resp.on_hover_text(t);
     }
-}
-
-fn head(ui: &mut Ui, mt: &Metric, t: &str, v: &str) {
-    let (r, _) = row_rect(ui, mt.row, Sense::hover());
-    let vg = line(ui, v, values(mt.px), rgb(pal::WHITE), r.width() * 0.7);
-    let tg = line(
-        ui,
-        t,
-        FontId::proportional(mt.px),
-        rgb(pal::ACCENT),
-        r.width() - vg.size().x - mt.px,
-    );
-    let p = ui.painter();
-    p.galley(egui::pos2(r.left(), text_y(r, &tg)), tg, rgb(pal::ACCENT));
-    p.galley(
-        egui::pos2(r.right() - vg.size().x, text_y(r, &vg)),
-        vg,
-        rgb(pal::WHITE),
-    );
 }
 
 /// How far a graph has scrolled since its newest sample, in samples: the time since it was
@@ -483,14 +458,16 @@ pub fn graph_shift(at: Option<f64>, now: Option<f64>) -> f32 {
     }
 }
 
-/// A history graph: one column per sample from the right (30 s at four a second), filled
+/// A history graph in `r`: one column per sample from the right (30 s at four a second), filled
 /// under the line, slid left by `shift` samples with the newest value carried to the right
 /// edge; the full scale's line when it is not 1 (speed above real time).
-fn graph(ui: &mut Ui, mt: &Metric, v: &[f32], max: f32, c: Color32, shift: f32) {
-    let (r, _) = row_rect(ui, (22.0 * mt.s).round() + 3.0 * mt.s, Sense::hover());
-    let r = Rect::from_min_size(r.min, egui::vec2(r.width(), (22.0 * mt.s).round()));
+fn graph_in(ui: &Ui, r: Rect, v: &[f32], max: f32, c: Color32, shift: f32) {
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    p.rect_filled(r, CornerRadius::ZERO, rgb(pal::GRAPH_BG));
+    p.rect_filled(
+        r,
+        CornerRadius::same(super::GRAPH_RADIUS),
+        rgb(pal::GRAPH_BG),
+    );
     let n = (crate::metrics::HISTORY_S * crate::metrics::HISTORY_HZ) as f32;
     let col = r.width() / n;
     let max = max.max(1e-6);
@@ -540,52 +517,48 @@ fn graph(ui: &mut Ui, mt: &Metric, v: &[f32], max: f32, c: Color32, shift: f32) 
         p.hline(
             r.x_range(),
             y,
-            Stroke::new(1.0, rgb(pal::WHITE).gamma_multiply(0.25)),
+            Stroke::new(1.0, rgb(pal::TEXT).gamma_multiply(0.25)),
         );
     }
 }
 
-/// A level's text: `-12.3` dBFS, `-inf` at the meter's floor.
+/// A level's text: `−12.3` dBFS, `−∞` at the meter's floor.
 fn db_text(v: f32) -> String {
     if v <= crate::meter::FLOOR_DB {
-        "-inf".into()
+        "−∞".into()
     } else {
-        format!("{v:.1}")
+        format!("{v:.1}").replace('-', "−")
     }
 }
 
-/// An audio level: the label, a bar from [`LEVEL_FLOOR_DB`] to 0 dBFS with the RMS filled
-/// (green, amber once the peak is above -6, red above -1), the peak a white line and the held
-/// peak an amber one, a red box at the end while the clip indicator is lit, and the numbers.
+/// An audio level: the label, a bar from [`LEVEL_FLOOR_DB`] to 0 dBFS with the average filled
+/// (green, amber once the peak is above -6, red above -1), the peak a line and the held peak an
+/// amber one, a red box at the end while the clip indicator is lit, and the peak's figure.
 fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
-    let (r, _) = row_rect(ui, mt.row, Sense::hover());
+    let (r, resp) = row_rect(ui, mt.row + 6.0 * mt.s, Sense::hover());
     let font = values(mt.px);
     let p = ui.painter();
-    let lg = line(
-        ui,
-        label,
-        FontId::proportional(mt.px),
-        rgb(pal::GREY),
-        r.width(),
-    );
-    p.galley(egui::pos2(r.left(), text_y(r, &lg)), lg, rgb(pal::GREY));
-    let v = format!("{} {}", db_text(l.peak_db), db_text(l.rms_db));
+    let dim = rgb(pal::DIM);
+    let lg = line(ui, label, FontId::proportional(mt.px), dim, r.width());
+    p.galley(egui::pos2(r.left(), text_y(r, &lg)), lg, dim);
+    let v = format!("{} dB", db_text(l.peak_db));
+    let tip = format!("Peak {v}, average {} dB", db_text(l.rms_db));
     let l = needles;
-    let vg = line(ui, &v, font.clone(), rgb(pal::WHITE), r.width());
+    let vg = line(ui, &v, font.clone(), rgb(pal::TEXT), r.width());
     p.galley(
         egui::pos2(r.right() - vg.size().x, text_y(r, &vg)),
         vg,
-        rgb(pal::WHITE),
+        rgb(pal::TEXT),
     );
-    // room for the widest numbers, so the bar does not move as they change
-    let room = line(ui, "-88.8 -88.8", font, Color32::WHITE, f32::INFINITY)
+    // room for the widest figure, so the bar does not move as it changes
+    let room = line(ui, "−88.8 dB", font, Color32::WHITE, f32::INFINITY)
         .size()
         .x;
-    let bx = r.left() + mt.px * 1.4;
-    let bw = (r.right() - room - mt.px * 0.8 - bx).max(1.0);
-    let bh = (mt.row * 0.55).round();
+    let bx = r.left() + 22.0 * mt.s;
+    let bw = (r.right() - room - 8.0 * mt.s - bx).max(1.0);
+    let bh = (8.0 * mt.s).round();
     let bar = Rect::from_min_size(egui::pos2(bx, r.center().y - bh / 2.0), egui::vec2(bw, bh));
-    p.rect_filled(bar, CornerRadius::ZERO, rgb(pal::GRAPH_BG));
+    p.rect_filled(bar, CornerRadius::same(2), rgb(pal::GRAPH_BG));
     let at = |db: f32| ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0) * bw;
     let color = if l.peak_db > -1.0 {
         pal::RED
@@ -603,7 +576,7 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
         );
     }
     let lw = mt.s.max(1.0);
-    for (x, c) in [(at(l.peak_db), pal::WHITE), (at(l.hold_db), pal::AMBER)] {
+    for (x, c) in [(at(l.peak_db), pal::TEXT), (at(l.hold_db), pal::AMBER)] {
         if x > 0.0 {
             p.rect_filled(
                 Rect::from_min_size(
@@ -620,30 +593,35 @@ fn level(ui: &mut Ui, mt: &Metric, label: &str, l: &Level, needles: &Level) {
         p.rect_filled(
             Rect::from_min_size(egui::pos2(bar.right() - cw, bar.top()), egui::vec2(cw, bh)),
             CornerRadius::ZERO,
-            rgb(pal::RED),
+            rgb(pal::RED_FILL),
         );
     }
+    resp.on_hover_text(tip);
 }
 
 /// The audio trace: per column the span of each channel's samples in it (left blue, right
 /// amber) and the zero line.
 fn scope(ui: &mut Ui, mt: &Metric, frames: &[[f32; 2]]) -> egui::Response {
-    let h = (30.0 * mt.s).round();
-    let (r, resp) = row_rect(ui, h + 3.0 * mt.s, Sense::click());
-    let r = Rect::from_min_size(r.min, egui::vec2(r.width(), h));
+    let h = (44.0 * mt.s).round();
+    let (r, resp) = row_rect(ui, h + 8.0 * mt.s, Sense::click());
+    let r = r.with_min_y(r.bottom() - h);
     let p = ui.painter();
-    p.rect_filled(r, CornerRadius::ZERO, rgb(pal::GRAPH_BG));
+    p.rect_filled(
+        r,
+        CornerRadius::same(super::GRAPH_RADIUS),
+        rgb(pal::GRAPH_BG),
+    );
     p.hline(
         r.x_range(),
         r.center().y,
-        Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.15)),
+        Stroke::new(1.0, rgb(pal::DIM).gamma_multiply(0.3)),
     );
     if frames.is_empty() {
         return resp;
     }
     let cols = (r.width() / mt.s.max(0.5)).floor().max(1.0) as usize;
     let y = |v: f32| r.top() + (1.0 - v.clamp(-1.0, 1.0)) / 2.0 * (h - 1.0);
-    for (ch, c) in [(1, pal::AMBER), (0, pal::GRAPH_LINE)] {
+    for (ch, c) in [(1, pal::GRAPH_LINE_2), (0, pal::GRAPH_LINE)] {
         for col in 0..cols {
             let a = col * frames.len() / cols;
             let b = ((col + 1) * frames.len() / cols).max(a + 1);
@@ -667,18 +645,22 @@ fn scope(ui: &mut Ui, mt: &Metric, frames: &[[f32; 2]]) -> egui::Response {
 /// above -6 dB, red above -1), the held peak an amber line; faint lines at -24 and -48 dB.
 fn spectrum(ui: &mut Ui, mt: &Metric, m: Option<&MeterView>) -> egui::Response {
     use crate::spectrum::{BANDS, FLOOR_DB as SF};
-    let h = (30.0 * mt.s).round();
-    let (r, resp) = row_rect(ui, h + 3.0 * mt.s, Sense::click());
-    let r = Rect::from_min_size(r.min, egui::vec2(r.width(), h));
+    let h = (44.0 * mt.s).round();
+    let (r, resp) = row_rect(ui, h + 8.0 * mt.s, Sense::click());
+    let r = r.with_min_y(r.bottom() - h);
     let p = ui.painter();
-    p.rect_filled(r, CornerRadius::ZERO, rgb(pal::GRAPH_BG));
+    p.rect_filled(
+        r,
+        CornerRadius::same(super::GRAPH_RADIUS),
+        rgb(pal::GRAPH_BG),
+    );
     let frac = |db: f32| ((db - SF) / -SF).clamp(0.0, 1.0);
     let y = |db: f32| r.bottom() - frac(db) * h;
     for g in [-24.0, -48.0] {
         p.hline(
             r.x_range(),
             y(g).round() + 0.5,
-            Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.08)),
+            Stroke::new(1.0, rgb(pal::DIM).gamma_multiply(0.18)),
         );
     }
     let Some(m) = m else { return resp };
@@ -712,48 +694,23 @@ fn spectrum(ui: &mut Ui, mt: &Metric, m: Option<&MeterView>) -> egui::Response {
     resp
 }
 
-/// Equal cells, each a label and a value at its right (the registers; the key editor's list,
-/// clickable).
-fn cells_row(ui: &mut Ui, mt: &Metric, cells: &[(String, String)], click: bool) -> egui::Response {
-    let sense = if click {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (r, resp) = row_rect(ui, mt.row, sense);
-    let n = cells.len().max(1) as f32;
-    let gap = mt.px * 0.8;
-    let cw = (r.width() - gap * (n - 1.0)) / n;
-    if click && resp.hovered() {
-        if let Some(p) = resp.hover_pos() {
-            let i = (((p.x - r.left()) / r.width() * n) as usize).min(cells.len().max(1) - 1);
-            let x = r.left() + i as f32 * (cw + gap);
-            ui.painter().rect_filled(
-                Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(cw, r.height())),
-                CornerRadius::same(super::RADIUS),
-                rgb(pal::HEAD),
-            );
-        }
-    }
-    let p = ui.painter();
+/// Names and values in fixed-width cells: `R0 00000000  R1 00000001`.
+fn cells_row(ui: &mut Ui, mt: &Metric, cells: &[(String, String)]) {
+    let (r, _) = row_rect(ui, mt.row, Sense::hover());
+    let font = FontId::monospace(mt.mono);
+    let mut job = LayoutJob::default();
     for (i, (l, v)) in cells.iter().enumerate() {
-        let x = r.left() + i as f32 * (cw + gap);
-        let vg = line(ui, v, values(mt.px), rgb(pal::WHITE), cw * 0.8);
-        let lg = line(
-            ui,
-            l,
-            FontId::proportional(mt.px),
-            rgb(pal::GREY),
-            cw - vg.size().x - mt.px * 0.3,
-        );
-        p.galley(egui::pos2(x, text_y(r, &lg)), lg, rgb(pal::GREY));
-        p.galley(
-            egui::pos2(x + cw - vg.size().x, text_y(r, &vg)),
-            vg,
-            rgb(pal::WHITE),
-        );
+        let gap = if i > 0 { "  " } else { "" };
+        let mut put = |t: String, c: u32| {
+            job.append(&t, 0.0, TextFormat::simple(font.clone(), rgb(c)));
+        };
+        put(format!("{gap}{l} "), pal::DIM);
+        put(v.clone(), pal::TEXT);
     }
-    resp
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
+    let g = ui.painter().layout_job(job);
+    let at = egui::pos2(r.left(), text_y(r, &g));
+    ui.painter().galley(at, g, rgb(pal::TEXT));
 }
 
 /// A disassembly line: the marks (`*` a breakpoint, red; `>` the pc, its line highlighted),
@@ -762,12 +719,12 @@ fn asm(ui: &mut Ui, mt: &Metric, mark: &str, addr: &str, insn: &str, c: Color32)
     let (r, resp) = row_rect(ui, mt.row, Sense::hover());
     if mark.contains('>') {
         ui.painter()
-            .rect_filled(r, CornerRadius::ZERO, rgb(pal::HEAD));
+            .rect_filled(r, CornerRadius::same(3), rgb(pal::PRESS));
     }
     let font = FontId::monospace(mt.mono);
     let mut job = LayoutJob::default();
     for ch in mark.chars() {
-        let col = if ch == '*' { pal::RED } else { pal::ACCENT };
+        let col = if ch == '*' { pal::RED } else { pal::LINK };
         job.append(
             &ch.to_string(),
             0.0,
@@ -775,7 +732,7 @@ fn asm(ui: &mut Ui, mt: &Metric, mark: &str, addr: &str, insn: &str, c: Color32)
         );
     }
     job.append(" ", 0.0, TextFormat::simple(font.clone(), c));
-    job.append(addr, 0.0, TextFormat::simple(font.clone(), rgb(pal::GREY)));
+    job.append(addr, 0.0, TextFormat::simple(font.clone(), rgb(pal::DIM)));
     job.append("  ", 0.0, TextFormat::simple(font.clone(), c));
     job.append(insn, 0.0, TextFormat::simple(font, c));
     job.wrap = egui::text::TextWrapping {
@@ -814,7 +771,7 @@ fn timeline(ui: &mut Ui, mt: &Metric, t: &crate::rewind::Timeline) -> egui::Resp
         p.rect_filled(
             Rect::from_min_size(egui::pos2(x(c), strip.top()), egui::vec2(u, h)),
             CornerRadius::ZERO,
-            rgb(pal::GREY),
+            rgb(pal::DIM),
         );
     }
     for &(ns, _) in &t.hits {
@@ -834,7 +791,7 @@ fn timeline(ui: &mut Ui, mt: &Metric, t: &crate::rewind::Timeline) -> egui::Resp
             egui::vec2(2.0 * u, h + 2.0 * u),
         ),
         CornerRadius::ZERO,
-        rgb(pal::WHITE),
+        rgb(pal::TEXT),
     );
     let y = strip.bottom() + 2.0 * mt.s + mt.row / 2.0;
     let (a, _) = t.span();
@@ -844,7 +801,7 @@ fn timeline(ui: &mut Ui, mt: &Metric, t: &crate::rewind::Timeline) -> egui::Resp
         Align2::LEFT_CENTER,
         format!("{:.3} s", a as f64 / 1e9),
         font.clone(),
-        rgb(pal::GREY),
+        rgb(pal::DIM),
     );
     let stops = match t.hits.len() {
         0 => String::new(),
@@ -861,20 +818,22 @@ fn timeline(ui: &mut Ui, mt: &Metric, t: &crate::rewind::Timeline) -> egui::Resp
             t.now_ns as f64 / 1e9
         ),
         font,
-        rgb(pal::WHITE),
+        rgb(pal::TEXT),
     );
-    resp.on_hover_text("click: back to that time (a stop: to the stop)")
+    resp.on_hover_text("Click to go back to that time (or to a stop)")
 }
 
-/// The size a row of text takes at `mt` (for fitting lists to the panel).
-pub fn row_height(mt: &Metric) -> f32 {
-    mt.row
+/// How tall a table's row of text is, with the room to the next (for fitting a list to the
+/// panel).
+pub fn table_row(mt: &Metric) -> f32 {
+    mt.row + 6.0 * mt.s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gui::soft;
+    use crate::theme::shade;
 
     /// `rows` drawn alone in a 400 x 200 point panel at density 1: the picture and where
     /// each row went.
@@ -889,12 +848,12 @@ mod tests {
         crate::gui::style(&ctx, 1);
         let mut p = soft::Painter::new();
         let mut rects = Vec::new();
-        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 200.0), 1.0, |ui| {
+        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 200.0), 1.0, Vec::new(), |ui| {
             rects.clear();
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 for r in rows {
                     let top = ui.cursor().top();
-                    self::rows(ui, std::slice::from_ref(r), "test", live, &mut Vec::new());
+                    self::rows(ui, std::slice::from_ref(r), live, &mut Vec::new());
                     rects.push(Rect::from_x_y_ranges(
                         ui.max_rect().x_range(),
                         top..=ui.cursor().top(),
@@ -920,14 +879,15 @@ mod tests {
         assert_eq!(graph_shift(Some(10.0), None), 0.0);
         // a full sample then an empty one, the newest: 400 points over 120 samples, so the
         // full one's column is 393..397 standing still, 388..392 a sample and a half on
-        let g = Row::Graph(vec![1.0, 0.0], 1.0, 0x00ff00, Some(10.0));
         let probe = |now: Option<f64>, x: f32| {
-            let live = Live {
-                now_s: now,
-                ..Live::default()
-            };
-            let (px, rects) = draw_live(std::slice::from_ref(&g), live);
-            at(&px, x, rects[0].top() + 15.0)
+            let ctx = egui::Context::default();
+            let mut p = soft::Painter::new();
+            let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 30.0), 1.0, Vec::new(), |ui| {
+                let all = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 30.0));
+                let shift = graph_shift(Some(10.0), now);
+                graph_in(ui, all, &[1.0, 0.0], 1.0, rgb(0x00ff00), shift);
+            });
+            at(&px, x, 15.0)
         };
         let bg = probe(None, 200.0);
         assert_ne!(probe(None, 395.0), bg, "the full sample, still");
@@ -940,53 +900,35 @@ mod tests {
         );
     }
 
+    /// As many sections side by side as fit, and what is left shared out up to each one's most.
     #[test]
-    fn the_columns_split_near_their_share_and_leave_the_where_list_out() {
-        let sec = |t: &str, n: usize, beside: bool| Section {
-            title: t.into(),
-            rows: (0..n).map(|_| Row::Text("x".into(), 0)).collect(),
-            beside,
-            fold: None,
+    fn the_sections_stand_side_by_side_as_far_as_they_fit() {
+        // the OP-XY's: Processor, Where the time goes, Memory written, Audio
+        let four = [(300.0, 0.0), (250.0, 0.0), (250.0, 0.0), (180.0, 320.0)];
+        let of = |room: f32| -> Vec<usize> {
+            let lines = lines_of(&four, room, 36.0);
+            for l in &lines {
+                let w = l.iter().sum::<f32>() + 36.0 * (l.len() - 1) as f32;
+                assert!(w <= room + 0.5, "{room}: {l:?}");
+            }
+            lines.iter().map(Vec::len).collect()
         };
-        // the monitors' sizes: Run beside Audio, then Controls, Display, CPU, Memory, I/O,
-        // Translator
-        let mut core = sec("CPU", 6, false).rows;
-        core.extend((0..20).map(|_| Row::Where("f".into(), "+0".into(), "1 %".into())));
-        core.push(Row::Text(String::new(), 0));
-        let mut cpu = sec("CPU", 1, false);
-        cpu.rows.push(Row::Columns(vec![core.clone(), core]));
-        // a blank row outside the cores' columns (Run's empty message) does not grow
-        let mut run = sec("Run", 7, false);
-        run.rows.push(Row::Text(String::new(), 0));
-        assert!(!grows(&run.rows) && grows(&cpu.rows));
+        assert_eq!(of(1216.0), [4]);
+        assert_eq!(of(1088.0), [4], "to the point");
+        assert_eq!(of(1080.0), [3, 1]);
+        assert_eq!(of(800.0), [2, 2]);
+        assert_eq!(of(400.0), [1, 1, 1, 1]);
+        assert_eq!(of(120.0), [1, 1, 1, 1], "narrower than any");
+        // the room left over goes to all alike, but for the one with a most
         assert_eq!(
-            weight(&cpu),
-            13,
-            "the where list and its blanks count as 5 rows"
+            lines_of(&four, 1128.0, 36.0),
+            [[310.0, 260.0, 260.0, 190.0]]
         );
-        let s = vec![
-            run,
-            sec("Audio", 11, true),
-            sec("Controls", 6, false),
-            sec("Display", 3, false),
-            cpu,
-            sec("Memory", 8, false),
-            sec("I/O", 7, false),
-            sec("Translator", 6, false),
-        ];
-        // 60 rows, 20 a column: Run with Audio, and Controls; Display and CPU; Memory, I/O and
-        // Translator
-        assert_eq!(split_runs(&s, 3), [0..3, 3..5, 5..8]);
-        assert_eq!(split_runs(&s, 2), [0..5, 5..8]);
-        assert_eq!(split_runs(&s, 1), vec![0..8]);
-        // never more runs than bands, and the last takes what is left
-        assert_eq!(split_runs(&s[..2], 3), vec![0..2]);
-        assert_eq!(split_runs(&s, 20).len(), 6);
-        // the CPU's list ends its column: Memory, which would fit under it by rows, heads the
-        // next one, above I/O
-        let mut no_display = s.clone();
-        no_display.remove(3);
-        assert_eq!(split_runs(&no_display, 3), [0..3, 3..4, 4..7]);
+        let wide = &lines_of(&four, 2088.0, 36.0)[0];
+        assert_eq!(wide[3], 320.0);
+        let sum = wide.iter().sum::<f32>() + 3.0 * 36.0;
+        assert!((sum - 2088.0).abs() < 0.5, "{wide:?}");
+        assert!((wide[1] - wide[2]).abs() < 0.01 && (wide[0] - wide[1] - 50.0).abs() < 0.01);
     }
 
     #[test]
@@ -1008,7 +950,7 @@ mod tests {
             let mut n = 0;
             for y in r.top() as usize..r.bottom() as usize {
                 for x in 0..400 {
-                    if px[y * 400 + x] == pal::RED {
+                    if px[y * 400 + x] == shade(pal::RED_FILL) {
                         n += 1;
                     }
                 }
@@ -1032,10 +974,10 @@ mod tests {
         let w = strip.width();
         let y = strip.top() + 6.0;
         let x = |ns: u64| strip.left() + t.fraction(ns) * (w - 1.0) + 0.5;
-        assert_eq!(at(&px, x(1_250_000_000), y), pal::RED);
-        assert_eq!(at(&px, x(1_500_000_000), y), pal::GREY);
-        assert_eq!(at(&px, x(2_200_000_000) - 1.0, y), pal::WHITE);
-        assert_eq!(at(&px, x(1_700_000_000), y), pal::GRAPH_BG);
+        assert_eq!(at(&px, x(1_250_000_000), y), shade(pal::RED));
+        assert_eq!(at(&px, x(1_500_000_000), y), shade(pal::DIM));
+        assert_eq!(at(&px, x(2_200_000_000) - 1.0, y), shade(pal::TEXT));
+        assert_eq!(at(&px, x(1_700_000_000), y), shade(pal::GRAPH_BG));
     }
 
     #[test]
@@ -1089,22 +1031,17 @@ mod tests {
         crate::gui::style(&ctx, 1);
         let mut p = soft::Painter::new();
         let mut rect = Rect::NOTHING;
-        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 200.0), 1.0, |ui| {
+        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 200.0), 1.0, Vec::new(), |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let top = ui.cursor().min;
                 let live = Live {
                     meter: Some(&m),
                     audio_view: AudioView::Spectrum,
                     now_s: None,
+                    more: false,
                 };
-                rows(
-                    ui,
-                    &[Row::Scope(Vec::new())],
-                    "Audio",
-                    live,
-                    &mut Vec::new(),
-                );
-                rect = Rect::from_min_size(top, egui::vec2(ui.max_rect().width(), 30.0));
+                rows(ui, &[Row::Scope(Vec::new())], live, &mut Vec::new());
+                rect = Rect::from_min_size(top, egui::vec2(ui.max_rect().width(), 52.0));
             });
         });
         let band = (0..BANDS)
@@ -1121,10 +1058,10 @@ mod tests {
         let green =
             |c: u32| (c >> 8 & 0xff) > (c >> 16 & 0xff) + 40 && (c >> 8 & 0xff) > (c & 0xff) + 40;
         let lit = tone.iter().filter(|&&c| green(c)).count();
-        // -6 dB of a 72 dB scale: nine tenths of the 30-point height, less the hold's line
-        assert!(lit >= 24, "{lit} green pixels in the tone's band");
-        assert!(tone.contains(&pal::AMBER), "the hold's line");
-        assert!(!tone.contains(&pal::RED), "below -1 dB: no red");
+        // -6 dB of a 72 dB scale: nine tenths of the 44-point height, less the hold's line
+        assert!(lit >= 36, "{lit} green pixels in the tone's band");
+        assert!(tone.contains(&shade(pal::AMBER)), "the hold's line");
+        assert!(!tone.contains(&shade(pal::RED)), "below -1 dB: no red");
         // far from the tone, nothing
         let quiet = column(0);
         assert_eq!(quiet.iter().filter(|&&c| green(c)).count(), 0);
@@ -1152,8 +1089,9 @@ mod tests {
                             meter: None,
                             audio_view: s.view,
                             now_s: None,
+                            more: false,
                         };
-                        rows(ui, &[Row::Scope(Vec::new())], "Audio", live, &mut s.out);
+                        rows(ui, &[Row::Scope(Vec::new())], live, &mut s.out);
                         s.rect = Rect::from_min_size(top, egui::vec2(100.0, 30.0));
                     });
                 },
@@ -1208,22 +1146,18 @@ mod tests {
         ctx.set_fonts(crate::gui::fonts());
         crate::gui::style(&ctx, 1);
         let mut p = soft::Painter::new();
-        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 40.0), 1.0, |ui| {
+        let (_, _, px) = soft::render(&ctx, &mut p, (400.0, 40.0), 1.0, Vec::new(), |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let live = Live {
                     meter: Some(&m),
                     audio_view: AudioView::Waveform,
                     now_s: None,
+                    more: false,
                 };
-                rows(
-                    ui,
-                    &[Row::Level("L".into(), quiet)],
-                    "Audio",
-                    live,
-                    &mut Vec::new(),
-                );
+                rows(ui, &[Row::Level("L".into(), quiet)], live, &mut Vec::new());
             });
         });
-        assert!(px.iter().filter(|&&c| c == pal::RED).count() > 20);
+        let red = shade(pal::RED_FILL);
+        assert!(px.iter().filter(|&&c| c == red).count() > 20);
     }
 }

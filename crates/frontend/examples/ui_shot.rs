@@ -9,16 +9,21 @@
 //! [--no-panel] [--raw] [--ui-scale N] [--density D] [--display-zoom Z] [--busy]
 //! [--board BOARD.toml [--ms GUEST_MS]] [--debugger [--fold NAME,..] [--rewind]] [--keys]
 //! [--recording] [--spectrum] [--menu-bar] [--storage [--changed]] [--settings STATE]
+//! [--theme light|dark] [--device op-xy|op-1-field|tx-6] [--says MESSAGE] [--click X:Y,..]
 //! [--crop X,Y,W,H]`
+//!
+//! `--says` shows a message under the device: `stopped`, `starting`, `update`, `downloading`,
+//! `downloaded`, `switch`. `--click` clicks at these places (points), one after the other.
 //!
 //! `--storage` shows the Storage tab on a made-up listing; `--changed` as after a change,
 //! with the unit stopped until it is refreshed.
 //!
-//! `--settings STATE` shows the Settings tab on a made-up setup: a category (`setup`,
-//! `display`, `audio`, `keys`, `folders`, `advanced`), or its Setup page at the first run
-//! (`first-run`), with the firmware imported (`firmware`), downloading waffle-boot
-//! (`downloading`), with changes waiting (`waiting`), with one that needs a file first
-//! (`needs`), or given a board file and options on the command line (`command-line`).
+//! `--settings STATE` shows the Settings window on a made-up setup: a category (`setup`,
+//! `display`, `audio`, `keys`, `folders`, `advanced`), or its devices with changes waiting
+//! (`waiting`), with one that needs a file first (`needs`), or given a board file and options
+//! on the command line (`command-line`). Three show the main window instead, before a device is
+//! set up: the very first start (`first-run`), the firmware imported (`firmware`) and
+//! waffle-boot on its way (`downloading`).
 //!
 //! `--busy` replaces the monitors with a synthetic two-core panel (made-up names), so the
 //! panel's every section shows without images.
@@ -36,7 +41,8 @@ use frontend::keymap::KeyMap;
 use frontend::metrics::{self, CoreMetrics, Metrics, Monitor, Place, RegionUse, TranslatorFigures};
 use frontend::os::{load_board_file, OsPlatform};
 use frontend::platform::{Platform, LEDS};
-use frontend::runner::{Engine, Published, RunConfig};
+use frontend::runner::{Engine, Published, RunConfig, Startup};
+use frontend::theme::Theme;
 use frontend::ui;
 use frontend::view::{self, Orientation, ViewOpts};
 
@@ -182,8 +188,29 @@ fn busy(mon: &mut Monitor) {
     let _ = metrics::HISTORY_HZ;
 }
 
+const DEVICES: [images::Model; 3] = [
+    images::Model::OpXy,
+    images::Model::Op1Field,
+    images::Model::Tx6,
+];
+
+/// A click at `pos`: there, down and up.
+fn click(pos: egui::Pos2) -> [egui::Event; 3] {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    [egui::Event::PointerMoved(pos), button(true), button(false)]
+}
+
 /// The options that take a value.
-const VALUED: [&str; 8] = [
+const VALUED: [&str; 12] = [
+    "--theme",
+    "--device",
+    "--says",
+    "--click",
     "--settings",
     "--fold",
     "--ui-scale",
@@ -257,7 +284,25 @@ fn main() {
     let panel = !args.iter().any(|a| a == "--no-panel");
     let raw = args.iter().any(|a| a == "--raw");
     let ui_scale: u32 = arg(&args, "--ui-scale").map_or(1, |s| s.parse().expect("--ui-scale"));
-    let density: u32 = arg(&args, "--density").map_or(1, |s| s.parse().expect("--density"));
+    let density: f32 = arg(&args, "--density").map_or(1.0, |s| s.parse().expect("--density"));
+    let theme = arg(&args, "--theme").map_or(Theme::Light, |s| {
+        let all = Theme::ALL.into_iter();
+        let mut of = all.filter(|t| t.name() == s);
+        of.next().expect("--theme: light or dark")
+    });
+    let device = arg(&args, "--device").map_or(images::Model::OpXy, |s| {
+        let title = |m: &images::Model| m.title().to_lowercase().replace(' ', "-");
+        let mut all = DEVICES.into_iter().filter(|m| title(m) == *s);
+        all.next().expect("--device: op-xy, op-1-field or tx-6")
+    });
+    let says = arg(&args, "--says").map(String::as_str);
+    let clicks: Vec<egui::Pos2> = arg(&args, "--click").map_or(Vec::new(), |s| {
+        let of = |p: &str| {
+            let (x, y) = p.split_once(':').expect("--click X:Y,X:Y");
+            egui::pos2(x.parse().expect("X"), y.parse().expect("Y"))
+        };
+        s.split(',').map(of).collect()
+    });
     let zoom = arg(&args, "--display-zoom").map_or(ui::DisplayZoom::default(), |s| {
         ui::DisplayZoom::parse(s).expect("--display-zoom: off, 1, 1.5 or 2")
     });
@@ -296,12 +341,17 @@ fn main() {
         zoom,
         panel,
     };
+    // the states before a device is set up are the main window's
+    let state = arg(&args, "--settings").map(String::as_str);
+    let setting_up = matches!(state, Some("first-run" | "firmware" | "downloading"));
+    let settings_window = state.is_some() && !setting_up;
     // the window's size in points (the menu and status bars added, as the window opens)
     let size = match (pos.get(1), pos.get(2)) {
         (Some(w), Some(h)) => (w.parse().expect("width"), h.parse().expect("height")),
+        _ if settings_window => (800 * ui_scale, 570 * ui_scale),
         _ => {
             let (w, h) = ui::natural_size(&g, ui::default_face_w(ui_scale));
-            (w, h + 48 * ui_scale)
+            (w, h + window::CHROME_H as u32 * ui_scale)
         }
     };
     let mut mon = Monitor::new();
@@ -329,7 +379,7 @@ fn main() {
         },
     );
     let leds = published.leds;
-    let model = published.status.model;
+    let model = device;
     // the meter over what the run published last
     let mut meter = frontend::meter::MeterView::new();
     meter.add(published.meter.clone());
@@ -354,7 +404,10 @@ fn main() {
     }
     let mut pressed = [false; LEDS];
     let map = KeyMap::default_map(model);
-    pressed[usize::from(map.keys().notes[7])] = true; // C4
+    // C4, which a TX-6 does not have
+    if let Some(&k) = map.keys().notes.get(7) {
+        pressed[usize::from(k)] = true;
+    }
     let legend: Vec<String> = (0..map.keys().count)
         .map(|k| map.key_labels(k).into_iter().next().unwrap_or_default())
         .collect();
@@ -420,22 +473,67 @@ fn main() {
         .then_some(75_000_000_000);
     let mut status = published.status.clone();
     status.video = video;
+    status.model = device;
+    status.message.clear();
+    if says.is_none() && status.speed.is_some() {
+        status.speed = Some(1.0);
+    }
+    let release = frontend::update::Found::sample(frontend::update::Version(9, 8, 7));
+    let mut update = gui::update::NoticeView::default();
+    use frontend::update::Notice;
+    match says {
+        Some("stopped") => status.stopped = Some("master: double fault at 11a00a4e".into()),
+        Some("starting") => {
+            let s = Startup::new("Booting to the fast-start mark", "1.8 of 3.6 s guest time");
+            status.startup = Some(s.at(0.5));
+        }
+        Some("update") => update.notice = Notice::Found(release),
+        Some("downloading") => {
+            update.notice = Notice::Downloading {
+                found: release,
+                got: 3_100_000,
+                total: Some(8_700_000),
+            }
+        }
+        Some("downloaded") => {
+            update.notice = Notice::Ready {
+                found: release,
+                file: "Downloads/emu-xy.zip".into(),
+                had: false,
+            }
+        }
+        Some("switch") => {}
+        Some(s) => panic!("--says {s}"),
+        None => {}
+    }
+    let devices: Vec<gui::toolbar::DeviceRow> = DEVICES
+        .into_iter()
+        .map(|m| gui::toolbar::DeviceRow {
+            model: m,
+            line: match m {
+                _ if m == device && !setting_up => "Firmware 1.2.3",
+                _ => "No firmware yet",
+            }
+            .into(),
+            here: true,
+            current: m == device && state != Some("first-run"),
+        })
+        .collect();
+    let said = gui::strips::Note::default();
+    let unit_state = frontend::tx6::State::default();
+    let unit_files = Default::default();
+    let mut unit_view = gui::unit_view::UnitView::default();
+    let mut mapper = frontend::keymap::Mapper::new(KeyMap::default_map(device));
     if let Some((_, _, s)) = &dbg {
         status.paused = s.paused;
         status.breaks.clone_from(&s.breaks);
     }
-    let controls = ui::control_rows(
-        images::Model::OpXy,
-        None,
-        video,
-        keys_on,
-        Some("~/Pictures/emu-xy/x.png"),
+    editor.model = device;
+    let keys_view = editor.view(
+        &KeyMap::default_map(device),
+        "~/Library/Application Support/emu-xy/keymap.txt",
     );
-    let key_sections = if keys_on {
-        editor.sections(&map, "~/Library/Application Support/emu-xy/keymap.txt")
-    } else {
-        Vec::new()
-    };
+    let more = args.iter().any(|a| a == "--more");
     if args.iter().any(|a| a == "--busy") {
         mon = Monitor::new();
         busy(&mut mon);
@@ -449,27 +547,27 @@ fn main() {
     };
     let menu_bar = args.iter().any(|a| a == "--menu-bar");
     gui::style(&ctx, ui_scale);
+    gui::set_theme(&ctx, theme);
+    // what fades in is all there
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
     let mut painter = gui::soft::Painter::new();
     let mut view = FaceView::new();
     let help_text = ui::help_lines(&map);
     let storage_on = args.iter().any(|a| a == "--storage");
     let mut storage = storage_on.then(|| made_up_storage(args.iter().any(|a| a == "--changed")));
-    let settings = arg(&args, "--settings").map(|s| made_up_settings(s));
+    let settings = state.map(made_up_settings);
     let tab = if debugging {
         Tab::Debugger
     } else if storage_on {
         Tab::Storage
-    } else if settings.is_some() {
-        Tab::Settings
     } else if keys_on {
         Tab::Keys
     } else {
         Tab::Monitors
     };
-    // as the window does: the "where" lists and the Code listing grow or shrink to the room
-    // the panel has, a few frames to settle
+    // as the window does: the list of where the time goes grows or shrinks to the room the panel
+    // has, a few frames to settle
     let mut where_n = ui::WHERE_MIN;
-    let mut asm = frontend::debugger::ASM_BEFORE + frontend::debugger::ASM_AFTER;
     let mut picture = (0, 0, Vec::new());
     let mut lay = None;
     let t = std::time::Instant::now();
@@ -490,21 +588,13 @@ fn main() {
             status: &status,
             audio: Some(&audio),
             midi_ins: 1,
-            note: None,
             volume: frontend::keymap::DEFAULT_VOLUME,
             display,
-            more: ui::More {
-                meter: Some(&meter),
-                controls: Some(&controls),
-                ..ui::More::default()
-            },
+            meter: Some(&meter),
         };
         let monitors = ui::panel_with(&c, &mon, where_n).sections;
         let debugger = match &dbg {
-            Some((d, v, s)) => {
-                let before = (asm / 3).min(frontend::debugger::ASM_BEFORE);
-                d.sections_sized(Some(v), s, &mon.now.watches, (before, asm - before))
-            }
+            Some((d, v, s)) => d.sections(Some(v), s, &mon.now.watches),
             None => Vec::new(),
         };
         let mut line = dbg.as_ref().map(|d| d.0.line.clone()).unwrap_or_default();
@@ -514,7 +604,12 @@ fn main() {
             &ctx,
             &mut painter,
             (size.0 as f32, size.1 as f32),
-            density as f32,
+            density,
+            // the last pass has the clicks, all else having settled
+            match pass {
+                3 => clicks.iter().copied().flat_map(click).collect(),
+                _ => Vec::new(),
+            },
             |ui| {
                 let col = face_view::Column {
                     face: &fs,
@@ -529,16 +624,26 @@ fn main() {
                     scale: ui_scale,
                     monitors: &monitors,
                     debugger: &debugger,
-                    keys: &key_sections,
-                    settings: settings.as_ref(),
+                    keys: &keys_view,
+                    setup: settings.as_ref(),
+                    first: state == Some("first-run"),
+                    switch: (says == Some("switch")).then(|| {
+                        let mut all = DEVICES.into_iter();
+                        all.find(|m| *m != device).expect("another device")
+                    }),
                     storage: storage.as_mut(),
                     note: note.as_ref().map(|(n, c)| (n.as_str(), *c)),
                     prompt: "master >",
                     line: &mut line,
                     line_focused: debugging,
                     help: help.then_some(help_text.as_slice()),
-                    message: (&status.message, ui::palette::GREY),
+                    said: &said,
                     hint: None,
+                    devices: &devices,
+                    ready: !setting_up,
+                    restart_why: None,
+                    finish: Default::default(),
+                    about: false,
                     switches: window::Switches {
                         orientation: o,
                         zoom,
@@ -551,40 +656,49 @@ fn main() {
                         meter: Some(&meter),
                         audio_view,
                         now_s: None,
+                        more,
                     },
                     menu_bar,
-                    update: &Default::default(),
-                    unit: None,
+                    update: &update,
+                    unit: (!device.on_the_board()).then(|| gui::unit_panel::UnitPanel {
+                        state: &unit_state,
+                        files: &unit_files,
+                        finish: Default::default(),
+                    }),
                 };
-                let (drawn, l) = window::frame(ui, &mut chrome, &mut view, &col, g, density as f32);
+                if let Some(v) = settings.as_ref().filter(|_| settings_window) {
+                    let menus = gui::menu::tree(&window::menu_state(&chrome));
+                    let keys = gui::settings::shortcuts(&menus);
+                    gui::settings::show(ui, v, &keys, &mut Vec::new());
+                    return;
+                }
+                if chrome.unit.is_some() {
+                    let shown = gui::unit_view::Shown {
+                        finish: Default::default(),
+                        keys: None,
+                        editing: false,
+                        selected: None,
+                    };
+                    window::frame_beside(ui, &mut chrome, &mut unit_view, shown, &mut mapper);
+                    return;
+                }
+                let (drawn, l) = window::frame(ui, &mut chrome, &mut view, &col, g, density);
                 spare = drawn.spare;
                 lay = Some(l);
             },
         );
         if let Some((tb, s, row)) = spare {
-            match tb {
-                Tab::Monitors => {
-                    where_n = window::fit(where_n, s, row, ui::WHERE_MIN, ui::WHERE_MAX)
-                }
-                Tab::Debugger => {
-                    asm = window::fit(
-                        asm,
-                        s,
-                        row,
-                        frontend::debugger::ASM_MIN,
-                        frontend::debugger::ASM_BEFORE + frontend::debugger::ASM_AFTER,
-                    )
-                }
-                Tab::Keys | Tab::Storage | Tab::Settings => {}
+            if tb == Tab::Monitors {
+                where_n = window::fit(where_n, s, row, ui::WHERE_MIN, ui::WHERE_MAX);
             }
-            println!("pass {pass}: {s:.0} points spare, row {row:.0}: where {where_n}, code {asm}");
+            println!("pass {pass}: {s:.0} points spare, row {row:.0}: where {where_n}");
         }
     }
     let _ = dbg.as_mut();
     let took = t.elapsed();
     let (w, h, buf) = &picture;
     std::fs::write(out, frontend::png::encode_deflated(*w, *h, buf)).expect("write");
-    let l = lay.expect("laid out");
+    let Some(l) = lay else { return };
     println!(
         "{out}: {w}x{h} pixels ({}x{} points, density {density}), face k {:.3} {:?}, display \
          {:?}; four frames rendered in software in {:.0} ms",
@@ -596,8 +710,8 @@ fn main() {
         took.as_secs_f64() * 1e3
     );
     if let Some(c) = crop {
-        let d = density;
-        let (x, y, cw, ch) = (c[0] * d, c[1] * d, c[2] * d, c[3] * d);
+        let at = |v: u32| (v as f32 * density) as u32;
+        let (x, y, cw, ch) = (at(c[0]), at(c[1]), at(c[2]), at(c[3]));
         let (cw, ch) = (cw.min(w - x), ch.min(h - y));
         let px: Vec<u32> = (y..y + ch)
             .flat_map(|r| {
@@ -662,7 +776,7 @@ fn made_up_storage(changed: bool) -> gui::storage::StorageView {
     v
 }
 
-/// A made-up Settings page for `--settings` in `state`, its files in a temporary folder.
+/// A made-up setup for `--settings` in `state`, its files in a temporary folder.
 fn made_up_settings(state: &str) -> gui::settings::SettingsView {
     use frontend::bootsrc::{Desk, Download, Mode, Source};
     use frontend::settings::{Category, Change, Prefs, Settings};

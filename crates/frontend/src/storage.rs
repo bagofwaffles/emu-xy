@@ -119,7 +119,7 @@ pub struct StorageListing {
 }
 
 /// What the machine stops with after a storage edit, until it is restarted.
-pub const STOPPED: &str = "storage changed; restart the unit to use it (Storage tab)";
+pub const STOPPED: &str = "storage changed; restart the device to use it (Storage tab)";
 
 /// What a [`StorageCommand`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

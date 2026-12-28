@@ -15,24 +15,23 @@ use crate::debug::{
 };
 use crate::metrics::{CoreRun, Names};
 use crate::runner::{Command, Status};
+use crate::theme::palette::{AMBER, DIM, GREEN, LINK, RED, TEXT};
 use crate::ui::{Row, Section};
 
 /// Instructions shown before the pc.
 pub const ASM_BEFORE: usize = 5;
 /// Instructions shown from the pc on.
 pub const ASM_AFTER: usize = 11;
-/// The fewest lines the Code listing shrinks to when the panel is short (`ui::panel_debugger`).
-pub const ASM_MIN: usize = 6;
 /// The debugger's sections, in the panel's order (`fold NAME` takes a prefix of one).
 pub const SECTIONS: [&str; 8] = [
-    "Debugger",
-    "Watches",
-    "Timeline",
     "Registers",
     "Code",
+    "State",
+    "Watches",
+    "Timeline",
+    "Memory",
     "Call stack",
     "History",
-    "Memory",
 ];
 /// Bytes per memory row.
 pub const MEM_ROW: u32 = 16;
@@ -40,13 +39,6 @@ pub const MEM_ROW: u32 = 16;
 pub const MEM_ROWS: u32 = 6;
 /// Commands kept for Up and Down.
 const HISTORY: usize = 50;
-
-// The panel's colours (as `ui`'s).
-const GREY: u32 = 0x0090_9398;
-const WHITE: u32 = 0x00e4_e4e2;
-const RED: u32 = 0x00e0_5050;
-const AMBER: u32 = 0x00e0_b040;
-const GREEN: u32 = 0x0050_d070;
 
 /// The cores by number, as the debugger names them (the OP-1 Field has the first alone).
 pub const CORE_NAMES: [&str; 2] = ["master", "slave"];
@@ -225,7 +217,7 @@ fn watch_rows(w: &WatchStop, names: &Names) -> Vec<(String, String)> {
     };
     vec![
         (
-            "access".into(),
+            "Access".into(),
             format!(
                 "{} {:08x}{data}, {} byte{}",
                 if w.store { "write" } else { "read" },
@@ -234,9 +226,9 @@ fn watch_rows(w: &WatchStop, names: &Names) -> Vec<(String, String)> {
                 if w.bytes == 1 { "" } else { "s" }
             ),
         ),
-        ("by".into(), format!("{:08x}{}", w.pc, sym(w.pc))),
-        ("value".into(), values),
-        ("now at".into(), format!("{:08x}{}", w.at, sym(w.at))),
+        ("By".into(), format!("{:08x}{}", w.pc, sym(w.pc))),
+        ("Value".into(), values),
+        ("Now at".into(), format!("{:08x}{}", w.at, sym(w.at))),
     ]
 }
 
@@ -330,8 +322,8 @@ pub struct DebuggerUi {
 /// `fold NAME` (toggle the section whose title starts with NAME; `all`: fold every one) and
 /// `unfold [NAME]` (open it; every one without NAME).
 fn fold_args(t: &[&str], fold: bool) -> Result<Action, String> {
-    const USE: &str = "fold NAME | all, unfold [NAME]: debugger, watches, timeline, registers, \
-                       code, call stack, history, memory";
+    const USE: &str = "fold NAME | all, unfold [NAME]: registers, code, state, watches, \
+                       timeline, memory, call stack, history";
     let name = t.join(" ").to_ascii_lowercase();
     if name.is_empty() {
         return if fold {
@@ -413,13 +405,13 @@ impl DebuggerUi {
 
     /// Whether section `title` is folded.
     pub fn is_folded(&self, title: &str) -> bool {
-        self.folded.contains(&title)
+        self.folded.iter().any(|t| title.starts_with(t))
     }
 
-    /// Fold (`Some(true)`), open or toggle (`None`) section `title` (one of [`SECTIONS`];
-    /// another is ignored).
+    /// Fold (`Some(true)`), open or toggle (`None`) section `title` (one that starts with one of
+    /// [`SECTIONS`]; another is ignored).
     pub fn set_fold(&mut self, title: &str, fold: Option<bool>) {
-        let Some(&t) = SECTIONS.iter().find(|s| **s == title) else {
+        let Some(&t) = SECTIONS.iter().find(|s| title.starts_with(**s)) else {
             return;
         };
         let now = self.is_folded(t);
@@ -539,8 +531,7 @@ impl DebuggerUi {
             }
             Ok(Action::Help) => {
                 self.help = !self.help;
-                // the help is in the Debugger section, at the top
-                self.folded.retain(|t| *t != "Debugger");
+                // the help is over the sections
                 self.to_top = true;
                 Vec::new()
             }
@@ -746,51 +737,27 @@ impl DebuggerUi {
         })]))
     }
 
-    /// The panel's sections while open: the debugger's state and breakpoints; the registers
-    /// of each core; the selected core's code; the memory view. The command line is
-    /// [`DebuggerUi::footer`].
+    /// The panel's sections while open: the registers of each core; the selected core's code; the
+    /// debugger's state and breakpoints; the memory view; the calls. The command line is the
+    /// window's (`crate::gui::window`), with [`DebuggerUi::prompt`].
     pub fn sections(
         &self,
         view: Option<&DebugView>,
         s: &Status,
         watches: &[(String, String)],
     ) -> Vec<Section> {
-        self.sections_sized(view, s, watches, (ASM_BEFORE, ASM_AFTER))
-    }
-
-    /// The rows kept at the panel's bottom while open: the last command's error or output,
-    /// and the command line.
-    pub fn footer(&self) -> Vec<Row> {
-        let name = CORE_NAMES
-            .get(usize::from(self.core))
-            .copied()
-            .unwrap_or("core");
-        let mut rows = Vec::new();
-        if let Some((n, c)) = &self.note {
-            rows.push(Row::Text(n.clone(), *c));
-        }
-        rows.push(Row::Input(
-            format!("{name} >"),
-            self.line.clone(),
-            self.focused,
-        ));
-        rows
-    }
-
-    /// [`DebuggerUi::sections`] with `code.0` instructions before the pc and `code.1` from it
-    /// in the Code listing (`ui::panel_debugger` shortens it to fit the panel).
-    pub fn sections_sized(
-        &self,
-        view: Option<&DebugView>,
-        s: &Status,
-        watches: &[(String, String)],
-        code: (usize, usize),
-    ) -> Vec<Section> {
-        let mut out = self.sections_unfolded(view, s, watches, code);
+        let mut out = self.sections_unfolded(view, s, watches);
         for sec in &mut out {
-            sec.fold = Some(self.is_folded(&sec.title));
+            let known = SECTIONS.iter().any(|s| sec.title.starts_with(s));
+            sec.fold = known.then(|| self.is_folded(&sec.title));
         }
         out
+    }
+
+    /// What stands before the command line: the core that the commands go to.
+    pub fn prompt(&self) -> String {
+        let name = CORE_NAMES.get(usize::from(self.core)).unwrap_or(&"core");
+        format!("{name} >")
     }
 
     fn sections_unfolded(
@@ -798,7 +765,6 @@ impl DebuggerUi {
         view: Option<&DebugView>,
         s: &Status,
         watches: &[(String, String)],
-        code_lines: (usize, usize),
     ) -> Vec<Section> {
         let mut out = Vec::new();
         let name = |c: u8| CORE_NAMES.get(usize::from(c)).copied().unwrap_or("core");
@@ -821,13 +787,17 @@ impl DebuggerUi {
             (None, true, _) => ("paused".into(), AMBER),
             (None, false, _) => ("running".into(), GREEN),
         };
-        rows.push(Row::Kv("state".into(), state.0, state.1));
+        rows.push(Row::Kv(
+            "State".into(),
+            crate::ui::capital(&state.0),
+            state.1,
+        ));
         if let Some(g) = &s.gdb {
             // GDB has the run control; the breakpoints and watchpoints below are its
-            rows.push(Row::Kv("gdb".into(), format!("{g}: use GDB to run"), AMBER));
+            rows.push(Row::Kv("GDB".into(), format!("{g}: use GDB to run"), AMBER));
         }
         let breaks = if s.breaks.is_empty() {
-            "none".to_string()
+            "None".to_string()
         } else {
             s.breaks
                 .iter()
@@ -838,7 +808,7 @@ impl DebuggerUi {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        rows.push(Row::Kv("breakpoints".into(), breaks, WHITE));
+        rows.push(Row::Kv("Breakpoints".into(), breaks, TEXT));
         if let (Some(w), None, None) = (&s.watch_hit, s.hit, &s.stopped) {
             for (k, v) in watch_rows(w, &self.names) {
                 rows.push(Row::Kv(k, v, RED));
@@ -866,37 +836,43 @@ impl DebuggerUi {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            rows.push(Row::Kv("watchpoints".into(), list, WHITE));
+            rows.push(Row::Kv("Watchpoints".into(), list, TEXT));
         }
-        if self.help {
-            rows.extend(HELP.iter().map(|h| Row::Text(h.to_string(), GREY)));
-        }
-        out.push(Section {
-            title: "Debugger".into(),
+        // the last column: the state, and what is under it
+        let mut last = vec![Section {
+            title: "State".into(),
             rows,
-            beside: false,
-            fold: None,
-        });
+            // the memory under it, with its text
+            basis: 456.0,
+            ..Section::default()
+        }];
+        let under = |title: &str, rows: Vec<Row>| Section {
+            title: title.into(),
+            rows,
+            under: true,
+            ..Section::default()
+        };
+        if self.help {
+            out.push(Section {
+                title: "Commands".into(),
+                rows: HELP
+                    .iter()
+                    .map(|h| Row::Mono(h.to_string(), TEXT))
+                    .collect(),
+                // a line of its own
+                basis: f32::MAX,
+                ..Section::default()
+            });
+        }
         // the watches (the board file's and those added with `watch`), as the monitors show them
         if !watches.is_empty() {
-            out.push(Section {
-                title: "Watches".into(),
-                rows: watches
-                    .iter()
-                    .map(|(n, v)| Row::Kv(n.clone(), v.clone(), WHITE))
-                    .collect(),
-                beside: false,
-                fold: None,
-            });
+            let of = watches.iter();
+            let rows = of.map(|(n, v)| Row::Kv(n.clone(), v.clone(), TEXT));
+            last.push(under("Watches", rows.collect()));
         }
         // the rewind ring against guest time (`--rewind`): a click goes there
         if let Some(t) = &s.timeline {
-            out.push(Section {
-                title: "Timeline".into(),
-                rows: vec![Row::Timeline(t.clone())],
-                beside: false,
-                fold: None,
-            });
+            last.push(under("Timeline", vec![Row::Timeline(t.clone())]));
         }
         let v = match view {
             Some(v) if !v.cores.is_empty() => v,
@@ -908,36 +884,30 @@ impl DebuggerUi {
                 };
                 out.push(Section {
                     title: "Registers".into(),
-                    rows: vec![Row::Text(why.into(), GREY)],
-                    beside: false,
-                    fold: None,
+                    rows: vec![Row::Text(why.into(), DIM)],
+                    basis: 380.0,
+                    ..Section::default()
                 });
+                out.extend(last);
                 return out;
             }
         };
         // the registers, a column per core
-        let cols: Vec<Vec<Row>> = v.cores.iter().map(|c| register_rows(c, self)).collect();
-        out.push(Section {
-            title: "Registers".into(),
-            rows: vec![Row::Columns(cols)],
-            beside: false,
-            fold: None,
-        });
+        out.extend(v.cores.iter().map(|c| Section {
+            title: format!("Registers, {}", c.name),
+            rows: register_rows(c),
+            basis: 176.0,
+            ..Section::default()
+        }));
         // the selected core's code
         let mut code = Vec::new();
-        if let Some(c) = v.cores.get(usize::from(self.core)) {
+        let core = v.cores.get(usize::from(self.core));
+        if let Some(c) = core {
             let pc = c.regs.pc;
-            code.push(Row::Head(
-                c.name.to_uppercase(),
-                format!(
-                    "pc {pc:08x}{}",
-                    symbol(&self.names, pc).map_or(String::new(), |s| format!(" {s}"))
-                ),
-            ));
-            let (before, after) = code_lines;
+            let (before, after) = (ASM_BEFORE, ASM_AFTER);
             let lines = disassemble(c.code_at, &c.code, pc, before, after, &self.names);
             if lines.is_empty() {
-                code.push(Row::Text("no code here (not RAM or ROM)".into(), GREY));
+                code.push(Row::Text("no code here (not RAM or ROM)".into(), DIM));
             }
             let bps: Vec<u32> = s
                 .breaks
@@ -947,7 +917,7 @@ impl DebuggerUi {
                 .collect();
             for l in lines {
                 if let Some(n) = &l.label {
-                    code.push(Row::Text(format!("{n}:"), AMBER));
+                    code.push(Row::Mono(format!("{n}:"), LINK));
                 }
                 let mark = match (l.addr == pc, bps.contains(&l.addr)) {
                     (true, true) => "*>",
@@ -955,7 +925,7 @@ impl DebuggerUi {
                     (false, true) => "* ",
                     (false, false) => "  ",
                 };
-                let color = if l.addr == pc { WHITE } else { GREY };
+                let color = if l.addr == pc { TEXT } else { DIM };
                 code.push(Row::Asm(
                     mark.into(),
                     format!("{:08x}", l.addr),
@@ -965,65 +935,48 @@ impl DebuggerUi {
             }
         }
         out.push(Section {
-            title: "Code".into(),
+            title: format!("Code, {}", core.map_or("no core", |c| c.name.as_str())),
             rows: code,
-            beside: false,
-            fold: None,
+            basis: 290.0,
+            ..Section::default()
         });
-        if let Some(c) = v.cores.get(usize::from(self.core)) {
-            out.push(Section {
-                title: "Call stack".into(),
-                rows: stack_rows(c, &self.names),
-                beside: false,
-                fold: None,
-            });
-            if !c.history.is_empty() {
-                out.push(Section {
-                    title: "History".into(),
-                    rows: history_rows(c, &self.names),
-                    beside: false,
-                    fold: None,
-                });
-            }
-        }
         // the memory view
-        let mut mem = Vec::new();
         if let Some(m) = &v.mem {
-            let what = match self.mem.unwrap_or(MemAt::Reg(14)) {
-                MemAt::Reg(r) => format!(
-                    "at {}",
-                    gdb::regs::NAMES.get(usize::from(r)).copied().unwrap_or("?")
-                ),
-                MemAt::Addr(_) => String::new(),
+            let at = match self.mem.unwrap_or(MemAt::Reg(14)) {
+                MemAt::Reg(r) => gdb::regs::NAMES
+                    .get(usize::from(r))
+                    .map_or_else(|| "?".to_string(), |n| n.to_string()),
+                MemAt::Addr(a) => format!("{a:08x}"),
             };
             // the data object it is in, when an ELF names one
-            let what = match self.names.data_at(m.addr) {
-                Some((n, 0)) => format!("{what} {n}"),
-                Some((n, off)) => format!("{what} {n}+0x{off:x}"),
-                None => what,
+            let of = match self.names.data_at(m.addr) {
+                Some((n, 0)) => format!(" ({n})"),
+                Some((n, off)) => format!(" ({n}+0x{off:x})"),
+                None => String::new(),
             };
-            mem.push(Row::Head(
-                name(m.core).to_uppercase(),
-                format!("{:08x} {what}", m.addr),
-            ));
-            match &m.bytes {
-                Some(b) => {
-                    for (i, row) in b.chunks(MEM_ROW as usize).enumerate() {
-                        mem.push(Row::Mono(
-                            hex_row(m.addr.wrapping_add(i as u32 * MEM_ROW), row),
-                            WHITE,
-                        ));
-                    }
-                }
-                None => mem.push(Row::Text("not RAM or ROM".into(), GREY)),
+            let rows = match &m.bytes {
+                Some(b) => b
+                    .chunks(MEM_ROW as usize)
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let at = m.addr.wrapping_add(i as u32 * MEM_ROW);
+                        Row::Mono(hex_row(at, row), TEXT)
+                    })
+                    .collect(),
+                None => vec![Row::Text(format!("{:08x} is not RAM or ROM", m.addr), DIM)],
+            };
+            let title = format!("Memory at {at}{of}, {}", name(m.core));
+            last.push(under(&title, rows));
+        }
+        if let Some(c) = core {
+            let title = format!("Call stack, {}", c.name);
+            last.push(under(&title, stack_rows(c, &self.names)));
+            if !c.history.is_empty() {
+                let title = format!("History, {}", c.name);
+                last.push(under(&title, history_rows(c, &self.names)));
             }
         }
-        out.push(Section {
-            title: "Memory".into(),
-            rows: mem,
-            beside: false,
-            fold: None,
-        });
+        out.extend(last);
         out
     }
 }
@@ -1053,25 +1006,25 @@ pub fn hex_row(addr: u32, b: &[u8]) -> String {
 /// with each return address's function, and why the chain ended.
 pub fn stack_rows(c: &CoreView, names: &Names) -> Vec<Row> {
     let sym = |a: u32| symbol(names, a).map_or(String::new(), |s| format!("  {s}"));
-    let mut rows = vec![Row::Head(
-        c.name.to_uppercase(),
-        "best effort: the FP chain (LINK frames)".into(),
+    let mut rows = vec![Row::Mono(
+        format!("#0  {:08x}{}", c.regs.pc, sym(c.regs.pc)),
+        TEXT,
     )];
     rows.push(Row::Mono(
-        format!("#0  {:08x}{}", c.regs.pc, sym(c.regs.pc)),
-        WHITE,
-    ));
-    rows.push(Row::Mono(
         format!("    {:08x}{}  (RETS)", c.regs.rets, sym(c.regs.rets)),
-        GREY,
+        DIM,
     ));
     for (i, f) in c.frames.iter().enumerate() {
         rows.push(Row::Mono(
             format!("#{:<2} {:08x}{}  fp {:08x}", i + 1, f.ret, sym(f.ret), f.fp),
-            WHITE,
+            TEXT,
         ));
     }
-    rows.push(Row::Text(format!("ends: {}", c.frames_end.text()), GREY));
+    let end = c.frames_end.text();
+    rows.push(Row::Text(
+        format!("Ends: {end}. Best effort, from the FP chain"),
+        DIM,
+    ));
     rows
 }
 
@@ -1080,9 +1033,9 @@ pub fn stack_rows(c: &CoreView, names: &Names) -> Vec<Row> {
 /// elsewhere than the next instruction (a branch taken, a call, a return, an event), to the
 /// line above it.
 pub fn history_rows(c: &CoreView, names: &Names) -> Vec<Row> {
-    let mut rows = vec![Row::Head(
-        c.name.to_uppercase(),
-        "newest first; -> control went to the line above".into(),
+    let mut rows = vec![Row::Text(
+        "Newest first; -> control went to the line above".into(),
+        DIM,
     )];
     let h = &c.history;
     for (i, &(pc, len)) in h.iter().enumerate().rev() {
@@ -1093,64 +1046,66 @@ pub fn history_rows(c: &CoreView, names: &Names) -> Vec<Row> {
             if jumped { "->" } else { "  " }.into(),
             format!("{pc:08x}"),
             sym,
-            if jumped { WHITE } else { GREY },
+            if jumped { TEXT } else { DIM },
         ));
     }
     rows
 }
 
 /// A core's registers as panel rows: two to a row.
-fn register_rows(c: &CoreView, ui: &DebuggerUi) -> Vec<Row> {
+fn register_rows(c: &CoreView) -> Vec<Row> {
     let r = &c.regs;
-    let state = match c.run {
-        CoreRun::Running => "running",
-        CoreRun::Idle => "idle",
-        CoreRun::Halted => "halted",
-    };
-    let sel = CORE_NAMES.get(usize::from(ui.core)) == Some(&c.name.as_str());
-    let mut rows = vec![Row::Head(
-        format!("{}{}", c.name.to_uppercase(), if sel { " *" } else { "" }),
-        state.into(),
-    )];
-    let w = |n: &str| {
+    let w = |n: &&str| {
         let v = reg_number(n)
             .and_then(|i| reg_value(r, usize::from(i)))
             .unwrap_or(0);
         (n.to_uppercase(), format!("{v:08x}"))
     };
-    let pairs: [[&str; 2]; 18] = [
-        ["r0", "r1"],
-        ["r2", "r3"],
-        ["r4", "r5"],
-        ["r6", "r7"],
-        ["p0", "p1"],
-        ["p2", "p3"],
-        ["p4", "p5"],
-        ["sp", "fp"],
-        ["i0", "i1"],
-        ["i2", "i3"],
-        ["m0", "m1"],
-        ["m2", "m3"],
-        ["b0", "b1"],
-        ["b2", "b3"],
-        ["l0", "l1"],
-        ["l2", "l3"],
-        ["astat", "rets"],
-        ["seqstat", "ipend"],
+    // two short names to a row, a long one alone
+    let rows: [&[&str]; 20] = [
+        &["r0", "r1"],
+        &["r2", "r3"],
+        &["r4", "r5"],
+        &["r6", "r7"],
+        &["p0", "p1"],
+        &["p2", "p3"],
+        &["p4", "p5"],
+        &["sp", "fp"],
+        &["i0", "i1"],
+        &["i2", "i3"],
+        &["m0", "m1"],
+        &["m2", "m3"],
+        &["b0", "b1"],
+        &["b2", "b3"],
+        &["l0", "l1"],
+        &["l2", "l3"],
+        &["astat"],
+        &["rets"],
+        &["seqstat"],
+        &["ipend"],
     ];
-    for p in pairs {
-        rows.push(Row::Cells(p.iter().map(|n| w(n)).collect()));
-    }
+    let mut out: Vec<Row> = rows
+        .iter()
+        .map(|p| Row::Cells(p.iter().map(w).collect()))
+        .collect();
     let acc = |a: u64| format!("{:02x}_{:08x}", (a >> 32) & 0xff, a as u32);
-    rows.push(Row::Cells(vec![
-        ("A0".into(), acc(r.a0)),
-        ("A1".into(), acc(r.a1)),
-    ]));
-    rows.push(Row::Cells(vec![(
-        "CYCLES".into(),
-        format!("{}", r.cycles64()),
-    )]));
-    rows
+    for (n, v) in [
+        ("A0", acc(r.a0)),
+        ("A1", acc(r.a1)),
+        ("CYCLES", r.cycles64().to_string()),
+        (
+            "STATE",
+            match c.run {
+                CoreRun::Running => "running",
+                CoreRun::Idle => "idle",
+                CoreRun::Halted => "halted",
+            }
+            .to_string(),
+        ),
+    ] {
+        out.push(Row::Cells(vec![(n.into(), v)]));
+    }
+    out
 }
 
 /// The window's request after a change of the debugger's state: the view (or none), and the
@@ -1373,7 +1328,7 @@ mod tests {
             }),
             ..Status::default()
         };
-        let rows = format!("{:?}", ui.sections(None, &s, &[])[0].rows);
+        let rows = format!("{:?}", ui.sections(None, &s, &[]));
         // the panel watches: `watch NAME [CORE] LOC [WIDTH]`, `unwatch NAME`
         let add = |name: &str, core, addr, width| {
             d(DebugCommand::AddWatch {
@@ -1408,9 +1363,9 @@ mod tests {
         assert!(ui.parse("unwatch").is_err());
         let w = [("tick".to_string(), "0012 (18)".to_string())];
         let secs = ui.sections(None, &s, &w);
-        assert_eq!(secs[1].title, "Watches");
-        assert!(format!("{:?}", secs[1].rows).contains("0012 (18)"));
-        assert!(rows.contains("master at a watchpoint"), "{rows}");
+        let w = secs.iter().find(|s| s.title == "Watches").expect("watches");
+        assert!(format!("{:?}", w.rows).contains("0012 (18)"));
+        assert!(rows.contains("Master at a watchpoint"), "{rows}");
         assert!(
             rows.contains("write ff800104 _table+0x4, 2 bytes"),
             "{rows}"
@@ -1472,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn fold_commands_and_the_footer() {
+    fn fold_commands_and_the_help() {
         let mut ui = DebuggerUi::new();
         assert_eq!(
             ui.parse("fold call"),
@@ -1500,16 +1455,21 @@ mod tests {
         ui.run("fold all");
         let secs = ui.sections(None, &Status::default(), &[]);
         assert!(secs.iter().all(|s| s.fold == Some(true)), "{secs:?}");
-        // `help` opens the Debugger section and goes to the top
+        // both cores' registers fold together
+        ui.set_fold("Registers, slave", Some(true));
+        assert!(ui.is_folded("Registers, master"));
+        // `help` puts the commands over the sections and goes to the top
         ui.run("help");
-        assert!(!ui.is_folded("Debugger") && ui.to_top);
-        // the command line and the last error are the footer, not a section's
-        ui.run("zz");
-        let f = ui.footer();
-        assert!(matches!(&f[0], Row::Text(t, _) if t.contains("not a command")));
-        assert!(matches!(&f[1], Row::Input(p, _, false) if p == "master >"));
+        assert!(ui.to_top);
         let secs = ui.sections(None, &Status::default(), &[]);
-        assert!(!format!("{secs:?}").contains("Input("));
+        assert_eq!((secs[0].title.as_str(), secs[0].fold), ("Commands", None));
+        ui.run("help");
+        ui.run("zz");
+        assert!(ui
+            .note
+            .as_ref()
+            .is_some_and(|n| n.0.contains("not a command")));
+        assert_eq!(ui.prompt(), "master >");
     }
 
     #[test]

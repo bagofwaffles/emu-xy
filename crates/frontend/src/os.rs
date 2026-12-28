@@ -530,7 +530,7 @@ impl OsPlatform {
         let out = self.saved.0.clone();
         match Keeper::new(&self.b.card, &path, &self.storage_board, mark, out) {
             Ok(k) => self.keeper = Some(k),
-            Err(e) => self.note(format!("storage: the unit's saves are not kept: {e}")),
+            Err(e) => self.note(format!("storage: the device's saves are not kept: {e}")),
         }
     }
 
@@ -1217,7 +1217,7 @@ impl Platform for OsPlatform {
                         .into_iter()
                         .map(|volume| storage::VolumeListing {
                             volume,
-                            listing: Err("reset to factory: restart the unit to see it".into()),
+                            listing: Err("reset to factory: restart the device to see it".into()),
                         })
                         .collect(),
                 };
@@ -1305,7 +1305,7 @@ impl Platform for OsPlatform {
                     Some(Pending::Edited(img)) => img.clone(),
                     Some(Pending::Reset) => {
                         return Err(PlatformError::Failed(
-                            "the reset to factory is waiting: restart the unit first".into(),
+                            "the reset to factory is waiting: restart the device first".into(),
                         ))
                     }
                     None if self.copies => saves::copy_to_edit(&self.b.card.borrow()),
@@ -1325,7 +1325,7 @@ impl Platform for OsPlatform {
                 self.pending = Some(Pending::Edited(img));
                 self.listed = None;
                 Ok(StorageOutcome {
-                    message: Some(format!("{msg}; restart the unit to use it")),
+                    message: Some(format!("{msg}; restart the device to use it")),
                     stop: true,
                     listing: None,
                 })
@@ -1355,16 +1355,16 @@ impl Platform for OsPlatform {
                     message: Some(if had && copies {
                         format!(
                             "storage: reset to factory (the storage of before is kept as {}); \
-                             restart the unit to use it",
+                             restart the device to use it",
                             saves::previous(&path).display()
                         )
                     } else if had {
                         format!(
-                            "storage: reset to factory ({} deleted); restart the unit to use it",
+                            "storage: reset to factory ({} deleted); restart the device to use it",
                             path.display()
                         )
                     } else {
-                        "storage: reset to factory (there was no storage file); restart the unit \
+                        "storage: reset to factory (there was no storage file); restart the device \
                          to use it"
                             .into()
                     }),
@@ -1441,7 +1441,7 @@ impl Platform for OsPlatform {
             k.before_load(&self.b.card, true);
             k.off();
             self.messages.push(
-                "storage: what the unit writes from this replay on is not kept (until a restart)"
+                "storage: what the device writes from this replay on is not kept (until a restart)"
                     .into(),
             );
         }

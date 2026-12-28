@@ -1,22 +1,22 @@
-//! The window's chrome in egui: a menu bar with every window command and its hotkey, a
-//! status bar (state, guest time, speed, the message), the side panel with five tabs
-//! (Monitors, Debugger, Keys: the panel model's sections, `crate::gui::panel`; Storage:
-//! `crate::gui::storage`; Settings: `crate::gui::settings`), hidden with Ctrl+D, the debugger's command line pinned at the panel's foot, the help as a
-//! window of its own, and the column in the middle where the face and the displays are painted
-//! (`crate::gui::face_view`). What a click asks for comes back as [`UiEvent`]s; the window's
-//! loop (`src/bin/emu-xy-gui.rs`) does it, through the same code as the hotkeys.
+//! The window in egui: the toolbar (`crate::gui::toolbar`), the device on its background
+//! (`crate::gui::face_view`, `crate::gui::unit_view`), under it a message when there is one and
+//! the tabs (`crate::gui::strips`), then the panel with the tab's page (Monitors, Debugger, Keys:
+//! the panel model's sections, `crate::gui::panel`; Storage: `crate::gui::storage`), hidden with
+//! Ctrl+D, and the foot. The TX-6, taller than wide, has the panel beside it. What a click asks
+//! for comes back as [`UiEvent`]s; the window's loop (`src/bin/emu-xy-gui.rs`) does it, through
+//! the same code as the hotkeys.
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Stroke, Ui, UiBuilder, Vec2};
 
-use super::panel::{self, PanelEvent};
-use super::{rgb, values};
+use super::panel::{self, Metric, PanelEvent};
+use super::{rgb, strips, toolbar};
 use crate::runner::Status;
 use crate::ui::{palette as pal, DisplayZoom, Hotkey, Section};
 use crate::view::Orientation;
 
-/// The side panel's tabs.
+/// The panel's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     /// The monitors (Run, Audio, Controls, Display, CPU, Memory, I/O, Translator, Watches).
@@ -27,14 +27,23 @@ pub enum Tab {
     Keys,
     /// The storage browser (View > Storage, [`super::storage`]).
     Storage,
-    /// The settings ([`super::settings`]).
-    Settings,
 }
 
 impl Tab {
     /// Whether the unit has it: the TX-6's machine has no debugger and no storage to look into.
     pub fn of(self, model: images::Model) -> bool {
         model.on_the_board() || !matches!(self, Tab::Debugger | Tab::Storage)
+    }
+
+    /// What it is called for `model`: the TX-6's shows what is plugged into it.
+    pub fn name(self, model: images::Model) -> &'static str {
+        match self {
+            Tab::Monitors if !model.on_the_board() => "Connections",
+            Tab::Monitors => "Monitors",
+            Tab::Debugger => "Debugger",
+            Tab::Keys => "Keys",
+            Tab::Storage => "Storage",
+        }
     }
 }
 
@@ -58,12 +67,24 @@ pub enum UiEvent {
     LineFocus(bool),
     /// The Storage tab, or a storage item of the menus.
     Storage(super::storage::StorageEvent),
-    /// The Settings tab.
+    /// The set-up page.
     Settings(super::settings::SettingsEvent),
     /// The notice of a newer release.
     Update(super::update::UpdateEvent),
     /// What is plugged into the TX-6.
     Unit(super::unit_panel::UnitEvent),
+    /// This device in place of the one shown.
+    Device(images::Model),
+    /// The answer to whether the other device is to be started now.
+    Switch(bool),
+    /// The Settings window.
+    OpenSettings,
+    /// A file, in Finder or Explorer.
+    ShowFile(PathBuf),
+    /// Ask now whether there is a newer version.
+    CheckUpdates,
+    /// Show what this program is, or no more.
+    About(bool),
 }
 
 /// The view's switches the menus show checked.
@@ -82,15 +103,19 @@ pub struct Switches {
 pub struct Chrome<'a> {
     pub status: &'a Status,
     pub tab: Tab,
-    /// The side panel shown (Ctrl+D).
+    /// The panel shown (Ctrl+D).
     pub panel: bool,
     /// The panel's width at UI scale 1, points; times `scale`.
     pub scale: u32,
     pub monitors: &'a [Section],
     pub debugger: &'a [Section],
-    pub keys: &'a [Section],
-    /// The Settings tab's page (needed while it is the tab shown).
-    pub settings: Option<&'a super::settings::SettingsView>,
+    pub keys: &'a crate::keyedit::KeysView,
+    /// The set-up page, in place of the tab's while the device is not [`Chrome::ready`].
+    pub setup: Option<&'a super::settings::SettingsView>,
+    /// No device was chosen yet, and none has firmware: all three are on the stage.
+    pub first: bool,
+    /// The device asked for in place of the one that runs, until the user has said yes or no.
+    pub switch: Option<images::Model>,
     /// The Storage tab's state (`None`: the tab is not offered).
     pub storage: Option<&'a mut super::storage::StorageView>,
     /// The debugger's last error or output, and its colour.
@@ -101,9 +126,19 @@ pub struct Chrome<'a> {
     pub line_focused: bool,
     /// The help (Ctrl+H), when shown.
     pub help: Option<&'a [String]>,
-    /// The status bar's message and its colour; a hint under it (amber).
-    pub message: (&'a str, u32),
+    /// What the foot says, and a hint after it (amber).
+    pub said: &'a strips::Note,
     pub hint: Option<&'a str>,
+    /// The devices, for the menu under the device's name.
+    pub devices: &'a [toolbar::DeviceRow],
+    /// The device has all it needs to start.
+    pub ready: bool,
+    /// Why it cannot be restarted from here.
+    pub restart_why: Option<&'a str>,
+    /// The TX-6's colour.
+    pub finish: crate::tx6::Finish,
+    /// What this program is, shown over the window.
+    pub about: bool,
     pub switches: Switches,
     /// Scroll the debugger's sections to the top (its `help`).
     pub debugger_to_top: bool,
@@ -114,7 +149,7 @@ pub struct Chrome<'a> {
     /// The menu bar drawn in the window (not on macOS: the menus are the system's,
     /// `crate::gui::native_menu`).
     pub menu_bar: bool,
-    /// The notice of a newer release, a strip under the column.
+    /// The notice of a newer release.
     pub update: &'a super::update::NoticeView,
     /// What is plugged into the TX-6, over the monitors; it is also what says that the panel goes
     /// beside the unit, which is taller than wide.
@@ -143,243 +178,72 @@ pub fn menu_state<'a>(c: &Chrome<'a>) -> super::menu::State<'a> {
     }
 }
 
-/// The menu bar in the window ([`super::menu::tree`]), each item with its hotkey and its check.
-fn menus(ui: &mut Ui, c: &Chrome, out: &mut Vec<UiEvent>) {
-    use super::menu::{events, tree, Entry, Item};
-    let t = tree(&menu_state(c));
-    egui::MenuBar::new().ui(ui, |ui| {
-        for m in &t {
-            ui.menu_button(m.title, |ui| {
-                // one line between two groups of which something is shown
-                let mut line = false;
-                for e in &m.entries {
-                    if let (Entry::Item(Item { shown: true, .. }), true) = (e, line) {
-                        ui.separator();
-                        line = false;
-                    }
-                    match e {
-                        Entry::Separator => line = ui.min_rect().height() > 1.0,
-                        Entry::Item(i) if i.shown => {
-                            let mut b = egui::Button::new(i.label.as_str()).shortcut_text(i.keys);
-                            if let Some(on) = i.checked {
-                                b = b.selected(on);
-                            }
-                            if ui.add(b).clicked() {
-                                out.extend(events(i.action, c.switches.zoom));
-                            }
-                        }
-                        Entry::Item(_) => {}
-                    }
-                }
-            });
-        }
-    });
-}
-
-/// The status bar: the state, guest time and speed, the message (and the hint), REC.
-fn status_bar(ui: &mut Ui, c: &Chrome) {
-    let s = c.status;
-    let font = values(egui::TextStyle::Body.resolve(ui.style()).size);
-    ui.horizontal(|ui| {
-        let (state, sc) = state_text(s);
-        ui.label(RichText::new(state).color(rgb(sc)).strong());
-        ui.separator();
-        slot(
-            ui,
-            &format!("{:.3} s", s.guest_ns as f64 / 1e9),
-            TIME_SLOT,
-            &font,
-            rgb(pal::WHITE),
-        )
-        .on_hover_text("guest time");
-        let speed = s
-            .speed
-            .map_or_else(|| "-".to_string(), |v| format!("{v:.2}x"));
-        slot(
-            ui,
-            &speed,
-            SPEED_SLOT,
-            &font,
-            rgb(crate::ui::speed_color(s.speed)),
-        )
-        .on_hover_text("guest seconds per real second, over the last second");
-        ui.separator();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(ns) = s.video {
-                let t = ns / 1_000_000_000;
-                ui.label(
-                    RichText::new(format!("video REC {:02}:{:02}", t / 60, t % 60))
-                        .color(rgb(pal::RED)),
-                );
-            }
-            if !s.platform.is_empty() {
-                ui.label(RichText::new(&s.platform).color(rgb(pal::GREY)));
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let (m, mc) = c.message;
-                let mut t = m.to_string();
-                if let Some(h) = c.hint {
-                    t = if t.is_empty() {
-                        h.to_string()
-                    } else {
-                        format!("{t}   {h}")
-                    };
-                }
-                let col = if c.hint.is_some() && m.is_empty() {
-                    pal::AMBER
-                } else {
-                    mc
-                };
-                ui.add(egui::Label::new(RichText::new(&t).color(rgb(col))).truncate())
-                    .on_hover_text(t);
-            });
-        });
-    });
-}
-
-/// The widest guest time and speed the status bar makes room for (tabular digits: any figure
-/// as wide as `8`).
-pub const TIME_SLOT: &str = "88888.888 s";
-pub const SPEED_SLOT: &str = "888.88x";
-
-/// `t` right-aligned in a slot as wide as `widest` in `font`, so the figure and what follows it
-/// keep their places as it changes (a wider one still shows, overflowing to the left).
-pub fn slot(ui: &mut Ui, t: &str, widest: &str, font: &egui::FontId, c: Color32) -> egui::Response {
-    let w = ui
-        .painter()
-        .layout_no_wrap(widest.to_string(), font.clone(), c)
-        .size()
-        .x;
-    let g = ui.painter().layout_no_wrap(t.to_string(), font.clone(), c);
-    let h = ui.text_style_height(&egui::TextStyle::Body).max(g.size().y);
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w.ceil(), h), egui::Sense::hover());
-    let at = egui::pos2(r.right() - g.size().x, r.center().y - g.size().y / 2.0);
-    ui.painter().galley(at, g, c);
-    resp
-}
-
-/// The run state as the status bar shows it: running, PAUSED / UNTHROTTLED / REC, STOPPED.
-pub fn state_text(s: &Status) -> (String, u32) {
-    let mut flags = Vec::new();
-    if s.paused {
-        flags.push("PAUSED");
-    }
-    if !s.throttled {
-        flags.push("UNTHROTTLED");
-    }
-    if s.recording {
-        flags.push("REC");
-    }
-    if s.stopped.is_some() {
-        ("STOPPED".into(), pal::RED)
-    } else if flags.is_empty() {
-        ("running".into(), pal::GREEN)
-    } else {
-        (
-            flags.join(" "),
-            if s.recording { pal::RED } else { pal::AMBER },
-        )
-    }
-}
-
-/// The side panel: the tabs, and the chosen one's sections in a scrolling area (the
-/// debugger's command line at the foot).
+/// The panel: the tab's page.
 fn side(ui: &mut Ui, c: &mut Chrome, d: &mut Drawn) {
-    ui.horizontal(|ui| {
-        for (t, name, keys) in [
-            (Tab::Monitors, "Monitors", ""),
-            (Tab::Debugger, "Debugger", "Ctrl+E"),
-            (Tab::Keys, "Keys", "Ctrl+K"),
-            (Tab::Storage, "Storage", ""),
-            (Tab::Settings, "Settings", ""),
-        ] {
-            if (t == Tab::Storage && c.storage.is_none()) || !t.of(c.status.model) {
-                continue;
-            }
-            let r = ui.selectable_label(c.tab == t, name);
-            let r = if keys.is_empty() {
-                r
-            } else {
-                r.on_hover_text(keys)
-            };
-            if r.clicked() && c.tab != t {
-                d.events.push(UiEvent::Tab(t));
-            }
-        }
-    });
-    ui.separator();
-    if c.tab == Tab::Storage {
-        if let Some(v) = c.storage.as_deref_mut() {
+    let mut ev = Vec::new();
+    let area = |salt: &str| {
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+    };
+    if !c.ready {
+        if let Some(v) = c.setup {
             let mut ev = Vec::new();
-            super::storage::show(ui, v, &mut ev);
-            d.events.extend(ev.into_iter().map(UiEvent::Storage));
-        }
-        return;
-    }
-    if c.tab == Tab::Settings {
-        if let Some(v) = c.settings {
-            let menus = super::menu::tree(&menu_state(c));
-            let mut ev = Vec::new();
-            super::settings::show(ui, v, &super::settings::shortcuts(&menus), &mut ev);
+            super::setup::show(ui, v, c.first, &mut ev);
             d.events.extend(ev.into_iter().map(UiEvent::Settings));
         }
         return;
     }
-    let mut ev = Vec::new();
-    if c.tab == Tab::Debugger {
-        egui::Panel::bottom("command-line")
-            .resizable(false)
-            .show_separator_line(true)
-            .show(ui, |ui| command_line(ui, c, &mut d.events));
-    }
-    let (secs, salt) = match c.tab {
-        Tab::Monitors => (c.monitors, panel::SHADED),
-        Tab::Debugger => (c.debugger, "debugger"),
-        Tab::Keys | Tab::Storage | Tab::Settings => (c.keys, "keys"),
-    };
-    let mut area = egui::ScrollArea::vertical()
-        .id_salt(salt)
-        .auto_shrink([false, false]);
-    if c.tab == Tab::Debugger && c.debugger_to_top {
-        area = area.vertical_scroll_offset(0.0);
-    }
-    // under the face the panel is wide: the monitors and the debugger in columns
-    let col_w = crate::ui::panel_w(c.scale) as f32 * 0.9;
-    let n = if c.tab == Tab::Keys {
-        1
-    } else {
-        ((ui.available_width() / col_w).floor() as usize).max(1)
-    };
-    let mut unit = Vec::new();
-    let o = area.show(ui, |ui| {
-        if let Some(u) = c.unit.as_ref().filter(|_| c.tab == Tab::Monitors) {
-            super::unit_panel::show(ui, u, &mut unit);
+    match c.tab {
+        Tab::Storage => {
+            if let Some(v) = c.storage.as_deref_mut() {
+                let mut ev = Vec::new();
+                super::storage::show(ui, v, &mut ev);
+                d.events.extend(ev.into_iter().map(UiEvent::Storage));
+            }
         }
-        panel::sections_in_columns(ui, secs, n, salt, c.live, &mut ev);
-    });
-    let row = panel::Metric::of(ui).row;
-    d.spare = Some((c.tab, o.inner_rect.height() - o.content_size.y, row));
-    d.events.extend(unit.into_iter().map(UiEvent::Unit));
+        Tab::Keys => super::keys::show(ui, c.keys, &mut ev),
+        Tab::Debugger => {
+            command_line(ui, c, &mut d.events);
+            let mut area = area("debugger");
+            if c.debugger_to_top {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| panel::sections(ui, c.debugger, c.live, &mut ev));
+        }
+        Tab::Monitors => {
+            let mut unit = Vec::new();
+            let o = area("monitors").show(ui, |ui| {
+                if let Some(u) = &c.unit {
+                    super::unit_panel::show(ui, u, &mut unit);
+                }
+                panel::monitors(ui, c.monitors, c.live, &mut ev);
+            });
+            let row = panel::table_row(&Metric::of(ui));
+            d.spare = Some((c.tab, o.inner_rect.height() - o.content_size.y, row));
+            d.events.extend(unit.into_iter().map(UiEvent::Unit));
+        }
+    }
     d.events.extend(ev.into_iter().map(UiEvent::Panel));
 }
 
-/// The debugger's last output and its command line (Enter runs it, Up and Down its history,
-/// Tab the other core, Escape gives the keys back to the device).
+/// The debugger's command line and, under it, what the last command said (Enter runs it, Up and
+/// Down its history, Tab the other core, Escape gives the keys back to the device).
 fn command_line(ui: &mut Ui, c: &mut Chrome, out: &mut Vec<UiEvent>) {
-    if let Some((n, col)) = c.note {
-        ui.add(egui::Label::new(RichText::new(n).color(rgb(col))).wrap());
-    }
+    let s = Metric::of(ui).s;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(c.prompt).color(rgb(pal::ACCENT)));
+        ui.label(RichText::new(c.prompt).monospace().color(rgb(pal::TEXT)));
         let id = egui::Id::unique("debugger-command-line");
         let r = ui.add(
             egui::TextEdit::singleline(c.line)
                 .id(id)
                 .font(egui::TextStyle::Monospace)
-                .hint_text("Ctrl+E: type a command (help)")
+                .hint_text("Type a command, or help")
                 .desired_width(f32::INFINITY)
+                .align(egui::Align2::LEFT_CENTER)
                 .char_limit(96),
         );
+        super::controls::field_ring(ui, &r);
         // what egui did with the focus this frame (a click in the line gives it, one elsewhere
         // takes it) is asked before the window's own say, which would undo it
         let frame = ui.ctx().cumulative_frame_nr();
@@ -397,12 +261,17 @@ fn command_line(ui: &mut Ui, c: &mut Chrome, out: &mut Vec<UiEvent>) {
             ui.data_mut(|d| d.insert_temp(id, frame));
         }
     });
+    if let Some((n, col)) = c.note {
+        ui.add_space(2.0 * s);
+        ui.add(egui::Label::new(RichText::new(n).color(rgb(col))).wrap());
+    }
+    ui.add_space(8.0 * s);
 }
 
 /// The help (Ctrl+H) as a window: the hotkeys and what the mouse does, from the map in use.
 fn help(ctx: &egui::Context, lines: &[String], out: &mut Vec<UiEvent>) {
     let mut open = true;
-    egui::Window::new("Keys and hotkeys")
+    egui::Window::new("Keys and shortcuts")
         .open(&mut open)
         .resizable(true)
         .default_width(520.0)
@@ -412,14 +281,34 @@ fn help(ctx: &egui::Context, lines: &[String], out: &mut Vec<UiEvent>) {
         .default_pos(ctx.content_rect().left_bottom() + egui::vec2(12.0, -40.0))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (i, l) in lines.iter().enumerate() {
-                    let c = if i == 0 { 0x00ff_d060 } else { pal::WHITE };
-                    ui.label(RichText::new(l).color(rgb(c)));
+                for l in lines {
+                    ui.label(RichText::new(l).color(rgb(pal::TEXT)));
                 }
             });
         });
     if !open {
         out.push(UiEvent::Hotkey(Hotkey::ToggleHelp, false));
+    }
+}
+
+/// Help > About emu-xy, where the system has no place of its own for it.
+fn about(ctx: &egui::Context, out: &mut Vec<UiEvent>) {
+    let mut open = true;
+    egui::Window::new("About emu-xy")
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            ui.set_width(300.0 * Metric::of(ui).s);
+            ui.label(format!("Version {}", host::VERSION));
+            let t = "An emulator for the OP-XY, the OP-1 Field and the TX-6. It is not made or \
+                     endorsed by the maker of these devices.";
+            ui.add(egui::Label::new(RichText::new(t).color(rgb(pal::DIM))).wrap());
+        });
+    if !open {
+        out.push(UiEvent::About(false));
     }
 }
 
@@ -431,16 +320,13 @@ pub fn draw(ui: &mut Ui, c: &mut Chrome) -> Drawn {
     draw_with(ui, c, &|w, h| column_points(&geo, 1.0, w, h))
 }
 
-/// The column's height in points for the room `w` × `h` points (the window less its menu and
-/// status bars) at density `d`: what the face and the display under it take with the panel's
+/// The column's height in points for the room `w` × `h` points that the device and its panel
+/// share, at density `d`: what the face and the display under it take with the panel's
 /// least height kept under them ([`crate::ui::column_h`]).
 pub fn column_points(geo: &crate::ui::Geometry, d: f32, w: f32, h: f32) -> f32 {
-    let g = crate::ui::Geometry {
-        density: d as u32,
-        ..*geo
-    };
+    let g = crate::ui::Geometry { density: d, ..*geo };
     let px = |v: f32| (v * d).round().max(1.0) as u32;
-    let min = crate::ui::PANEL_MIN_H * g.unit();
+    let min = g.px(crate::ui::PANEL_MIN_H);
     crate::ui::column_h(&g, (px(w), px(h)), min) as f32 / d
 }
 
@@ -452,52 +338,70 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
         spare: None,
     };
     let ctx = ui.ctx().clone();
-    if c.menu_bar {
-        egui::Panel::top("menu").show(ui, |ui| menus(ui, c, &mut d.events));
+    super::follow(&ctx);
+    let message = strips::message_of(c);
+    // what is missing for the start is always shown
+    let panel = c.panel || !c.ready;
+    let beside = c.unit.is_some() && !c.first;
+    let z = zones(
+        ui.max_rect(),
+        &Asked {
+            s: Metric::of(ui).s,
+            message: strips::message_height(ui, message),
+            tabs: !c.first,
+            panel,
+            beside,
+        },
+        column_h,
+    );
+    d.column = z.stage;
+    let mut part = |name: &str, r: Rect, fill: u32| {
+        let mut u = ui.new_child(UiBuilder::new().max_rect(r).id_salt(name));
+        u.shrink_clip_rect(r);
+        u.painter()
+            .rect_filled(r, egui::CornerRadius::ZERO, rgb(fill));
+        u
+    };
+    let stage = part("stage", z.stage, pal::STAGE);
+    if c.first {
+        all_three(&stage, z.stage, c);
     }
-    egui::Panel::bottom("status").show(ui, |ui| status_bar(ui, c));
-    let notice = super::update::height(ui, c.update);
-    if c.panel && c.unit.is_some() {
-        // the unit as tall as the window, the panel in the rest
-        let w = beside_w(ui.available_rect_before_wrap().size(), c.scale);
-        egui::Panel::right("side-beside")
-            .resizable(false)
-            .exact_size(w)
-            .show(ui, |ui| side(ui, c, &mut d));
-    } else if c.panel {
-        let room = ui.available_rect_before_wrap();
-        let h = (room.height() - notice).max(1.0);
-        let col = column_h(room.width(), h).min(h);
-        egui::Panel::bottom("side")
-            .resizable(false)
-            .exact_size((h - col).max(1.0))
-            .show(ui, |ui| side(ui, c, &mut d));
-    }
-    if notice > 0.0 {
-        egui::Panel::bottom("update")
-            .resizable(false)
-            .frame(egui::Frame::NONE)
-            .exact_size(notice)
-            .show(ui, |ui| {
-                let mut ev = Vec::new();
-                super::update::show(ui, c.update, &mut ev);
-                d.events.extend(ev.into_iter().map(UiEvent::Update));
-            });
-    }
-    egui::CentralPanel::no_frame().show(ui, |ui| {
-        d.column = ui.max_rect();
-        ui.painter().rect_filled(
-            d.column,
-            egui::CornerRadius::ZERO,
-            rgb(crate::face::BACKDROP),
+    let mut tools = part("toolbar", z.tools, pal::BAR);
+    let line = Stroke::new(1.0, rgb(pal::LINE));
+    tools
+        .painter()
+        .hline(z.tools.x_range(), z.tools.bottom() - 0.5, line);
+    toolbar::show(&mut tools, c, &mut d.events);
+    if let Some(m) = message {
+        strips::message(
+            &mut part("message", z.message, pal::PANEL_BG),
+            m,
+            c,
+            &mut d.events,
         );
-    });
-    let scale = c.scale.max(1) as f32;
-    if let Some(u) = &c.status.startup {
-        super::startup::card(&ctx, d.column, u, c.startup_elapsed, scale);
+    }
+    if !c.first {
+        strips::tabs(&mut part("tabs", z.tabs, pal::BAR), c, &mut d.events);
+    }
+    strips::foot(&mut part("foot", z.foot, pal::BAR), c, &mut d.events);
+    if panel {
+        let mut u = part("panel", z.panel, pal::PANEL_BG);
+        let p = u.painter();
+        if beside {
+            p.vline(z.panel.left() + 0.5, z.panel.y_range(), line);
+        } else if c.first {
+            p.hline(z.panel.x_range(), z.panel.top() + 0.5, line);
+        }
+        let s = Metric::of(&u).s;
+        let inner = z.panel.shrink2(egui::vec2(18.0, 14.0) * s);
+        let mut u = u.new_child(UiBuilder::new().max_rect(inner));
+        side(&mut u, c, &mut d);
     }
     if let Some(lines) = c.help {
         help(&ctx, lines, &mut d.events);
+    }
+    if c.about {
+        about(&ctx, &mut d.events);
     }
     let dropped: Vec<PathBuf> = ctx.input(|i| {
         i.raw
@@ -512,29 +416,120 @@ pub fn draw_with(ui: &mut Ui, c: &mut Chrome, column_h: &dyn Fn(f32, f32) -> f32
     d
 }
 
-/// The TX-6's margin in its column, points.
-const UNIT_MARGIN: f32 = 10.0;
-
-/// How wide the panel beside the TX-6 is in a room of `size` points: what the unit leaves, and not
-/// less than the panel needs.
-fn beside_w(size: egui::Vec2, scale: u32) -> f32 {
-    let (w, h) = super::unit_view::natural();
-    let unit = (size.y - 2.0 * UNIT_MARGIN).max(1.0) * w / h + 2.0 * UNIT_MARGIN;
-    let least = crate::ui::PANEL_W as f32 * scale.max(1) as f32;
-    (size.x - unit).max(least).min(size.x * 0.7)
+/// The devices this computer can run, side by side on the stage: the first start's.
+fn all_three(ui: &Ui, stage: Rect, c: &Chrome) {
+    // each one's part of the width: the TX-6 is a third as wide as the others
+    let of = |m: images::Model| if m.on_the_board() { 0.36 } else { 0.105 };
+    let shown: Vec<_> = c
+        .devices
+        .iter()
+        .filter(|d| d.here)
+        .map(|d| d.model)
+        .collect();
+    let gap = 0.05;
+    let all: f32 = shown.iter().map(|m| of(*m)).sum::<f32>() + gap * (shown.len() as f32 - 1.0);
+    let room = stage.shrink(STAGE_LEAST_MARGIN);
+    // as wide as leaves the tallest inside
+    let tall = |w: f32| {
+        let h = shown.iter().map(|m| of(*m) * w / super::thumbs::shape(*m));
+        h.fold(0.0, f32::max)
+    };
+    let w = room
+        .width()
+        .min(room.width() * room.height() / tall(room.width()).max(1.0));
+    let mut x = room.center().x - all * w / 2.0;
+    for m in shown {
+        let r = Rect::from_min_size(pos2(x, room.top()), vec2(of(m) * w, room.height()));
+        super::thumbs::paint(ui, r, m, c.finish, 1.0);
+        x = r.right() + gap * w;
+    }
 }
 
-/// The size the window opens at for the TX-6, points, without the menu and the status bar.
-pub fn natural_beside(scale: u32, panel: bool) -> (u32, u32) {
-    let (w, h) = super::unit_view::natural();
-    let tall = 820.0;
-    let unit = (tall - 2.0 * UNIT_MARGIN) * w / h + 2.0 * UNIT_MARGIN;
-    let side = if panel {
-        crate::ui::PANEL_W * scale.max(1) + 40
+/// The least the devices of the first start keep from the stage's edges, points.
+const STAGE_LEAST_MARGIN: f32 = 20.0;
+
+/// The TX-6's margin on its background, points.
+const UNIT_MARGIN: f32 = 20.0;
+
+/// How wide the panel beside the TX-6 is, points at UI scale 1.
+const BESIDE_W: f32 = 440.0;
+
+/// What the window's parts are laid out from.
+struct Asked {
+    s: f32,
+    /// The message's height (none: 0).
+    message: f32,
+    /// There are tabs.
+    tabs: bool,
+    panel: bool,
+    /// The panel goes beside the device, which is taller than wide.
+    beside: bool,
+}
+
+/// Where the window's parts are.
+#[derive(Clone, Copy, Debug)]
+struct Zones {
+    tools: Rect,
+    /// The device on its background.
+    stage: Rect,
+    message: Rect,
+    tabs: Rect,
+    panel: Rect,
+    foot: Rect,
+}
+
+/// The parts of a window's inside `all`: the toolbar at the top and the foot at the bottom,
+/// between them the device, the message and the tabs under it, and the panel under those, or
+/// beside all three. `column_h`: the height the device takes of the room it and the panel share.
+fn zones(all: Rect, a: &Asked, column_h: &dyn Fn(f32, f32) -> f32) -> Zones {
+    let y = |from: f32, h: f32| Rect::from_min_size(pos2(all.left(), from), vec2(all.width(), h));
+    let tools = y(all.top(), toolbar::HEIGHT * a.s);
+    let foot_h = strips::FOOT_H * a.s;
+    let foot = y(all.bottom() - foot_h, foot_h);
+    let mid = Rect::from_min_max(tools.left_bottom(), foot.right_top());
+    let (left, panel) = if a.beside && a.panel {
+        let w = (BESIDE_W * a.s).min(mid.width() * 0.55).round();
+        mid.split_left_right_at_x(mid.right() - w)
     } else {
-        0
+        (mid, Rect::NOTHING)
     };
-    (unit.ceil() as u32 + side, tall as u32)
+    let tabs_h = if a.tabs { strips::TABS_H * a.s } else { 0.0 };
+    let room = (left.height() - tabs_h - a.message).max(1.0);
+    let h = if a.panel && !a.beside {
+        column_h(left.width(), room).min(room)
+    } else {
+        room
+    };
+    let (stage, rest) = left.split_top_bottom_at_y(left.top() + h);
+    let (message, rest) = rest.split_top_bottom_at_y(rest.top() + a.message);
+    let (tabs, under) = rest.split_top_bottom_at_y(rest.top() + tabs_h);
+    Zones {
+        tools,
+        stage,
+        message,
+        tabs,
+        panel: if a.beside { panel } else { under },
+        foot,
+    }
+}
+
+/// The height of what is over and under the device and its panel, points at UI scale 1.
+pub const CHROME_H: f32 = toolbar::HEIGHT + strips::TABS_H + strips::FOOT_H;
+
+/// The narrowest and the lowest the window gets, points: the toolbar's row with all that never
+/// goes from it, the menus included, and the device over a panel.
+pub const LEAST: Vec2 = vec2(840.0, 480.0);
+
+/// The window's size, points, for one that would like `size` on a screen of `monitor` points:
+/// with room for the system's own bars, and not under [`LEAST`].
+pub fn fit_screen(size: Vec2, monitor: Vec2) -> Vec2 {
+    // Windows' taskbar is 48 points high and a title bar 32; macOS has 25 to 38 and 28, and the
+    // Dock, which windows may stand behind
+    let room = monitor - vec2(16.0, 96.0);
+    if monitor.x < 100.0 || monitor.y < 100.0 {
+        return size;
+    }
+    size.min(room).max(LEAST.min(room))
 }
 
 /// A window frame with the TX-6 in the column, the mouse and the held keys on it, and the panel
@@ -553,7 +548,11 @@ pub fn frame_beside(
             .max_rect(drawn.column)
             .id_salt("unit"),
     );
-    let done = view.show(&mut over, room, shown, mapper);
+    let done = if c.first {
+        Default::default()
+    } else {
+        view.show(&mut over, room, shown, mapper)
+    };
     (drawn, done)
 }
 
@@ -581,11 +580,14 @@ pub fn frame(
         (column.height() * d).round().max(1.0) as u32,
     );
     let geo = crate::ui::Geometry {
-        density: d as u32,
+        density: d,
         panel: false,
         ..geo
     };
     let lay = crate::ui::layout(&geo, size);
+    if c.first {
+        return (drawn, lay);
+    }
     let ctx = ui.ctx().clone();
     view.update(&ctx, &lay, col);
     let p = ctx
@@ -615,8 +617,9 @@ pub fn fit(n: usize, spare: f32, row: f32, lo: usize, hi: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{control_rows, PanelButton, Row};
-    use egui_kittest::{kittest::Queryable, Harness};
+    use crate::ui::Row;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::Harness;
 
     /// What a test draws the chrome with, and what it asked for.
     struct State {
@@ -630,6 +633,12 @@ mod tests {
         menu_bar: bool,
         update: crate::gui::update::NoticeView,
         storage: super::super::storage::StorageView,
+        keys: crate::keyedit::KeysView,
+        said: strips::Note,
+        first: bool,
+        ready: bool,
+        switch: Option<images::Model>,
+        restart_why: Option<&'static str>,
         /// The display column's width and height on the last frame.
         column: f32,
         column_h: f32,
@@ -637,10 +646,9 @@ mod tests {
 
     fn harness(tab: Tab, debugger: Vec<Section>) -> Harness<'static, State> {
         let monitors = vec![Section {
-            title: "Controls".into(),
-            rows: control_rows(images::Model::OpXy, None, None, false, None),
-            beside: false,
-            fold: None,
+            title: "Audio".into(),
+            rows: vec![Row::Text("made up".into(), pal::TEXT)],
+            ..Section::default()
         }];
         let state = State {
             status: Status::default(),
@@ -653,6 +661,12 @@ mod tests {
             menu_bar: true,
             update: Default::default(),
             storage: Default::default(),
+            keys: Default::default(),
+            said: Default::default(),
+            first: false,
+            ready: true,
+            switch: None,
+            restart_why: None,
             column: 0.0,
             column_h: 0.0,
         };
@@ -664,6 +678,12 @@ mod tests {
             })
             .build_ui_state(
                 |ui, s: &mut State| {
+                    let devices = images::Model::ALL.map(|m| toolbar::DeviceRow {
+                        model: m,
+                        line: "Firmware 1.2.1".into(),
+                        here: m != images::Model::Tx6,
+                        current: m == s.status.model && !s.first,
+                    });
                     let mut c = Chrome {
                         status: &s.status,
                         tab: s.tab,
@@ -671,16 +691,23 @@ mod tests {
                         scale: 1,
                         monitors: &s.monitors,
                         debugger: &s.debugger,
-                        keys: &[],
-                        settings: None,
+                        keys: &s.keys,
+                        setup: None,
+                        first: s.first,
+                        switch: s.switch,
                         storage: Some(&mut s.storage),
                         note: None,
                         prompt: "master >",
                         line: &mut s.line,
                         line_focused: s.focused,
                         help: None,
-                        message: ("", 0),
+                        said: &s.said,
                         hint: None,
+                        devices: &devices,
+                        ready: s.ready,
+                        restart_why: s.restart_why,
+                        finish: Default::default(),
+                        about: false,
                         switches: Switches::default(),
                         debugger_to_top: false,
                         startup_elapsed: std::time::Duration::ZERO,
@@ -703,36 +730,199 @@ mod tests {
             )
     }
 
+    fn click(h: &mut Harness<State>, label: &str) {
+        h.get_by_label(label).click();
+        h.run();
+    }
+
     #[test]
     fn the_chrome_asks_for_what_its_buttons_menus_and_tabs_say() {
         let mut h = harness(Tab::Monitors, Vec::new());
         h.run();
-        h.get_by_label("Restart").click();
-        h.run();
-        h.get_by_label("Edit key map").click();
-        h.run();
-        h.get_by_label("Debugger").click();
-        h.run();
+        click(&mut h, "Pause");
+        click(&mut h, "Screenshot");
+        click(&mut h, "Record video");
+        click(&mut h, "Settings");
+        click(&mut h, "Debugger");
+        click(&mut h, "Hide panel");
+        // the open tab hides the panel too
+        click(&mut h, "Monitors");
         // a menu item does what its hotkey does
-        h.get_by_label("View").click();
+        click(&mut h, "Emulator");
+        h.get_by_label_contains("Reload").click();
         h.run();
-        h.get_by_label_contains("Side panel").click();
-        h.run();
-        h.get_by_label("Emulator").click();
-        h.run();
-        h.get_by_label_contains("Reload images").click();
+        // Restart has the ways to start again under it
+        click(&mut h, "Restart");
+        h.get_by_label_contains("Restart into bootloader").click();
         h.run();
         let ev = &h.state().events;
         assert_eq!(
             ev,
             &vec![
-                UiEvent::Panel(PanelEvent::Button(PanelButton::Restart)),
-                UiEvent::Panel(PanelEvent::Button(PanelButton::EditKeys)),
+                UiEvent::Hotkey(Hotkey::TogglePause, false),
+                UiEvent::Hotkey(Hotkey::Screenshot, false),
+                UiEvent::Hotkey(Hotkey::ToggleVideo, false),
+                UiEvent::OpenSettings,
                 UiEvent::Tab(Tab::Debugger),
                 UiEvent::Hotkey(Hotkey::TogglePanel, false),
+                UiEvent::Hotkey(Hotkey::TogglePanel, false),
                 UiEvent::Hotkey(Hotkey::Reload, false),
+                UiEvent::Hotkey(Hotkey::RestartBootloader, false),
             ]
         );
+    }
+
+    /// The menu under the device's name has all three; one that cannot run here is there and
+    /// does nothing. The device that runs is asked about under it before it is turned off.
+    #[test]
+    fn another_device_is_chosen_under_the_ones_name() {
+        use images::Model::{Op1Field, OpXy};
+        let mut h = harness(Tab::Monitors, Vec::new());
+        h.run();
+        click(&mut h, "OP-XY");
+        click(&mut h, "TX-6: Firmware 1.2.1");
+        assert!(h.state().events.is_empty());
+        click(&mut h, "OP-1 Field: Firmware 1.2.1");
+        assert_eq!(h.state().events, [UiEvent::Device(Op1Field)]);
+        assert!(h.query_by_label("OP-1 Field: Firmware 1.2.1").is_none());
+        h.state_mut().switch = Some(Op1Field);
+        h.run();
+        h.get_by_label("Switch to the OP-1 Field?");
+        h.get_by_label("The OP-XY turns off. Edits from its last second may be lost");
+        click(&mut h, "Cancel");
+        click(&mut h, "Switch");
+        let ev = &h.state().events[1..];
+        assert_eq!(ev, [UiEvent::Switch(false), UiEvent::Switch(true)]);
+        // the one that runs is not another
+        h.state_mut().switch = None;
+        h.run();
+        click(&mut h, "OP-XY");
+        click(&mut h, "OP-XY: Firmware 1.2.1");
+        assert_eq!(h.state().events.len(), 3);
+        assert_eq!(h.state().status.model, OpXy);
+    }
+
+    /// Before the first device there are no tabs and nothing to pause, and the toolbar says so.
+    #[test]
+    fn the_first_start_has_no_tabs_and_nothing_to_press_but_a_device() {
+        let mut h = harness(Tab::Monitors, Vec::new());
+        (h.state_mut().first, h.state_mut().ready) = (true, false);
+        h.run();
+        for l in ["Monitors", "Hide panel", "OP-XY"] {
+            assert!(h.query_by_label(l).is_none(), "{l}");
+        }
+        for l in ["Pause", "Restart"] {
+            assert!(h.get_by_label(l).accesskit_node().is_disabled(), "{l}");
+        }
+        click(&mut h, "No device yet");
+        click(&mut h, "OP-1 Field: Firmware 1.2.1");
+        let want = UiEvent::Device(images::Model::Op1Field);
+        assert_eq!(h.state().events, [want]);
+        // chosen, it has its tabs, which wait for it
+        h.state_mut().first = false;
+        h.run();
+        assert!(h.get_by_label("Monitors").accesskit_node().is_disabled());
+    }
+
+    /// In the narrowest window there is, the menus included, no part of the toolbar is over
+    /// another or past the edge, and what is wrong is still said.
+    #[test]
+    fn the_toolbar_fits_the_narrowest_window() {
+        let row = |h: &Harness<State>| {
+            let mut all: Vec<(String, Rect)> = Vec::new();
+            for n in h.root().children_recursive() {
+                // plain text is its value; what has no place has neither
+                let a = n.accesskit_node();
+                let l = a.label().or(a.value()).unwrap_or_default();
+                if !l.is_empty()
+                    && n.rect().bottom() < 8.0 + toolbar::HEIGHT
+                    && n.rect().width() > 1.0
+                {
+                    all.push((l, n.rect()));
+                }
+            }
+            all.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+            for w in all.windows(2) {
+                assert!(w[0].1.right() <= w[1].1.left() + 4.5, "{w:?}");
+            }
+            let right = 8.0 + LEAST.x;
+            assert!(all.iter().all(|l| l.1.right() <= right), "{all:?}");
+            all.into_iter().map(|a| a.0).collect::<Vec<_>>()
+        };
+        let mut h = harness(Tab::Monitors, Vec::new());
+        // the test window keeps 8 points free all round
+        h.set_size(LEAST + vec2(16.0, 16.0));
+        h.state_mut().status.model = images::Model::Op1Field;
+        h.state_mut().status.speed = Some(1.0);
+        h.run();
+        let is = |v: &[String], l: &str| v.iter().any(|x| x == l);
+        let v = row(&h);
+        assert!(["File", "Help", "Pause", "Settings"]
+            .iter()
+            .all(|l| is(&v, l)));
+        h.state_mut().status.video = Some(75_000_000_000);
+        h.state_mut().status.paused = true;
+        h.run();
+        let v = row(&h);
+        assert!(is(&v, "Stop recording") && is(&v, "Resume"), "{v:?}");
+        h.state_mut().status.video = None;
+        h.run();
+        assert!(is(&row(&h), "Paused"));
+        h.state_mut().menu_bar = false;
+        h.state_mut().status.video = None;
+        h.run();
+        let v = row(&h);
+        assert!(is(&v, "Screenshot") && is(&v, "Record video"), "{v:?}");
+    }
+
+    /// Of the messages under the device one is shown, the most pressing.
+    #[test]
+    fn one_message_at_a_time() {
+        use crate::update::{Found, Notice, Version};
+        let mut h = harness(Tab::Monitors, Vec::new());
+        h.state_mut().update.notice = Notice::Found(Found::sample(Version(9, 8, 7)));
+        h.run();
+        h.get_by_label("emu-xy 9.8.7 is available");
+        h.state_mut().status.stopped = Some("master: double fault".into());
+        h.run();
+        assert!(h.query_by_label("emu-xy 9.8.7 is available").is_none());
+        h.get_by_label("The OP-XY stopped");
+        h.get_by_label("master: double fault");
+        click(&mut h, "Open debugger");
+        click(&mut h, "Restart the device");
+        assert_eq!(
+            h.state().events,
+            [
+                UiEvent::Tab(Tab::Debugger),
+                UiEvent::Hotkey(Hotkey::Restart, false)
+            ]
+        );
+        h.state_mut().restart_why = Some("why");
+        h.run();
+        let again = h.get_by_label("Restart the device");
+        assert!(again.accesskit_node().is_disabled());
+    }
+
+    /// The foot says what was done and where the file is, and where the typing goes.
+    #[test]
+    fn the_foot_says_where_the_typing_goes_and_shows_the_file() {
+        let mut h = harness(Tab::Debugger, Vec::new());
+        h.state_mut().said = strips::Note {
+            text: "Screenshot saved".into(),
+            colour: None,
+            file: Some("/x/y.png".into()),
+        };
+        h.run();
+        h.get_by_label("Typing goes to the debugger, not to the device");
+        click(&mut h, strips::show_file_text());
+        let want = UiEvent::ShowFile("/x/y.png".into());
+        assert!(h.state().events.contains(&want));
+        h.state_mut().tab = Tab::Keys;
+        h.run();
+        h.get_by_label("The next key you press is set, not played");
+        h.state_mut().tab = Tab::Monitors;
+        h.run();
+        h.get_by_label("Your keyboard plays the OP-XY");
     }
 
     #[test]
@@ -765,14 +955,14 @@ mod tests {
             Section {
                 title: "Registers".into(),
                 rows: vec![Row::Cells(vec![("R0".into(), "00000001".into())])],
-                beside: false,
                 fold: Some(false),
+                ..Section::default()
             },
             Section {
                 title: "Code".into(),
                 rows: vec![Row::Asm(" >".into(), "11a00000".into(), "nop;".into(), 0)],
-                beside: false,
                 fold: Some(true),
+                ..Section::default()
             },
         ];
         let mut h = harness(Tab::Debugger, secs);
@@ -799,8 +989,8 @@ mod tests {
         let secs = vec![Section {
             title: "Registers".into(),
             rows: Vec::new(),
-            beside: false,
             fold: Some(false),
+            ..Section::default()
         }];
         let mut h = harness(Tab::Debugger, secs);
         h.run();
@@ -870,55 +1060,52 @@ mod tests {
             ],
         });
         h.run();
-        // the user's own place first, saying why it is empty; the unit's beside it
+        // the user's own place first, saying why it is empty; the device's beside it
         assert!(h.query_by_label("Your files is not ready yet").is_some());
-        h.get_by_label("System files").click();
+        let place = h.get_all_by_label("System files").next();
+        place.expect("the other place").click();
         h.run();
         assert!(h.query_by_label("content").is_some());
-        h.get_by_label("Restart unit").click();
-        h.run();
-        assert_eq!(
-            h.state().events.last(),
-            Some(&UiEvent::Storage(
-                super::super::storage::StorageEvent::Restart
-            ))
-        );
+        // that it waits for a restart is said under the device
+        h.get_by_label("Storage changed");
+        click(&mut h, "Restart the device");
+        let want = UiEvent::Hotkey(Hotkey::Restart, false);
+        assert_eq!(h.state().events.last(), Some(&want));
     }
 
-    /// Showing the Storage tab leaves the side panel, and so the display column, the width they
-    /// had: its rows were wider than the panel, which grows to its content, so each frame
-    /// widened it until the display was pushed out of the window.
+    /// The device's part and the panel's keep their places from frame to frame, the panel under
+    /// the tabs.
     #[test]
-    fn the_panel_is_under_the_face_and_stays_there() {
-        // 1200 x 800 points at density 1, narrower than the face at 1:2 (1200): it fits the
-        // harness's 1184 points, 1184 x 431
+    fn the_panel_is_under_the_device_and_stays_there() {
         let mut h = harness(Tab::Monitors, Vec::new());
         let mut seen = Vec::new();
         for _ in 0..30 {
             h.step();
             seen.push((h.state().column, h.state().column_h));
         }
-        // the harness's own margin aside, the window's width, the face's height, every frame
-        for (w, ch) in &seen {
-            assert!(
-                *w > 1150.0 && (w - seen[0].0).abs() < 0.5,
-                "the column's width: {w}"
-            );
-            assert!(
-                (ch - 431.0).abs() < 0.5,
-                "the column is the face's height: {ch}"
-            );
-        }
-        assert!(h.query_by_label("Monitors").is_some(), "the tabs, under it");
+        // the test window keeps 8 points free all round
+        let w = 1200.0 - 16.0;
+        assert_eq!(seen[0].0, w, "all the window's width");
+        let (w, face) = (w - 2.0 * crate::ui::STAGE_MARGIN as f32, seen[0].1);
+        assert!(
+            face > w * 0.3 && face < 600.0,
+            "{face}: the device's height"
+        );
+        assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+        let tab = h.get_by_label("Monitors").rect();
+        assert!(tab.top() >= toolbar::HEIGHT + face);
+        assert!(h.get_by_label("made up").rect().top() > tab.bottom());
     }
 
-    /// The notice takes its strip from the side panel, not from the face, and says what a click
+    /// The notice takes its strip from the panel, not from the face, and says what a click
     /// asks for; its buttons fit a narrow window.
     #[test]
     fn the_notice_of_a_release_is_a_strip_under_the_face() {
         use crate::gui::update::UpdateEvent;
         use crate::update::{Found, Notice, Version};
         let mut h = harness(Tab::Monitors, Vec::new());
+        // as high as the window opens
+        h.set_size(egui::vec2(1200.0, 893.0));
         h.run();
         let before = h.state().column_h;
         assert!(h.query_by_label_contains("is available").is_none());
@@ -927,7 +1114,8 @@ mod tests {
         h.run();
         let text = h.get_by_label("emu-xy 9.8.7 is available").rect();
         assert!((h.state().column_h - before).abs() < 0.5, "the face stays");
-        assert!(text.top() >= before, "{text:?}: over the face");
+        let under = toolbar::HEIGHT + before;
+        assert!(text.top() >= under, "{text:?}: over the face");
         assert!(text.bottom() <= h.get_by_label("Monitors").rect().top());
         // no package for this computer: the page
         assert!(h.query_by_label_contains("Download").is_none());
@@ -1024,7 +1212,7 @@ mod tests {
         h.get_by_label("View").click();
         h.run();
         // the zoom items, checked as the zoom is, and the audio view's
-        assert!(h.query_by_label_contains("Display 2x").is_some());
+        assert!(h.query_by_label_contains("Large display 2x").is_some());
         assert!(h.query_by_label_contains("Audio spectrum").is_some());
         h.get_by_label("View").click();
         h.run();
@@ -1033,36 +1221,38 @@ mod tests {
         for m in ["Emulator", "File", "View", "Tools", "Help"] {
             assert!(h.query_by_label(m).is_none(), "{m}");
         }
-        // the panel is still there
+        // the rest of the toolbar is still there
         assert!(h.query_by_label("Restart").is_some());
     }
 
+    /// The TX-6's panel is beside it, at the right, and as high as it with its tabs.
     #[test]
-    fn the_status_bars_figures_keep_their_slots() {
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::gui::fonts());
-        crate::gui::style(&ctx, 1);
-        let mut widths = Vec::new();
-        for (t, sp) in [
-            ("0.000 s", "-"),
-            ("9.999 s", "0.95x"),
-            ("12345.678 s", "1.00x"),
-            ("111.111 s", "12.34x"),
-        ] {
-            let mut got = (0.0, 0.0, 0.0);
-            ctx.run_ui(Default::default(), |ui| {
-                let font = values(11.5);
-                ui.horizontal(|ui| {
-                    let a = slot(ui, t, TIME_SLOT, &font, Color32::WHITE).rect;
-                    let b = slot(ui, sp, SPEED_SLOT, &font, Color32::WHITE).rect;
-                    let next = ui.label("message").rect;
-                    got = (a.width(), b.width(), next.left());
-                });
-            })
-            .textures_delta
-            .clear();
-            widths.push(got);
-        }
-        assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+    fn the_parts_for_a_device_that_is_taller_than_wide() {
+        let all = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut a = Asked {
+            s: 1.0,
+            message: 44.0,
+            tabs: true,
+            panel: true,
+            beside: true,
+        };
+        let z = zones(all, &a, &|_, h| h);
+        assert_eq!(z.panel.width(), BESIDE_W);
+        assert_eq!((z.panel.top(), z.panel.bottom()), (44.0, 700.0 - 26.0));
+        assert_eq!((z.stage.right(), z.tabs.right()), (560.0, 560.0));
+        assert_eq!(z.stage.bottom(), z.message.top());
+        assert_eq!(z.message.bottom(), z.tabs.top());
+        assert_eq!(z.tabs.bottom(), z.foot.top());
+        a.panel = false;
+        let z = zones(all, &a, &|_, h| h);
+        assert_eq!(z.stage.right(), 1000.0);
+        // under the device it has what the device leaves
+        (a.panel, a.beside) = (true, false);
+        let z = zones(all, &a, &|_, _| 300.0);
+        assert_eq!(
+            (z.stage.height(), z.panel.top()),
+            (300.0, 44.0 + 300.0 + 84.0)
+        );
+        assert_eq!((z.panel.width(), z.panel.bottom()), (1000.0, 674.0));
     }
 }

@@ -1,7 +1,7 @@
 //! The window's settings: `settings.txt` beside the key editor's `keymap.txt`
 //! (`crate::keymap::user_map_path`: `$EMU_XY_CONFIG_DIR`, else the per-user configuration
 //! directory), `name = value` lines, `#` comments, text in quotes. [`FILE_KEYS`] lists the
-//! names; the Settings tab (`crate::gui::settings`), the menus and the hotkeys all change them
+//! names; the Settings window (`crate::gui::settings`), the menus and the hotkeys all change them
 //! through one [`Prefs`]. A missing file or line leaves a setting at its default; a name it does
 //! not know or a value it cannot read does too, and says so ([`Settings::parse`]). (The older
 //! `display_zoom` line, from when the display under the face was always shown, is ignored, so
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use tx6_face::Finish;
 
+use crate::theme::Theme;
 use crate::ui::DisplayZoom;
 use crate::view::Orientation;
 
@@ -55,7 +56,7 @@ pub enum MidiIn {
     Named(String),
 }
 
-/// The Settings tab's categories.
+/// The Settings window's categories.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Category {
     #[default]
@@ -80,7 +81,7 @@ impl Category {
     /// As the page names it.
     pub fn title(self) -> &'static str {
         match self {
-            Category::Setup => "Setup",
+            Category::Setup => "Devices",
             Category::Display => "Display",
             Category::Audio => "Audio and MIDI",
             Category::Keys => "Keys",
@@ -105,6 +106,7 @@ impl Category {
 /// The settings, with their defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub theme: Theme,
     pub audio_view: AudioView,
     /// The display under the face; `None`: not set (the default, off).
     pub display_zoom: Option<DisplayZoom>,
@@ -130,13 +132,14 @@ pub struct Settings {
     pub update_check: bool,
     /// Which of the TX-6's two finishes is drawn.
     pub tx6_finish: Finish,
-    /// The Settings tab's category last viewed.
+    /// The Settings window's category last viewed.
     pub category: Category,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            theme: Theme::default(),
             audio_view: AudioView::default(),
             display_zoom: None,
             orientation: Orientation::default(),
@@ -163,8 +166,9 @@ pub const MAX_TEXT_SIZE: u32 = 4;
 pub const MAX_AUDIO_DELAY_MS: u64 = 2000;
 
 /// The names of the settings file, in its order.
-pub const FILE_KEYS: [&str; 17] = [
+pub const FILE_KEYS: [&str; 18] = [
     "audio_view",
+    "theme",
     "display_under",
     "display_direction",
     "swap_red_blue",
@@ -187,6 +191,7 @@ pub const FILE_KEYS: [&str; 17] = [
 /// command-line option gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
+    Theme(Theme),
     AudioView(AudioView),
     DisplayUnder(DisplayZoom),
     Direction(Orientation),
@@ -209,6 +214,7 @@ pub enum Change {
 /// A setting, without its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    Theme,
     AudioView,
     DisplayUnder,
     Direction,
@@ -232,6 +238,7 @@ impl Change {
     /// The setting it is of.
     pub fn key(&self) -> Key {
         match self {
+            Change::Theme(_) => Key::Theme,
             Change::AudioView(_) => Key::AudioView,
             Change::DisplayUnder(_) => Key::DisplayUnder,
             Change::Direction(_) => Key::Direction,
@@ -275,6 +282,7 @@ impl Settings {
     /// Set what `c` says.
     pub fn apply(&mut self, c: &Change) {
         match c.clone() {
+            Change::Theme(t) => self.theme = t,
             Change::AudioView(v) => self.audio_view = v,
             Change::DisplayUnder(z) => self.display_zoom = Some(z),
             Change::Direction(o) => self.orientation = o,
@@ -337,6 +345,12 @@ impl Settings {
                 "spectrum" => AudioView::Spectrum,
                 _ => return Err("waveform or spectrum"),
             }),
+            "theme" => Change::Theme(
+                Theme::ALL
+                    .into_iter()
+                    .find(|t| t.name() == v)
+                    .ok_or("system, light or dark")?,
+            ),
             "display_under" => {
                 Change::DisplayUnder(DisplayZoom::parse(v).ok_or("off, 1, 1.5 or 2")?)
             }
@@ -384,7 +398,7 @@ impl Settings {
                 Category::ALL
                     .into_iter()
                     .find(|c| c.name() == v)
-                    .ok_or("a page of the Settings tab")?,
+                    .ok_or("a page of the Settings window")?,
             ),
             "display_zoom" => return Ok(true),
             _ => return Ok(false),
@@ -403,6 +417,7 @@ impl Settings {
         let folder = |p: &Option<PathBuf>| p.as_ref().and_then(|p| quoted(p.display().to_string()));
         let values: [Option<String>; FILE_KEYS.len()] = [
             Some(self.audio_view.name().into()),
+            (self.theme != d.theme).then(|| self.theme.name().into()),
             self.display_zoom
                 .map(|z| z.name().trim_end_matches('x').into()),
             (self.orientation != d.orientation).then(|| "panel".into()),
@@ -640,6 +655,7 @@ mod tests {
         let dir = std::env::temp_dir().join("My #1 shots");
         vec![
             Change::AudioView(AudioView::Spectrum),
+            Change::Theme(Theme::Light),
             Change::DisplayUnder(DisplayZoom::X1_5),
             Change::Direction(Orientation::Panel),
             Change::SwapRb(true),
@@ -730,6 +746,7 @@ mod tests {
     fn a_bad_value_falls_back_to_the_default_and_says_so() {
         for (line, says) in [
             ("audio_view = sideways", "waveform or spectrum"),
+            ("theme = blue", "system, light or dark"),
             ("display_under = 7", "off, 1, 1.5 or 2"),
             ("display_direction = up", "landscape or panel"),
             ("swap_red_blue = maybe", "on or off"),

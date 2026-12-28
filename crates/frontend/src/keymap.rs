@@ -742,6 +742,27 @@ pub fn host_label(name: &str) -> String {
     short.to_ascii_uppercase()
 }
 
+/// A minifb key's name in full, for a list: `Space`, `Left`, `Keypad 1`, punctuation its
+/// character.
+pub fn host_title(name: &str) -> String {
+    let long = match name {
+        "Enter" | "Space" | "Backspace" | "Left" | "Right" | "Up" | "Down" | "Insert"
+        | "Delete" | "Escape" => name,
+        "LeftShift" | "RightShift" => "Shift",
+        "LeftCtrl" | "RightCtrl" => "Ctrl",
+        "LeftAlt" | "RightAlt" => "Alt",
+        "PageUp" => "Page Up",
+        "PageDown" => "Page Down",
+        "CapsLock" => "Caps Lock",
+        "Home" | "End" | "Tab" | "Pause" | "Menu" => name,
+        n => match n.strip_prefix("NumPad") {
+            Some(k) => return format!("Keypad {k}"),
+            None => return host_label(n),
+        },
+    };
+    long.to_string()
+}
+
 impl KeyMap {
     /// The host keys (as [`host_label`]s, without repeats) that hold the unit's key `key`.
     pub fn key_labels(&self, key: u8) -> Vec<String> {
@@ -873,6 +894,77 @@ impl Bind {
             Bind::Volume { up } => format!("VOL{}", sign(up)),
             Bind::Fader { track, up } => format!("FADER {}{}", track + 1, sign(up)),
         }
+    }
+}
+
+impl Bind {
+    /// [`Bind::label`] in full, for a list: `Play`, `Track 1`, `Encoder 2, right`.
+    pub fn title(self, model: Model) -> String {
+        let way = |up: bool| if up { "right" } else { "left" };
+        let move_ = |up: bool| if up { "up" } else { "down" };
+        let encoder = |n: u8| match model {
+            Model::Tx6 => "Encoder".to_string(),
+            _ => format!("Encoder {n}"),
+        };
+        let k = match self {
+            Bind::Key(k) => k,
+            Bind::Encoder { index, up } => return format!("{}, {}", encoder(index), way(up)),
+            Bind::Volume { up } => return format!("Volume {}", move_(up)),
+            Bind::Fader { track, up } => return format!("Fader {} {}", track + 1, move_(up)),
+        };
+        let all = keys(model);
+        if (all.encoders..all.encoders + all.encoder_count).contains(&k) {
+            return format!("{}, press", encoder(k - all.encoders + 1));
+        }
+        let label = self.label(model);
+        if all.notes.contains(&k) {
+            return label;
+        }
+        let long = match label.as_str() {
+            "HELP" => "Help",
+            "TMPO" => "Tempo",
+            "SYN" => "Synth",
+            "DRUM" => "Drum",
+            "TAPE" => "Tape",
+            "MIX" => "Mix",
+            "SEQ" => "Sequencer",
+            "MIC" => "Microphone",
+            "BAR" => "Bar",
+            "COM" => "Com",
+            "LIFT" => "Lift",
+            "DROP" => "Drop",
+            "SPLT" => "Split",
+            "REC" => "Record",
+            "PLAY" => "Play",
+            "STOP" => "Stop",
+            "<" if model == Model::OpXy => "Minus",
+            ">" if model == Model::OpXy => "Plus",
+            "<" => "Left",
+            ">" => "Right",
+            "SHFT" => "Shift",
+            "AUX" => "Aux",
+            "CUE" => "Cue",
+            "MAIN" => "Main plug",
+            "PWR" => "Power switch",
+            l => {
+                let numbered = |p: &str| {
+                    let n = l.strip_prefix(p)?.trim();
+                    n.parse::<u8>().ok()
+                };
+                return match (
+                    numbered(""),
+                    numbered("TRACK"),
+                    numbered("T"),
+                    numbered("S"),
+                ) {
+                    (Some(n), ..) if model == Model::OpXy => format!("Step {n}"),
+                    (Some(n), ..) | (_, _, _, Some(n)) => format!("Sound {n}"),
+                    (_, Some(n), ..) | (_, _, Some(n), _) => format!("Track {n}"),
+                    _ => l.to_string(),
+                };
+            }
+        };
+        long.to_string()
     }
 }
 

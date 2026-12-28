@@ -19,6 +19,11 @@ mod nothing;
 pub use firmware::{Firmware, FLASH_SIZE, NORDIC_FLASH_SIZE};
 pub use machine::{Config, Hands, Load, Machine, Shown, OUTS};
 
+/// Whether the machine runs on this computer: where it is not built, [`Machine::open`] is an error.
+pub const fn runs_here() -> bool {
+    cfg!(machine)
+}
+
 /// The machine's clock: the Blackfin's core.
 pub const HZ: u64 = 400_000_000;
 /// Frames of sound a second, in and out.

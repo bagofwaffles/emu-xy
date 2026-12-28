@@ -34,6 +34,9 @@ const REPLUG: u64 = ms(400);
 const PIECE: u64 = ms(4);
 /// How often what the unit keeps is looked at.
 const KEEP: u64 = ms(2000);
+/// How long its display has been dark when it counts as off, and the longest it is waited for.
+const DARK: u64 = ms(500);
+const SWITCH_OFF: u64 = ms(2000);
 /// The most sound kept when nobody listens, frames.
 const SOUND_CAP: usize = RATE as usize;
 
@@ -264,6 +267,39 @@ impl Tx6Platform {
         self.heard.drain(..old);
     }
 
+    /// Its power switch goes to off, as a person would before leaving it: only then does the
+    /// firmware write its settings down. The unit runs until its display has been dark for a
+    /// while (the write comes in the first quarter of a second, the supply goes in half of one).
+    fn switch_off(&mut self) {
+        // a supply in the socket would keep it on, to charge
+        match self.socket {
+            Socket::Empty => {}
+            Socket::Charger => self.unit.charger(false),
+            Socket::Computer => self.unit.computer(false),
+        }
+        self.unit.power_switch(false);
+        let from = self.unit.cycles();
+        let mut lit = from;
+        while self.unit.cycles() < lit + DARK && self.unit.cycles() < from + SWITCH_OFF {
+            if !self.unit.run(PIECE) {
+                break;
+            }
+            if self.unit.look().display_on {
+                lit = self.unit.cycles();
+            }
+        }
+        // nobody hears that
+        self.listen();
+        self.heard.clear();
+        // and as they were, for a restart
+        match self.socket {
+            Socket::Empty => {}
+            Socket::Charger => self.unit.charger(true),
+            Socket::Computer => self.unit.computer(true),
+        }
+        self.unit.power_switch(true);
+    }
+
     fn keep(&mut self, wait: bool) -> Result<(), String> {
         let placed = Placed::of(&self.unit.look(), self.listen);
         let Some(k) = &mut self.keeper else {
@@ -303,7 +339,9 @@ impl Platform for Tx6Platform {
             let left = self.until - self.unit.cycles();
             if !self.unit.run(left.min(PIECE)) {
                 let why = self.unit.halted().unwrap_or_default();
-                return Err(PlatformError::Failed(format!("the unit has halted: {why}")));
+                return Err(PlatformError::Failed(format!(
+                    "the device has halted: {why}"
+                )));
             }
         }
         self.listen();
@@ -393,6 +431,9 @@ impl Platform for Tx6Platform {
         for i in 0..self.down.len() {
             self.unit.button(i, false);
         }
+        if self.switch {
+            self.switch_off();
+        }
         if start == Start::Bootloader {
             self.unit.button(usize::from(CUE), true);
             let at = self.unit.cycles() + HOLD_FOR_UPDATE;
@@ -422,7 +463,11 @@ impl Platform for Tx6Platform {
         }
     }
 
+    /// Also when it is paused: the firmware has its settings nowhere else.
     fn leave(&mut self, _running: bool) -> Option<String> {
+        if self.switch && self.keeper.is_some() {
+            self.switch_off();
+        }
         self.keep(true).err()
     }
 
@@ -615,6 +660,31 @@ mod tests {
         assert_eq!(p.leave(true), None);
         let s = state(&new());
         assert_eq!((s.look.fader[5], s.listen), (12, Listen::Aux));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn it_is_switched_off_before_it_is_left_and_on_again_for_a_restart() {
+        let dir = std::env::temp_dir().join(format!("emu-xy-tx6-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let u = Seen(Rc::new(RefCell::new(FakeUnit::new())));
+        let mut p = Tx6Platform::new(Box::new(u.clone()), "TX-6", Some(&dir));
+        ctl(&mut p, SOCKET, Socket::Charger as i16);
+        p.step(1500 * MS).unwrap();
+        let ran = |p: &mut Tx6Platform| {
+            let from = at(&u).cycles();
+            assert_eq!(p.leave(true), None);
+            at(&u).cycles() - from
+        };
+        // the fake is dark at once
+        assert!((DARK..DARK + 2 * PIECE).contains(&ran(&mut p)));
+        assert!(at(&u).look().power && at(&u).charging, "as they were");
+        let from = at(&u).cycles();
+        p.restart(Start::Restart).unwrap().unwrap();
+        assert!(at(&u).cycles() >= from + DARK && at(&u).look().power);
+        key(&mut p, POWER, true);
+        assert_eq!(ran(&mut p), 0, "it is off already");
+        assert!(!at(&u).look().power);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

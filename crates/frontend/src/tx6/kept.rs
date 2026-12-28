@@ -81,7 +81,12 @@ fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     let new = path.with_extension("new");
     std::fs::write(&new, data)
         .and_then(|()| std::fs::rename(&new, path))
-        .map_err(|e| format!("the unit's memory cannot be kept: {}: {e}", path.display()))
+        .map_err(|e| {
+            format!(
+                "the device's memory cannot be kept: {}: {e}",
+                path.display()
+            )
+        })
 }
 
 /// Writes a unit's memories down.
@@ -144,7 +149,7 @@ impl Keeper {
         match self.writing.take().map(JoinHandle::join) {
             None => Ok(()),
             Some(Ok(r)) => r,
-            Some(Err(_)) => Err("the unit's memory cannot be kept".into()),
+            Some(Err(_)) => Err("the device's memory cannot be kept".into()),
         }
     }
 }

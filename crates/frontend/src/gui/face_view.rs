@@ -17,7 +17,7 @@
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, TextureHandle};
 
 use crate::face::{self, Canvas, FaceState};
-use crate::ui::{self, Layout};
+use crate::ui::Layout;
 use crate::view::{blit_resized, UI_H, UI_W};
 
 /// Everything the face's picture depends on besides the layout.
@@ -60,6 +60,29 @@ pub fn image(w: u32, h: u32, px: &[u32]) -> ColorImage {
     )
 }
 
+/// The face's picture without what is round the device ([`face::BACKDROP`]), so that the shadow
+/// it throws shows there.
+pub fn cut_out(w: u32, h: u32, px: &[u32]) -> ColorImage {
+    let mut img = image(w, h, px);
+    for (c, p) in img.pixels.iter_mut().zip(px) {
+        if *p == face::BACKDROP {
+            *c = Color32::TRANSPARENT;
+        }
+    }
+    img
+}
+
+/// The shadow of a device whose body is `body`, its corners `radius` points round.
+pub fn shadow(p: &egui::Painter, body: Rect, radius: f32) {
+    let s = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(72),
+    };
+    p.add(s.as_shape(body, CornerRadius::same(radius as u8)));
+}
+
 /// The column's textures and what they were made from.
 #[derive(Default)]
 pub struct FaceView {
@@ -97,7 +120,11 @@ impl FaceView {
             if w > 0 && h > 0 {
                 face::draw(&mut Canvas { buf: &mut px, w, h }, 0, 0, l.k, c.face);
             }
-            let img = image(w.max(1), h.max(1), if w > 0 && h > 0 { &px } else { &[0] });
+            let img = if px.is_empty() {
+                image(1, 1, &[0])
+            } else {
+                cut_out(w, h, &px)
+            };
             self.upload_face(ctx, key, img);
             self.face_px = px;
         }
@@ -164,6 +191,13 @@ impl FaceView {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         if let Some((_, t)) = &self.face {
             let r = at(l.face_at.0, l.face_at.1, l.face_wh.0, l.face_wh.1);
+            let k = r.width() / face::VIEW_W;
+            let ((x0, y0, x1, y1), radius) = face::BODY;
+            let body = Rect::from_min_max(
+                r.min + egui::vec2(x0, y0) * k,
+                r.min + egui::vec2(x1, y1) * k,
+            );
+            shadow(p, body, radius * k);
             p.image(t.id(), r, uv, Color32::WHITE);
         }
         if let Some((_, t)) = &self.glass {
@@ -173,7 +207,7 @@ impl FaceView {
         let (dx, dy, dw, dh) = l.display;
         if dw > 0 && dh > 0 {
             // the dark glass, 2 points a side
-            let b = 2 * l.ui.min(ui::DISPLAY_GAP / 2);
+            let b = (2.0 * l.ui).round() as u32;
             p.rect_filled(
                 at(
                     dx.saturating_sub(b),
@@ -182,7 +216,7 @@ impl FaceView {
                     dh + 2 * b,
                 ),
                 CornerRadius::ZERO,
-                crate::gui::rgb(ui::palette::GLASS_BG),
+                Color32::from_rgb(5, 5, 6),
             );
             if let Some((_, t)) = &self.display {
                 p.image(t.id(), at(dx, dy, dw, dh), uv, Color32::WHITE);

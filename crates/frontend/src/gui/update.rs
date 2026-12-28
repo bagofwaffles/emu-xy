@@ -1,14 +1,14 @@
-//! The notice of a newer release (`docs/frontend.md`, "Updates"): a strip under the unit, over
-//! the side panel's tabs, so that it covers nothing. It says what there is
-//! ([`crate::update::Notice`]) and what a click asks for ([`UpdateEvent`]).
+//! The notice of a newer release (`docs/frontend.md`, "Updates"), in the message strip under the
+//! device: what there is ([`crate::update::Notice`]), and what a click asks for
+//! ([`UpdateEvent`]).
 
 use std::path::Path;
 
-use eframe::egui::{self, RichText, Ui, UiBuilder};
+use eframe::egui::{Label, RichText, Ui};
 
+use super::controls::{progress, Look, Push};
 use super::panel::Metric;
-use super::settings::{button, focusable, row, selected, words, BAR};
-use super::{rgb, values};
+use super::rgb;
 use crate::bootsrc::Line;
 use crate::ui::palette as pal;
 use crate::update::{Found, Notice, Report};
@@ -35,19 +35,24 @@ pub struct NoticeView {
     pub home: Option<std::path::PathBuf>,
 }
 
-/// What the notice says: its first line and the one under it.
-fn says(n: &Notice, home: Option<&Path>) -> (String, Line) {
+/// What there is, in a few words.
+pub fn title(n: &Notice) -> String {
     match n {
-        Notice::None => (String::new(), Line::default()),
-        Notice::Found(f) => (
-            format!("emu-xy {} is available", f.version),
-            Line::ok(format!("You have {}", host::VERSION)),
-        ),
-        Notice::Downloading { found, got, total } => (
-            format!("Downloading emu-xy {}", found.version),
-            Line::ok(amount(*got, *total)),
-        ),
-        Notice::Ready { found, file, had } => {
+        Notice::None => String::new(),
+        Notice::Found(f) => format!("emu-xy {} is available", f.version),
+        Notice::Downloading { found, .. } => format!("Downloading emu-xy {}", found.version),
+        Notice::Ready { found, .. } => format!("emu-xy {} is downloaded", found.version),
+        Notice::Failed { found, .. } => format!("emu-xy {} was not downloaded", found.version),
+    }
+}
+
+/// The rest of it.
+fn more(n: &Notice, home: Option<&Path>) -> Line {
+    match n {
+        Notice::None => Line::default(),
+        Notice::Found(_) => Line::ok(format!("You have {}", host::VERSION)),
+        Notice::Downloading { got, total, .. } => Line::ok(amount(*got, *total)),
+        Notice::Ready { file, had, .. } => {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             let dir = file.parent().unwrap_or(file);
             let dir = crate::settings::short_path(dir, home);
@@ -57,17 +62,11 @@ fn says(n: &Notice, home: Option<&Path>) -> (String, Line) {
             } else {
                 "open the zip and replace the app"
             };
-            (
-                format!("emu-xy {} is downloaded", found.version),
-                Line::ok(format!(
-                    "To install it, quit emu-xy, {install}. {name} {was} in {dir}"
-                )),
-            )
+            Line::ok(format!(
+                "To install it, quit emu-xy, {install}. {name} {was} in {dir}"
+            ))
         }
-        Notice::Failed { found, why } => (
-            format!("emu-xy {} was not downloaded", found.version),
-            Line::bad(why.clone()),
-        ),
+        Notice::Failed { why, .. } => Line::bad(why.clone()),
     }
 }
 
@@ -80,7 +79,7 @@ fn amount(got: u64, total: Option<u64>) -> String {
     }
 }
 
-/// What the Settings tab says of the check.
+/// What the Settings window says of the check.
 pub fn report_line(r: &Report) -> Line {
     match r {
         Report::None => Line::ok("Not checked since this window opened"),
@@ -94,109 +93,66 @@ pub fn report_line(r: &Report) -> Line {
     }
 }
 
-/// The button that is the one to press, lit.
-fn main_button(ui: &mut Ui, text: &str, label: &str) -> bool {
-    let r = ui.add(egui::Button::new(text).fill(selected(ui)));
-    focusable(ui, &r, label, None);
-    r.clicked()
+fn press(ui: &mut Ui, text: &str, label: &str, look: Look) -> bool {
+    ui.add(Push::new(text).named(label).look(look)).clicked()
 }
 
-fn buttons(ui: &mut Ui, n: &Notice, out: &mut Vec<UpdateEvent>) {
+/// Draw the notice after its [`title`], one part after the other: the button to press first,
+/// then what there is to know, then what else can be done.
+pub fn show(ui: &mut Ui, v: &NoticeView, out: &mut Vec<UpdateEvent>) {
     let get = |ui: &mut Ui, f: &Found, text: &str, out: &mut Vec<UpdateEvent>| {
         // without a package for this computer the page is all there is
         if f.can_download() {
-            if main_button(ui, text, &format!("{text} emu-xy {}", f.version)) {
+            let label = format!("{text} emu-xy {}", f.version);
+            if press(ui, text, &label, Look::Main) {
                 out.push(UpdateEvent::Download);
             }
-            if button(ui, "What's new", "What's new", true) {
-                out.push(UpdateEvent::WhatsNew);
-            }
-        } else if main_button(ui, "Release page", "Release page") {
+        } else if press(ui, "Release page", "Release page", Look::Main) {
             out.push(UpdateEvent::WhatsNew);
         }
     };
-    match n {
-        Notice::None => return,
+    let news = |ui: &mut Ui, f: &Found, out: &mut Vec<UpdateEvent>| {
+        if f.can_download() && press(ui, "What's new", "What's new", Look::Quiet) {
+            out.push(UpdateEvent::WhatsNew);
+        }
+    };
+    let line = more(&v.notice, v.home.as_deref());
+    let say = |ui: &mut Ui| {
+        let c = if line.bad { pal::RED } else { pal::DIM };
+        ui.add(Label::new(RichText::new(&line.text).color(rgb(c))).wrap());
+    };
+    match &v.notice {
+        Notice::None => {}
         Notice::Found(f) => {
             get(ui, f, "Download", out);
-            if button(ui, "Skip this version", "Skip this version", true) {
+            say(ui);
+            news(ui, f, out);
+            if press(ui, "Skip this version", "Skip this version", Look::Quiet) {
                 out.push(UpdateEvent::Skip);
             }
         }
-        Notice::Failed { found, .. } => get(ui, found, "Try again", out),
+        Notice::Failed { found, .. } => {
+            get(ui, found, "Try again", out);
+            say(ui);
+            news(ui, found, out);
+        }
         Notice::Downloading { got, total, .. } => {
-            let part = total.map_or(0.0, |t| *got as f32 / t.max(1) as f32);
-            let bar = egui::ProgressBar::new(part)
-                .desired_width(160.0 * Metric::of(ui).s)
-                .corner_radius(super::RADIUS)
-                .fill(rgb(pal::ACCENT));
-            let bar = match total {
-                Some(_) => {
-                    let t = format!("{} %", (part * 100.0).min(100.0) as u32);
-                    let size = egui::TextStyle::Small.resolve(ui.style()).size;
-                    bar.text(RichText::new(t).font(values(size)).color(rgb(pal::WHITE)))
-                }
-                None => bar,
-            };
-            ui.add(bar);
-            if button(ui, "Cancel", "Cancel the download", true) {
+            let part = total.map(|t| *got as f32 / t.max(1) as f32);
+            let label = part.map_or("Downloading".into(), |p| {
+                format!("{} %", (p * 100.0).min(100.0) as u32)
+            });
+            progress(ui, 170.0 * Metric::of(ui).s, part, &label);
+            say(ui);
+            if press(ui, "Cancel", "Cancel the download", Look::Quiet) {
                 out.push(UpdateEvent::Cancel);
             }
-            return;
         }
         Notice::Ready { .. } => {
-            let t = if cfg!(windows) {
-                "Show in Explorer"
-            } else {
-                "Show in Finder"
-            };
-            if main_button(ui, t, t) {
+            let t = super::strips::show_file_text();
+            if press(ui, t, t, Look::Main) {
                 out.push(UpdateEvent::Show);
             }
+            say(ui);
         }
     }
-    if button(ui, "Close", "Close the update notice", true) {
-        out.push(UpdateEvent::Close);
-    }
-}
-
-/// The strip's height, as last drawn: what the window keeps free for it.
-pub fn height(ui: &Ui, v: &NoticeView) -> f32 {
-    if v.notice == Notice::None {
-        return 0.0;
-    }
-    let s = Metric::of(ui).s;
-    ui.data(|d| d.get_temp::<f32>(height_id()))
-        .unwrap_or(38.0 * s)
-}
-
-fn height_id() -> egui::Id {
-    egui::Id::unique("update notice height")
-}
-
-/// Draw the strip in all of `ui`, a panel [`height`] high.
-pub fn show(ui: &mut Ui, v: &NoticeView, out: &mut Vec<UpdateEvent>) {
-    let s = Metric::of(ui).s;
-    let all = ui.max_rect();
-    ui.painter()
-        .rect_filled(all, egui::CornerRadius::ZERO, rgb(pal::TITLE_BG));
-    let inner = all.shrink2(egui::vec2(8.0 * s, 0.0));
-    let mut u = ui.new_child(UiBuilder::new().max_rect(inner));
-    let (name, line) = says(&v.notice, v.home.as_deref());
-    row(
-        &mut u,
-        BAR,
-        None,
-        |ui| words(ui, &name, &line),
-        |ui| buttons(ui, &v.notice, out),
-    );
-    // the panel's own line takes some of the height it is given
-    let given = height(ui, v);
-    let wanted = u.min_rect().height() + given - all.height();
-    if (wanted - given).abs() > 0.5 {
-        ui.data_mut(|d| d.insert_temp(height_id(), wanted));
-        ui.ctx().request_discard("the update notice's height");
-        ui.ctx().request_repaint();
-    }
-    ui.advance_cursor_after_rect(all);
 }

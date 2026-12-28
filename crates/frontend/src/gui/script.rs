@@ -1,15 +1,16 @@
 //! `--ui-script FILE`: the window driven by a script (`docs/frontend.md`, "Scripted runs"). The
-//! input goes where the computer's own goes, to this window only: the pointer, the keys and the
+//! input goes where the computer's own goes, to the emulator's windows only (the main one, or
+//! the Settings window after `window settings`): the pointer, the keys and the
 //! text as egui's raw events, the keys also as the window's own ([`RawKey`]), so what decides
 //! whether a key is the unit's or a page's is exercised, not bypassed. Widgets are found by the
 //! text they show, in the accessibility tree egui makes of each frame; the system's accessibility
 //! service has no part in it. The computer's own mouse and keyboard do nothing in the window
 //! while a script runs, and its clipboard is not touched.
 
-use super::dialog;
+use super::{dialog, settings_window};
 use crate::hostkeys::{self, RawKey};
-use eframe::egui::{self, accesskit, pos2, Event, Modifiers, PointerButton, Pos2};
-use std::collections::VecDeque;
+use eframe::egui::{self, accesskit, pos2, Event, Modifiers, PointerButton, Pos2, ViewportId};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +51,8 @@ enum Step {
     /// The next file dialog's answer (none: Cancel).
     Dialog(Vec<PathBuf>),
     Shot(String),
+    /// The lines after this one are for this window.
+    Window(ViewportId),
     /// Print every text in the window (to write scripts by).
     List,
     Quit,
@@ -231,6 +234,11 @@ fn step(text: &str, dir: &Path) -> Result<Step, String> {
             }
             Step::Shot(n)
         }
+        "window" => match word(w)?.as_str() {
+            "main" => Step::Window(ViewportId::ROOT),
+            "settings" => Step::Window(settings_window::id()),
+            n => return Err(format!("{n}: not main or settings")),
+        },
         "list" => Step::List,
         "quit" => Step::Quit,
         _ => return Err(format!("{verb}: no such command")),
@@ -419,32 +427,44 @@ fn dragged(from: Pos2, to: Pos2) -> Vec<Beat> {
     out
 }
 
-/// What the last frame showed, from egui's output.
+/// What a window's last frame showed, from egui's output.
 #[derive(Default)]
-struct Seen {
+struct Drawn {
     tree: Option<accesskit::TreeUpdate>,
     frames: u64,
+}
+
+#[derive(Default)]
+struct Seen {
+    windows: HashMap<ViewportId, Drawn>,
     /// What the window copied: a script's paste pastes it.
     copied: Option<String>,
 }
 
 /// egui's plugin that takes each frame's tree, and the window's copies before they reach the
 /// computer's clipboard.
-struct Watch(Arc<Mutex<Seen>>);
+struct Watch {
+    seen: Arc<Mutex<Seen>>,
+    /// The window being drawn.
+    window: ViewportId,
+}
 
 impl egui::Plugin for Watch {
     fn debug_name(&self) -> &'static str {
         "ui-script"
     }
 
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        self.window = ui.ctx().viewport_id();
+    }
+
     fn output_hook(&mut self, _ctx: &egui::Context, out: &mut egui::FullOutput) {
-        let Ok(mut s) = self.0.lock() else { return };
-        s.tree = out
-            .platform_output
-            .accesskit_update
-            .take()
-            .or(s.tree.take());
-        s.frames += 1;
+        let Ok(mut s) = self.seen.lock() else { return };
+        let w = s.windows.entry(self.window).or_default();
+        if let Some(t) = out.platform_output.accesskit_update.take() {
+            w.tree = Some(t);
+        }
+        w.frames += 1;
         out.platform_output.commands.retain(|c| match c {
             egui::OutputCommand::CopyText(t) => {
                 s.copied = Some(t.clone());
@@ -541,6 +561,9 @@ pub struct Script {
     lines: VecDeque<Line>,
     outcome: Outcome,
     seen: Arc<Mutex<Seen>>,
+    /// The window the script works in, and its size in points.
+    window: ViewportId,
+    size: egui::Rect,
     watching: bool,
     /// The file dialogs are the script's ([`Script::load`]).
     dialogs: bool,
@@ -590,6 +613,8 @@ impl Script {
             lines,
             outcome: Outcome::default(),
             seen: Arc::default(),
+            window: ViewportId::ROOT,
+            size: egui::Rect::NOTHING,
             watching: false,
             dialogs: false,
             fed: u64::MAX,
@@ -619,10 +644,10 @@ impl Script {
         matches!(self.shot, Shot::Wanted(_))
     }
 
-    /// The name of a window shot to take now.
-    pub fn take_shot(&mut self) -> Option<String> {
+    /// The name of a window shot to take now, and of which window.
+    pub fn take_shot(&mut self) -> Option<(String, ViewportId)> {
         match std::mem::replace(&mut self.shot, Shot::Taking) {
-            Shot::Wanted(n) => Some(n),
+            Shot::Wanted(n) => Some((n, self.window)),
             other => {
                 self.shot = other;
                 None
@@ -643,20 +668,39 @@ impl Script {
         }
         self.lines.clear();
         self.beats.clear();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 
     fn ended(&self) -> bool {
         self.outcome.lock().is_ok_and(|o| o.is_some())
     }
 
-    /// The window's next input: `raw`'s events become the script's; what is returned are the
+    /// Go to the window the line at the front names, if it does and all before it is done.
+    fn go(&mut self) {
+        let Some(Step::Window(id)) = self.lines.front().map(|l| l.step.clone()) else {
+            return;
+        };
+        if self.beats.is_empty() && Instant::now() >= self.next_at {
+            if let Some(l) = self.lines.pop_front() {
+                eprintln!("ui-script: {}: {}", l.number, l.text);
+            }
+            self.window = id;
+            (self.fed, self.settled) = (u64::MAX, 0);
+            self.unseen.clear();
+            self.drawn_at = Instant::now();
+        }
+    }
+
+    /// A window's next input: `raw`'s events become the script's; what is returned are the
     /// keys for the window's own queue. Closes the window at the script's end.
     pub fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) -> Vec<RawKey> {
         if !self.watching {
             self.watching = true;
             ctx.enable_accesskit();
-            ctx.add_plugin(Watch(self.seen.clone()));
+            ctx.add_plugin(Watch {
+                seen: self.seen.clone(),
+                window: ViewportId::ROOT,
+            });
         }
         raw.events.clear();
         raw.hovered_files.clear();
@@ -665,8 +709,22 @@ impl Script {
         if self.ended() {
             return Vec::new();
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
-        let frames = self.seen.lock().map_or(0, |s| s.frames);
+        self.go();
+        let soon = Duration::from_millis(16);
+        ctx.request_repaint_after_for(soon, self.window);
+        if raw.viewport_id != self.window {
+            // it may have closed, and the script with it
+            ctx.request_repaint_after_for(10 * soon, raw.viewport_id);
+            if self.drawn_at.elapsed() > HIDDEN {
+                self.fail(ctx, "that window is not open".into());
+            }
+            return Vec::new();
+        }
+        self.size = raw.screen_rect.unwrap_or(self.size);
+        let frames = self.seen.lock().map_or(0, |s| {
+            let w = s.windows.get(&self.window);
+            w.map_or(0, |w| w.frames)
+        });
         if frames == self.fed {
             // the window is not drawn now: eframe keeps the input for when it is
             raw.events.clone_from(&self.unseen);
@@ -719,7 +777,8 @@ impl Script {
                 eprintln!("ui-script: {}: {}", line.number, line.text);
                 Instant::now()
             });
-            match self.look(&line.step, since, ctx) {
+            match self.look(&line.step, since) {
+                Now::Done(_) if matches!(line.step, Step::Quit) => self.end(ctx, Ok(())),
                 Now::Done(beats) => {
                     self.lines.pop_front();
                     (self.since, self.last) = (None, None);
@@ -737,10 +796,11 @@ impl Script {
     }
 
     /// Whether the line can be done now, and with which input.
-    fn look(&mut self, step: &Step, since: Instant, ctx: &egui::Context) -> Now {
+    fn look(&mut self, step: &Step, since: Instant) -> Now {
         let all = {
             let s = self.seen.lock().ok();
-            let tree = s.as_ref().and_then(|s| s.tree.as_ref());
+            let w = s.as_ref().and_then(|s| s.windows.get(&self.window));
+            let tree = w.and_then(|w| w.tree.as_ref());
             tree.map(texts).unwrap_or_default()
         };
         let there = |t: &str| all.iter().any(|f| f.text.contains(t));
@@ -759,7 +819,7 @@ impl Script {
                 got if got == *n => Now::Done(Vec::new()),
                 got => Now::Failed(format!("the unit got {got}")),
             },
-            Step::Click(t, b, n) => self.at(&all, [t], ctx, |[p]| {
+            Step::Click(t, b, n) => self.at(&all, [t], |[p]| {
                 let mut out = vec![moved(p), button(p, *b, true)];
                 for _ in 1..*n {
                     // within a double click's time however slow the frames are
@@ -772,11 +832,11 @@ impl Script {
                 out.push(button(p, *b, false));
                 out
             }),
-            Step::Hover(t) => self.at(&all, [t], ctx, |[p]| vec![moved(p)]),
-            Step::Drag(a, b) => self.at(&all, [a, b], ctx, |[a, b]| dragged(a, b)),
+            Step::Hover(t) => self.at(&all, [t], |[p]| vec![moved(p)]),
+            Step::Drag(a, b) => self.at(&all, [a, b], |[a, b]| dragged(a, b)),
             Step::Scroll(t, dy) => {
                 let dy = *dy;
-                self.at(&all, [t], ctx, |[p]| {
+                self.at(&all, [t], |[p]| {
                     let wheel = Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, dy),
@@ -832,10 +892,8 @@ impl Script {
                 }
                 Now::Done(Vec::new())
             }
-            Step::Quit => {
-                self.end(ctx, Ok(()));
-                Now::Done(Vec::new())
-            }
+            // done elsewhere ([`Script::beat`], [`Script::go`])
+            Step::Quit | Step::Window(_) => Now::Done(Vec::new()),
         }
     }
 
@@ -845,11 +903,10 @@ impl Script {
         &mut self,
         all: &[Found],
         targets: [&Target; N],
-        ctx: &egui::Context,
         then: impl FnOnce([Pos2; N]) -> Vec<Beat>,
     ) -> Now {
         let mut to = [Pos2::ZERO; N];
-        let window = ctx.content_rect();
+        let window = self.size;
         for (p, t) in to.iter_mut().zip(targets) {
             *p = match t {
                 Target::At(p) => *p,
@@ -903,6 +960,8 @@ mod tests {
             dialog a.wav "/tmp/b c.wav"
             dialog cancel
             shot one
+            window settings
+            window main
             quit
         "##;
         assert_eq!(
@@ -923,6 +982,8 @@ mod tests {
                 Step::Dialog(vec!["/scripts/a.wav".into(), "/tmp/b c.wav".into()]),
                 Step::Dialog(Vec::new()),
                 Step::Shot("one".into()),
+                Step::Window(settings_window::id()),
+                Step::Window(ViewportId::ROOT),
                 Step::Quit,
             ]
         );
@@ -944,6 +1005,7 @@ mod tests {
             ("key Banana", "no such key"),
             ("dialog", "cancel"),
             ("shot ../x", "not a path"),
+            ("window help", "not main or settings"),
         ] {
             let e = steps(&format!("wait 1\n{bad}")).unwrap_err();
             assert!(e.starts_with("line 2: ") && e.contains(why), "{bad}: {e}");

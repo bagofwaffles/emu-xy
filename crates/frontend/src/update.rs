@@ -4,7 +4,7 @@
 //! release's `SHA256SUMS.txt`. Nothing is installed and nothing downloaded is run.
 //!
 //! [`Updater`] is the state, with all that waits (the network, the disk) on helper threads;
-//! `crate::gui::update` draws its [`Notice`], and the Settings tab its [`Report`]. What the
+//! `crate::gui::update` draws its [`Notice`], and the Settings window its [`Report`]. What the
 //! release says is untrusted (`cli::release`): of its text only a version ([`Version::of_tag`])
 //! gets past [`latest`], and file names and the page's address are made here from that.
 
@@ -222,13 +222,29 @@ impl Found {
         }
     }
 
+    /// One with a package for this computer, which is nowhere (tests, the `ui_shot` example).
+    pub fn sample(version: Version) -> Found {
+        let release = release::Release {
+            tag: format!("v{version}"),
+            page: None,
+            draft: false,
+            prerelease: false,
+            assets: Vec::new(),
+        };
+        let name = "emu-xy.zip".into();
+        Found {
+            version,
+            package: Some(Package { name, release }),
+        }
+    }
+
     /// There is a package for this computer.
     pub fn can_download(&self) -> bool {
         self.package.is_some()
     }
 }
 
-/// What the Settings tab says of the check.
+/// What the Settings window says of the check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Report {
     /// None since the window opened.

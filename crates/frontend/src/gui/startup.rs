@@ -1,23 +1,24 @@
-//! The start-up card (`docs/frontend.md` "Start-up status"): while the emulator does long
-//! start-up work (the translation ahead of time, a snapshot restored, the boot to the fast-start
-//! mark and its save; [`crate::runner::Startup`] in the status), a card over the middle of the
-//! column names the phase and what it is doing, with a bar (the phase's fraction where it is
-//! measurable, a sliding segment where it is not) and the time the phase has taken. It takes no
-//! input: the window stays usable under it, and it goes when the status has no phase.
+//! What the message strip says while the device starts (`docs/frontend.md` "Start-up status"): a
+//! bar for the phase the emulator is in ([`crate::runner::Startup`] in the status: the translation
+//! ahead of time, a snapshot restored, the boot to the fast-start mark and its save), filled as
+//! far as the phase is where that is known, and what it does in plain words. It goes when the
+//! status has no phase.
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{Label, RichText, Ui};
 
-use super::{rgb, values};
+use super::controls::progress;
+use super::panel::Metric;
+use super::rgb;
 use crate::runner::Startup;
 use crate::ui::palette as pal;
 
-/// The card's width at UI scale 1, points.
-const CARD_W: f32 = 380.0;
+/// The bar's width at UI scale 1, points.
+const BAR_W: f32 = 170.0;
 
-/// When the window first saw each phase, for the card's elapsed time (the window's own clock:
-/// the emulator sends the phase, not its age).
+/// When the window first saw each phase, for how long it has taken (the window's own clock: the
+/// emulator sends the phase, not its age).
 #[derive(Debug, Default)]
 pub struct PhaseClock {
     seen: Option<(String, Instant)>,
@@ -43,24 +44,33 @@ impl PhaseClock {
     }
 }
 
-/// `d` as the card shows it: `0:07`, `1:23`.
-pub fn clock(d: Duration) -> String {
-    let s = d.as_secs();
-    format!("{}:{:02}", s / 60, s % 60)
-}
-
-/// The bar's text: the percentage where the phase measures its progress.
-pub fn bar_text(s: &Startup) -> String {
-    match s.progress {
-        Some(p) => format!("{} %", (p * 100.0).floor() as u32),
-        None => "working".into(),
+/// What a phase does, for someone who wants to play.
+pub fn words(phase: &str) -> &str {
+    match phase {
+        "Building the board" => "Reading the firmware",
+        "Restoring a snapshot" => "Opening the snapshot",
+        "Restoring the fast-start snapshot" => "Opening the saved start",
+        "Translating the firmware ahead of time" => {
+            "Preparing the firmware. The next start will be faster"
+        }
+        "Booting to the fast-start mark" => "Booting the firmware. The next start will be faster",
+        "Saving the fast-start snapshot" => "Saving this start for the next time",
+        p => p,
     }
 }
 
-/// How long reading the images may take before the card says why it could be waiting.
+/// How far the phase is, for a screen reader.
+fn part_text(s: &Startup) -> String {
+    match s.progress {
+        Some(p) => format!("{} %", (p * 100.0).floor() as u32),
+        None => "Working".into(),
+    }
+}
+
+/// How long reading the images may take before the window says why it could be waiting.
 pub const SLOW_READ: Duration = Duration::from_secs(8);
 
-/// The card's note for a phase that reads the images (building the board, restoring a
+/// The note for a phase that reads the images (building the board, restoring a
 /// snapshot) and has taken `elapsed`: from [`SLOW_READ`] on, what the emulator may be waiting
 /// for. On macOS the usual cause is the system's prompt for access to a folder or volume, which
 /// blocks the read until the user answers it.
@@ -80,113 +90,27 @@ pub fn slow_note(phase: &str, elapsed: Duration) -> Option<&'static str> {
     })
 }
 
-/// A bar without a measure: a segment sliding across, with the accessibility label `text`.
-fn sliding(ui: &mut egui::Ui, w: f32, text: &str, fill: Color32) {
-    let h = ui.spacing().interact_size.y * 0.6;
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, text));
-    let p = ui.painter();
-    let cr = egui::CornerRadius::same(super::RADIUS);
-    p.rect_filled(r, cr, rgb(pal::GRAPH_BG));
-    let t = ui.input(|i| i.time) as f32;
-    let seg = w * 0.25;
-    let x = (t * 0.6).fract() * (w + seg) - seg;
-    let s = egui::Rect::from_min_max(
-        egui::pos2(r.min.x + x.max(0.0), r.min.y),
-        egui::pos2((r.min.x + x + seg).min(r.max.x), r.max.y),
-    );
-    if s.width() > 0.0 {
-        p.rect_filled(s, cr, fill);
+/// Draw the bar and the words for `s`, `elapsed` into its phase, one after the other.
+pub fn show(ui: &mut Ui, s: &Startup, elapsed: Duration) {
+    progress(ui, BAR_W * Metric::of(ui).s, s.progress, &part_text(s));
+    let mut say = |t: &str, c: u32| ui.add(Label::new(RichText::new(t).color(rgb(c))).wrap());
+    let r = say(words(&s.phase), pal::DIM);
+    let more = if s.detail.is_empty() {
+        s.phase.clone()
+    } else {
+        format!("{}: {}", s.phase, s.detail)
+    };
+    r.on_hover_text(more);
+    if let Some(n) = slow_note(&s.phase, elapsed) {
+        say(n, pal::AMBER);
     }
-    ui.ctx().request_repaint();
-}
-
-/// A card of width `w_pt` points (at UI scale 1) over the middle of `column`, its content drawn
-/// by `add`; it takes no input.
-fn card_frame(
-    ctx: &egui::Context,
-    column: egui::Rect,
-    id: &str,
-    w_pt: f32,
-    scale: f32,
-    add: impl FnOnce(&mut egui::Ui, f32),
-) {
-    if !column.is_positive() {
-        return;
-    }
-    let w = (w_pt * scale).min(column.width() - 24.0).max(160.0);
-    egui::Area::new(egui::Id::unique(id))
-        .order(egui::Order::Foreground)
-        .interactable(false)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .fixed_pos(column.center())
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(rgb(pal::PANEL_BG).gamma_multiply(0.96))
-                .stroke(egui::Stroke::new(1.0, rgb(pal::RULE)))
-                .corner_radius(egui::CornerRadius::same(super::RADIUS))
-                .inner_margin(egui::Margin::same((14.0 * scale) as i8))
-                .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 16,
-                    spread: 0,
-                    color: Color32::from_black_alpha(140),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(w);
-                    ui.spacing_mut().item_spacing.y = 6.0 * scale;
-                    add(ui, w);
-                });
-        });
-}
-
-/// Draw the card for `s` over the middle of `column`, `elapsed` into its phase, at UI scale
-/// `scale`.
-pub fn card(ctx: &egui::Context, column: egui::Rect, s: &Startup, elapsed: Duration, scale: f32) {
-    card_frame(ctx, column, "startup card", CARD_W, scale, |ui, w| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&s.phase)
-                    .heading()
-                    .strong()
-                    .color(rgb(pal::WHITE)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let size = egui::TextStyle::Body.resolve(ui.style()).size;
-                ui.label(
-                    RichText::new(clock(elapsed))
-                        .font(values(size))
-                        .color(rgb(pal::GREY)),
-                )
-                .on_hover_text("time in this phase");
-            });
-        });
-        if !s.detail.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&s.detail).color(rgb(pal::GREY))).wrap());
-        }
-        if let Some(n) = slow_note(&s.phase, elapsed) {
-            ui.add(egui::Label::new(RichText::new(n).color(rgb(pal::AMBER))).wrap());
-        }
-        let text = bar_text(s);
-        match s.progress {
-            Some(p) => {
-                ui.add(
-                    egui::ProgressBar::new(p)
-                        .desired_width(w)
-                        .corner_radius(super::RADIUS)
-                        .fill(rgb(pal::ACCENT))
-                        .text(RichText::new(text).color(rgb(pal::WHITE))),
-                );
-            }
-            None => sliding(ui, w, &text, rgb(pal::ACCENT)),
-        }
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runner::Status;
+    use eframe::egui;
     use egui_kittest::{kittest::Queryable, Harness};
 
     fn harness(status: Status) -> Harness<'static, Status> {
@@ -198,17 +122,18 @@ mod tests {
             })
             .build_ui_state(
                 |ui, s: &mut Status| {
-                    let column = ui.max_rect();
-                    if let Some(u) = &s.startup {
-                        card(ui.ctx(), column, u, Duration::from_secs(75), 1.0);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(u) = &s.startup {
+                            show(ui, u, Duration::from_secs(75));
+                        }
+                    });
                 },
                 status,
             )
     }
 
     #[test]
-    fn the_card_names_the_phase_with_its_bar_and_goes_when_running() {
+    fn the_phase_is_said_in_plain_words_with_its_bar() {
         let mut h = harness(Status {
             startup: Some(
                 Startup::new("Translating the firmware ahead of time", "master core").at(0.42),
@@ -216,26 +141,21 @@ mod tests {
             ..Status::default()
         });
         h.run();
-        assert!(h
-            .query_by_label("Translating the firmware ahead of time")
-            .is_some());
-        assert!(h.query_by_label("master core").is_some());
-        assert!(
-            h.query_by_label("42 %").is_some(),
-            "the bar and its fraction"
-        );
-        assert!(h.query_by_label("1:15").is_some(), "the elapsed time");
+        h.get_by_label("Preparing the firmware. The next start will be faster");
+        h.get_by_label("42 %");
         // without a measure: a sliding bar
         h.state_mut().startup = Some(Startup::new("Building the board", ""));
         h.run_steps(3);
-        assert!(h.query_by_label("Building the board").is_some());
-        assert!(h.query_by_label("working").is_some());
+        h.get_by_label("Reading the firmware");
+        h.get_by_label("Working");
         assert!(h.query_by_label("42 %").is_none());
-        // running normally: no card
+        // running: nothing
         h.state_mut().startup = None;
         h.run_steps(3);
-        assert!(h.query_by_label("Building the board").is_none());
-        assert!(h.query_by_label("working").is_none());
+        assert!(h.query_by_label("Reading the firmware").is_none());
+        assert!(h.query_by_label("Working").is_none());
+        // a phase this window does not know is said as it is
+        assert_eq!(words("Something new"), "Something new");
     }
 
     #[test]
@@ -252,7 +172,7 @@ mod tests {
             None,
             "a phase that does not read the images"
         );
-        // drawn on the card (the harness's card is 75 s into its phase)
+        // it is said (the harness is 75 s into its phase)
         let mut h = harness(Status {
             startup: Some(Startup::new("Building the board", "reading the images")),
             ..Status::default()
@@ -281,6 +201,5 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(c.elapsed(None, t0 + Duration::from_secs(5)), Duration::ZERO);
-        assert_eq!(clock(Duration::from_secs(83)), "1:23");
     }
 }

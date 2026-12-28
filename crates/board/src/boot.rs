@@ -4,7 +4,7 @@
 //! (`images::flash::build`).
 //!
 //! waffle-boot is not part of emu-xy: the user downloads it (`emu-xy fetch-waffle-boot`, the
-//! window's Settings tab; `cli::fetch`) into [`waffle_boot_dir`], and this module only reads
+//! window's Settings; `cli::fetch`) into [`waffle_boot_dir`], and this module only reads
 //! what is there.
 
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ impl Installed {
     /// The release file's text for these fields.
     pub fn release_text(&self) -> String {
         format!(
-            "# what `emu-xy fetch-waffle-boot` or the window's Settings tab fetched\n\
+            "# what `emu-xy fetch-waffle-boot` or the window's Settings fetched\n\
              tag = \"{}\"\nsha256 = \"{}\"\nurl = \"{}\"\n",
             self.tag, self.sha256, self.url
         )
@@ -118,7 +118,7 @@ pub fn installed() -> Option<Installed> {
 
 /// What to do when no waffle-boot is downloaded.
 pub const NOT_DOWNLOADED: &str = "waffle-boot is not downloaded: run `emu-xy fetch-waffle-boot` \
-     (or the window's Settings tab), or give a bootloader (`[images] bootloader`, \
+     (or the window's Settings), or give a bootloader (`[images] bootloader`, \
      `--bootloader FILE`) or a unit's SPI flash image (`[images] flash`, `--flash FILE`)";
 
 /// The OS board's boot source.

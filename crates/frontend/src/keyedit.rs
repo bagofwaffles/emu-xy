@@ -9,14 +9,8 @@
 use images::Model;
 
 use crate::face::Target;
-use crate::keymap::{host_label, keys, Action, Bind, KeyMap};
+use crate::keymap::{host_title, keys, Action, Bind, KeyMap};
 use crate::runner::Status;
-use crate::ui::{Button, PanelButton, Row, Section};
-
-/// The key list's columns in the panel.
-pub const LIST_COLUMNS: usize = 3;
-/// The key list's section title (a click in it selects an entry).
-pub const LIST_TITLE: &str = "Key map";
 
 /// The editor's state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,19 +34,19 @@ pub enum KeyOutcome {
     Nothing,
 }
 
-/// A host key's description for the panel: its label and what it did.
+/// What a computer key did.
 fn describe(a: &Action, model: Model) -> String {
     match Bind::of(a) {
-        Some(b) => b.label(model),
+        Some(b) => b.title(model),
         None => format!("{a:?}"),
     }
 }
 
-/// The host keys' labels, each once.
-fn labels<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+/// The host keys' names, each once.
+fn titles<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for n in names {
-        let l = host_label(n);
+        let l = host_title(n);
         if !v.contains(&l) {
             v.push(l);
         }
@@ -67,25 +61,13 @@ impl KeyEditor {
         if !on {
             self.selected = None;
         }
-        self.note = if on {
-            if self.model.on_the_board() {
-                "click a key, knob or the volume (or an entry below), then press a computer key"
-            } else {
-                "click a button, a fader or the encoder (or an entry below), then press a computer key"
-            }
-            .into()
-        } else {
-            String::new()
-        };
+        self.note.clear();
     }
 
     /// Select `b`.
     pub fn select(&mut self, b: Bind) {
         self.selected = Some(b);
-        self.note = format!(
-            "{}: press a computer key (Escape cancels)",
-            b.label(self.model)
-        );
+        self.note.clear();
     }
 
     /// What a click on the face's `t` selects: a key, an encoder's click (its knob), the volume
@@ -113,46 +95,44 @@ impl KeyEditor {
     /// A computer key (minifb name) pressed while the editor is on.
     pub fn key(&mut self, map: &mut KeyMap, name: &str) -> KeyOutcome {
         if name == "Escape" {
-            if let Some(b) = self.selected.take() {
-                self.note = format!("{}: cancelled", b.label(self.model));
-            }
+            self.selected = None;
+            self.note.clear();
             return KeyOutcome::Nothing;
         }
         let Some(b) = self.selected.take() else {
-            self.note = format!("{}: select a key first", host_label(name));
+            self.note = format!(
+                "{} is not set: click what it is for first",
+                host_title(name)
+            );
             return KeyOutcome::Nothing;
         };
         let a = map.assign(b, name);
-        let mut note = format!("{} = {}", b.label(self.model), host_label(name));
+        let mut note = format!("{} now has {}", b.title(self.model), host_title(name));
         if let Some(was) = a.was.filter(|w| *w != b.action()) {
-            note.push_str(&format!(
-                " ({} was {})",
-                host_label(name),
-                describe(&was, self.model)
-            ));
+            note.push_str(&format!(" (it was {})", describe(&was, self.model)));
         }
-        let gone = labels(a.unbound.iter().filter(|n| *n != name));
+        let gone = titles(a.unbound.iter().filter(|n| *n != name));
         if !gone.is_empty() {
-            note.push_str(&format!("; {} unbound", gone.join(", ")));
+            note.push_str(&format!(", {} does nothing", gone.join(" and ")));
         }
-        self.note = note;
+        self.note = note + ".";
         KeyOutcome::Changed
     }
 
     /// Unbind the selection's keys.
     pub fn clear(&mut self, map: &mut KeyMap) -> KeyOutcome {
         let Some(b) = self.selected else {
-            self.note = "select a key to clear".into();
+            self.note = "Click what to clear first".into();
             return KeyOutcome::Nothing;
         };
         let gone = map.clear(b);
         self.note = if gone.is_empty() {
-            format!("{}: no key to clear", b.label(self.model))
+            format!("{} has no key.", b.title(self.model))
         } else {
             format!(
-                "{}: {} unbound",
-                b.label(self.model),
-                labels(gone.iter()).join(", ")
+                "{} has no key now, {} does nothing.",
+                b.title(self.model),
+                titles(gone.iter()).join(" and ")
             )
         };
         KeyOutcome::Changed
@@ -162,73 +142,58 @@ impl KeyEditor {
     pub fn reset(&mut self, map: &mut KeyMap) -> KeyOutcome {
         *map = KeyMap::default_map(self.model);
         self.selected = None;
-        self.note = "the built-in map again".into();
+        self.note = "Every key is as it was built in.".into();
         KeyOutcome::Changed
     }
 
-    /// The entry at row `row` of the key list, `fx` across it.
-    pub fn list_entry(&self, row: usize, fx: f32) -> Option<Bind> {
-        let col = ((fx * LIST_COLUMNS as f32) as usize).min(LIST_COLUMNS - 1);
-        Bind::all(self.model).get(row * LIST_COLUMNS + col).copied()
-    }
-
-    /// The editor's sections for the panel (in place of the monitors): what is selected and
-    /// the last action, its buttons, and the whole map (`saved`: where it is kept).
-    pub fn sections(&self, map: &KeyMap, saved: &str) -> Vec<Section> {
-        let sel = self
-            .selected
-            .map_or_else(|| "nothing".to_string(), |b| b.label(self.model));
-        let mut rows = vec![
-            Row::Kv("selected".into(), sel, 0x00ff_d060),
-            Row::Text(self.note.clone(), 0x00e4_e4e2),
-            Row::Buttons(vec![
-                Button::new(PanelButton::ClearKey, "Clear key", self.selected.is_some()),
-                Button::new(PanelButton::ResetKeys, "Reset to defaults", true),
-                Button::new(PanelButton::EditKeys, "Done", true).lit(true),
-            ]),
-            Row::Text(format!("saved to {saved}"), 0x0090_9398),
-        ];
+    /// The Keys tab: what is selected, what the last action did, and everything a computer key
+    /// can be set for (as [`Bind::all`]) with its keys (`saved`: where the map is kept).
+    pub fn view(&self, map: &KeyMap, saved: &str) -> KeysView {
+        let entry = |b: Bind| {
+            let keys = titles(map.bound(b).iter());
+            KeyEntry {
+                name: b.title(self.model),
+                keys: if keys.is_empty() {
+                    "–".into()
+                } else {
+                    keys.join(", ")
+                },
+                selected: self.selected == Some(b),
+            }
+        };
+        let mut below = vec![format!("Saved in {saved}")];
         if map.wheel_encoder != 0 && self.model.on_the_board() {
-            rows.push(Row::Text(
-                format!("mouse wheel: encoder {}", map.wheel_encoder),
-                0x0090_9398,
+            below.push(format!(
+                "The mouse wheel turns encoder {}",
+                map.wheel_encoder
             ));
         }
-        let all = Bind::all(self.model);
-        let list: Vec<Row> = all
-            .chunks(LIST_COLUMNS)
-            .map(|c| {
-                Row::Cells(
-                    c.iter()
-                        .map(|b| {
-                            let keys = labels(map.bound(*b).iter());
-                            let mark = if self.selected == Some(*b) { "> " } else { "" };
-                            let v = if keys.is_empty() {
-                                "-".to_string()
-                            } else {
-                                keys.join(" ")
-                            };
-                            (format!("{mark}{}", b.label(self.model)), v)
-                        })
-                        .collect(),
-                )
-            })
-            .collect();
-        vec![
-            Section {
-                title: "Keys".into(),
-                rows,
-                beside: false,
-                fold: None,
-            },
-            Section {
-                title: LIST_TITLE.into(),
-                rows: list,
-                beside: false,
-                fold: None,
-            },
-        ]
+        KeysView {
+            selected: self.selected.map(|b| b.title(self.model)),
+            note: self.note.clone(),
+            entries: Bind::all(self.model).into_iter().map(entry).collect(),
+            below,
+        }
     }
+}
+
+/// What the Keys tab shows ([`KeyEditor::view`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeysView {
+    /// What the next computer key is set for.
+    pub selected: Option<String>,
+    /// What the last action did.
+    pub note: String,
+    pub entries: Vec<KeyEntry>,
+    pub below: Vec<String>,
+}
+
+/// Something a computer key can be set for, and the keys it has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyEntry {
+    pub name: String,
+    pub keys: String,
+    pub selected: bool,
 }
 
 /// When the window sends its volume ([`crate::keymap::Mapper::volume_input`]) to the guest:
@@ -296,7 +261,7 @@ mod tests {
         assert_eq!(e.key(&mut m, "Z"), KeyOutcome::Changed);
         assert_eq!(m.host["Z"], Action::Key(0x33));
         assert!(m.bound(Bind::Key(KEY_F3)).is_empty());
-        assert_eq!(e.note, "PLAY = Z (Z was F3); SPC unbound");
+        assert_eq!(e.note, "Play now has Z (it was F3), Space does nothing.");
         assert_eq!(e.selected, None);
         // a knob selects its click, the volume its up direction
         assert_eq!(e.target_bind(Target::Encoder(2)), Bind::Key(0x0b));
@@ -309,7 +274,7 @@ mod tests {
         e.select(Bind::Key(KEY_SHIFT));
         assert_eq!(e.clear(&mut m), KeyOutcome::Changed);
         assert!(m.bound(Bind::Key(KEY_SHIFT)).is_empty());
-        assert_eq!(e.note, "SHFT: SHFT unbound");
+        assert_eq!(e.note, "Shift has no key now, Shift does nothing.");
         e.reset(&mut m);
         assert_eq!(m, KeyMap::default_map(Model::OpXy));
         e.set_on(false);
@@ -317,34 +282,29 @@ mod tests {
     }
 
     #[test]
-    fn the_list_is_every_bindable_thing_and_a_click_selects_one() {
+    fn the_list_is_every_bindable_thing() {
         let m = KeyMap::default_map(Model::OpXy);
         let mut e = KeyEditor::default();
         e.set_on(true);
         e.select(Bind::Key(0x0e));
-        let s = e.sections(&m, "/x/keymap.txt");
-        assert_eq!(s[1].title, LIST_TITLE);
-        let n: usize = s[1]
-            .rows
-            .iter()
-            .map(|r| match r {
-                Row::Cells(c) => c.len(),
-                _ => 0,
-            })
-            .sum();
-        assert_eq!(n, Bind::all(Model::OpXy).len());
-        // row 4 is ids 12..15: 0x0e (S1) is its third cell, bound to the digit 1, marked
-        match &s[1].rows[4] {
-            Row::Cells(c) => assert_eq!(c[2], ("> S1".to_string(), "1".to_string())),
-            r => panic!("{r:?}"),
+        for model in Model::ALL {
+            e.model = model;
+            let v = e.view(&KeyMap::default_map(model), "/x/keymap.txt");
+            let all = Bind::all(model);
+            assert_eq!(v.entries.len(), all.len());
+            // a name of its own for each
+            let mut names: Vec<&str> = v.entries.iter().map(|e| e.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), all.len(), "{names:?}");
         }
-        assert_eq!(e.list_entry(4, 0.9), Some(Bind::Key(0x0e)));
-        assert_eq!(e.list_entry(0, 0.0), Some(Bind::Key(0)));
-        assert_eq!(
-            e.list_entry(24, 0.0),
-            Some(Bind::Encoder { index: 1, up: true })
-        );
-        assert_eq!(e.list_entry(99, 0.0), None);
+        e.model = Model::OpXy;
+        let v = e.view(&m, "/x/keymap.txt");
+        let lit: Vec<&KeyEntry> = v.entries.iter().filter(|e| e.selected).collect();
+        assert_eq!((lit.len(), lit[0].name.as_str()), (1, "Sound 1"));
+        assert_eq!(lit[0].keys, "1");
+        assert_eq!(v.selected.as_deref(), Some("Sound 1"));
+        assert_eq!(v.below[0], "Saved in /x/keymap.txt");
     }
 
     fn status(platform: &str, guest_ns: u64) -> Status {

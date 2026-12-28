@@ -53,9 +53,9 @@ impl Ask {
     }
 }
 
-const STOPS: &str = "The unit stops now, and stays stopped until you press Restart unit, so you \
-                     can make as many changes as you like first. Anything the unit has not \
-                     saved yet is lost.";
+const STOPS: &str = "The device stops now, and stays stopped until you press Restart, so you can \
+                     make as many changes as you like first. Anything the device has not saved \
+                     yet is lost.";
 
 /// `“kick.wav”`, or `3 items`.
 fn what(entries: &[Entry]) -> String {
@@ -89,7 +89,7 @@ pub(super) fn show(ui: &Ui, v: &mut StorageView) {
         ui.spacing_mut().item_spacing.y = 6.0 * s;
         match &mut ask {
             Ask::Stop(c) => {
-                ui.heading("The unit will stop");
+                ui.heading("The device will stop");
                 text(ui, STOPS);
                 buttons(ui, enter, "Continue", true).map(|ok| {
                     if ok {
@@ -104,7 +104,7 @@ pub(super) fn show(ui: &Ui, v: &mut StorageView) {
                 ui.heading("Reset the storage to factory?");
                 text(
                     ui,
-                    "Both places go back to how the unit came: every project, sample, preset and \
+                    "Both places go back to how the device came: every project, sample, preset and \
                      setting saved on it since, and every file added to it here, is gone from it. \
                      One copy of the storage as it is now stays beside the storage file, until a \
                      later change replaces it.",
@@ -114,7 +114,7 @@ pub(super) fn show(ui: &Ui, v: &mut StorageView) {
                     &format!("To keep something, cancel and use Save to {COMPUTER} first."),
                 );
                 if !v.changed() {
-                    grey(ui, "The unit stops until you restart it.");
+                    grey(ui, "The device stops until you restart it.");
                 }
                 buttons(ui, false, "Reset to factory", true).map(|ok| {
                     if ok {
@@ -153,7 +153,7 @@ fn text(ui: &mut Ui, t: &str) {
 }
 
 fn grey(ui: &mut Ui, t: &str) {
-    ui.add(egui::Label::new(RichText::new(t).color(rgb(pal::GREY))).wrap());
+    ui.add(egui::Label::new(RichText::new(t).color(rgb(pal::DIM))).wrap());
 }
 
 /// Cancel and `ok`, at the right; whether `ok` was pressed (`enter` presses it too).
@@ -215,8 +215,10 @@ fn delete(ui: &mut Ui, v: &StorageView, entries: &[Entry], enter: bool) -> Optio
     if entries.iter().any(|e| e.0 == Volume::Yaffs) {
         ui.add(
             egui::Label::new(
-                RichText::new("The unit itself uses these files, and may not start without them.")
-                    .color(rgb(pal::AMBER)),
+                RichText::new(
+                    "The device itself uses these files, and may not start without them.",
+                )
+                .color(rgb(pal::AMBER)),
             )
             .wrap(),
         );
@@ -387,17 +389,17 @@ fn folder_row(
         let label = format!("Move to {name}");
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, label.clone()));
         let chosen = *to == e;
-        page::row_back(ui, rect, chosen, r.hovered() && can, false);
+        page::row_back(ui, rect, chosen, r.hovered() && can);
         let x = rect.left() + (6.0 + 14.0 * depth as f32) * s;
         let mid = rect.center().y;
-        let col = rgb(if can { pal::WHITE } else { pal::GREY });
+        let col = rgb(if can { pal::TEXT } else { pal::DIM });
         if !folders.is_empty() && can {
             let at = egui::pos2(x + 4.0 * s, mid);
             let area = egui::Rect::from_center_size(at, egui::vec2(16.0, 18.0) * s);
             let tri = ui.interact(area, ui.scope_id().with("open"), egui::Sense::click());
             let words = format!("{} {name}", if is_open { "Close" } else { "Open" });
             tri.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, words.clone()));
-            icons::triangle(ui.painter(), at, 3.5 * s, is_open, rgb(pal::GREY));
+            icons::triangle(ui.painter(), at, 3.5 * s, is_open, rgb(pal::DIM));
             if tri.clicked() && !open.remove(&e) {
                 open.insert(e.clone());
             }
@@ -408,7 +410,7 @@ fn folder_row(
             _ => icons::Icon::Folder,
         };
         let at = egui::pos2(x + 20.0 * s, mid);
-        icons::paint(ui.painter(), icon, at, 13.0 * s, rgb(pal::GREY));
+        icons::paint(ui.painter(), icon, at, 13.0 * s, rgb(pal::DIM));
         page::line(
             ui,
             egui::Rect::from_min_max(egui::pos2(x + 32.0 * s, rect.top()), rect.max),
@@ -473,7 +475,7 @@ fn info(ui: &mut Ui, v: &StorageView, e: &Entry) {
             _ => format!("{} UTC", card::utc_text(n.mtime)),
         };
         rows.push(("Modified", when));
-        rows.push(("Path on the unit", unit_path(e)));
+        rows.push(("Path on the device", unit_path(e)));
     } else {
         ui.heading(place_name(e.0));
         text(
@@ -481,7 +483,7 @@ fn info(ui: &mut Ui, v: &StorageView, e: &Entry) {
             match e.0 {
                 Volume::Fat => "Samples, projects and presets: what you make and add.",
                 Volume::Yaffs => {
-                    "The unit's own sounds, settings and logs. Changes here can stop it from \
+                    "The device's own sounds, settings and logs. Changes here can stop it from \
                      starting."
                 }
             },
@@ -497,14 +499,14 @@ fn info(ui: &mut Ui, v: &StorageView, e: &Entry) {
                 count(t.nodes.len() - files, "folder", "folders")
             ),
         ));
-        rows.push(("Path on the unit", unit_path(e)));
+        rows.push(("Path on the device", unit_path(e)));
     }
     egui::Grid::new("storage-info")
         .num_columns(2)
         .spacing(egui::vec2(12.0, 4.0))
         .show(ui, |ui| {
             for (k, t) in rows {
-                ui.label(RichText::new(k).color(rgb(pal::GREY)));
+                ui.label(RichText::new(k).color(rgb(pal::DIM)));
                 ui.add(egui::Label::new(t).wrap());
                 ui.end_row();
             }

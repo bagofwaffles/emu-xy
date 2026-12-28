@@ -205,6 +205,7 @@ pub fn render(
     painter: &mut Painter,
     size: (f32, f32),
     ppp: f32,
+    events: Vec<egui::Event>,
     mut ui: impl FnMut(&mut egui::Ui),
 ) -> (u32, u32, Vec<u32>) {
     let input = || egui::RawInput {
@@ -225,6 +226,13 @@ pub fn render(
         ..Default::default()
     };
     let (w, h) = ((size.0 * ppp).round() as u32, (size.1 * ppp).round() as u32);
+    // each event in a frame of its own, as a hand is that slow
+    for e in events {
+        let mut i = input();
+        i.events.push(e);
+        let out = ctx.run_ui(i, &mut ui);
+        let _ = painter.paint(ctx, out, (w, h), 0);
+    }
     let first = ctx.run_ui(input(), &mut ui);
     let _ = painter.paint(ctx, first, (w, h), 0);
     let out = ctx.run_ui(input(), &mut ui);
@@ -242,7 +250,7 @@ mod tests {
         ctx.set_fonts(crate::gui::fonts());
         let mut p = Painter::new();
         let mut text_rect = egui::Rect::NOTHING;
-        let (w, h, px) = render(&ctx, &mut p, (200.0, 100.0), 2.0, |ui| {
+        let (w, h, px) = render(&ctx, &mut p, (200.0, 100.0), 2.0, Vec::new(), |ui| {
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(20.0, 10.0)),
                 0.0,

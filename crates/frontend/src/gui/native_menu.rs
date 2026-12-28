@@ -19,7 +19,7 @@ use eframe::egui;
 use muda::accelerator::Accelerator;
 use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 
-use super::menu::{self, Entry, Item, APP_QUIT};
+use super::menu::{self, Entry, Item, ABOUT, APP_QUIT, SETTINGS};
 
 enum Native {
     Plain(MenuItem),
@@ -53,9 +53,12 @@ impl NativeMenu {
             version: Some(host::VERSION.into()),
             ..AboutMetadata::default()
         };
+        let settings = MenuItem::with_id(SETTINGS, "Settings…", true, accelerator("Cmd+,"));
         let quit = MenuItem::with_id(APP_QUIT, "Quit emu-xy", true, accelerator("Cmd+Q"));
         e(app.append_items(&[
             &PredefinedMenuItem::about(Some("About emu-xy"), Some(about)),
+            &PredefinedMenuItem::separator(),
+            &settings,
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::services(None),
             &PredefinedMenuItem::separator(),
@@ -69,7 +72,13 @@ impl NativeMenu {
         let mut items = HashMap::new();
         for m in tree {
             let sub = Submenu::new(m.title, true);
-            for entry in &m.entries {
+            for (n, entry) in m.entries.iter().enumerate() {
+                // the application's menu has these, and the line before them goes too
+                let ours = |e: Option<&Entry>| matches!(e, Some(Entry::Item(i)) if i.id == SETTINGS || i.id == ABOUT);
+                let line = *entry == Entry::Separator;
+                if ours(Some(entry)) || (line && ours(m.entries.get(n + 1))) {
+                    continue;
+                }
                 match entry {
                     Entry::Separator => e(sub.append(&PredefinedMenuItem::separator()))?,
                     Entry::Item(i) => {

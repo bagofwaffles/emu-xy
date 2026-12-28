@@ -39,18 +39,18 @@ Xcode's command line tools (`xcode-select --install`) for the linker and the C c
 - Clone with line-ending conversion off. `.gitattributes` turns it off for this repository;
   for a clone made before it existed, run `git config core.autocrlf false` and check out again.
 
-The per-user folder (settings, key map, the downloaded waffle-boot, the Settings tab's firmware
-import and board file) is `%APPDATA%\emu-xy`; `EMU_XY_CONFIG_DIR` overrides it on every host.
+The per-user folder (settings, key map, the downloaded waffle-boot, the imported
+firmware and board file) is `%APPDATA%\emu-xy`; `EMU_XY_CONFIG_DIR` overrides it on every host.
 Screenshots go to `%USERPROFILE%\Pictures\emu-xy` and videos to `%USERPROFILE%\Videos\emu-xy`.
 
 ### What differs on Windows
 
 - **One process.** The window runs the emulator on a thread of its own process, as
   `--single-process` does on macOS: the two-process mode talks over a Unix socket. So
-  `--listen` and `--attach` are refused. The Settings tab's Restart now stops the emulation thread and
+  `--listen` and `--attach` are refused. The Settings window's Restart now stops the emulation thread and
   starts a new one on the new settings (as `--single-process` does on macOS); a crashed
   emulation thread still needs the window started again. So does a TX-6 with new settings, or one
-  chosen again after another unit: a process can hold one TX-6, once.
+  chosen again after another device: a process can hold one TX-6, once.
 - **No pinned tier.** The translator's hand-emitted AArch64 tier ([translator.md](translator.md),
   "The pinned-register tier") exists only on Apple silicon; on x86-64 every block runs on the
   Cranelift tier, as `EMU_XY_PIN=0` does on a Mac. On an M-series Mac, booting the OS board on
@@ -70,7 +70,7 @@ Screenshots go to `%USERPROFILE%\Pictures\emu-xy` and videos to `%USERPROFILE%\V
   window, which shows its log.
 
 - **The TX-6 needs the GNU target.** Its C code is written for GCC and Clang. A build for
-  `x86_64-pc-windows-msvc` runs the other two units and says that it has no TX-6 in it. To build with
+  `x86_64-pc-windows-msvc` runs the other two devices and says that it has no TX-6 in it. To build with
   it on a PC, put a mingw-w64 GCC (MSYS2's, for example) on `PATH` and run
   `cargo build --release --target x86_64-pc-windows-gnu`.
 

@@ -539,7 +539,7 @@ impl Spawned {
     }
 
     /// Run the board file at `board` from the next [`Spawned::restart`]: `--board` replaced,
-    /// and `--fake`, `--flash` and `--bootloader` taken out (the Settings tab's board names its
+    /// and `--fake`, `--flash` and `--bootloader` taken out (the Settings window's board names its
     /// boot source itself).
     pub fn set_board(&mut self, board: &Path) {
         self.args = with_board(&self.args, board);

@@ -38,14 +38,17 @@ use frontend::gui::menu;
 use frontend::gui::panel::{self, PanelEvent};
 use frontend::gui::script::Script;
 use frontend::gui::settings::{self as page, Folder, SettingsEvent, SettingsView};
+use frontend::gui::settings_window::SettingsWindow;
 use frontend::gui::storage::{keys as storage_keys, StorageEvent, StorageView};
+use frontend::gui::strips::Note;
+use frontend::gui::toolbar::DeviceRow;
 use frontend::gui::unit_panel::{UnitEvent, UnitPanel};
 use frontend::gui::unit_view::{self, UnitView};
 use frontend::gui::update::{NoticeView, UpdateEvent};
 use frontend::gui::window::{self, Tab, UiEvent};
 use frontend::hostkeys::RawKey;
-use frontend::keyedit::{KeyEditor, KeyOutcome, VolumeSync};
-use frontend::keymap::{self, KeyMap, Mapper};
+use frontend::keyedit::{KeyEditor, KeyOutcome, KeysView, VolumeSync};
+use frontend::keymap::{self, Bind, KeyMap, Mapper};
 use frontend::leds::BLINK;
 use frontend::meter::MeterView;
 use frontend::metrics::Monitor;
@@ -69,7 +72,7 @@ emu-xy-gui: the OP-XY, OP-1 Field and TX-6 emulator window (docs/frontend.md)
 
 usage: emu-xy-gui [--board BOARD.toml | --fake] [options]
 
-Most of the window's options are also in its Settings tab, which remembers them; an option given
+Most of the window's options are also in its Settings window, which remembers them; an option given
 here wins for this run and is not remembered.
 
   --board PATH           run the OS board of this board file (`[os]`, as `emu-xy run`)
@@ -80,9 +83,9 @@ here wins for this run and is not remembered.
                          board file gives neither `[images] flash` nor `bootloader` (needs --board)
   --fake                 run the fake test pattern
   --fake-device NAME     run the fake of this unit: op-xy (as --fake) or tx-6
-  (neither)              run what the Settings tab set up: the imported firmware and the chosen
+  (neither)              run what the Settings window set up: the imported firmware and the chosen
                          bootloader (the board file it writes, board.toml in the per-user
-                         folder); until that is complete, the test pattern with Settings open
+                         folder); until that is complete, the window shows how to set it up
 
   --scale S              initial face size: 500 x S points wide (default: 1200 points, at
                          which a 2x screen draws the display in the face's glass 1:1;
@@ -94,7 +97,8 @@ here wins for this run and is not remembered.
   --density N            device pixels per point the face is drawn at, 1 to 3 (default: the
                          screen's scale factor, followed as the window moves)
   --no-panel             start with the debug panel collapsed (Ctrl+D shows it)
-  --tab T                the side panel's first tab: monitors (default), storage or settings
+  --tab T                the panel's first tab: monitors (default) or storage; settings: with the
+                         Settings window open
   --orientation O        the display under the face: landscape (the UI as drawn, default) or panel
                          (the raw portrait GRAM); also Ctrl+O
   --swap-rb, --invert    colour toggles (also Ctrl+B, Ctrl+I)
@@ -186,7 +190,7 @@ struct Args {
     /// `--density`; `None`: the screen's.
     density: Option<u32>,
     no_panel: bool,
-    /// `--tab storage`: the side panel starts on the Storage tab.
+    /// `--tab storage`: the panel starts on the Storage tab.
     start_storage: bool,
     /// `--tab settings`.
     start_settings: bool,
@@ -623,8 +627,8 @@ fn run(t0: Instant) -> Result<(), String> {
     let prefs = Prefs::new(file, std::mem::take(&mut args.given), settings_path);
     args.use_settings(prefs.now());
     // Without --board (and not --fake, an emulator process or an attached window) the window
-    // runs what its Settings tab set up (`frontend::setup`): the board file it writes from it,
-    // or, while something is missing, the fake pattern with the Settings tab open.
+    // runs what was set up in it (`frontend::setup`): the board file it writes from it, or,
+    // while something is missing, the fake pattern, not shown, under the set-up page.
     let mode = match &args.board {
         _ if args.attach.is_some() => Mode::Attached,
         Some(b) => Mode::Board(b.clone()),
@@ -634,7 +638,7 @@ fn run(t0: Instant) -> Result<(), String> {
     let setup_dir = board::boot::config_dir();
     let setup = setup_dir
         .as_deref()
-        .map(frontend::setup::Setup::load)
+        .map(frontend::setup::Setups::load)
         .unwrap_or_default();
     let setup_mode = args.board.is_none()
         && !args.fake
@@ -643,22 +647,20 @@ fn run(t0: Instant) -> Result<(), String> {
         && args.listen.is_none();
     // forwarded to the emulator process (Unix only: elsewhere there is none)
     let mut setup_extra: Vec<String> = Vec::new();
-    let mut open_settings = args.start_settings;
     if setup_mode {
-        match setup_dir.as_deref().map(|d| setup.write_board(d)) {
+        match setup_dir.as_deref().map(|d| setup.now().write_board(d)) {
             Some(Ok(p)) => {
                 eprintln!(
-                    "emu-xy-gui: running the Settings tab's board {}",
+                    "emu-xy-gui: running the board set up in the window, {}",
                     p.display()
                 );
                 setup_extra = vec!["--board".into(), p.display().to_string()];
                 args.board = Some(p);
             }
             Some(Err(why)) => {
-                eprintln!("emu-xy-gui: nothing to run yet: {why}; see the Settings tab");
-                open_settings = true;
+                eprintln!("emu-xy-gui: nothing to run yet: {why}");
             }
-            None => open_settings = true,
+            None => {}
         }
     }
     #[cfg(not(unix))]
@@ -839,16 +841,13 @@ fn run(t0: Instant) -> Result<(), String> {
     let geo = ui::Geometry {
         orientation: opts.orientation,
         ui: prefs.now().text_size,
-        density: args.density.unwrap_or(1),
+        density: args.density.unwrap_or(1) as f32,
         zoom: prefs.now().zoom(),
         panel: !args.no_panel,
     };
-    let (w0, h0) = if model == Model::Tx6 {
-        window::natural_beside(geo.ui, geo.panel)
-    } else {
-        let w = args.scale.map(|s| (500.0 * s) as u32);
-        ui::natural_size(&geo, w.unwrap_or(ui::default_face_w(geo.ui)))
-    };
+    // the same for each device: the window stays as it is when another is chosen
+    let w = args.scale.map(|s| (500.0 * s) as u32);
+    let (w0, h0) = ui::natural_size(&geo, w.unwrap_or(ui::default_face_w(geo.ui)));
     let board_name = args
         .board
         .as_ref()
@@ -877,9 +876,6 @@ fn run(t0: Instant) -> Result<(), String> {
     if args.board.is_some() {
         desk.board_is_of(model);
     }
-    if desk.first_run() && desk.prefs.now().category != Category::Setup {
-        let _ = desk.prefs.set(&Change::Category(Category::Setup));
-    }
     let outcome = script.as_ref().map(Script::outcome);
     let scripted =
         script.is_some() || args.quit_after.is_some() || args.window_shot_after.is_some();
@@ -899,10 +895,10 @@ fn run(t0: Instant) -> Result<(), String> {
         updater: Updater::new(updates),
         desk,
         desk_at: Instant::now(),
-        page_keys: false,
         importer: Default::default(),
-        settings_on: open_settings,
-        stop_shown: false,
+        settings_win: SettingsWindow::default(),
+        chose: false,
+        switch_asked: None,
         audio,
         mapper,
         user_map,
@@ -962,20 +958,23 @@ fn run(t0: Instant) -> Result<(), String> {
             ..KeyEditor::default()
         },
         volume_sync: VolumeSync::new(mark_ns),
-        last_saved: None,
         seen_video_saved: None,
         note,
+        note_file: None,
+        check_asked: false,
+        about: false,
         monitors: Vec::new(),
         debugger: Vec::new(),
-        keys_sections: Vec::new(),
+        keys_view: KeysView::default(),
+        more: false,
         lines_at: Instant::now() - Duration::from_secs(1),
         lines_of: None,
         where_n: ui::WHERE_MIN,
-        asm_lines: debugger::ASM_BEFORE + debugger::ASM_AFTER,
         column: FaceView::new(),
         display_lay: None,
         first_shown: false,
         drawn_once: false,
+        opens_at: None,
         phase_logged: String::new(),
         stop_emulator: false,
         keys: keys.clone(),
@@ -986,8 +985,7 @@ fn run(t0: Instant) -> Result<(), String> {
         press_in_column: false,
         stop_waker: stop_waker.clone(),
     };
-    // the menu bar and the status bar take some of the window's height
-    let (w0, h0) = (w0, h0 + CHROME_H * geo.ui);
+    let (w0, h0) = (w0, h0 + window::CHROME_H as u32 * geo.ui);
     eprintln!("emu-xy-gui: window {w0} x {h0} points");
     run_window(gui, keys, (w0, h0), shared, [stop_waker, meter_shown])?;
     match outcome.map(|o| o.lock().ok().and_then(|mut o| o.take())) {
@@ -996,9 +994,6 @@ fn run(t0: Instant) -> Result<(), String> {
         Some(None) => Err("--ui-script: the window closed before the script's end".into()),
     }
 }
-
-/// The menu bar's and the status bar's height, points at UI scale 1.
-const CHROME_H: u32 = 48;
 
 /// The window's event loop (eframe on winit, the glow renderer). Ends when the window has
 /// closed and [`Gui::finish`] has stopped (or detached from) the emulator.
@@ -1025,13 +1020,16 @@ fn run_window(
         viewport: egui::ViewportBuilder::default()
             .with_title("emu-xy")
             .with_inner_size([size.0 as f32, size.1 as f32])
-            .with_min_inner_size([320.0, 240.0])
+            .with_min_inner_size(window::LEAST)
             .with_active(!scripted)
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Glow,
         ..eframe::NativeOptions::default()
     };
     let (scale, midi) = (gui.geo.ui, gui.midi.clone());
+    let theme = gui.desk.prefs.now().theme;
+    let mut gui = gui;
+    gui.opens_at = Some(egui::vec2(size.0 as f32, size.1 as f32));
     let gui = Rc::new(RefCell::new(gui));
     let view = Window(gui.clone());
     let app = eframe::create_native(
@@ -1048,6 +1046,7 @@ fn run_window(
             }
             frontend::gui::install_fonts(&cc.egui_ctx);
             frontend::gui::style(&cc.egui_ctx, scale);
+            frontend::gui::set_theme(&cc.egui_ctx, theme);
             spawn_waker(cc.egui_ctx.clone(), shared, midi, stop_waker, meter_shown);
             // a script finds its menus in the window
             #[cfg(target_os = "macos")]
@@ -1068,6 +1067,7 @@ fn run_window(
         gui,
         keys,
         scripted,
+        main: None,
         mods: winit::keyboard::ModifiersState::empty(),
     };
     event_loop
@@ -1096,6 +1096,8 @@ struct RawKeys<'a> {
     keys: Keys,
     /// The keys come from a script: the computer's are left out.
     scripted: bool,
+    /// The main window, the first there is: the Settings window's keys are its own.
+    main: Option<winit::window::WindowId>,
     mods: winit::keyboard::ModifiersState,
 }
 
@@ -1123,8 +1125,9 @@ impl winit::application::ApplicationHandler<eframe::UserEvent> for RawKeys<'_> {
         event: winit::event::WindowEvent,
     ) {
         use winit::event::{ElementState, WindowEvent};
+        let main = *self.main.get_or_insert(id) == id;
         match &event {
-            _ if self.scripted => {}
+            _ if self.scripted || !main => {}
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event: k, .. } => {
                 if let Some(name) = frontend::hostkeys::name_of(k.physical_key) {
@@ -1190,7 +1193,12 @@ impl eframe::App for Window {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.0.borrow_mut().raw_input(ctx, raw);
+        // the Settings window's input is its own
+        if raw.viewport_id == egui::ViewportId::ROOT {
+            self.0.borrow_mut().raw_input(ctx, raw);
+        } else if let Some(s) = &mut self.0.borrow_mut().script {
+            s.feed(ctx, raw);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1220,18 +1228,18 @@ struct Gui {
     downloader: frontend::bootsrc::Downloader,
     /// The check for a newer emu-xy, and its download (`frontend::update`).
     updater: Updater,
-    /// The Settings tab (`frontend::gui::settings`): the settings and the setup, which the
+    /// The Settings window (`frontend::gui::settings`): the settings and the setup, which the
     /// menus and the hotkeys change too ([`Gui::change`]), when it last looked at the disk, the
     /// firmware import, whether the tab is shown.
     desk: Desk,
     desk_at: Instant,
-    /// The Settings page had the keyboard when this pass's keys came (Escape has given it up by
-    /// the time the window looks at its own).
-    page_keys: bool,
     importer: frontend::setup::Importer,
-    settings_on: bool,
-    /// The emulator's stop for want of waffle-boot has opened the Settings tab once.
-    stop_shown: bool,
+    /// The Settings window, while it is open.
+    settings_win: SettingsWindow,
+    /// A device was chosen in this run: the set-up page is that one's.
+    chose: bool,
+    /// The device asked for while another runs, until the user has said yes or no.
+    switch_asked: Option<Model>,
     audio: Option<AudioOut>,
     mapper: Arc<Mutex<Mapper>>,
     user_map: Option<PathBuf>,
@@ -1244,7 +1252,7 @@ struct Gui {
     /// The MIDI settings changed while the ports were being opened: open them again.
     midi_again: bool,
     midi: Arc<Mutex<Option<Midi>>>,
-    /// The computer's MIDI inputs, for the Settings tab (looked at on a thread when its page
+    /// The computer's MIDI inputs, for the Settings window (looked at on a thread when its page
     /// is opened).
     midi_ports: Arc<Mutex<Option<Vec<String>>>>,
     ports_asked: bool,
@@ -1299,19 +1307,25 @@ struct Gui {
     storage_on: bool,
     storage_asked: Option<Instant>,
     volume_sync: VolumeSync,
-    last_saved: Option<String>,
     seen_video_saved: Option<String>,
+    /// What the foot says, since when, and the file it is about.
     note: Option<(String, Instant)>,
-    /// The side panel's sections, rebuilt at most ten times a second.
+    note_file: Option<PathBuf>,
+    /// The user asked for a check for a newer version, and waits for its answer.
+    check_asked: bool,
+    /// Help > About emu-xy.
+    about: bool,
+    /// The panel's sections, rebuilt at most ten times a second.
     monitors: Vec<ui::Section>,
     debugger: Vec<ui::Section>,
-    keys_sections: Vec<ui::Section>,
+    keys_view: KeysView,
+    /// The Monitors tab's further sections are shown.
+    more: bool,
     lines_at: Instant,
     /// The tab they are of (`None`: the panel is closed).
     lines_of: Option<Tab>,
     /// Each core's "where" list's length and the Code listing's, fitted to the panel.
     where_n: usize,
-    asm_lines: usize,
     /// The face and the displays as textures.
     column: FaceView,
     /// The column's last layout (the panel's Display row).
@@ -1320,6 +1334,8 @@ struct Gui {
     first_shown: bool,
     /// The first frame was drawn (its time logged).
     drawn_once: bool,
+    /// The size the window was asked to open at, until its first frame has seen the screen's.
+    opens_at: Option<egui::Vec2>,
     /// The last start-up phase logged.
     phase_logged: String,
     /// Ctrl+Shift+Q: a window attached to a listening emulator stops it too.
@@ -1345,23 +1361,45 @@ impl Gui {
         if self.quitting {
             return;
         }
+        // before the window is on the screen
+        if let Some(want) = self.opens_at.take() {
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                let size = window::fit_screen(want, m);
+                if size != want {
+                    eprintln!(
+                        "emu-xy-gui: window {} x {} points, for the screen",
+                        size.x, size.y
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
+            }
+        }
+        if std::mem::take(&mut self.args.start_settings) {
+            self.settings_win.open(&ctx);
+        }
         let mut actions = Vec::new();
         let mut quit = self.before(&ctx, &mut actions);
         self.poll_download();
+        if self.check_asked && self.updater.report() != update::Report::Asking {
+            self.check_asked = false;
+            // a newer one has its own message
+            let line = frontend::gui::update::report_line(&self.updater.report());
+            self.say(line.text);
+        }
         let tab = self.tab();
         let note = self.dbg.note.clone();
-        let prompt = format!(
-            "{} >",
-            debugger::CORE_NAMES
-                .get(usize::from(self.dbg.core))
-                .copied()
-                .unwrap_or("core")
-        );
+        let prompt = self.dbg.prompt();
         let help = self
             .help_on
             .then(|| ui::help_lines(&lock(&self.mapper).map));
-        let (message, mcolor) = self.message();
-        let hint = self.emu.as_mut().and_then(Emu::hint);
+        let said = self.said();
+        let (hint, restart_why) = match self.emu.as_mut() {
+            Some(e) => (e.hint(), e.restart_refused()),
+            None => (None, None),
+        };
+        let devices = self.devices();
+        let ready = self.ready();
+        let hint = hint.filter(|_| ready);
         let attached = self.emu.as_ref().is_some_and(Emu::attached);
         let d = self.density(&ctx);
         let (legend, selected, blink_on) = self.face_look(&ctx);
@@ -1392,7 +1430,8 @@ impl Gui {
         let startup_elapsed = self
             .phase_clock
             .elapsed(self.snap.status.startup.as_ref(), Instant::now());
-        let settings_page = self.on_settings().then(|| self.settings_view());
+        // while the device is not ready the set-up page is there
+        let setup_page = (!ready).then(|| self.settings_view());
         if self.downloader.busy()
             || matches!(self.importer.state(), frontend::setup::Import::Busy(..))
         {
@@ -1417,16 +1456,23 @@ impl Gui {
             scale: self.geo.ui,
             monitors: &self.monitors,
             debugger: &self.debugger,
-            keys: &self.keys_sections,
-            settings: settings_page.as_ref(),
+            keys: &self.keys_view,
+            setup: setup_page.as_ref(),
+            first: self.first_start(),
+            switch: self.switch_asked,
             storage: Some(&mut self.storage),
             note: note.as_ref().map(|(n, c)| (n.as_str(), *c)),
             prompt: &prompt,
             line: &mut self.dbg.line,
             line_focused: self.dbg.focused,
             help: help.as_deref(),
-            message: (&message, mcolor),
+            said: &said,
             hint,
+            devices: &devices,
+            ready,
+            restart_why,
+            finish: self.desk.prefs.now().tx6_finish,
+            about: self.about,
             switches: window::Switches {
                 orientation: self.opts.orientation,
                 zoom: self.geo.zoom,
@@ -1441,6 +1487,7 @@ impl Gui {
                 meter: Some(&self.meter),
                 audio_view: self.desk.prefs.now().audio_view,
                 now_s: Some(self.start.elapsed().as_secs_f64()),
+                more: self.more,
             },
             menu_bar: self.native_menu.is_none(),
             update: &update,
@@ -1510,6 +1557,14 @@ impl Gui {
         for e in drawn.events {
             self.event(&ctx, e, &mut actions, &mut quit);
         }
+        let shown = self.settings_win.wants_view().then(|| {
+            let keys = page::shortcuts(&tree);
+            (self.settings_view(), keys)
+        });
+        for e in self.settings_win.frame(&ctx, shown, self.geo.ui) {
+            self.settings_event(&ctx, e, &mut actions, &mut quit);
+            self.settings_win.refresh();
+        }
         self.storage_poll();
         self.fit(drawn.spare);
         self.display_lay = lay;
@@ -1537,7 +1592,7 @@ impl Gui {
         }
         // The title names the program, the platform and the board, and is set only when that
         // changes (time, speed and audio are in the panel).
-        let mut t = ui::title(&self.snap.status, self.board_name.as_deref());
+        let mut t = ui::title(self.board_name.as_deref());
         if self.snap.status.video.is_some() {
             t.push_str("  REC");
         }
@@ -1582,13 +1637,15 @@ impl Gui {
         // The keys are the window's own (from winit, `RawKeys`). egui gets them only while the
         // debugger's command line has the keyboard, for its text, and then not those the
         // window handles itself (Enter, Escape, Tab, Up, Down) nor any with Ctrl (the
-        // hotkeys), and while the Settings page has it (`page::takes_key`: Tab moves it
-        // there); otherwise none, so that Tab, Space and Enter never move egui's focus or
+        // hotkeys); otherwise none, so that Tab, Space and Enter never move egui's focus or
         // press its widgets.
         let line = self.dbg.focused;
-        let settings = self.on_settings();
-        let on_page = settings && page::has_keyboard(ctx);
-        self.page_keys = on_page;
+        // no device has them while one is set up: they work the page
+        if !self.ready() {
+            raw.events
+                .retain(|e| !matches!(e, egui::Event::Key { modifiers, .. } if modifiers.ctrl));
+            return;
+        }
         // the file browser's: every key it takes (`gui::storage::keys`)
         if self.browser_keys() {
             raw.events
@@ -1596,9 +1653,6 @@ impl Gui {
             return;
         }
         raw.events.retain(|e| match e {
-            egui::Event::Key { key, modifiers, .. } if settings => {
-                page::takes_key(on_page, *key == egui::Key::Tab, modifiers.ctrl)
-            }
             egui::Event::Key { key, modifiers, .. } => {
                 use egui::Key as K;
                 line && !modifiers.ctrl
@@ -1607,7 +1661,7 @@ impl Gui {
                         K::Enter | K::Escape | K::Tab | K::ArrowUp | K::ArrowDown
                     )
             }
-            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line || on_page,
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) => line,
             _ => true,
         });
     }
@@ -1616,7 +1670,7 @@ impl Gui {
         self.lines_at = Instant::now() - Duration::from_secs(1);
     }
 
-    /// Change a setting: the one way for the Settings tab, the menus and the hotkeys. It is
+    /// Change a setting: the one way for the Settings window, the menus and the hotkeys. It is
     /// saved, and what can act at once does; the rest waits for a restart
     /// (`frontend::bootsrc::Desk::waiting`).
     fn change(&mut self, ctx: &egui::Context, c: &Change) {
@@ -1629,7 +1683,7 @@ impl Gui {
         }
         if let Err(e) = self.desk.prefs.set(c) {
             eprintln!("emu-xy-gui: {e}");
-            self.note = Some((e, Instant::now()));
+            self.say(e);
         }
         let p = self.desk.prefs.now();
         self.opts = view_opts(p);
@@ -1637,6 +1691,9 @@ impl Gui {
         if self.geo.ui != p.text_size {
             self.geo.ui = p.text_size;
             frontend::gui::style(ctx, p.text_size);
+        }
+        if c.key() == Key::Theme {
+            frontend::gui::set_theme(ctx, p.theme);
         }
         if c.key() == Key::MidiIn {
             self.open_midi();
@@ -1666,13 +1723,8 @@ impl Gui {
         want.usb_midi |= self.usb_midi_on;
         match spawn_midi(want, have, self.midi_in.clone(), self.link.clone()) {
             Ok(h) => self.midi_open = Some(h),
-            Err(e) => self.note = Some((e, Instant::now())),
+            Err(e) => self.say(e),
         }
-    }
-
-    /// Whether the Settings page is on screen.
-    fn on_settings(&self) -> bool {
-        self.geo.panel && self.tab() == Tab::Settings
     }
 
     /// The menus as they are now (the macOS menu bar is built from this at the start).
@@ -1729,8 +1781,7 @@ impl Gui {
             if k.repeat && !self.dbg.focused {
                 return true;
             }
-            let on_page = self.on_settings() && self.ctx.as_ref().is_some_and(page::has_keyboard);
-            if !self.plays(k, on_page) {
+            if !self.plays(k) {
                 return false;
             }
         }
@@ -1738,13 +1789,10 @@ impl Gui {
         true
     }
 
-    /// Whether the key `k` pressed now is the unit's, with the Settings page's controls having
-    /// the keyboard or not (`on_page`).
-    fn plays(&self, k: &RawKey, on_page: bool) -> bool {
-        let page = self.on_settings() && page::takes_key(on_page, k.name == "Tab", k.ctrl);
+    /// Whether the key `k` pressed now is the device's.
+    fn plays(&self, k: &RawKey) -> bool {
         let mac = cfg!(target_os = "macos");
-        !page
-            && !storage_keys::takes(self.browser_keys(), k.name, k.ctrl, k.shift, mac)
+        !storage_keys::takes(self.browser_keys(), k.name, k.ctrl, k.shift, mac)
             && ui::route_key(k.name, k.ctrl, k.shift, self.dbg.focused, self.editor.on)
                 == ui::KeyRoute::Device
     }
@@ -1787,7 +1835,7 @@ impl Gui {
         self.geo.panel && self.tab() == Tab::Storage && self.storage.has_keys()
     }
 
-    /// The tab the side panel shows: the debugger's or the key editor's while open.
+    /// The tab the panel shows: the debugger's or the key editor's while open.
     fn tab(&self) -> Tab {
         if self.dbg.open {
             Tab::Debugger
@@ -1795,8 +1843,6 @@ impl Gui {
             Tab::Keys
         } else if self.storage_on {
             Tab::Storage
-        } else if self.settings_on {
-            Tab::Settings
         } else {
             Tab::Monitors
         }
@@ -1806,21 +1852,165 @@ impl Gui {
     fn density(&self, ctx: &egui::Context) -> f32 {
         match self.args.density {
             Some(d) => d as f32,
-            None => ctx
-                .pixels_per_point()
-                .round()
-                .clamp(1.0, ui::MAX_DENSITY as f32),
+            // as it is, 1.5 too: the device is then drawn in the screen's own pixels
+            None => ctx.pixels_per_point().clamp(1.0, ui::MAX_DENSITY as f32),
         }
     }
 
     /// The status bar's message: the window's note (5 s), the stop, or the platform's.
-    fn message(&self) -> (String, u32) {
+    fn said(&self) -> Note {
         let s = &self.snap.status;
-        match (&s.stopped, &self.note) {
-            (Some(e), _) => (format!("STOPPED: {e}"), ui::palette::RED),
-            (None, Some((n, _))) => (n.clone(), ui::palette::WHITE),
-            (None, None) => (s.message.clone(), ui::palette::GREY),
+        match &self.note {
+            Some((n, _)) => Note {
+                text: n.clone(),
+                colour: Some(ui::palette::TEXT),
+                file: self.note_file.clone(),
+            },
+            // the message strip says why
+            None if s.stopped.is_some() => Note::default(),
+            // and the Storage tab what became of its files
+            None if self.tab() == Tab::Storage && s.message.starts_with("storage: ") => {
+                Note::default()
+            }
+            None => Note {
+                text: ui::foot_text(&s.message),
+                ..Note::default()
+            },
         }
+    }
+
+    /// Say `text` at the window's foot for a while.
+    fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((ui::capital(&text.into()), Instant::now()));
+        self.note_file = None;
+    }
+
+    /// Say that `what` was saved, with the way to its file; or that it was not, and why.
+    fn say_saved(&mut self, what: &str, r: std::io::Result<PathBuf>) {
+        match r {
+            Ok(p) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let short = settings::short_path(&p, home.as_deref());
+                self.say(format!("Saved the {what} to {short}"));
+                self.note_file = Some(p);
+            }
+            Err(e) => self.say(format!("The {what} was not saved: {e}")),
+        }
+    }
+
+    /// Whether the device has what it needs to start.
+    fn ready(&self) -> bool {
+        let stopped = self.snap.status.stopped.as_deref();
+        let missing = |s| frontend::bootsrc::missing(s, stopped);
+        !self.desk.first_run() && !self.boot_source.as_ref().is_some_and(missing)
+    }
+
+    /// No device was ever set up, and none is chosen.
+    fn first_start(&self) -> bool {
+        !self.chose && self.desk.nothing_yet()
+    }
+
+    /// The devices for the menu under the device's name.
+    fn devices(&self) -> Vec<DeviceRow> {
+        let (first, now) = (self.first_start(), self.model());
+        let board = matches!(self.desk.mode, Mode::Board(_) | Mode::Attached);
+        let row = |d: frontend::bootsrc::Device| {
+            let current = d.model == now && !first;
+            // a process holds one TX-6, once: without a process of its own that is this window's
+            let spent = d.model == Model::Tx6 && !current && frontend::tx6::machine::spent();
+            DeviceRow {
+                model: d.model,
+                line: match d.firmware {
+                    _ if !d.runs_here => "Not in this build of emu-xy".into(),
+                    _ if spent => "Close emu-xy and open it to use it again".into(),
+                    _ if board && current => "Chosen on the command line".into(),
+                    _ if board => "Not in a window started for another device".into(),
+                    Some(f) => format!("Firmware {f}"),
+                    None => "No firmware yet".into(),
+                },
+                here: d.runs_here && !spent && (current || !board),
+                current,
+            }
+        };
+        self.desk.devices().into_iter().map(row).collect()
+    }
+
+    /// The user wants `model` in place of the device shown. One that runs is asked about first:
+    /// what it has not saved itself yet is lost.
+    fn ask_switch(&mut self, model: Model) {
+        let st = &self.snap.status;
+        let works = self.ready() && st.stopped.is_none() && st.startup.is_none();
+        if works {
+            self.switch_asked = Some(model);
+        } else {
+            self.switch_to(model);
+        }
+        self.redraw = true;
+    }
+
+    /// Turn the device that runs off, as the window's quit does, and start `model`, or show how
+    /// it is set up.
+    fn switch_to(&mut self, model: Model) {
+        self.switch_asked = None;
+        self.chose = true;
+        if let Err(e) = self.desk.switch(model) {
+            self.say(e);
+            return;
+        }
+        let done = if self.desk.needs().is_some() {
+            self.turn_off()
+        } else {
+            self.start_chosen()
+        };
+        match done {
+            Ok(m) if m.is_empty() => {}
+            Ok(m) => eprintln!("emu-xy-gui: {m}"),
+            Err(e) => {
+                // the one before runs on
+                let _ = self.desk.undo();
+                eprintln!("emu-xy-gui: {e}");
+                self.say(e);
+            }
+        }
+        self.settings_win.refresh();
+        self.refresh();
+    }
+
+    /// Stop the emulator and start none: the current device has something missing.
+    fn turn_off(&mut self) -> Result<String, String> {
+        self.send(Command::Quit);
+        let t0 = Instant::now();
+        while self.emu.as_mut().is_some_and(|e| !e.ended()) {
+            if t0.elapsed() >= QUIT_WAIT {
+                return Err("the device did not turn off; it runs on".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.desk.turned_off();
+        self.boot_source = None;
+        self.board_name = None;
+        let model = self.desk.model();
+        self.shared.update(|p| {
+            *p = Published::default();
+            p.status.model = model;
+        });
+        self.another_device(model);
+        Ok(format!("the {} is not set up yet", model.title()))
+    }
+
+    /// The window shows `model` from now on, its screen dark until there is a picture of it.
+    fn another_device(&mut self, model: Model) {
+        if model != self.model() {
+            self.set_model(model);
+        }
+        self.snap.status.model = model;
+        self.storage.restarted();
+        self.storage_asked = None;
+        self.last_frame = None;
+        self.screen.fill(0);
+        self.enlarged = None;
+        self.picture += 1;
+        self.redraw = true;
     }
 
     /// Before the chrome is drawn: the keys, MIDI, the emulator's snapshot, the panel's
@@ -1837,14 +2027,10 @@ impl Gui {
             }
         }
         while let Ok(r) = self.shots.1.try_recv() {
-            let r = r.map_err(|e| format!("screenshot: {e}"));
             // a script's shots do not change what the window shows
             match &mut self.script {
-                Some(s) => s.shot_done(r.map(|_| ())),
-                None => {
-                    let m = r.map_or_else(|e| e, |p| format!("saved {}", p.display()));
-                    self.note = Some((m, Instant::now()));
-                }
+                Some(s) => s.shot_done(r.map(|_| ()).map_err(|e| format!("screenshot: {e}"))),
+                None => self.say_saved("picture of the window", r),
             }
         }
         self.keyboard(ctx, actions, &mut quit);
@@ -1867,9 +2053,6 @@ impl Gui {
     fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<PanelButton>, quit: &mut bool) {
         let was_focused = self.dbg.focused;
         let was_editing = self.editor.on;
-        let settings = self.on_settings();
-        let on_page = settings && self.page_keys;
-        let mut to_page = false;
         let browsing = self.browser_keys();
         let raw: Vec<KeyIn> = self
             .keys
@@ -1894,11 +2077,6 @@ impl Gui {
                 continue;
             }
             let (name, ctrl, shift) = (k.name, k.ctrl, k.shift);
-            // the Settings page has the keyboard, or Tab gives it: egui works its controls
-            if settings && page::takes_key(on_page, name == "Tab", ctrl) {
-                to_page = true;
-                continue;
-            }
             // the file browser has the keyboard: egui gives it the key, the unit never sees it
             if storage_keys::takes(browsing, name, ctrl, shift, cfg!(target_os = "macos")) {
                 continue;
@@ -1931,10 +2109,8 @@ impl Gui {
                 // the key editor has the keyboard: the key is bound, nothing reaches the device
                 ui::KeyRoute::Editor => {
                     if self.editor.key(&mut lock(&self.mapper).map, name) == KeyOutcome::Changed {
-                        self.note = Some((
-                            save_user_map(self.user_map.as_deref(), &lock(&self.mapper).map),
-                            Instant::now(),
-                        ));
+                        let m = save_user_map(self.user_map.as_deref(), &lock(&self.mapper).map);
+                        self.say(m);
                     }
                     self.refresh();
                 }
@@ -1942,14 +2118,10 @@ impl Gui {
                 ui::KeyRoute::Device => self.key_to_unit(&k),
             }
         }
-        // the command line, the key editor, the Settings page or the file browser took the
-        // keyboard: the device's held keys are released
+        // the command line, the key editor or the file browser took the keyboard: the device's
+        // held keys are released
         let to_browser = self.storage_keys.just_taken(browsing);
-        if (self.dbg.focused && !was_focused)
-            || (self.editor.on && !was_editing)
-            || to_page
-            || to_browser
-        {
+        if (self.dbg.focused && !was_focused) || (self.editor.on && !was_editing) || to_browser {
             self.let_go();
         }
     }
@@ -1966,7 +2138,7 @@ impl Gui {
         let status = self.snap.status.clone();
         if hk.is_some_and(|h| !menu::applies(h, &self.menu_state())) {
             let m = format!("the {} does not have this", self.model().title());
-            self.note = Some((m, Instant::now()));
+            self.say(m);
             ctx.request_repaint();
             return;
         }
@@ -2030,7 +2202,7 @@ impl Gui {
             }
             Some(Hotkey::Reload) => {
                 self.send(Command::Reload);
-                self.note = Some(("reload: rebuilding the board".into(), Instant::now()));
+                self.say("Reading the images again");
                 self.refresh();
             }
             Some(Hotkey::Step) => self.send(Command::Debug(DebugCommand::Step {
@@ -2088,25 +2260,43 @@ impl Gui {
                     }
                 }
             }
-            UiEvent::Panel(PanelEvent::ListEntry { row, fx }) => {
-                if let (true, Some(b)) = (self.editor.on, self.editor.list_entry(row, fx)) {
-                    self.editor.select(b);
+            UiEvent::Panel(PanelEvent::Bind(i)) => {
+                if let (true, Some(b)) = (self.editor.on, Bind::all(self.model()).get(i)) {
+                    self.editor.select(*b);
                     self.refresh();
                 }
             }
+            UiEvent::Panel(PanelEvent::More(on)) => {
+                self.more = on;
+                self.where_n = ui::WHERE_MIN;
+                self.refresh();
+            }
+            UiEvent::Device(m) => self.ask_switch(m),
+            UiEvent::Switch(yes) => match self.switch_asked.take() {
+                Some(m) if yes => self.switch_to(m),
+                _ => {}
+            },
+            UiEvent::OpenSettings => self.settings_win.open(ctx),
+            UiEvent::CheckUpdates => {
+                self.check_asked = true;
+                self.updater.check_now();
+                self.say("Checking for a newer version");
+            }
+            UiEvent::About(on) => self.about = on,
+            UiEvent::ShowFile(p) => {
+                if self.script.is_some() {
+                    eprintln!("emu-xy-gui: would show {}", p.display());
+                } else if let Err(e) = settings::show_file(&p) {
+                    self.say(e);
+                }
+            }
             UiEvent::Tab(t) => {
+                self.geo.panel = true;
                 self.storage_on = t == Tab::Storage;
-                self.settings_on = t == Tab::Settings;
                 match t {
-                    Tab::Settings => {
-                        self.editor.set_on(false);
-                        (self.dbg.open, self.dbg.focused) = (false, false);
-                        self.geo.panel = true;
-                    }
                     Tab::Storage => {
                         self.editor.set_on(false);
                         (self.dbg.open, self.dbg.focused) = (false, false);
-                        self.geo.panel = true;
                         self.storage_asked = None;
                     }
                     Tab::Monitors => {
@@ -2164,29 +2354,20 @@ impl Gui {
                     ));
                     self.storage.ask_add(add);
                 }
-                self.note = Some((format!("dropped: {}", msg.join("; ")), Instant::now()));
+                self.say(msg.join("; "));
             }
         }
     }
 
-    /// The "where" lists and the Code listing as long as the panel has room for: one more row
-    /// for each row's height left over, one fewer for each that did not fit.
+    /// The list of where the time goes as long as the panel has room for: one more row for each
+    /// row's height left over, one fewer for each that did not fit.
     fn fit(&mut self, spare: Option<(Tab, f32, f32)>) {
-        let Some((tab, spare, row)) = spare else {
+        let Some((Tab::Monitors, spare, row)) = spare else {
             return;
         };
-        let (n, lo, hi) = match tab {
-            Tab::Monitors => (&mut self.where_n, ui::WHERE_MIN, ui::WHERE_MAX),
-            Tab::Debugger => (
-                &mut self.asm_lines,
-                debugger::ASM_MIN,
-                debugger::ASM_BEFORE + debugger::ASM_AFTER,
-            ),
-            Tab::Keys | Tab::Storage | Tab::Settings => return,
-        };
-        let m = window::fit(*n, spare, row, lo, hi);
-        if m != *n {
-            *n = m;
+        let m = window::fit(self.where_n, spare, row, ui::WHERE_MIN, ui::WHERE_MAX);
+        if m != self.where_n {
+            self.where_n = m;
             self.refresh();
         }
     }
@@ -2229,7 +2410,7 @@ impl Gui {
             self.press_in_column = over.is_some();
         }
         let mouse_down = down && self.press_in_column;
-        let d = lay.density as f32 / 1.0;
+        let d = lay.density;
         let to_px = |p: egui::Pos2| ((p.x - column.left()) * d, (p.y - column.top()) * d);
         let pos = pos.map(to_px);
         let target = over
@@ -2382,15 +2563,18 @@ impl Gui {
                 }
                 if !emu.ended() && (bootloader || msg.is_empty()) {
                     self.link.send(Command::Restart { bootloader });
+                    // it starts on the storage as it is now: listed again once it runs
+                    self.storage.restarted();
+                    self.storage_asked = None;
                     let m = if bootloader {
-                        "restart into the bootloader: booting from power-on"
+                        "Restarting into the bootloader"
                     } else {
-                        "restart: booting again"
+                        "Restarting"
                     };
                     msg = if msg.is_empty() {
                         m.into()
                     } else {
-                        format!("{msg}; {m}")
+                        format!("{msg}. {m}")
                     };
                 }
                 if again {
@@ -2402,21 +2586,25 @@ impl Gui {
             PanelButton::ShotDisplay => {
                 let dir = self.folder(Folder::Screenshots);
                 match &self.last_frame {
-                    Some(f) => saved(
-                        &mut self.last_saved,
-                        capture::save_display(&dir, f, &self.opts),
-                    ),
-                    None => "screenshot: no frame yet".into(),
+                    Some(f) => {
+                        let r = capture::save_display(&dir, f, &self.opts);
+                        self.say_saved("screenshot", r);
+                        String::new()
+                    }
+                    None => "No screenshot: the screen has shown nothing yet".into(),
                 }
             }
             PanelButton::ShotWindow => {
                 // the renderer reads the window's pixels after this frame; the callback saves
                 // them (device pixels) and says so
                 let dir = self.folder(Folder::Screenshots);
-                let name = self.script.as_mut().and_then(Script::take_shot);
+                let (name, window) = match self.script.as_mut().and_then(Script::take_shot) {
+                    Some((n, w)) => (Some(n), w),
+                    None => (None, egui::ViewportId::ROOT),
+                };
                 let tx = self.shots.0.clone();
                 let c = ctx.clone();
-                ctx.request_screenshot(move |img| {
+                let done = egui::ScreenshotCallback::new(move |img: Arc<egui::ColorImage>| {
                     let px: Vec<u32> = img
                         .pixels
                         .iter()
@@ -2434,9 +2622,9 @@ impl Gui {
                         eprintln!("emu-xy-gui: window shot {}", p.display());
                     }
                     let _ = tx.send(r);
-                    c.request_repaint();
+                    c.request_repaint_of(egui::ViewportId::ROOT);
                 });
-                ctx.request_repaint();
+                ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Screenshot(done));
                 String::new()
             }
             PanelButton::Video if self.snap.status.video.is_some() => {
@@ -2474,44 +2662,43 @@ impl Gui {
                 // the file goes, so a later built-in map applies
                 match self.user_map.as_deref().map(std::fs::remove_file) {
                     Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                        format!("keys: {e}")
+                        format!("The key map stays: {e}")
                     }
-                    _ => "keys: the built-in map (the key map file is removed)".into(),
+                    _ => "The keys are the built-in ones again".into(),
                 }
             }
         };
         if !msg.is_empty() {
-            self.note = Some((msg, Instant::now()));
+            self.say(msg);
         }
         self.refresh();
     }
 
-    /// A finished download or import: say so. The unit starts by itself only when "Download and
-    /// start" asked for the download, or when it had stopped for want of waffle-boot (its first
-    /// such stop opens the Settings tab). While the Settings page is on screen, the disk is
-    /// looked at twice a second.
+    /// A finished download or import: say so. The device starts by itself only when "Download and
+    /// start" asked for the download, or when it had stopped for want of waffle-boot. While the
+    /// Settings window or the set-up page is on screen, the disk is looked at twice a second.
     fn poll_download(&mut self) {
         let missing = self
             .boot_source
             .as_ref()
             .is_some_and(|s| frontend::bootsrc::missing(s, self.snap.status.stopped.as_deref()));
-        if missing && !self.stop_shown {
-            self.stop_shown = true;
-            (self.settings_on, self.storage_on, self.geo.panel) = (true, false, true);
-            self.editor.set_on(false);
-            (self.dbg.open, self.dbg.focused) = (false, false);
-            let _ = self.desk.prefs.set(&Change::Category(Category::Setup));
-        }
         let mut msg = None;
         if let Some(r) = self.importer.take() {
             msg = Some(match r {
-                Err(e) => format!("firmware: {e}"),
+                Err(e) => format!("The firmware was not copied: {e}"),
                 Ok(p) => {
-                    let mut ok = format!("firmware: imported to {}", p.display());
+                    eprintln!("emu-xy-gui: firmware: imported to {}", p.display());
+                    let mut ok = "Copied the firmware into emu-xy's folder".to_string();
                     if let Some(w) = frontend::setup::firmware_warning(&p) {
-                        ok = format!("{ok}; {w}");
+                        ok = format!("{ok}, but {w}");
                     }
-                    said(self.desk.imported(p), &ok)
+                    let done = said(self.desk.imported(p), &ok);
+                    // the one being set up from now on
+                    if self.desk.first_run() {
+                        self.chose = true;
+                        self.another_device(self.desk.model());
+                    }
+                    done
                 }
             });
         }
@@ -2519,20 +2706,31 @@ impl Gui {
             msg = Some(match r {
                 Err(e) => {
                     self.desk.start_after_download(false);
-                    format!("waffle-boot: {e}")
+                    format!("waffle-boot was not downloaded: {e}")
                 }
                 Ok(f) => {
                     let start = self.desk.downloaded(waffle_boot_version())
                         || (missing && self.desk.chosen() == Source::WaffleBoot);
-                    if start {
-                        format!("{}; {}", f.describe(), self.apply_settings())
+                    eprintln!("emu-xy-gui: {}", f.describe());
+                    let ok = if f.updated {
+                        format!("Downloaded waffle-boot {}", f.installed.tag)
                     } else {
-                        f.describe()
+                        format!("waffle-boot {} is the latest", f.installed.tag)
+                    };
+                    let started = if start {
+                        self.apply_settings()
+                    } else {
+                        String::new()
+                    };
+                    if started.is_empty() {
+                        ok
+                    } else {
+                        format!("{ok}. {started}")
                     }
                 }
             });
         }
-        if self.on_settings() {
+        if self.settings_win.is_open() || !self.ready() {
             if self.desk_at.elapsed() >= Duration::from_millis(500) {
                 self.desk_at = Instant::now();
                 self.desk.refresh(waffle_boot_version());
@@ -2541,14 +2739,15 @@ impl Gui {
         }
         if let Some(m) = msg {
             eprintln!("emu-xy-gui: {m}");
-            self.note = Some((m, Instant::now()));
+            self.say(m);
         }
     }
 
     /// The computer's MIDI inputs, looked at each time the Audio and MIDI page is opened (on a
     /// thread: CoreMIDI may take its time), unless the command line said to leave MIDI alone.
     fn look_at_midi_ports(&mut self) {
-        let shown = self.desk.prefs.now().category == Category::Audio;
+        let shown =
+            self.settings_win.is_open() && self.desk.prefs.now().category == Category::Audio;
         let no_midi = self.args.no_midi && self.desk.prefs.given(Key::MidiIn);
         if !shown || no_midi {
             self.ports_asked = false;
@@ -2569,7 +2768,7 @@ impl Gui {
             });
     }
 
-    /// Where a folder of the Settings tab is.
+    /// Where a folder of the Settings window is.
     fn folder(&self, f: Folder) -> PathBuf {
         let p = self.desk.prefs.now();
         match f {
@@ -2593,7 +2792,6 @@ impl Gui {
             model: self.model(),
             download: self.downloader.state(),
             import: self.importer.state(),
-            stopped: st.stopped.clone(),
             real_time: match st.stopped {
                 Some(_) => self.desk.prefs.now().real_time,
                 None => st.throttled,
@@ -2616,6 +2814,7 @@ impl Gui {
                 .ok()
                 .and_then(|e| settings::cli_beside(&e)),
             update: self.updater.report(),
+            notice: self.updater.notice(),
             ..SettingsView::new(self.desk.clone())
         }
     }
@@ -2633,16 +2832,20 @@ impl Gui {
                 self.change(ctx, &c);
                 String::new()
             }
-            SettingsEvent::Pick(s) => match self.desk.pick(s) {
+            SettingsEvent::Pick(m, s) => match self.desk.pick_for(m, s) {
                 (Pick::Chosen, r) => said(r, ""),
-                (Pick::AskFile, _) => self.choose_file(s),
+                (Pick::AskFile, _) => self.choose_file(m, s),
             },
-            SettingsEvent::ChooseFile(s) => self.choose_file(s),
+            SettingsEvent::ChooseFile(m, s) => self.choose_file(m, s),
+            SettingsEvent::Update(e) => {
+                self.update_event(e);
+                String::new()
+            }
             SettingsEvent::Download | SettingsEvent::DownloadAndStart => {
                 self.desk
                     .start_after_download(ev == SettingsEvent::DownloadAndStart);
                 self.downloader.start(cli::fetch::LATEST_URL);
-                "waffle-boot: asking for the latest release".into()
+                "Asking for the latest waffle-boot".into()
             }
             SettingsEvent::ImportFirmware => {
                 let picked = dialog::pick_folder(
@@ -2652,13 +2855,13 @@ impl Gui {
                 match (picked, self.desk.dir()) {
                     (Some(p), Some(dir)) => {
                         self.importer.start(p, dir.to_path_buf());
-                        "firmware: importing".into()
+                        "Copying the firmware".into()
                     }
-                    (Some(_), None) => format!("firmware: {}", board::boot::NO_CONFIG_DIR),
+                    (Some(_), None) => ui::capital(board::boot::NO_CONFIG_DIR),
                     (None, _) => String::new(),
                 }
             }
-            SettingsEvent::Undo => said(self.desk.undo(), "settings: as they were"),
+            SettingsEvent::Undo => said(self.desk.undo(), "The settings are as they were"),
             SettingsEvent::Restart => self.apply_settings(),
             SettingsEvent::OpenFolder(f) => {
                 let d = self.folder(f);
@@ -2690,6 +2893,8 @@ impl Gui {
                 if !self.editor.on {
                     actions.push(PanelButton::EditKeys);
                 }
+                self.geo.panel = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 String::new()
             }
             SettingsEvent::CheckForUpdate => {
@@ -2703,7 +2908,7 @@ impl Gui {
         };
         if !msg.is_empty() {
             eprintln!("emu-xy-gui: {msg}");
-            self.note = Some((msg, Instant::now()));
+            self.say(msg);
         }
         ctx.request_repaint();
     }
@@ -2745,25 +2950,29 @@ impl Gui {
         };
         if let Err(e) = r {
             eprintln!("emu-xy-gui: {e}");
-            self.note = Some((e, Instant::now()));
+            self.say(e);
         }
         self.redraw = true;
     }
 
     /// The file dialog for a bootloader file or a flash dump; the file is then what the unit
     /// starts with.
-    fn choose_file(&mut self, s: Source) -> String {
+    fn choose_file(&mut self, model: Model, s: Source) -> String {
         let d = rfd::FileDialog::new();
         let d = match s {
             Source::FlashDump => d
-                .set_title("A unit's SPI flash image (1 MiB)")
+                .set_title(if model == Model::Tx6 {
+                    "A TX-6's SPI flash image (2 MiB)"
+                } else {
+                    "A device's SPI flash image (1 MiB)"
+                })
                 .add_filter("flash image", &["bin"]),
             _ => d
                 .set_title("A bootloader (LDR stream)")
                 .add_filter("LDR stream", &["ldr"]),
         };
         match dialog::pick_file(d) {
-            Some(p) => said(self.desk.chose_file(s, p), ""),
+            Some(p) => said(self.desk.chose_file_for(model, s, p), ""),
             None => String::new(),
         }
     }
@@ -2772,6 +2981,11 @@ impl Gui {
     /// from the setup, or with `--board` on that file with the chosen boot source in place of
     /// its own.
     fn apply_settings(&mut self) -> String {
+        self.start_chosen().unwrap_or_else(|e| e)
+    }
+
+    /// [`Gui::apply_settings`]; an error: what ran before does still.
+    fn start_chosen(&mut self) -> Result<String, String> {
         let on_setup = self.desk.on_setup();
         let given = match &self.desk.mode {
             Mode::Board(b) => Some(b.clone()),
@@ -2779,7 +2993,7 @@ impl Gui {
         };
         if on_setup || given.is_some() {
             if let Some(n) = self.desk.needs() {
-                return format!("settings: first {n}");
+                return Err(format!("First {n}"));
             }
         }
         // the test pattern again has no boot source
@@ -2793,7 +3007,7 @@ impl Gui {
         // without --board, the board file written from the choices
         let board = if on_setup {
             let Some(dir) = self.desk.dir() else {
-                return format!("settings: {}", board::boot::NO_CONFIG_DIR);
+                return Err(ui::capital(board::boot::NO_CONFIG_DIR));
             };
             match self.desk.setup().write_board(dir) {
                 Ok(board) => {
@@ -2806,49 +3020,44 @@ impl Gui {
                     self.board_name = board.file_name().map(|n| n.to_string_lossy().into_owned());
                     Some(board)
                 }
-                Err(e) => return format!("settings: {e}"),
+                Err(e) => return Err(format!("The settings were not saved: {e}")),
             }
         } else {
             None
         };
         let before = (self.args.no_audio, self.args.audio_lead_ms);
         self.args.use_settings(self.desk.prefs.now());
-        let (msg, started) = match self.emu.as_mut() {
+        let msg = match self.emu.as_mut() {
             Some(Emu::Thread(_)) => {
                 let audio = before != (self.args.no_audio, self.args.audio_lead_ms);
-                match self.restart_thread(src.as_ref(), board.clone().or(given), audio) {
-                    Ok(m) => (m, true),
-                    Err(e) => (format!("settings: {e}"), false),
-                }
+                self.restart_thread(src.as_ref(), board.clone().or(given), audio)?
             }
             // a process this window started, or a listening one (unix only)
             #[cfg(unix)]
             Some(emu) => {
                 let src = src.as_ref().filter(|_| given.is_some());
-                match emu.respawn(&self.link, &self.shared, src, board.as_deref()) {
-                    Ok(m) => (m, true),
-                    Err(e) => (e, false),
-                }
+                emu.respawn(&self.link, &self.shared, src, board.as_deref())?
             }
-            None => return String::new(),
+            None => return Ok(String::new()),
         };
         self.dbg.names_asked = false;
-        if started {
-            if let Some(s) = &src {
-                eprintln!("emu-xy-gui: boot source: {}", s.describe());
-            }
-            self.boot_source = src;
-            self.desk.started();
-            // its face from now on, also if it does not get far enough to say what it is
-            if board.is_some() && self.desk.model() != self.model() {
-                self.set_model(self.desk.model());
-            }
-            if board.is_some() {
-                self.args.board = board;
-            }
-            self.emulator_started();
+        if let Some(s) = &src {
+            eprintln!("emu-xy-gui: boot source: {}", s.describe());
         }
-        msg
+        self.boot_source = src;
+        self.desk.started();
+        // its face from now on, also if it does not get far enough to say what it is
+        let model = if board.is_some() {
+            self.desk.model()
+        } else {
+            self.model()
+        };
+        self.another_device(model);
+        if board.is_some() {
+            self.args.board = board;
+        }
+        self.emulator_started();
+        Ok(msg)
     }
 
     /// A new emulator runs: it takes the window's pacing, whatever its own arguments say, and
@@ -2860,7 +3069,7 @@ impl Gui {
     }
 
     /// Apply for an emulator on a thread of this process (`--single-process`, and always on
-    /// Windows): stop the thread, then start a new one on `path` (the Settings tab's board file,
+    /// Windows): stop the thread, then start a new one on `path` (the board file set up in the window,
     /// or the `--board` file with `src` as its boot source; `None`: the test pattern), as a
     /// started-again emulator process would. The window keeps its audio device unless `audio`
     /// (the sound or its delay changed); the commands go to the new thread's channel.
@@ -2883,10 +3092,10 @@ impl Gui {
             None => None,
         };
         if file.as_ref().is_some_and(|f| f.tx6.is_some()) && frontend::tx6::machine::spent() {
-            return Err("a TX-6 starts once in this window; close it and start it again".into());
+            return Err("A TX-6 starts once in this window; close emu-xy and open it again".into());
         }
         let Some(Emu::Thread(h)) = self.emu.take() else {
-            return Err("the emulator is not a thread of this window".into());
+            return Err("The emulator is not a thread of this window".into());
         };
         self.send(Command::Quit);
         let t0 = Instant::now();
@@ -2896,7 +3105,7 @@ impl Gui {
         if !h.is_finished() {
             self.emu = Some(Emu::Thread(h));
             return Err(format!(
-                "the emulator did not stop within {} s; start the window again",
+                "The emulator did not stop within {} s; close emu-xy and open it again",
                 QUIT_WAIT.as_secs()
             ));
         }
@@ -2905,7 +3114,7 @@ impl Gui {
         self.link.replace(tx);
         self.shared.update(|p| {
             *p = Published::default();
-            p.status.message = "restarting the emulator".into();
+            p.status.message = "Restarting the emulator".into();
         });
         self.args.board = path;
         self.args.boot = boot;
@@ -2934,11 +3143,6 @@ impl Gui {
     /// What the Storage tab or a storage menu item asked for (the file dialogs run here).
     fn storage_event(&mut self, ev: StorageEvent) {
         match ev {
-            // the unit on the changed storage; the listing again once it runs
-            StorageEvent::Restart => {
-                self.send(Command::Restart { bootloader: false });
-                self.storage.restarted();
-            }
             StorageEvent::Look => {}
             StorageEvent::PickFiles => {
                 if let Some(v) = dialog::pick_files(
@@ -2971,7 +3175,7 @@ impl Gui {
 
     /// While the Storage tab is shown: the listing asked for every 2 s (forced the first time).
     fn storage_poll(&mut self) {
-        if !(self.geo.panel && self.tab() == Tab::Storage) {
+        if !(self.geo.panel && self.tab() == Tab::Storage && self.ready()) {
             self.storage.leave();
             return;
         }
@@ -3030,6 +3234,8 @@ impl Gui {
     fn take_published(&mut self) {
         let shared = self.shared.clone();
         let mut unit = None;
+        // what runs while a device is set up is another one, or the test pattern
+        let other = self.desk.first_run();
         if let Some(mut p) = Some(shared.lock()).filter(|p| p.seq != self.seen_seq) {
             self.seen_seq = p.seq;
             if !runner::same_arc(&self.last_frame, &p.frame) {
@@ -3044,17 +3250,22 @@ impl Gui {
                 let m = p.metrics.clone().unwrap_or_default();
                 self.mon.update(now, &m, p.status.speed);
             }
-            self.snap.leds = p.leds;
+            self.snap.leds = if other {
+                Published::default().leds
+            } else {
+                p.leds
+            };
             self.snap.status = p.status.clone();
             self.snap.unit.clone_from(&p.unit);
-            if p.status.platform.is_empty() {
-                // nothing runs yet: the window's own unit
+            // nothing of it runs yet: the window's own unit
+            let own = other || p.status.platform.is_empty();
+            if own {
                 self.snap.status.model = self.editor.model;
             }
             if let Some(u) = &p.unit {
                 self.unit.take(u, &mut lock(&self.mapper));
             }
-            unit = (!p.status.platform.is_empty()).then_some(p.status.model);
+            unit = (!own).then_some(p.status.model);
             self.snap.audio = p.audio;
             self.meter.add(std::mem::take(&mut p.meter));
             self.snap.debug.clone_from(&p.debug);
@@ -3083,8 +3294,11 @@ impl Gui {
         if self.snap.status.video_saved != self.seen_video_saved {
             self.seen_video_saved
                 .clone_from(&self.snap.status.video_saved);
-            if let Some(m) = &self.seen_video_saved {
-                self.last_saved = Some(m.strip_prefix("video: saved ").unwrap_or(m).to_string());
+            if let Some(m) = self.seen_video_saved.clone() {
+                match m.strip_prefix("video: saved ") {
+                    Some(p) => self.say_saved("video", Ok(PathBuf::from(p))),
+                    None => self.say(m),
+                }
             }
         }
         // a breakpoint or watchpoint the guest stopped at: the debugger shows that core
@@ -3115,7 +3329,9 @@ impl Gui {
                 orientation: Orientation::Landscape,
                 ..self.opts
             };
-            self.screen = match &self.last_frame {
+            // until a device is set up what runs is the test pattern, which is not shown
+            let frame = self.last_frame.as_ref().filter(|_| self.ready());
+            self.screen = match frame {
                 Some(f) => view::render(f, &land).2,
                 None => vec![0; (view::UI_W * view::UI_H) as usize],
             };
@@ -3133,7 +3349,7 @@ impl Gui {
         }
     }
 
-    /// The side panel's sections of the tab it shows (`None`: it is closed).
+    /// The panel's sections of the tab it shows (`None`: it is closed).
     fn sections(&mut self, tab: Option<Tab>) {
         if self
             .note
@@ -3145,20 +3361,16 @@ impl Gui {
         match tab {
             Some(Tab::Monitors) => self.monitor_sections(),
             Some(Tab::Debugger) => {
-                let before = (self.asm_lines / 3).min(debugger::ASM_BEFORE);
-                self.debugger = self.dbg.sections_sized(
+                self.debugger = self.dbg.sections(
                     self.snap.debug.as_ref(),
                     &self.snap.status,
                     &self.mon.now.watches,
-                    (before, self.asm_lines - before),
                 );
             }
             Some(Tab::Keys) => {
-                self.keys_sections = self
-                    .editor
-                    .sections(&lock(&self.mapper).map, &self.saved_at);
+                self.keys_view = self.editor.view(&lock(&self.mapper).map, &self.saved_at);
             }
-            Some(Tab::Storage | Tab::Settings) | None => {}
+            Some(Tab::Storage) | None => {}
         }
     }
 
@@ -3169,17 +3381,6 @@ impl Gui {
             .as_ref()
             .map(AudioOut::report)
             .or(self.snap.audio);
-        let (hint, restart_why) = match self.emu.as_mut() {
-            Some(e) => (e.hint(), e.restart_refused()),
-            None => (None, None),
-        };
-        let controls = ui::control_rows(
-            self.model(),
-            restart_why,
-            self.snap.status.video,
-            self.editor.on,
-            self.last_saved.as_deref(),
-        );
         let mut display = match &self.last_frame {
             Some(f) => ui::DisplayInfo {
                 seen: true,
@@ -3199,15 +3400,9 @@ impl Gui {
             status: &self.snap.status,
             audio: audio_report.as_ref(),
             midi_ins,
-            note: self.note.as_ref().map(|(n, _)| n.as_str()),
             volume: lock(&self.mapper).knob(face::VOLUME).unwrap_or(0),
             display,
-            more: ui::More {
-                hint,
-                meter: Some(&self.meter),
-                controls: Some(&controls),
-                ..ui::More::default()
-            },
+            meter: Some(&self.meter),
         };
         self.monitors = ui::panel_with(&ctx, &self.mon, self.where_n).sections;
     }
@@ -3536,7 +3731,7 @@ fn spawn_emulation(
                     }
                     if let Some(p) = stored.as_ref().filter(|p| p.is_file()) {
                         eprintln!(
-                            "emu-xy-gui: storage: the unit's storage from {}",
+                            "emu-xy-gui: storage: the device's storage from {}",
                             p.display()
                         );
                     }
@@ -3912,7 +4107,7 @@ impl Emu {
     }
 
     /// Start the emulator process again, now, with `src` in place of its boot source and
-    /// `board` in place of its board file if given (the Settings tab's Restart now); the outcome
+    /// `board` in place of its board file if given (the Settings window's Restart now); the outcome
     /// for the panel's message. (An emulator thread of this process is started again by
     /// `Gui::restart_thread`.)
     #[cfg(unix)]
@@ -3938,13 +4133,15 @@ impl Emu {
                 while !p.ended() && t0.elapsed() < QUIT_WAIT {
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                // the toolbar says that it runs
                 p.restart(link, shared)
-                    .map(|()| format!("emulator process {} started", p.id()))
-                    .map_err(|e| format!("restart: {e}"))
+                    .map(|()| eprintln!("emu-xy-gui: emulator process {} started", p.id()))
+                    .map(|()| String::new())
+                    .map_err(|e| format!("The emulator did not start: {e}"))
             }
-            Emu::Thread(_) => Err("the emulator runs in this process".into()),
+            Emu::Thread(_) => Err("The emulator runs in this process".into()),
             Emu::Attached(_) => {
-                Err("the emulator is the --listen one's: start it again there".into())
+                Err("The emulator is the --listen one's: start it again there".into())
             }
         }
     }
@@ -3973,9 +4170,9 @@ impl Emu {
     fn restart_refused(&mut self) -> Option<&'static str> {
         match self {
             Emu::Thread(h) if h.is_finished() => Some(if cfg!(unix) {
-                "restart: the emulator thread ended (--single-process); start the window again"
+                "The emulator ended (--single-process); close emu-xy and open it again"
             } else {
-                "restart: the emulator thread ended; start the window again"
+                "The emulator ended; close emu-xy and open it again"
             }),
             _ => None,
         }
@@ -4001,19 +4198,22 @@ impl Emu {
         #[cfg(not(unix))]
         let _ = (link, shared);
         if !self.ended() {
-            return "restart: the emulator is running".into();
+            return "The emulator is running".into();
         }
         match self {
-            Emu::Thread(_) => "restart: only with the emulator in its own process".into(),
+            Emu::Thread(_) => "The emulator starts again only in a process of its own".into(),
             #[cfg(unix)]
             Emu::Process(p) => match p.restart(link, shared) {
-                Ok(()) => format!("emulator process {} started again", p.id()),
-                Err(e) => format!("restart: {e}"),
+                Ok(()) => {
+                    eprintln!("emu-xy-gui: emulator process {} started again", p.id());
+                    "The emulator is started again".into()
+                }
+                Err(e) => format!("The emulator did not start: {e}"),
             },
             #[cfg(unix)]
             Emu::Attached(a) => match a.restart(link, shared) {
-                Ok(()) => "attached again".into(),
-                Err(e) => format!("attach: {e}"),
+                Ok(()) => "Attached again".into(),
+                Err(e) => format!("Not attached: {e}"),
             },
         }
     }
@@ -4225,18 +4425,6 @@ impl FaceInput {
     }
 }
 
-/// A saved file's message for the panel (and the last saved path).
-fn saved(last: &mut Option<String>, r: std::io::Result<PathBuf>) -> String {
-    match r {
-        Ok(p) => {
-            let p = p.display().to_string();
-            *last = Some(p.clone());
-            format!("saved {p}")
-        }
-        Err(e) => format!("screenshot: {e}"),
-    }
-}
-
 /// The view's switches of the settings `s`.
 fn view_opts(s: &Settings) -> ViewOpts {
     ViewOpts {
@@ -4251,7 +4439,7 @@ fn waffle_boot_version() -> Option<String> {
     board::boot::installed().map(|i| i.version().to_string())
 }
 
-/// `ok`, or why the Settings tab could not save.
+/// `ok`, or why the settings could not be saved.
 fn said(r: Result<(), String>, ok: &str) -> String {
     r.map_or_else(|e| e, |()| ok.to_string())
 }
@@ -4290,10 +4478,13 @@ fn saved_at(user_map: Option<&Path>) -> String {
 fn save_user_map(path: Option<&Path>, map: &KeyMap) -> String {
     match path {
         Some(p) => match keymap::save_map(p, map) {
-            Ok(()) => format!("keys: saved {}", p.display()),
-            Err(e) => format!("keys: not saved: {}: {e}", p.display()),
+            Ok(()) => {
+                eprintln!("emu-xy-gui: keys: saved {}", p.display());
+                "Saved the keys".into()
+            }
+            Err(e) => format!("The keys were not saved: {}: {e}", p.display()),
         },
-        None => "keys: not saved (no home directory)".into(),
+        None => "The keys were not saved: there is no home directory".into(),
     }
 }
 

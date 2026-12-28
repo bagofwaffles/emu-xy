@@ -20,13 +20,13 @@ map.
 - `rom.md`: the boot ROM model.
 - `images.md`: image formats, the eMMC layout and `opxy-mkemmc`.
 - `cli.md`: the `emu-xy` command line.
-- `frontend.md`: the window: the faces of the three units, the side panel, audio, MIDI, the storage browser.
+- `frontend.md`: the window: the three devices, the toolbar and the panel, the Settings window, audio, MIDI, the storage browser.
 - `gdb.md`: the GDB server.
 - `release.md`: binary releases: making one (tag, workflow, draft), opening a download, the `dist` profile, the packages, signing.
 - `trace_formats.md`: the `mmr.log` and `trace.log` formats.
 - `fixtures.md`: the oracle fixtures the core is compared against.
 - `ui/golden/`: reference pictures for the face renderer's tests.
-- `ui/window.png`, `ui/setup.png`, `ui/storage.png`: the window, as the top README and the wiki show it.
+- `ui/window.png`, `ui/setup.png`, `ui/devices.png`, `ui/storage.png`: the window, as the top README and the wiki show it.
 
 The user guide is the wiki. Its pages are in [`../wiki/`](../wiki/Home.md), and `tools/wiki-publish.sh`
 copies them to GitHub.

@@ -55,6 +55,8 @@ pub const OP1F_DRAWING: &str = include_str!("../assets/op-1-field.svg");
 pub const VIEW_W: f32 = 1000.0;
 /// Its height.
 pub const VIEW_H: f32 = 364.0;
+/// The case in the drawing: left, top, right and bottom, and its corners' radius.
+pub const BODY: ((f32, f32, f32, f32), f32) = ((7.1, 7.1, 980.9, 356.9), 17.3);
 
 /// The drawing's key and knob ids and their OP-XY key indices (the module doc says how they were
 /// found).
@@ -295,7 +297,7 @@ const SELECTED_ON_LIGHT: u32 = 0x0020_60d0;
 /// How far the glow of a lit LED of the bar reaches, viewBox units.
 const BAR_GLOW: f32 = 1.5;
 /// What the face's layer has round the drawing (the window's background).
-pub const BACKDROP: u32 = 0x000b_0b0c;
+pub const BACKDROP: u32 = 0x0072_757a;
 const HOST_LABEL: u32 = 0x00ff_d060;
 
 /// What the mouse is over.
@@ -1173,9 +1175,8 @@ pub fn draw(cv: &mut Canvas, x0: u32, y0: u32, k: f32, f: &FaceState) {
     });
 }
 
-/// Draw the face afresh, every part rendered now (for the test that the caches change nothing).
-#[cfg(test)]
-fn draw_direct(cv: &mut Canvas, x0: u32, y0: u32, k: f32, f: &FaceState) {
+/// [`draw`] with every part rendered now and none kept: for a picture that is drawn once.
+pub fn draw_once(cv: &mut Canvas, x0: u32, y0: u32, k: f32, f: &FaceState) {
     let face = face(f.model);
     let (fw, fh) = size_at(k);
     let base = face.render_base(k);
@@ -1401,7 +1402,7 @@ mod tests {
                 let mut a = vec![0x0012_3456u32; (w * h) as usize];
                 let mut b = a.clone();
                 draw(&mut Canvas { buf: &mut a, w, h }, 3, 2, k, f);
-                draw_direct(&mut Canvas { buf: &mut b, w, h }, 3, 2, k, f);
+                draw_once(&mut Canvas { buf: &mut b, w, h }, 3, 2, k, f);
                 let diff = (0..a.len()).filter(|&i| a[i] != b[i]).count();
                 assert_eq!(diff, 0, "k {k} state {n}");
             }
@@ -1542,7 +1543,7 @@ mod tests {
             w,
             h,
         };
-        draw_direct(&mut cv, 0, 0, k, &f);
+        draw_once(&mut cv, 0, 0, k, &f);
         assert!(direct == buf, "the caches change nothing");
         // no key's rings are cut off by its cell
         for p in &face(Model::Op1Field).parts {

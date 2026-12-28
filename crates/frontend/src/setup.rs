@@ -1,14 +1,17 @@
-//! The window's Settings tab (`docs/frontend.md`, "Settings"): the firmware the window runs and
+//! The window's Settings window (`docs/frontend.md`, "Settings"): the firmware the window runs and
 //! the bootloader it boots, kept in `setup.txt` in the per-user folder
 //! (`board::boot::config_dir`). Without `--board` the window runs the board file it writes from
 //! them, `board.toml` beside it ([`Setup::write_board`]).
 //!
+//! Each unit has a setup and a file of its own ([`setup_file`]), and one of them is the current
+//! one, which the window runs ([`Setups`]).
+//!
 //! - **Firmware:** a firmware folder (`blackfin/bin/os.ldr`, `blackfin/content/`, optionally
 //!   `blackfin/bin/bootloader.ldr` and `firmware.version`) imported, that is copied, into
 //!   `firmware/<version>/` ([`import_firmware`]), so the run does not depend on where it came
-//!   from. The last one imported is the one run, on the unit it is for ([`firmware_model`]): the
-//!   OP-XY, or the OP-1 Field or the TX-6 with a board file of its own ([`board_file`]). A TX-6's
-//!   folder has `ble/bin/` for its second processor and no content.
+//!   from. It goes into the setup of the unit it is for ([`firmware_model`]), which has a board
+//!   file of its own ([`board_file`]) and is the current one from then on. A TX-6's folder has
+//!   `ble/bin/` for its second processor and no content.
 //! - **Bootloader** ([`BootChoice`]): the downloaded waffle-boot (the default), the firmware's
 //!   own `bootloader.ldr`, a bootloader file, or a unit's SPI flash image.
 
@@ -18,10 +21,21 @@ use std::sync::{Arc, Mutex};
 use board::boot::BootSource;
 use images::Model;
 
-/// The setup file's name in the per-user folder.
+/// The OP-XY's setup file in the per-user folder ([`setup_file`]).
 pub const SETUP_FILE: &str = "setup.txt";
+/// Its line that says which unit is the current one.
+const CURRENT: &str = "device";
 /// The board file the window writes from the setup for the OP-XY ([`board_file`]).
 pub const BOARD_FILE: &str = "board.toml";
+
+/// The setup file of `model`: one each. The OP-XY's is the one that the versions before there was
+/// another unit know: they read and write it and leave the others alone.
+pub fn setup_file(model: Model) -> String {
+    match model {
+        Model::OpXy => SETUP_FILE.into(),
+        m => format!("setup-{}.txt", m.name()),
+    }
+}
 
 /// The board file the window writes for `model`: one each, so that each unit keeps its own
 /// storage (`crate::storage::storage_file` goes by the board file).
@@ -32,7 +46,7 @@ pub fn board_file(model: Model) -> String {
     }
 }
 
-/// What the master boots, as the Settings tab offers it.
+/// What the master boots, as the Settings window offers it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum BootChoice {
     /// The downloaded waffle-boot (`board::boot::installed`).
@@ -46,7 +60,7 @@ pub enum BootChoice {
     Flash(PathBuf),
 }
 
-/// The Settings tab's choices.
+/// The Settings window's choices for a unit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
     /// The imported firmware's folder (`firmware/<version>`).
@@ -56,6 +70,14 @@ pub struct Setup {
     /// that switching back needs no new file dialog.
     pub bootloader_file: Option<PathBuf>,
     pub flash_file: Option<PathBuf>,
+}
+
+/// The setup of each unit, and which unit is the current one: what the setup files hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Setups {
+    pub current: Model,
+    /// As [`Model::ALL`].
+    each: [Setup; Model::ALL.len()],
 }
 
 /// The OS image in a firmware folder.
@@ -68,12 +90,18 @@ pub fn firmware_bootloader(fw: &Path) -> PathBuf {
     fw.join("blackfin/bin/bootloader.ldr")
 }
 
-/// The unit a firmware folder is for, read from its OS image ([`Model::of_os`]); the OP-XY when
-/// the image does not say.
+/// The unit a firmware folder is for, read from its OS image ([`Model::of_os`]). When the image is
+/// gone or does not say, the name [`import_firmware`] gave the folder does; else it is the OP-XY.
 pub fn firmware_model(fw: &Path) -> Model {
+    let named = || {
+        let name = fw.file_name()?.to_string_lossy();
+        let of = |m: &Model| name.starts_with(&format!("{}-", m.name()));
+        Model::ALL.into_iter().find(of)
+    };
     std::fs::read(os_ldr(fw))
         .ok()
         .and_then(|os| Model::of_os(&os))
+        .or_else(named)
         .unwrap_or_default()
 }
 
@@ -153,7 +181,7 @@ impl Setup {
 
     /// As a setup file.
     pub fn to_text(&self) -> String {
-        let mut t = String::from("# emu-xy window setup (written by the Settings tab)\n");
+        let mut t = String::from("# emu-xy window setup (written by the Settings window)\n");
         let boot = match &self.boot {
             BootChoice::WaffleBoot => "waffle-boot".to_string(),
             BootChoice::Firmware => "firmware".to_string(),
@@ -171,18 +199,6 @@ impl Setup {
             }
         }
         t
-    }
-
-    /// Read from `dir`'s setup file; the defaults when there is none.
-    pub fn load(dir: &Path) -> Setup {
-        std::fs::read_to_string(dir.join(SETUP_FILE))
-            .map(|t| Setup::parse(&t))
-            .unwrap_or_default()
-    }
-
-    /// Write to `dir`'s setup file (through a temporary file renamed into place).
-    pub fn save(&self, dir: &Path) -> Result<(), String> {
-        write_atomic(&dir.join(SETUP_FILE), self.to_text().as_bytes())
     }
 
     /// The boot source the choice names (`None`: the firmware's bootloader without a firmware).
@@ -235,7 +251,7 @@ impl Setup {
         let fw = self.firmware.as_ref().ok_or("no firmware")?;
         let q = |p: &Path| format!("{:?}", p.display().to_string());
         let mut t = String::from(
-            "# Written by emu-xy-gui's Settings tab from setup.txt; written again on Apply.\n",
+            "# Written by emu-xy-gui's Settings window from setup.txt; written again on Apply.\n",
         );
         let model = firmware_model(fw);
         if model != Model::OpXy {
@@ -277,6 +293,82 @@ impl Setup {
         write_atomic(&p, text.as_bytes())?;
         Ok(p)
     }
+}
+
+/// The only setup there is, as earlier versions kept it in the one file they had: that of the unit
+/// its firmware is for, which is the current one.
+impl From<Setup> for Setups {
+    fn from(one: Setup) -> Setups {
+        let fw = one.firmware.as_deref();
+        let mut s = Setups {
+            current: fw.map(firmware_model).unwrap_or_default(),
+            ..Setups::default()
+        };
+        *s.now_mut() = one;
+        s
+    }
+}
+
+impl Setups {
+    /// The setup of `model`.
+    pub fn of(&self, model: Model) -> &Setup {
+        &self.each[model as usize]
+    }
+
+    pub fn of_mut(&mut self, model: Model) -> &mut Setup {
+        &mut self.each[model as usize]
+    }
+
+    /// The current unit's.
+    pub fn now(&self) -> &Setup {
+        self.of(self.current)
+    }
+
+    pub fn now_mut(&mut self) -> &mut Setup {
+        self.of_mut(self.current)
+    }
+
+    /// Read from `dir`'s setup files; the defaults where there is none.
+    pub fn load(dir: &Path) -> Setups {
+        let text = |m| std::fs::read_to_string(dir.join(setup_file(m))).unwrap_or_default();
+        let first = text(Model::OpXy);
+        let mut s = Setups::from(Setup::parse(&first));
+        let from_first = s.current;
+        for m in Model::ALL {
+            if m != Model::OpXy && m != from_first {
+                *s.of_mut(m) = Setup::parse(&text(m));
+            }
+        }
+        if from_first == Model::OpXy {
+            s.current = current_in(&first).unwrap_or_default();
+        }
+        s
+    }
+
+    /// Write to `dir`'s setup files (each through a temporary file renamed into place), the one
+    /// that says which unit is the current one last.
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        for m in Model::ALL.into_iter().rev() {
+            let p = dir.join(setup_file(m));
+            let mut text = self.of(m).to_text();
+            if m == Model::OpXy {
+                text.push_str(&format!("{CURRENT} = \"{}\"\n", self.current.name()));
+            } else if *self.of(m) == Setup::default() && !p.exists() {
+                continue;
+            }
+            write_atomic(&p, text.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// The unit that the text of the OP-XY's setup file says is the current one.
+fn current_in(text: &str) -> Option<Model> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        let v = v.trim().trim_matches('"');
+        Model::parse(v).ok().filter(|_| k.trim() == CURRENT)
+    })
 }
 
 fn write_atomic(p: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -347,13 +439,13 @@ pub fn firmware_root(picked: &Path) -> Result<PathBuf, String> {
 pub fn firmware_warning(root: &Path) -> Option<String> {
     if firmware_model(root) == Model::Tx6 {
         return (!root.join("ble/bin/ble.bin").is_file()).then(|| {
-            "it has no ble/bin/ble.bin, the firmware of the unit's second processor, which the \
+            "it has no ble/bin/ble.bin, the firmware of the device's second processor, which the \
              TX-6 needs"
                 .to_string()
         });
     }
     (!root.join("blackfin/content").is_dir()).then(|| {
-        "it has no blackfin/content, so the unit starts without its factory content (its \
+        "it has no blackfin/content, so the device starts without its factory content (its \
          sounds and projects)"
             .to_string()
     })
@@ -383,10 +475,11 @@ pub fn unreadable(p: &Path, e: &std::io::Error) -> String {
 }
 
 /// Copy the firmware at `picked` ([`firmware_root`]) into `dest/firmware/<version>` (for the OP-1
-/// Field `op-1-field-<version>`, for the TX-6 `tx-6-<version>`, as the units' versions overlap): the
-/// version files, `blackfin/bin/`, `blackfin/content/` and (the TX-6's) `ble/bin/`. Written to a `.part` folder renamed
-/// into place, replacing an older import of the same version. `progress` gets (files copied,
-/// files in all). The imported folder.
+/// Field `op-1-field-<version>`, for the TX-6 `tx-6-<version>`, as the units' versions overlap; for
+/// the OP-XY `op-xy-<version>` where a version of emu-xy that knew no other unit has put another
+/// one's firmware into `<version>`): the version files, `blackfin/bin/`, `blackfin/content/` and
+/// (the TX-6's) `ble/bin/`. Written to a `.part` folder renamed into place, replacing an older
+/// import of the same version. `progress` gets (files copied, files in all). The imported folder.
 pub fn import_firmware(
     picked: &Path,
     dest: &Path,
@@ -394,8 +487,10 @@ pub fn import_firmware(
 ) -> Result<PathBuf, String> {
     let root = firmware_root(picked)?;
     let version = firmware_version(&root).unwrap_or_else(|| "imported".into());
+    let base = dest.join("firmware");
+    let plain = base.join(&version);
     let version = match firmware_model(&root) {
-        Model::OpXy => version,
+        Model::OpXy if !plain.exists() || firmware_model(&plain) == Model::OpXy => version,
         m => format!("{}-{version}", m.name()),
     };
     let mut files = Vec::new();
@@ -412,7 +507,6 @@ pub fn import_firmware(
     for d in ["blackfin/bin", second] {
         list_files(&root, Path::new(d), &mut files)?;
     }
-    let base = dest.join("firmware");
     let out = base.join(&version);
     let part = base.join(format!("{version}.part"));
     let _ = std::fs::remove_dir_all(&part);
@@ -548,23 +642,148 @@ mod tests {
         std::fs::write(at.join("firmware.version"), "1.2.0+0\n").unwrap();
     }
 
+    /// Each unit's setup, all different.
+    fn three() -> Setups {
+        let mut s = Setups::default();
+        *s.of_mut(Model::OpXy) = Setup {
+            firmware: Some("/fw/1.2.0".into()),
+            boot: BootChoice::Flash("/a = b.bin".into()),
+            bootloader_file: Some("/x.ldr".into()),
+            flash_file: Some("/a = b.bin".into()),
+        };
+        *s.of_mut(Model::Op1Field) = Setup {
+            firmware: Some("/fw/op-1-field-1.2.0".into()),
+            boot: BootChoice::Bootloader("/b l.ldr".into()),
+            bootloader_file: Some("/b l.ldr".into()),
+            flash_file: None,
+        };
+        *s.of_mut(Model::Tx6) = Setup {
+            firmware: Some("/fw/tx-6-1.2.0".into()),
+            boot: BootChoice::Firmware,
+            ..Setup::default()
+        };
+        s
+    }
+
     #[test]
-    fn the_setup_round_trips() {
-        for boot in [
-            BootChoice::WaffleBoot,
-            BootChoice::Firmware,
-            BootChoice::Bootloader("/b l.ldr".into()),
-            BootChoice::Flash("/f.bin".into()),
-        ] {
-            let s = Setup {
-                firmware: Some("/fw/1.2.0".into()),
-                boot,
-                bootloader_file: Some("/x.ldr".into()),
-                flash_file: None,
-            };
-            assert_eq!(Setup::parse(&s.to_text()), s);
+    fn the_setups_round_trip() {
+        let d = tmp("trip");
+        let none = Setups::default();
+        assert_eq!(Setups::load(&d), none);
+        none.save(&d).unwrap();
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "one file");
+        for current in Model::ALL {
+            let mut s = Setups { current, ..three() };
+            s.save(&d).unwrap();
+            assert_eq!(Setups::load(&d), s);
+            // the current one with nothing in it (any more)
+            *s.now_mut() = Setup::default();
+            s.save(&d).unwrap();
+            assert_eq!(Setups::load(&d), s);
         }
-        assert_eq!(Setup::parse("boot = \"sideways\"\n# c\n"), Setup::default());
+        for bad in ["boot = \"sideways\"\n# c\n", "device = \"op-2\"\nboot\n"] {
+            assert_eq!(Setup::parse(bad), Setup::default());
+            assert_eq!(current_in(bad), None);
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_file_of_a_version_with_one_setup_is_that_of_its_firmwares_unit() {
+        let root = tmp("one");
+        for (os, name, model) in [
+            (&b"OP-1\0OP-XY\0"[..], "1.2.0", Model::OpXy),
+            (b"\0OP-1 Midi\0", "op-1-field-1.2.0", Model::Op1Field),
+            // imported before there was another unit than the OP-XY
+            (b"\0OP-1 Midi\0", "1.1.0", Model::Op1Field),
+            (b"\0TX-6 MIDI\0", "tx-6-1.2.0", Model::Tx6),
+        ] {
+            let d = root.join(name);
+            let fw = d.join("firmware").join(name);
+            firmware(&fw);
+            std::fs::write(os_ldr(&fw), os).unwrap();
+            // as such a version writes it
+            let text = format!(
+                "# emu-xy window setup (written by the Settings window)\n\
+                 boot = \"flash:/my unit.bin\"\nfirmware = \"{}\"\n\
+                 bootloader_file = \"/b.ldr\"\nflash_file = \"/my unit.bin\"\n",
+                fw.display()
+            );
+            std::fs::write(d.join(SETUP_FILE), &text).unwrap();
+            let s = Setups::load(&d);
+            let want = Setup {
+                firmware: Some(fw.clone()),
+                boot: BootChoice::Flash("/my unit.bin".into()),
+                bootloader_file: Some("/b.ldr".into()),
+                flash_file: Some("/my unit.bin".into()),
+            };
+            assert_eq!((s.current, s.now()), (model, &want), "{name}");
+            for m in Model::ALL.into_iter().filter(|m| *m != model) {
+                assert_eq!(s.of(m), &Setup::default(), "{name}");
+            }
+            // from now on in its own file, also when the firmware is gone
+            s.save(&d).unwrap();
+            assert!(d.join(setup_file(model)).is_file());
+            std::fs::remove_dir_all(&fw).unwrap();
+            assert_eq!(Setups::load(&d), s);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Such a version reads the OP-XY's file with this same `Setup::parse`, and writes it with
+    /// this same `Setup::to_text`: without the line that says which unit is the current one.
+    #[test]
+    fn a_version_that_knows_the_op_xy_alone_runs_it_and_loses_nothing() {
+        let d = tmp("older");
+        let s = Setups {
+            current: Model::Op1Field,
+            ..three()
+        };
+        s.save(&d).unwrap();
+        let text = std::fs::read_to_string(d.join(SETUP_FILE)).unwrap();
+        let mut xy = Setup::parse(&text);
+        assert_eq!(&xy, s.of(Model::OpXy));
+        xy.boot = BootChoice::WaffleBoot;
+        std::fs::write(d.join(SETUP_FILE), xy.to_text()).unwrap();
+        let mut want = s.clone();
+        want.current = Model::OpXy;
+        want.of_mut(Model::OpXy).boot = BootChoice::WaffleBoot;
+        assert_eq!(Setups::load(&d), want, "what ran last, and all the others'");
+        // one that knew the others, but had one file, put another unit's firmware there: the last
+        // one imported
+        let tx6 = Setup {
+            firmware: Some("/fw/tx-6-1.3.0".into()),
+            ..Setup::default()
+        };
+        std::fs::write(d.join(SETUP_FILE), tx6.to_text()).unwrap();
+        let s = Setups::load(&d);
+        assert_eq!((s.current, s.now()), (Model::Tx6, &tx6));
+        assert_eq!(s.of(Model::Op1Field), want.of(Model::Op1Field));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn two_units_firmware_of_one_version_never_share_a_folder() {
+        let d = tmp("share");
+        let src = d.join("src");
+        firmware(&src);
+        let import = |os: &[u8]| {
+            std::fs::write(os_ldr(&src), os).unwrap();
+            import_firmware(&src, &d, &mut |_, _| {}).unwrap()
+        };
+        let xy = import(b"OP-XY");
+        let field = import(b"OP-1");
+        let tx6 = import(b"TX-6");
+        assert!(xy != field && field != tx6 && tx6 != xy);
+        assert_eq!(xy, d.join("firmware/1.2.0"));
+        // one that was put where the OP-XY's goes, before there was another unit, stays there
+        std::fs::remove_dir_all(&xy).unwrap();
+        std::fs::rename(&field, &xy).unwrap();
+        let new = import(b"OP-XY");
+        assert_eq!(new, d.join("firmware/op-xy-1.2.0"));
+        assert_eq!(firmware_model(&new), Model::OpXy);
+        assert_eq!(firmware_model(&xy), Model::Op1Field);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
@@ -735,8 +954,6 @@ mod tests {
         let p = s.write_board(&d).unwrap();
         let f = board::BoardFile::load(&p).unwrap();
         assert_eq!(f.boot(), BootSource::Flash(d.join("f.bin")));
-        s.save(&d).unwrap();
-        assert_eq!(Setup::load(&d), s);
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -4,8 +4,8 @@
 OP-XY, the OP-1 Field (["The OP-1 Field"](#the-op-1-field)) and the TX-6 (["The
 TX-6"](#the-tx-6)): a clickable device face drawn
 from the project's own drawing of the unit with the display in it (its keys with their LEDs, the
-four encoders, the volume knob), a debug panel beside it
-with live monitors (run, audio, display, CPU, memory, I/O, translator, watches), the host
+four encoders, the volume knob), a panel under it
+with live monitors (processor, memory, audio, I/O, translator, display, watches), the host
 keyboard, mouse and MIDI as the unit's keys, encoders and controls, and the DAC to the host's audio
 device. It drives a `Platform` (`crates/frontend/src/platform.rs`):
 
@@ -21,7 +21,7 @@ device. It drives a `Platform` (`crates/frontend/src/platform.rs`):
 tools/run-gui.sh
 ```
 
-This rebuilds the window (release) and runs the OS board with the factory content. Without a board file it uses `target/os-content.toml` if that exists, and otherwise runs what the Settings tab set up (["Settings"](#settings); on a new install the window opens there to import the firmware). A board file can go first, and any other arguments go to `emu-xy-gui` (`tools/run-gui.sh --usb-midi`, `tools/run-gui.sh my-board.toml --no-audio`). By hand:
+This rebuilds the window (release) and runs the OS board with the factory content. Without a board file it uses `target/os-content.toml` if that exists, and otherwise runs the device that was set up (["Set-up"](#set-up); on a new install the window opens with the two steps to the first start). A board file can go first, and any other arguments go to `emu-xy-gui` (`tools/run-gui.sh --usb-midi`, `tools/run-gui.sh my-board.toml --no-audio`). By hand:
 
 ```bash
 cargo run --release -p frontend --bin emu-xy-gui -- --board board.toml
@@ -36,23 +36,25 @@ it boots (`emu-xy-gui: boot source: ...`).
 
 ### Settings
 
-The side panel's **Settings** tab (`gui::settings` draws it, `bootsrc::Desk` is its state) has
-its categories at the left, one row a setting (its name, a line on what it is or does, its control)
-and a bar at the foot. In a narrow window the categories go across the top and a control that does
-not fit beside its text goes under it; a page longer than the panel scrolls. It opens on the
-category last looked at, and on Setup while nothing is set up.
+**Settings** in the toolbar (Cmd+, on a Mac) opens a window of its own (`gui::settings_window`; the
+pages are `gui::settings`, their state `bootsrc::Desk`). It is a second viewport that egui draws
+only when something in it changes, so it takes nothing from the device's pictures. The categories
+are at the left, one row a setting (its name, a line on what it is or does, its control) and a bar
+at the foot when something waits. In a narrow window the categories go across the top and a control
+that does not fit beside its text goes under it; a long page scrolls. It opens on the category last
+looked at.
 
 | Category | Rows | On the command line |
 | --- | --- | --- |
-| Setup | the firmware; what the unit starts with | `--board`, `--flash`, `--bootloader` |
-| Display | the large display under the unit and its direction; the audio view; the panel's text size; swap red and blue; invert | `--display-zoom`, `--orientation`, `--ui-scale`, `--swap-rb`, `--invert` |
+| Devices | each device, its firmware and what it starts with | `--board`, `--flash`, `--bootloader` |
+| Display | the theme; the large display under the device and its direction; the audio view; the text size; swap red and blue; invert; for a TX-6 its finish | `--display-zoom`, `--orientation`, `--ui-scale`, `--swap-rb`, `--invert` |
 | Audio and MIDI | sound and its delay; the MIDI input; the USB MIDI port | `--no-audio`, `--audio-lead-ms`, `--no-midi`, `--midi-in`, `--usb-midi` |
 | Keys | the key map in use, with a button to the Keys tab; the key legend; the shortcuts (the menus' own list) | `--config` |
 | Folders | where screenshots and videos go; the saves; emu-xy's own folder | `--capture-dir`, `--snapshot` |
-| Advanced | real-time speed; fast start; where the command-line runner is; the check for updates, and the version ("Updates") | `--unthrottled`, `--no-fast-start`, `--boot-from-reset`, `--no-update-check` |
+| Advanced | real-time speed; fast start; where the command-line runner is; the check for updates, and the version ("Updates"); waffle-boot's download | `--unthrottled`, `--no-fast-start`, `--boot-from-reset`, `--no-update-check` |
 
-- **What acts when.** The bar says what is running. Most settings act at once. The firmware, what
-  the unit starts with, the sound, its delay, the USB MIDI port and fast start need the emulator
+- **What acts when.** Most settings act at once. The firmware, what
+  the device starts with, the sound, its delay, the USB MIDI port and fast start need the emulator
   started again: the bar then says what waits, with **Undo** (back to what runs) and **Restart
   now**. They are saved either way, so the next launch has them.
 - **The command line wins** for that run and is not saved: the row says "Set on the command line
@@ -60,35 +62,52 @@ category last looked at, and on Setup while nothing is set up.
   and the change is saved.
 - **The menus and the hotkeys** change the same settings (`Gui::change`), so what Ctrl+T, Ctrl+Z,
   Ctrl+O, Ctrl+B and Ctrl+I set is on the page, and there at the next launch.
-- **The keyboard** plays the unit while the page is up, until Tab moves it to the page: then Tab,
-  the arrows, Space and Enter work the page (the control with the focus is outlined), typed text
-  goes into the field, and nothing but the Ctrl hotkeys leaves the page (the bar says so). Escape,
-  or a click elsewhere, gives the keys back.
+- **The keyboard** is the Settings window's own while that window is in front: Tab, the arrows, Space
+  and Enter work the page (the control with the focus is outlined), and no key reaches the device.
+  Escape leaves a field, then closes the window.
 - **Folders.** A path too long for its row loses its start, not its end; the whole path is shown
   on hover, and **Copy path** copies it. **Open** opens the folder (Finder, Explorer or
   `xdg-open`; `settings::open_folder`). The command-line runner `emu-xy` is named when it is
   beside the window's program (inside the macOS app at `Contents/MacOS/emu-xy`, or in the Windows
   release's folder; `settings::cli_beside`), since it is not on `PATH`.
 
-**Setup** is saved in `setup.txt` in the per-user folder (`frontend::setup`,
-`board::boot::config_dir`):
+### Set-up
 
-- **Firmware.** **Import…** or **Replace…** takes a firmware folder (one holding
+What was set up is saved in the per-user folder (`frontend::setup`, `board::boot::config_dir`), a file for
+each unit: `setup.txt` for the OP-XY, `setup-op-1-field.txt` and `setup-tx-6.txt` once those have
+something in them (`setup::Setups`). Each has the same lines:
+
+```
+boot = "waffle-boot"
+firmware = "/…/emu-xy/firmware/1.2.1"
+bootloader_file = "/…/my-bootloader.ldr"
+flash_file = "/…/unit.bin"
+```
+
+`boot` is `waffle-boot`, `firmware`, `bootloader:PATH` or `flash:PATH`; `bootloader_file` and
+`flash_file` are the files chosen last. `setup.txt` also says which unit is the current one, the
+one the window runs: `device = "op-xy"`, `"op-1-field"` or `"tx-6"`. Versions
+that know the OP-XY alone read `setup.txt` as they always did, skip that line, and run the OP-XY;
+when one saves the file the line goes, and the OP-XY is the current unit again. They leave the other
+files alone. A `setup.txt` with another unit's firmware is of a version that kept one setup for all
+of them: it becomes that unit's setup, and that unit the current one.
+
+- **Firmware.** **Choose folder…** or **Replace…** takes a firmware folder (one holding
   `blackfin/bin/os.ldr`, and for all but the TX-6 `blackfin/content/`, as a firmware package
   unpacks; picking its `blackfin` folder works too) and copies `blackfin/bin/`,
   `blackfin/content/`, the TX-6's `ble/bin/` and the version files into `firmware/<version>/` (an
   OP-1 Field's into `firmware/op-1-field-<version>/`, a TX-6's into `firmware/tx-6-<version>/`) on a
-  helper thread, with its progress in the row. The last import is the one run, on the unit its OS
+  helper thread, with its progress in the row. It goes into the setup of the unit its OS
   is for (`setup::firmware_model`: every version of the OP-XY's OS names the `OP-XY`, no version
-  of the OP-1 Field's or the TX-6's does).
-- **Start the unit with** one of four, the one that runs marked: **waffle-boot** (the default;
-  **Download** or **Check for update** fetches the latest release, `cli::fetch`, only on the
-  click), the **firmware's own bootloader** (the imported `blackfin/bin/bootloader.ldr`), a
-  **bootloader file** or a **flash dump from a unit** (**Choose…**; picking the row while it has
-  no file, or its file is gone, asks for one). Each row says what it has or needs.
+  of the OP-1 Field's or the TX-6's does), which is the current one from then on; the other units'
+  setups stay as they are.
+- **Starts with** (a list for each device) one of four: **waffle-boot** (the default; the row on the
+  Advanced page fetches the latest release, `cli::fetch`, only on the click), the firmware's **own
+  bootloader** (the imported `blackfin/bin/bootloader.ldr`), a **bootloader file** or a **flash
+  dump** (each of these two asks for its file).
   [board.md](board.md), "Boot source", has what each boots. A TX-6 starts with its firmware's own
-  bootloader or a 2 MiB flash dump of a TX-6, and the page shows those two alone; what is chosen
-  for the other units stays chosen for them (`setup::BootChoice::on`).
+  bootloader or a 2 MiB flash dump of a TX-6, and its list has those two alone
+  (`setup::BootChoice::on`).
 - **Restart now** writes `board.toml` (for an OP-1 Field `board-op-1-field.toml`, for a TX-6 `board-tx-6.toml`, so that each
   unit keeps its own storage) in the per-user folder from the choices, ends the emulator
   process as a quit does (waiting up to 30 s) and starts a new one on it. With the emulator on a
@@ -97,13 +116,21 @@ category last looked at, and on Setup while nothing is set up.
   (`Gui::restart_thread`); `--scenario` is not applied again then. A window attached to a
   `--listen` emulator does not restart it.
 
+- **Another device** is chosen in the toolbar's list (`gui::toolbar`, `Desk::switch`). While one
+  runs, the message strip under it asks first (`strips::Message::Switch`), since it is turned off as
+  a quit does it: the storage is saved, and what the OS had not written yet is lost. One without
+  firmware is then set up in the panel (below). A TX-6 stays in the list, greyed, in a build that has
+  no TX-6 in it (`tx6::runs_here`).
+
 Without `--board` (or `--fake`) the window runs that board file, written again from `setup.txt`
-at each start. **The first run**: until the setup is complete the window runs the test pattern
-with the Settings tab open on Setup, whose page starts with two steps: get the firmware (**Choose
-folder…**; the firmware is the user's own, none is included), and start the unit (**Download and
-start** with waffle-boot, the one suggested, or **Start** when what is chosen below is there). The
-unit starts when that button is pressed; after **Download and start**, by itself once the download
-is done. A failed import or download says why in its step.
+at each start. **Until a device can start** nothing runs, and the panel has the two steps to it
+instead of tabs (`gui::setup`, `Desk::steps`): get the firmware (**Choose folder…**; the firmware is
+the user's own, none is included), and start the device (**Download and start** with waffle-boot,
+the one suggested, or **Start** when what it starts with is there; the other choices are folded
+under **Start with something else**). On the very first start there is no device yet, and the three
+are shown side by side over the steps. The device starts when that button is pressed; after
+**Download and start**, by itself once the download is done. A failed import or download says why in
+its step.
 
 The firmware folder picked may be the folder a package unpacks to, its `blackfin` or
 `blackfin/bin` folder, or a folder holding exactly one such folder (`setup::firmware_root`).
@@ -115,8 +142,8 @@ first). A firmware without `blackfin/content` is imported, and the message says 
 without its factory content. With `--board` the board file names the firmware, and Restart now starts the emulator again
 on it with the chosen bootloader in place of its boot source, for that run (the firmware's own
 bootloader cannot be picked then). An emulator that stops because waffle-boot is not downloaded
-opens the Settings tab on Setup; the unit starts by itself when a download is finished then. `--tab settings` opens the tab at the start. `[cpu] tier`
-picks `timed` (the board the Settings tab writes, and `tools/run-gui.sh`'s: the translator with
+shows the two steps again; the device starts by itself when a download is finished then. `--tab settings` opens the Settings window at the start. `[cpu] tier`
+picks `timed` (the board the window writes, and `tools/run-gui.sh`'s: the translator with
 the timing model's cycles, so the panel's load is the unit's; [translator.md](translator.md),
 "Timed translation"), `translator` (one cycle an instruction) or `interp`.
 `[cpu] code_cache = "DIR"` (or `EMU_XY_CODE_CACHE=DIR`) keeps the translator's compiled code
@@ -127,7 +154,7 @@ helper threads, so the emulation thread never waits on the disk; a killed window
 30 s of compiles). `tools/run-gui.sh` has the window fill it ahead of time (`--precompile`: `emu-xy precompile`, [cli.md](cli.md)
 "Pre-translation"; "Start-up status" below) when it holds nothing of the build. The cache is host code compiled from your images, so it is derived
 from them: put it under `target/` or a user cache directory such as `~/Library/Caches/emu-xy`,
-never in the repository. The board the Settings tab writes sets it to `code-cache/` in the per-user folder, so a
+never in the repository. The board the window writes sets it to `code-cache/` in the per-user folder, so a
 new user has it (and the fast-start snapshot kept there) without configuring anything. What it
 holds depends on the host: on Apple silicon the pinned-register tier runs nearly every block and
 its code is not cached ([translator.md](translator.md), "The pinned-register tier"; emitting it
@@ -141,8 +168,8 @@ no observers (`board::os::Observers::NONE`, [board.md](board.md), "Observers"): 
 the LEDs, the power state and the audio through `OsIo` and never asks for a report, so no
 function-entry or MMR hook is installed and no report hash is computed. A file without `[os]` is refused
 before the window opens; the images are read on the emulation thread
-after it opens (the panel's message says "starting the platform" meanwhile), and a failure there
-shows as `STOPPED: platform did not start: ...`.
+after it opens (the message strip says how far it is meanwhile; "Start-up status"), and a failure
+there is in the strip as the reason it stopped.
 
 Always build `--release`; a debug build runs roughly 30 times slower again.
 
@@ -208,7 +235,7 @@ program running (`frontend::update`; the HTTP side, shared with waffle-boot's do
   archive, a shallow clone) shows the plain version of `Cargo.toml`, which every release is newer
   than, so it never checks by itself; **Check now** tells it what the latest release is. A
   developer's build past the last release is newer than it and hears nothing.
-- **The notice** is a strip under the unit, above the side panel's tabs (above the status bar when
+- **The notice** is a strip under the device, above the panel's tabs (above the foot when
   the panel is hidden), so it covers nothing; the panel gives up the room, not the face
   (`gui::update`). **Download** gets the package, **What's new** opens the release's page in the
   browser, **Skip this version** is remembered (`skipped` in `update.txt`: silent up to that
@@ -289,16 +316,16 @@ reached (`quit at guest T s`), for scripted runs and A/Bs of the two arrangement
 ### Restart, listen and attach
 
 - **Restart.** When the emulator process has ended (it crashed, was killed, or stopped), the
-  panel's Run section says `STOPPED: the emulator process ended` and, under it in amber,
-  `Ctrl+Shift+R starts the emulator again`. Ctrl+Shift+R starts a new emulator process from
+  message strip says so, with **Restart**, and the panel has the hint
+  `Ctrl+Shift+R starts the emulator again` in amber. Either starts a new emulator process from
   the window's executable with the window's own arguments (`remote::Spawned::restart`), so a
   fast start applies exactly as at the first start; an old process still running (the Settings
-  tab's Apply) is told to quit, so that it saves, and killed if it does not. Every sender of commands (the window's loop, the MIDI thread's USB
+  window's **Restart now**, or another device) is told to quit, so that it saves, and killed if it does not. Every sender of commands (the window's loop, the MIDI thread's USB
   ports) goes through one `runner::CommandLink`, which the restart points at the new process's
   channel. What the old process held is gone with it: the guest state, a recording it was
   writing (Ctrl+R starts a new one), the inputs it had queued. Ctrl+Shift+R while the emulator
   runs boots its machine again ("Restart and the bootloader"); with `--single-process` an
-  emulator thread that ended cannot be started again (the panel's Restart buttons are greyed
+  emulator thread that ended cannot be started again (the Restart buttons are greyed
   and say so).
 - **Listen.** `emu-xy-gui --listen SOCKET [--board BOARD.toml | --fake] [emulator options]`
   runs the emulator without a window: the board, the fast start, the audio device and the
@@ -383,9 +410,9 @@ guest time.
 
 ## Start-up status
 
-The window opens at once, before any long start-up work, and a card over the middle of the
-display area (`frontend::gui::startup`) names what the emulator is doing, with a bar and the
-time the phase has taken; it takes no input and goes when the emulator runs normally. The
+The window opens at once, before any long start-up work, and the message strip under the device
+(`frontend::gui::startup`) names what the emulator is doing, with a bar and the
+time the phase has taken; it goes when the emulator runs normally. The
 phases, sent from the emulator in its status (`Status::startup`, one field of the snapshot
 message in `frontend::wire`; host-side only, nothing reaches the guest):
 
@@ -396,7 +423,7 @@ message in `frontend::wire`; host-side only, nothing reaches the guest):
   to the mark, has a bar of guest time towards it; steps 2 and 3, the master and the slave
   cores' passes, count the blocks found and compiled (`Translator::precompile_with`) under a
   sliding bar, since the number of blocks is known only when the discovery ends. On a 10-thread
-  M-series host this takes about 35 s once per build. A failure goes to the status bar and the
+  M-series host this takes about 35 s once per build. A failure goes to the foot and the
   window compiles as it runs. Closing the window (or Ctrl+Q, `--quit-after`, a window that
   dies) during the pass cancels it: a Quit or a closed command channel sets `RunConfig::quit` at
   once (`runner::watch_quit`, a thread in front of the emulation thread's channel, which the
@@ -411,54 +438,57 @@ message in `frontend::wire`; host-side only, nothing reaches the guest):
   `crates/cli/tests/precompile_cancel.rs`.
 - **Building the board** or **Restoring a snapshot** (`[os] restore`), then **Restoring the
   fast-start snapshot** when there is one. These read the images, which takes well under a
-  second; from 8 s on (`startup::SLOW_READ`) the card adds an amber note on what it may be
+  second; from 8 s on (`startup::SLOW_READ`) the strip adds an amber note on what it may be
   waiting for (`startup::slow_note`). On macOS that is usually the system's prompt asking
   whether emu-xy may access files in a folder or on a volume (images on an external disk, or
   in Desktop, Documents or Downloads, of an app started from Finder): the read waits until the
   user answers, and the prompt can be behind the window.
 - **Booting to the fast-start mark** (a run from reset that will write the fast-start file):
   the bar is guest time towards the mark; within `fast_start::SAVE_LEAD_NS` (100 ms guest) of
-  it the card says **Saving the fast-start snapshot** (the save runs inside the slice that
-  crosses the mark, so the card shows the phase just before it). The card goes once the file
+  it the strip says **Saving the fast-start snapshot** (the save runs inside the slice that
+  crosses the mark, so it shows the phase just before it). It goes once the file
   is written, or as soon as an input reaches the guest (the run will not save).
 
-`--single-process` shows the same card (the status is the same struct, in one process).
+`--single-process` shows the same (the status is the same struct, in one process).
 
 ## The window
 
 The window is egui on winit (eframe, the glow renderer;
 `crates/frontend/src/gui/`). It has, top to bottom:
 
+- **the toolbar** (`gui::toolbar`, 44 points): the device's name with the list of the devices;
+  Pause; the state and the speed; Screenshot; Record video, which reads `Stop recording m:ss` while
+  one runs; Restart, with the other ways to start the device under its arrow; Settings. On Linux and
+  Windows the menus are at its left end, in the same row. When the window is too narrow it leaves
+  out Screenshot, then Record video, then the state (what stopped or starts is said under the
+  device too, and a paused one's button reads Resume); never Stop recording. The window is at least 840 × 480 points
+  (`window::LEAST`), which shows the rest of it;
 - **the menus**: Emulator (pause, real-time pacing, restart, restart into the bootloader,
   reload, back one second, quit or detach, stop the emulator), File (snapshots, also to and
   from a file chosen in a native dialog; recording and replay, also of a chosen file;
   screenshots; video), View (the panel, the display under the face (off, 1x, 1.5x, 2x) and the next one, raw panel,
-  swap red and blue, invert, the Audio section's spectrum), Tools (monitors, debugger, key
+  swap red and blue, invert, the audio view), Tools (monitors, debugger, key
   editor, step), Help (the keys and hotkeys). Each item names its hotkey and does what the
   hotkey does (`gui::window::UiEvent::Hotkey`, the same code as the key); toggles are checked.
   The menus are one tree (`gui::menu::tree`). On macOS they are the system's menu bar
-  (`gui::native_menu`, built with `muda`), after the application menu (About emu-xy,
+  (`gui::native_menu`, built with `muda`), after the application menu (About emu-xy, Settings,
   Services, Hide, Hide Others, Show All, Quit emu-xy with Cmd+Q, which is the window's Quit:
   the emulator is stopped or detached first) and before a Window menu (Minimize, Zoom, Full
   Screen, Close, Bring All to Front); the hotkeys are the items' key equivalents, so the menu
-  takes Ctrl+S before the window sees it and does the same. On Linux and Windows they are a
-  menu bar drawn in the window, under the title bar;
-- **the column**: the device face, the window's centrepiece, its glass showing the display
+  takes Ctrl+S before the window sees it and does the same;
+- **the device** on a grey background, the same in both themes, its glass showing the display
   1:1 where the window allows; under it, when turned on, the display enlarged;
-- **the panel** under the column, the window's width and the rest of its height (its text at
-  `--ui-scale N`), with four tabs: **Monitors** ("The panel"), **Debugger** (Ctrl+E, "The
-  debugger"), **Keys** (Ctrl+K, "The key editor") and **Storage** ("Storage"). The Monitors
-  and Debugger tabs lay their sections out in as many columns as the width gives (378 points
-  each at least, `ui::PANEL_W` times 0.9: three under the default face,
-  `gui::panel::sections_in_columns`), the bands kept whole and in order, a column ended where
-  the next band would take it more than halfway past its share of the rows (a CPU's "where"
-  list, which grows to fill the room, counted at its least, five), and ended after CPU, whose
-  list then fills the column: under the default face Run and Audio, Controls and Display;
-  CPU; Memory, I/O and Translator;
-- **the status bar** at the bottom: the run state (running, PAUSED, UNTHROTTLED, REC, STOPPED),
-  the guest time, the speed (coloured as in the panel), the message (the window's own for 5 s,
-  the stop's in red, else the platform's) with the hint after it (amber; "Restart, listen and
-  attach"), a running video, the platform.
+- **the message**, when there is one (`gui::strips`): one at a time, the first of these that
+  applies: whether to switch to another device, why the device stopped, how far a start is, that the
+  storage changed, a newer release. Its buttons are beside its text;
+- **the tabs** of the panel, in the middle of a strip: **Monitors** ("The panel"), **Storage**
+  ("Storage"), **Debugger** (Ctrl+E, "The debugger") and **Keys** (Ctrl+K, "The key editor"); a
+  TX-6 has **Connections** and **Keys**. At its right is the button that hides the panel; a click on
+  the open tab does the same;
+- **the panel**, the window's width and the rest of its height (its text at `--ui-scale N`); beside a
+  TX-6 it is at the right, 440 points wide;
+- **the foot** (26 points): what was just done, for 5 s, with a button that shows the file it is
+  about in the Finder or Explorer; where the typing goes; the guest time.
 
 Sizes here are points, the units the window is sized in; the face is drawn in device pixels
 ("Pixel density", below). The face is vector, re-rasterised when its size changes, and sits at
@@ -471,8 +501,8 @@ then brought down to one at which the glass shows the display without filtering
 unit, a 2400-pixel face) or 1:2 (240 × 111, each pixel the mean of 2 × 2), the largest the
 window reaches; only a face smaller than the 1:2 one is drawn at the scale that fits, filtered.
 So a window from 1200 to 2399 device pixels across keeps the face at 1:2, and from 2400 to 4799
-at 1:1, centred with the backdrop either side. The panel's Display section says which ("in
-the face", `1:1, 480 x 222`).
+at 1:1, centred on the background. The panel's Display table says which ("On the
+device", `1:1, 480 x 222`).
 
 **The display under the face** is a setting (`ui::DisplayZoom`): off (the default), 1x
 (480 × 222 points), 1.5x (720 × 333) or 2x (960 × 444); Ctrl+Z (or View) cycles off, 1x,
@@ -480,28 +510,30 @@ the face", `1:1, 480 x 222`).
 `--display-zoom` sets the start over it. The picture is a texture of the display's own pixels
 scaled by the GPU: nearest (pixel replication) at a whole number of device pixels per display
 pixel (2, 3 and 4 on a 2x screen), linear otherwise (1.5x on a 1x screen, a fit below 1x), so
-it is a little soft there and the panel's Display row says `filtered`.
+it is a little soft there and the panel's "Large display" row says `filtered`.
 
 The layout's rule (`ui::layout`): the panel's least height (`ui::PANEL_MIN_H` = 160 points
 times the UI scale) and, when the display under the face is on, its room at 1x (480 × 222, or
 222 × 480 for the raw portrait view) with a gap of `ui::DISPLAY_GAP` = 8 points (times the UI
 scale) above and below it are reserved first; the face is fitted to the window's width and to
 the height left, so a smaller window shrinks the face (down to 0.3 points a drawing unit)
-before the display goes below 1x, then snapped as above. The display under the face then
+before the display goes below 1x, then snapped as above. A margin of `ui::STAGE_MARGIN` = 26
+points is left round them; it comes out of what the panel does not need, so it goes before the
+face gets smaller. The display under the face then
 takes the zoom set, or the largest lower one of 2x, 1.5x and 1x that fits the window's width
 less a gap each side and the height under the face less the gaps, or a fit below 1x
 (`view::fit_in`) when not even 1x fits, centred a gap under the face. A click on it does
 nothing. The panel takes the rest of the window under them.
 
-Ctrl+D (View > Side panel) hides the panel (the column takes the whole window) and shows it
+Ctrl+D (View > Panel) hides the panel (the column takes the whole window) and shows it
 again; `--no-panel` starts hidden; opening the debugger or the key editor shows it. The window
 keeps its size either way; resize it by hand (the green button, or Ctrl+Cmd+F on macOS, goes
 full screen). It opens at `--scale S` (the face 500 × S points wide). Without `--scale` the
 face is 1200 points wide and 437 high (`ui::default_face_w`), at which a 2x screen draws the
-glass 1:1 (a 1x screen 1:2), with the panel `ui::PANEL_H` = 420 points (times the UI scale)
-under it (`ui::natural_size`), and the menu and status bars add 48 points (times the UI
-scale): 1200 × 905 points at UI scale 1, which fits a 14-inch MacBook's screen and shows every
-Monitors section in three columns, each CPU's "where" list at six entries. With the display under the
+glass 1:1 (a 1x screen 1:2), with the margin round it and the panel `ui::PANEL_H` = 278 points
+(times the UI scale) under it (`ui::natural_size`); the toolbar, the tabs and the foot add 110
+points (`window::CHROME_H`, times the UI scale): 1252 × 877 points at UI scale 1, which fits a
+14-inch MacBook's screen. With the display under the
 face on, the face and display are never taller than `ui::SCREEN_H` = 1000 points (times the UI
 scale): the zoom comes down first, to 1x, then the face is made smaller (the window opens
 before it knows the screen's size); the panel then has what is left, its least height at
@@ -509,7 +541,7 @@ least.
 
 ### Settings
 
-The window remembers what its Settings tab, menus and hotkeys set (["Settings"](#settings)) in
+The windows remember what the Settings window, the menus and the hotkeys set (["Settings"](#settings)) in
 `settings.txt` beside the key editor's `keymap.txt` (the same directory: `$EMU_XY_CONFIG_DIR`,
 else `~/Library/Application Support/emu-xy` on macOS, `%APPDATA%\emu-xy` on Windows,
 `$XDG_CONFIG_HOME/emu-xy` or `~/.config/emu-xy` elsewhere; `crate::settings`), as `name = value`
@@ -517,6 +549,7 @@ lines. Only what is not the default is written (and `audio_view`, always):
 
 | Name | Values (the default first) |
 | --- | --- |
+| `theme` | `system`, `light`, `dark` |
 | `audio_view` | `waveform`, `spectrum` |
 | `display_under` | `off`, `1`, `1.5`, `2` |
 | `display_direction` | `landscape`, `panel` |
@@ -532,16 +565,20 @@ lines. Only what is not the default is written (and `audio_view`, always):
 | `settings_page` | `setup`, `display`, `audio`, `keys`, `folders`, `advanced` |
 
 A missing file or line is the default. A name or a value the window does not know is the default
-too, said in the status bar and on stderr; the window opens all the same. An older `display_zoom`
+too, said in the foot and on stderr; the window opens all the same. An older `display_zoom`
 line is not read, so such a window starts with the display off. A failed write is said in the
-status bar. The emulator process a window starts reads the same file under the window's own
+foot. The emulator process a window starts reads the same file under the window's own
 options (`--window-settings`, internal), so a restart takes up what changed; one started with
 `--listen` goes by its command line alone.
 
 ### The look
 
-Dark always. Every widget, frame, window and menu has a 2-point corner radius
-(`gui::RADIUS`, set in `gui::style`), the painted controls too.
+Light or dark, as the computer is or as the setting says (`settings::Theme`; `gui::follow` at the
+start of each frame of either window). A colour in the code is a role, such as the panel's text or a
+line between rows (`theme::palette`), and the theme in use says what it looks like
+(`theme::shade`); the background of the device is the one grey in both. Text on what it stands on
+keeps a contrast of at least 4.5 to 1 (`theme::tests`). The controls are the project's own
+(`gui::controls`): buttons 28 points high with 6-point corners, menus with 8.
 
 Files dropped on the window: a `.snap` loads as a snapshot (as Ctrl+L, from that file), a `.rec`
 replays (as Ctrl+P, from that file); anything else is named in the message and left alone.
@@ -550,8 +587,8 @@ replays (as Ctrl+P, from that file); anything else is named in the message and l
 
 The window is created in points, and egui lays out in points. The face's picture and the layout
 are in device pixels: points times the density d, which is the screen's scale factor as winit
-reports it for the window (2 on a Retina screen, scaled or not), rounded to a whole number from
-1 to 3, followed as the window moves between screens; `--density N` (1 to 3) fixes it (the face
+reports it for the window (2 on a Retina screen, scaled or not; 1.5 on a Windows screen at
+150 %), from 1 to 3, followed as the window moves between screens; `--density N` (1 to 3) fixes it (the face
 is then rasterised at N and the GPU scales it to the screen). Mouse positions are taken from
 points to device pixels before hit-testing, so a click lands on the same key at any density.
 The face is a texture at one texel per device pixel, drawn nearest; the glass's picture is the
@@ -574,8 +611,9 @@ the picture does (`gui::face_view`, test `the_column_uploads_only_what_changed`)
   photograph, render or font file of a device is in them.
   They have no text: the marks on the keys and the devices' own marks (`XY` and `OP`, `OP–1` and
   `field`) are shapes.
-- **Text** is Inter (SIL Open Font License 1.1, `crates/frontend/fonts/`, Regular only). In the
-  window's egui text (menus, panel, status bar) egui shapes with the default OpenType features
+- **Text** is Inter 4.1 (SIL Open Font License 1.1, `crates/frontend/fonts/`): Regular, and
+  SemiBold for titles, the open tab and the device's name (`gui::semibold`). In the
+  window's egui text (toolbar, menus, panel) egui shapes with the default OpenType features
   only, so the features the panel wants are given the tags of default ones Inter does not have
   (`gui::retag_features`: four bytes of each feature record in the GSUB table, the font
   otherwise the same file): all of the window's text has Inter's tabular figures (`tnum` as
@@ -660,7 +698,7 @@ new settings start a new emulator process, and with `--single-process` they need
 - **The drawing** is the crate `tx6-face`: two drawings of the project's own, one for each finish
   the unit is sold in, drawn at the size the window needs, with the lights, the display and every
   control as they are. Only what changed is drawn anew (`Face::changed`). `gui::unit_view` puts it
-  in the window, as tall as its column; the unit is taller than wide, so the side panel is beside
+  in the window, as tall as its column; the unit is taller than wide, so the panel is beside
   it, not under it.
 - **The mouse.** A button goes down and up with the mouse; a right click holds it until the next
   one. A knob follows a drag up or down, all of its way in 200 points, and a double click puts it
@@ -669,13 +707,17 @@ new settings start a new emulator process, and with `--single-process` they need
   makes a drag finer. The power switch and the main adapter change with a click.
 - **What it shows.** A control stands where the window has put it at once. What the unit says of
   its controls is taken when the window has moved none for 250 ms (`UnitView::take`).
-- **Connections**, at the top of the Monitors tab (`gui::unit_panel`): the output that is heard
+- **Connections**, the tab in the place of Monitors (`gui::unit_panel`): the output that is heard
   (main, aux or cue), what is at each of the six inputs (nothing, silence, a tone, or a WAV file,
   again and again), what is in the USB-C socket (nothing, a charger or a computer), the battery's
   charge, and the finish, which is the setting `tx6_finish`.
 - **A computer in the socket** gets the unit's MIDI: while it is chosen the window has the ports
   `TX-6 (emu)`, unless MIDI input is off in the settings. Windows has no virtual ports, so there is
   none there.
+- **It is switched off before it is left.** The firmware writes its settings to its flash when its
+  power switch goes to off, and not before. So a quit, a restart and a switch to another device move
+  the switch first and run the unit until its display has been dark for 500 ms, 2 s at the most
+  (`Tx6Platform::switch_off`), also when it was paused.
 - **Its memories** are kept in a folder of their own beside the other units' storage files
   (`tx6::kept`): written when the unit has changed them, at most every two seconds and at the end,
   with the places of the knobs and faders. The folder also says which firmware or flash dump they
@@ -683,8 +725,8 @@ new settings start a new emulator process, and with `--single-process` they need
   `before` in it (`kept::same_unit`).
 - **Restart in update mode** starts the unit with cue held, which is how its bootloader is asked
   for an update.
-- **No CPU monitor**: the firmware waits in loops and never idles, so its load would always be
-  100 %.
+- **The processor's load** is only shown when more is asked for: the firmware waits in loops and
+  never idles, so it is always 100 %.
 - **Not there**: snapshots, recordings, fast start, rewind, the debugger, the Storage tab and the
   large display. Their menu items and tabs are not shown (`gui::menu::tree`, `window::Tab::of`),
   and a hotkey for one says so (`menu::applies`). It runs in the window only: `emu-xy run` refuses
@@ -693,49 +735,42 @@ new settings start a new emulator process, and with `--single-process` they need
 
 ### The panel
 
-The Monitors tab of the side panel. Sections top to bottom, each a header that folds it (a
-click; the fold is remembered while the window is open) and rows of label and value (digits
-tabular, so values do not move; a value too long for the row is cut with "…" and shown whole
-in a tooltip): Run beside Audio, Controls, Display, CPU, Memory, I/O, Translator, Watches; what
-does not fit scrolls (the wheel, or the scroll bar). Controls (`ui::control_rows`) holds
-the panel's buttons: Restart and Restart into bootloader ("Restart and the bootloader"),
-Screenshot, Window shot and Record video ("Screenshots and video"), Edit key map ("The key
-editor"), the last file saved and the hotkeys; a click on a button does what its hotkey does, a
-greyed one nothing. The cores' blocks stand side by side, master left. Values refresh ten times
+The Monitors tab: tables side by side, as many as fit (`gui::panel::monitors`), each with a name,
+and a column of values for each core where there are two, master left. What most need is shown
+first: Processor, Where the time goes, Memory written, Audio, and Watches when there are any. The
+button under them ("Show translator, I/O and display") adds the rest (`ui::Section::more`). Digits
+are tabular, so values do not move; a value too long for its place is cut with "…" and shown whole
+in a tooltip; what does not fit scrolls. Values refresh ten times
 a second, histories (30 s, four samples a second) as they come; the graphs slide left about 30
 times a second, by the time since their newest sample (`gui::panel::graph_shift`, held at two
 samples when sampling stops), the newest value carried to the right edge, less than a pixel a
-step. The content is the panel model (`ui::panel_with`: sections of rows, `ui::Section`,
-`ui::Row`), which `gui::panel` draws: text rows painted in one line each, graphs, level bars, the
-trace and the Timeline painted, buttons as egui buttons.
+step. The content is the panel model (`ui::panel_with`: `ui::Section`, `ui::Row`, `ui::Table`),
+which `gui::panel` draws.
 
-| Section | Row | What it is, where it comes from |
+| Table | Row | What it is, where it comes from |
 |---|---|---|
-| Run | platform, guest time, speed | `runner::Status`; speed is guest seconds per real second over the last second (green from 0.97×, amber from 0.5×, red below), with its 30 s history (the line is real time when the scale goes above it) |
-| | state, power | running, or PAUSED / UNTHROTTLED / REC, or STOPPED; the PSoC's power mode |
-| | message | the last message (the platform's, or the window's own for 5 s), red with the stop reason when stopped |
-| Audio | rate, latency, underruns, overrun frames | `audio::AudioOut::report` (device rate; ring fill plus the device's latency; short callbacks; frames dropped on a full ring), amber once there are any |
-| | cushion | the audio queued ahead of the device in ms (`runner::Status::audio_fill_ms`), with `, paced` while the emulation thread paces on it rather than on the wall clock (grey otherwise; "The audio cushion") |
-| | volume | control 5 as the window last set it: the knob's travel in percent and, in brackets, the level the guest makes of it (it squares the value: `70% (-6.2 dB)`); the window starts at 70 % ("Default host layout") |
-| | level, L, R | the audio meter (`crate::meter`): per channel of what is played, the peak and the RMS in dBFS (`20 log10` against full scale 1.0 for both, so a full-scale sine reads 0 peak and -3.0 RMS; `-inf` below -90), as numbers (ten a second) and as a bar from -60 to 0 dBFS drawn every frame the window paints (the RMS filled, green, amber once the peak is above -6, red above -1; the peak a white line; the held peak an amber one). The needles have ballistics, stepped by the wall clock each frame: the peak rises at once and falls 24 dB a second, the RMS follows with a 30 ms time constant rising and 300 ms falling, the held peak stays 1.5 s and then falls 24 dB a second to the peak; no audio for 100 ms (a paused or stopped guest) reads as silence, so the needles fall to the floor and stop; a red box at the bar's end while the clip indicator is lit (a sample within one 16-bit step of full scale in the last 3 s). The samples are the platform's output as the emulation thread pulls it each slice (the DAC tap's two slots, or the USB Audio stream with `--usb-audio`), at the platform's rate before the resampler, with or without an audio device |
-| | trace or spectrum | the trace: the last 512 frames of both channels (left blue, right amber), from the first rising zero crossing in the newest 1024 frames, -1 to 1, new with each publish. Or (a click on it, or View > Audio spectrum; remembered, "Settings") the spectrum (`crate::spectrum`): the newest 1024 frames through a Hann window and an FFT, 24 bars from 50 Hz to 20 kHz evenly spaced in log frequency (about a third of an octave each), each the largest bin in its band (a band narrower than a bin, below about 200 Hz at 48 kHz, reads the spectrum interpolated at its centre), the channels' power averaged, from -72 to 0 dB against a full-scale sine, coloured as the bars (green, amber above -6, red above -1), each with its held peak an amber line; a bar rises at once and falls 48 dB a second, its hold stays 1.5 s and falls 24 dB a second. Faint lines at -24 and -48 dB |
-| Display | panel | on / off / sleeping, the panel's TE pulse count, its MADCTL (`devices::display::Frame`) |
-| | in the face | the display in the face's glass: `1:1, 480 x 222` when one display pixel is one device pixel (`2:1`, `1:2` at twice and half), else the scale it is filtered to (`0.38, 183 x 85`) |
-| | under the face | `off (Ctrl+Z)`, or the zoom of the enlarged display under the face and its size in points (`1.5x, 720 x 333`); the zoom set when a small window shows a lower one (`1x (2x set), 480 x 222`; a fit below 1x as `0.59x (1.5x set), …`); `filtered` when the zoom is not a whole number of device pixels (1.5x at density 1), so the resize filter draws it rather than pixel replication; the picture itself is in the left column ("The window") |
-| CPU, per core | load | the share of guest time the core spent executing rather than idle over the last reading's interval (about 64 ms): cycles executed (`bus::MachineStats::executed`, the machine's count, idle excluded) over the guest time elapsed times the core's clock; the graph is each quarter second's share |
-| | instr / s | guest instructions per guest second and per host (wall) second (`Cpu::instructions`) |
-| | pc, mode | the pc; user or supervisor (IPEND clear but for bit 4, or not; PRM, Events and Interrupts), the highest-priority event in service (IVG15, IVTMR, ...), and idle when the core executed IDLE |
-| | where | the places the core was most often over the last second, as many as the panel's height leaves room for (at least 5, at most 24, fitted each frame to the room the Monitors tab has, `gui::window::fit`; the same number for both cores, blank rows when there are fewer places; a place with no samples is not shown, one under one percent shows `<1 %`): one sample per 1 ms slice (1000 samples, "Where samples" below), counted by function when the board file names functions (`[names] functions` and `[os] functions`, merged, then the functions of `[names] elf`, whose names win at a shared address; the nearest named entry at or below the pc, within the function's size when an ELF symbol gives one, else within 64 KiB), shown as `name+0x194`, the offset of the pc sampled most often under it (a table's names carry no sizes, so a large offset may be another, unnamed function; a pc past a sized function's end is counted by address; a name too long for the row is cut, the offset never), and by address otherwise (sampled addresses no name covers, each within 128 bytes of the next, are one place, shown as its lowest and highest sampled address: `8d01ba44..8d01bab6`, so a loop in unnamed code is one line); `(idle)` for a core in the Idle state; `(woken)` for one executing in a stretch too short to see a pc of. On a steady workload the `(idle)` share agrees with one less the load within a few points |
-| Memory, per core | each RAM region | bytes written since reset or restore (in 4 KiB pages) over the region's size, from the cores' written-page statistic (`cpu_bf::interp::Interp::track_writes`: every RAM store the core makes and every range written behind its back, DMA included; on in the window only, not machine state). A fast start counts from its snapshot |
-| | sp | the stack pointer |
-| I/O | eMMC written, eMMC cache | sectors written or erased since the image was loaded; sectors in the volatile cache and FLUSH_CACHE switches (`devices::rsi`) |
-| | flash written | bytes programmed or erased (`devices::flash::FlashView`) |
-| | USB host | the host's state (`devices::usb::host`), or none without `[usb] host` |
-| | inputs | inputs queued for the guest, MIDI inputs open, inputs applied |
-| Translator, per core | blocks, host code | blocks held; host code emitted (`Translator::code_bytes`) |
-| | compiled | blocks compiled in the last second and in all; their compile time only under `EMU_XY_STATS` (the translator times compiles only then) |
-| | code cache, invalidated | blocks found in and missing from the persistent code cache (`not used` when none was looked up: no cache, or the pinned tier ran every block); translations dropped by writes into code |
+| Processor, per core | Load | the share of guest time the core spent executing rather than idle over the last reading's interval (about 64 ms): cycles executed (`bus::MachineStats::executed`, the machine's count, idle excluded) over the guest time elapsed times the core's clock; the graph is each quarter second's share |
+| | Guest, Host, per second | guest instructions per guest second and per host (wall) second (`Cpu::instructions`) |
+| | Program counter, Mode | the pc; user or supervisor (IPEND clear but for bit 4, or not; PRM, Events and Interrupts), the highest-priority event in service (IVG15, IVTMR, ...), and idle when the core executed IDLE |
+| Where the time goes | each place | the places either core was most often over the last second, as many as the panel's height leaves room for (at least 5, at most 24, fitted each frame to the room the tab has, `gui::window::fit`; blank rows when there are fewer; a place with no samples is not shown, one under one percent shows `<1 %`): one sample per 1 ms slice (1000 samples, "Where samples" below), counted by function when the board file names functions (`[names] functions` and `[os] functions`, merged, then the functions of `[names] elf`, whose names win at a shared address; the nearest named entry at or below the pc, within the function's size when an ELF symbol gives one, else within 64 KiB), shown as `name+0x194`, the offset of the pc sampled most often under it (a table's names carry no sizes, so a large offset may be another, unnamed function; a pc past a sized function's end is counted by address), and by address otherwise (sampled addresses no name covers, each within 128 bytes of the next, are one place, shown as its lowest and highest sampled address: `8d01ba44..8d01bab6`, so a loop in unnamed code is one line); `Idle` for a core in the Idle state; `(woken)` for one executing in a stretch too short to see a pc of. On a steady workload the `Idle` share agrees with one less the load within a few points |
+| Memory written, per core | each RAM region | bytes written since reset or restore (in 4 KiB pages), with the region's size, from the cores' written-page statistic (`cpu_bf::interp::Interp::track_writes`: every RAM store the core makes and every range written behind its back, DMA included; on in the window only, not machine state). A fast start counts from its snapshot |
+| | Stack pointer | the stack pointer |
+| Audio | L, R | the audio meter (`crate::meter`): per channel of what is played, the peak and the RMS in dBFS (`20 log10` against full scale 1.0 for both, so a full-scale sine reads 0 peak and -3.0 RMS), as a bar from -60 to 0 dBFS drawn every frame the window paints (the RMS filled, green, amber once the peak is above -6, red above -1; the peak a line; the held peak an amber one). The needles have ballistics, stepped by the wall clock each frame: the peak rises at once and falls 24 dB a second, the RMS follows with a 30 ms time constant rising and 300 ms falling, the held peak stays 1.5 s and then falls 24 dB a second to the peak; no audio for 100 ms (a paused or stopped guest) reads as silence, so the needles fall to the floor and stop; a red box at the bar's end while the clip indicator is lit (a sample within one 16-bit step of full scale in the last 3 s). The samples are the platform's output as the emulation thread pulls it each slice (the DAC tap's two slots, or the USB Audio stream with `--usb-audio`), at the platform's rate before the resampler, with or without an audio device |
+| | trace or spectrum | the trace: the last 512 frames of both channels, from the first rising zero crossing in the newest 1024 frames, -1 to 1, new with each publish. Or (a click on it, or View > Audio spectrum; remembered, "Settings") the spectrum (`crate::spectrum`): the newest 1024 frames through a Hann window and an FFT, 24 bars from 50 Hz to 20 kHz evenly spaced in log frequency (about a third of an octave each), each the largest bin in its band (a band narrower than a bin, below about 200 Hz at 48 kHz, reads the spectrum interpolated at its centre), the channels' power averaged, from -72 to 0 dB against a full-scale sine, coloured as the bars, each with its held peak an amber line; a bar rises at once and falls 48 dB a second, its hold stays 1.5 s and falls 24 dB a second. Faint lines at -24 and -48 dB |
 | Watches | each watch | `[monitor] watch` in the board file: entries separated by `;`, each `NAME CORE ADDR [WIDTH]` (`master` or `slave`, hex `0x...` or decimal, 1, 2 or 4 bytes, default 4), for example `watch = "tick master 0x80001234 4; flags slave 0x08000010 1"`; shown live in hex and decimal, with those the debugger's `watch` command adds ("The debugger"), read from the bus's copy of RAM or ROM only (no device register is read). Generic: the repository knows nothing of any firmware's variables |
+| Translator, per core | Blocks, Host code | blocks held; host code emitted (`Translator::code_bytes`) |
+| | Compiled | blocks compiled in the last second and in all; their compile time only under `EMU_XY_STATS` (the translator times compiles only then) |
+| | Found in the code cache, Invalidated | blocks found in the persistent code cache, of those looked up (`not used` when none was: no cache, or the pinned tier ran every block); translations dropped by writes into code |
+| I/O | Speed | guest seconds per real second over the last 30 s (now: the toolbar) |
+| | GDB, Rewind | who has the cores ("GDB in the window"); the checkpoints kept ("Rewind") |
+| | Power, Volume | the PSoC's power mode; control 5 as the window last set it: the knob's travel in percent and, in brackets, the level the guest makes of it (it squares the value: `70% (-6.2 dB)`); the window starts at 70 % ("Default host layout"). A TX-6 has its battery's charge and current instead |
+| | Sound, Sound delay, Gaps in the sound, Sound frames lost | `audio::AudioOut::report` (device rate; ring fill plus the device's latency; short callbacks; frames dropped on a full ring), the last two amber once there are any |
+| | Sound ahead | the audio queued ahead of the device in ms (`runner::Status::audio_fill_ms`), with `, sets the pace` while the emulation thread paces on it rather than on the wall clock ("The audio cushion") |
+| | EMMC written, EMMC cache, Flash written, USB host | the platform's own rows: sectors written or erased since the image was loaded; sectors in the volatile cache and FLUSH_CACHE switches (`devices::rsi`); bytes programmed or erased (`devices::flash::FlashView`); the host's state (`devices::usb::host`), or none without `[usb] host` |
+| | MIDI inputs, Inputs applied | MIDI inputs open; inputs applied to the guest |
+| Display | Panel, Pictures scanned out, MADCTL | on, off or asleep, the panel's TE pulse count, its MADCTL (`devices::display::Frame`) |
+| | On the device | the display in the face's glass: `1:1, 480 x 222` when one display pixel is one device pixel (`2:1`, `1:2` at twice and half), else the scale it is filtered to (`0.38, 183 x 85`) |
+| | Large display | `off (Ctrl+Z)`, or the zoom of the enlarged display under the face and its size in points (`1.5x, 720 x 333`); the zoom set when a small window shows a lower one (`1x (2x set), 480 x 222`; a fit below 1x as `0.59x (1.5x set), …`); `filtered` when the zoom is not a whole number of device pixels (1.5x at density 1), so the resize filter draws it rather than pixel replication |
 
 The meter's cost on the emulation thread is one pass over each slice's samples (about 48 frames
 at 48 kHz: a peak, a sum of squares, a clip count, the newest 1024 frames into a ring) and a copy
@@ -751,7 +786,7 @@ loses no peak. A listening emulator drops what it gathered with no window attach
 attaches. Tests: `meter::tests` (a sine's peak and RMS, clip counting, publishes accumulating,
 the hold and the latch, the trigger), `runner::tests` (the engine measures the fake's audio at its
 rate), `wire::tests` (round trip), `remote::tests::the_meter_is_taken_and_accumulated`,
-`ui::tests::the_audio_meter_and_the_hint_are_in_the_panel` (the rows),
+`ui::tests::the_audio_meter_is_in_the_panel` (the rows),
 `gui::panel::tests::the_level_bar_shows_the_clip_box_red` (the drawn clip box),
 `meter::tests` (attack, the steady fall, the RMS time constants, the hold's stay and fall,
 silence after a gap, the spectrum's ballistics), `spectrum::tests` (a sine in its band at its
@@ -797,10 +832,10 @@ The window paints only when something it shows has changed ("Pixel density").
 
 ## The debugger
 
-Ctrl+E (or the side panel's Debugger tab, or Tools > Debugger) opens the debugger
+Ctrl+E (or the panel's Debugger tab, or Tools > Debugger) opens the debugger
 (`crates/frontend/src/debug.rs` for its commands and machine side, `debugger.rs` for its
-sections): the side panel's Debugger tab shows (the run state, guest time and speed are in the
-status bar),
+sections): the panel's Debugger tab shows (the run state and the speed are in the toolbar, the guest
+time in the foot),
 
 - **Debugger**: the state (running, paused, or which core stopped at which breakpoint, with its
   symbol, or at a watchpoint), the breakpoints (core, address, symbol), the watchpoints (core,
@@ -972,8 +1007,8 @@ handling with a mock platform: arming, a refusal, the pause at a hit, steps, con
 only while asked, the names once); `debugger::tests` (the disassembly's start before the pc,
 labels and call targets; parsing; the command line takes keys only with the focus; memory rows);
 `wire::tests` (every debugger command and the view round trip). `cargo run -p frontend --example
-ui_shot -- OUT.png --debugger [--board BOARD.toml --ms N] --crop 0,461,1200,444` draws the window
-with the Debugger tab (the panel under the face) (a made-up view on the fake).
+ui_shot -- OUT.png --debugger [--board BOARD.toml --ms N]` draws the window
+with the Debugger tab (a made-up view on the fake).
 
 ## GDB in the window
 
@@ -995,8 +1030,8 @@ PORT 0 takes a free port, which the log names.
   message naming GDB. This is the simpler correct arrangement of the two (one notion of
   stopped and of breakpoints, owned by one side at a time, nothing to reconcile). Everything
   else works as usual: the face and the display draw, keys, knobs and MIDI reach the guest
-  (while it runs), audio plays, and the panel shows the state (Run: `gdb ADDRESS (it has the
-  cores)`; Ctrl+E: the registers, code, call stack and memory of the stopped cores, GDB's
+  (while it runs), audio plays, and the panel shows the state (I/O: `GDB  ADDRESS, it has the
+  cores`; Ctrl+E: the registers, code, call stack and memory of the stopped cores, GDB's
   breakpoints and watchpoints in the Debugger section, where a core stopped and why).
 - **How it runs.** A continue is the emulation thread's own loop (`runner::Driver`): one
   paced slice at a time with the audio, the inputs, the commands and the publishing as without
@@ -1115,8 +1150,8 @@ by default; without it nothing of this exists.
   with it, compared and copied on four threads. After each checkpoint it logs what it does to
   the platform: each slice with its guest-time limit, each input and USB MIDI message it
   applies. At most `--rewind-keep` checkpoints (default 20: ten seconds) and `--rewind-mb` of
-  memory (default 1024; the oldest go first) are kept. The Run section shows
-  `rewind  N checkpoints back to T s, SIZE`.
+  memory (default 1024; the oldest go first) are kept. The I/O table shows
+  `Rewind  N checkpoints back to T s, SIZE`.
 - **Cost** (M1 Pro, OS board at the main screen, measured with `cargo run --release -p frontend
   --example rewind_cost -- BOARD.toml 4000 --restore FAST-START.snap`): a checkpoint takes about
   14 ms of host time (the first 26 ms), 3.9 % of the guest's host time at the default spacing;
@@ -1255,7 +1290,7 @@ cost while the guest runs (`Engine::history_here` in `crates/frontend/src/rewind
 
 - **When.** At a publish while the debugger is open (its view asked for) and the guest is
   paused: at a breakpoint or watchpoint stop, a pause, where a rewind or `rc` landed. Once per
-  position (`Platform::rewind_position`); not while GDB is attached. The Run section's message
+  position (`Platform::rewind_position`); not while GDB is attached. The foot
   says what it found after what the stop said: `history: 32 + 32 instructions, replayed from
   the checkpoint at T s (the hook from T' s) in N ms`.
 - **How.** A checkpoint of the guest as it stands is taken first. The newest checkpoint of the
@@ -1300,9 +1335,9 @@ taken, no after running on, yes after the restore).
 
 ## Speed
 
-The emulation has its own thread; the window never waits for it. The panel's Run section
-shows guest time and the measured speed as a fraction of real time (over the last second; `-`
-while paused), with its 30 s history. Inputs apply at the next slice
+The emulation has its own thread; the window never waits for it. The toolbar
+shows the measured speed as a fraction of real time (over the last second; green from 0.97×,
+amber below), the I/O table its 30 s history and the foot the guest time. Inputs apply at the next slice
 boundary (1 ms of guest time). A key that plays the unit is sent as the window's event loop gets
 it, and MIDI in from the thread it arrives on. (The event loop stands while the window paints
 and waits for the display's refresh, so a key can come up to a refresh late while something
@@ -1388,7 +1423,7 @@ host's, so compare runs on a quiet machine. Run it once first to warm the code c
 ## Keys
 
 Hotkeys (each also a menu item that names it, "The window"): Ctrl+H help and key legend, Ctrl+K
-the key editor ("The key editor"), Ctrl+D the side panel on/off, Ctrl+Space pause, Ctrl+T pacing on/off, Ctrl+O the enlarged display landscape/raw
+the key editor ("The key editor"), Ctrl+D the panel on/off, Ctrl+Space pause, Ctrl+T pacing on/off, Ctrl+O the enlarged display landscape/raw
 panel, Ctrl+Z the display under the face (off, 1x, 1.5x, 2x), Ctrl+B swap red and blue, Ctrl+I invert, Ctrl+S / Ctrl+L
 save / load the machine snapshot, Ctrl+R start/stop recording the inputs, Ctrl+P replay the
 recording, Ctrl+Shift+R restart (boot the machine again; an emulator process that ended is
@@ -1571,10 +1606,10 @@ CLI's runs are unchanged: nothing of this is outside the window). Test:
 
 ## The key editor
 
-Ctrl+K, **Edit key map** in the panel's Controls, the side panel's Keys tab or Tools > Key
+Ctrl+K, the panel's Keys tab, **Edit…** in Settings > Keys or Tools > Key
 editor turns the key editor on (`crates/frontend/src/keyedit.rs`). While it is on:
 
-- The side panel's Keys tab shows a **Keys** section (what is selected, what the last
+- The Keys tab shows a **Keys** section (what is selected, what the last
   action did, the buttons **Clear key**, **Reset to defaults** and **Done**, where the map is
   saved) and the **Key map**: every key of the OP-XY by its label, the encoders' directions
   (`E1+` .. `E4-`) and the volume's (`VOL+`, `VOL-`), each with the computer keys bound to it
@@ -1606,7 +1641,7 @@ being the config's). A file that does not parse is reported and the built-in map
 
 ## Storage
 
-The side panel's **Storage** tab (View > Storage; `crate::gui::storage`, `crate::storage`) is a
+The panel's **Storage** tab (View > Storage; `crate::gui::storage`, `crate::storage`) is a
 file browser for the emulated unit's internal storage: both volumes of the slave's eMMC card,
 read from the card's sectors directly (`images::card`, [images.md](images.md), "The storage
 browser"), so it works whatever firmware runs and never asks the OS.
@@ -1649,8 +1684,8 @@ browser"), so it works whatever firmware runs and never asks the OS.
   something changed (a scan of the yaffs2 tags and the FAT directories: a few ms on the
   emulation thread, read-only).
 
-**The keyboard** is the browser's after a click in the tab: the list has a blue edge and the line
-under it says "Typing goes here, not to the unit". Then no key reaches the unit (the keys it held
+**The keyboard** is the browser's after a click in the tab: the list has a blue edge and the
+window's foot says "Typing goes to the file list, not to the device". Then no key reaches the unit (the keys it held
 are let go), and the arrows, Home, End, Enter (open), F2 (rename), Delete or Backspace, Cmd/Ctrl+A,
 +C, +V, +F (search) and Cmd/Ctrl+Up (the folder above) are the list's. The window's own Ctrl
 hotkeys go on working, but for those five letters where Ctrl is the shortcut key (not on macOS).
@@ -1662,11 +1697,10 @@ don't. The running OS has its volumes mounted and
 caches their directories and FAT; writing beside it could be lost or corrupt the volume. So at
 the first change the emulator takes a copy of the card as it stands (with everything the OS has
 written but its log), edits the copy, writes the copy's user area to the storage file and stops the machine
-(`Status::stopped`; the status bar says STOPPED). Later changes edit the same copy, and the tab
-lists it, under a bar: "2 changes saved. The unit is stopped until you restart it.", with
-**Restart unit**. What is asked for at once (`StorageCommand::Edit`) is one change, done whole or,
+(`Status::stopped`). Later changes edit the same copy, and the tab
+lists it; the message strip says that the storage changed, with **Restart**. What is asked for at once (`StorageCommand::Edit`) is one change, done whole or,
 if a part of it fails, not at all.
-Restart unit restarts the machine on the storage file (`Start::Restart`, as Ctrl+Shift+R, which
+It restarts the machine on the storage file (`Start::Restart`, as Ctrl+Shift+R, which
 does the same): the OS boots and mounts the changed volumes as after a power cycle. What the OS had
 not yet written out when the first change stopped it is lost, as at a power cut. After a reset
 the tab shows nothing until the restart, and further changes wait for it. The
@@ -1706,9 +1740,9 @@ itself about a second after an edit) goes to the storage file too, without being
   volume; the log is not stored, so the file does not grow with it.
 - **When.** While the unit runs: once what differs has stayed the same for 3 s (or has kept
   changing for 30 s), at most once a minute. And, whatever the minute, when the machine goes:
-  Ctrl+Q or closing the window, a restart, a reload, the Settings tab's restart, Ctrl+Shift+Q on
+  Ctrl+Q or closing the window, a restart, a reload, the Settings window's restart, another device, Ctrl+Shift+Q on
   a `--listen` emulator. There the guest first runs on for up to 0.3 s of its time, until the
-  card has been quiet for 50 ms (not when paused or stopped). The status bar says
+  card has been quiet for 50 ms (not when paused or stopped). The foot says
   `storage: saved projects/user/a.xy (300 ms)`. A thread of its own compares and writes; the
   emulation thread hands it the sectors written once a second and waits for it only when the
   machine goes.
@@ -1720,7 +1754,7 @@ itself about a second after an edit) goes to the storage file too, without being
   window that dies ends its emulator as a quit does. A window that detaches from a `--listen`
   emulator leaves it running and saving.
 - **The file is written beside the old one and takes its place when it is whole and on the disk.**
-  On an error (a full disk, a folder that cannot be written) the old file stays, the status bar
+  On an error (a full disk, a folder that cannot be written) the old file stays, the foot
   says `storage: NOT SAVED: ...`, and it is tried again a minute later and at the quit; at the
   quit itself the message is in the log only.
 - **Copies kept beside it.** `board-HASH.previous.emmc` is the storage as it was before the last
@@ -1731,7 +1765,7 @@ itself about a second after an edit) goes to the storage file too, without being
 - **Snapshots and rewind.** Loading a snapshot (Ctrl+L) or rewinding puts an older card under the
   guest. First, what was not saved yet is saved. The older card itself is not: the storage file
   stays as it is until the unit saves something after the load; then the storage as it stood
-  goes to `board-HASH.before-snapshot.emmc` (the ones before it to `-2` and `-3`) and the status bar
+  goes to `board-HASH.before-snapshot.emmc` (the ones before it to `-2` and `-3`) and the foot
   says so.
 - **Not saved:** a run with `--scenario` or with `--record PATH` (scripted: Ctrl+R in the window
   changes nothing; a `--ui-script` window is an ordinary one and does save), and from a replay (Ctrl+P) on until the next restart, so that replayed input
@@ -1744,8 +1778,9 @@ itself about a second after an edit) goes to the storage file too, without being
 
 ## Restart and the bootloader
 
-The panel's Controls section has **Restart** and **Restart into bootloader**, also on
-Ctrl+Shift+R and Ctrl+Shift+U.
+**Restart** in the toolbar starts the device again, and the arrow on it has the other ways:
+**Restart into bootloader**, a reload ("Reload and reboot") and one second back ("Rewind"). They are
+also in the Emulator menu and on Ctrl+Shift+R, Ctrl+Shift+U, Ctrl+Shift+B and Ctrl+Shift+Left.
 
 - **Restart** boots the machine again: `runner::Command::Restart { bootloader: false }`, which the
   emulation thread's loop handles as it does a reload (`runner::Driver::rebuild`, the machinery of
@@ -1765,24 +1800,24 @@ Ctrl+Shift+R and Ctrl+Shift+U.
   it or is attached to a `--listen` emulator. If the emulator process has ended, Restart starts
   it again (attached: attaches again), as Ctrl+Shift+R does; Restart into bootloader then
   sends the bootloader restart to the new one. With `--single-process`, an emulation thread that
-  ended cannot be started again: both buttons are greyed and the panel says why.
+  ended cannot be started again: the button is greyed and says why under the pointer.
 - A video being recorded stops at a restart (it is of the guest that was running).
 
 ## Screenshots and video
 
-The panel's Controls section has **Screenshot**, **Window shot** and **Record video**
+The toolbar has **Screenshot** and **Record video**, the File menu also a shot of the window
 (`crates/frontend/src/capture.rs`); the hotkeys are Ctrl+G, Ctrl+Shift+G and Ctrl+V. (Ctrl+S is
 the machine snapshot and Ctrl+R the input recording; neither is this.)
 
 - **Screenshot**: the display (landscape, or the raw panel after Ctrl+O, with Ctrl+B / Ctrl+I as
   set) at 2x, each display pixel a 2 × 2 square (960 × 444), as a PNG (`crate::png`).
-  **Window shot**: the whole window as the GPU drew it (egui's screenshot of the frame after
+  **Screenshot of the window**: the whole window as the GPU drew it (egui's screenshot of the frame after
   the request), in device pixels; `--window-shot-after S` takes one S seconds after the window
   opens (scripted checks). Both go to
   `~/Pictures/emu-xy/` (or `--capture-dir DIR`) as `emu-xy-display-STAMP.png` /
   `emu-xy-window-STAMP.png`, STAMP the UTC time `YYYY-MM-DD_HH-MM-SS` (`-2`, `-3` added when
-  taken); the panel's message and its `last saved` row name the file.
-- **Record video** (again: **Stop**) records the display with the guest's sound, in sync by guest
+  taken); the foot names the file, with a button that shows it in the Finder or Explorer.
+- **Record video** (again: **Stop recording**) records the display with the guest's sound, in sync by guest
   time: the emulator (the process that has the guest; `runner::Command::StartVideo` /
   `StopVideo`) hands, after each 1 ms slice, the slice's samples (the platform's output as the
   meter taps it, at the platform's rate, before the host resampler) and, when a frame is due, the
@@ -1790,8 +1825,8 @@ the machine snapshot and Ctrl+R the input recording; neither is this.)
   `start + k / 30 s` of guest time (`capture::VideoPacer`), so a run slower than real time still
   makes a video of the right speed (and a paused guest adds nothing); at the stop the audio is
   made exactly as long as the frames (`round(frames × rate / 30)` samples: silence added or the
-  tail cut). While it records, the button reads `Stop  REC mm:ss` (lit), the Run section has a red
-  `video REC mm:ss` row and the title ends in `REC` (guest time recorded). A restart, reload,
+  tail cut). While it records, the button is red and reads `Stop recording m:ss` (guest time recorded),
+  and the title ends in `REC`. A restart, reload,
   snapshot load or rewind ends the recording. Files go to `~/Movies/emu-xy/` (`~/Videos/emu-xy`
   off macOS; or `--capture-dir`) as `emu-xy-video-STAMP.mp4`.
 - **Encoding.** If an `ffmpeg` executable (`ffmpeg.exe` on Windows) is on `PATH`, the writer runs it as a
@@ -1814,7 +1849,7 @@ the machine snapshot and Ctrl+R the input recording; neither is this.)
 
 `--ui-script FILE` drives the window from a script (`crates/frontend/src/gui/script.rs`), to check
 it live without anyone at the mouse, and without any permission of the system's: the input is
-made inside the program and reaches this window only.
+made inside the program and reaches its own windows only.
 
 ```
 # a comment
@@ -1847,7 +1882,8 @@ quit
 | `key [Ctrl+][Shift+][Alt+][Cmd+]NAME` | a key, by its name in the key map files ("Keys") |
 | `type "T"` | text, a key at a time |
 | `dialog PATH...`, `dialog cancel` | what the next file dialog answers; it is not opened. Paths are relative to the script's folder |
-| `shot NAME` | a window shot, `NAME.png` in the screenshots folder (`--capture-dir`) |
+| `shot NAME` | a shot of the window the script is in, `NAME.png` in the screenshots folder (`--capture-dir`) |
+| `window main`, `window settings` | the lines from here on are for that window; the Settings window is waited for until it is open |
 | `list` | print every text in the window with its place, to write scripts by |
 | `quit` | close the window, as the end of the file does |
 
@@ -1859,7 +1895,7 @@ quit
   accessibility service is not involved. The face's keys have none: click them by `X Y`.
 - **The way in is the real one.** Pointer, keys and text are egui's raw events; keys go into the
   window's own key queue as well, as real ones do, so what decides between the unit, the Storage
-  tab, the Settings page and the debugger is what is tested. While the script runs, the
+  tab, the set-up page and the debugger is what is tested. While the script runs, the
   computer's own mouse, keyboard and dropped files do nothing in the window, and its clipboard
   is not touched.
 - **Failing.** A line that fails (a text not there in time, a check that does not hold, a file
@@ -1904,7 +1940,7 @@ order and COLMOD are handled by the panel model. Ctrl+B and Ctrl+I still swap an
 Ctrl+S / Ctrl+L use `--snapshot PATH`, and Ctrl+R / Ctrl+P `--record PATH`; without them the
 files are `emu-xy.snap` and `emu-xy.rec` in `saves/` of the per-user folder
 (`settings::default_save`; `~/Library/Application Support/emu-xy/saves` on macOS,
-`%APPDATA%\emu-xy\saves` on Windows), made when first written, and the status bar names the
+`%APPDATA%\emu-xy\saves` on Windows), made when first written, and the foot names the
 full path. (They were in the working directory, which for an app started from Finder is `/`.)
 File > Save snapshot as… and the other dialogs write where the user picks.
 

@@ -20,7 +20,7 @@ use crate::view::Orientation;
 pub enum Action {
     /// What its hotkey does (with Shift: as Ctrl+Shift+G).
     Hotkey(Hotkey, bool),
-    /// Show this tab of the side panel.
+    /// Show this tab of the panel.
     Tab(Tab),
     /// A file dialog, then that.
     SaveSnapshotAs,
@@ -34,6 +34,9 @@ pub enum Action {
     AddToStorage,
     /// File > Reset storage to factory…: the Storage tab, then its question.
     ResetStorage,
+    Settings,
+    CheckUpdates,
+    About,
 }
 
 /// One item: an id (stable; the native menu's), what it says, its hotkey as text
@@ -78,7 +81,7 @@ impl Menu {
 pub struct State<'a> {
     pub status: &'a Status,
     pub tab: Tab,
-    /// The side panel shown.
+    /// The panel shown.
     pub panel: bool,
     pub switches: Switches,
     pub audio_view: AudioView,
@@ -86,6 +89,9 @@ pub struct State<'a> {
 
 /// The id the native application menu's Quit has (Cmd+Q): what Ctrl+Q does.
 pub const APP_QUIT: &str = "app.quit";
+/// Two items that macOS has in the application's own menu, not in ours.
+pub const SETTINGS: &str = "tools.settings";
+pub const ABOUT: &str = "help.about";
 
 fn item(
     id: &'static str,
@@ -128,7 +134,7 @@ const NOT_TX6: [&str; 21] = [
     "file.replay_from",
     "file.storage_add",
     "file.storage_reset",
-    "view.storage",
+    "tools.storage",
     "view.zoom0",
     "view.zoom1",
     "view.zoom15",
@@ -148,6 +154,9 @@ pub fn tree(s: &State) -> Vec<Menu> {
         for e in all.iter_mut().flat_map(|m| &mut m.entries) {
             match e {
                 Entry::Item(i) if NOT_TX6.contains(&i.id) => i.shown = false,
+                Entry::Item(i) if i.id == "tools.monitors" => {
+                    i.label = Tab::Monitors.name(s.status.model).into();
+                }
                 Entry::Item(i) if i.id == "emu.bootloader" => {
                     i.label = "Restart in update mode".into();
                 }
@@ -343,32 +352,25 @@ fn every(s: &State) -> Vec<Menu> {
     let mut view = vec![
         item(
             "view.panel",
-            "Side panel",
+            "Panel",
             "Ctrl+D",
             Some(s.panel),
             hk(Hotkey::TogglePanel),
         ),
-        item(
-            "view.storage",
-            "Storage",
-            "",
-            Some(s.tab == Tab::Storage && s.panel),
-            Action::Tab(Tab::Storage),
-        ),
         Separator,
     ];
     for (id, z, name) in [
-        ("view.zoom0", DisplayZoom::Off, "No display under the face"),
-        ("view.zoom1", DisplayZoom::X1, "Display 1x"),
-        ("view.zoom15", DisplayZoom::X1_5, "Display 1.5x"),
-        ("view.zoom2", DisplayZoom::X2, "Display 2x"),
+        ("view.zoom0", DisplayZoom::Off, "No large display"),
+        ("view.zoom1", DisplayZoom::X1, "Large display 1x"),
+        ("view.zoom15", DisplayZoom::X1_5, "Large display 1.5x"),
+        ("view.zoom2", DisplayZoom::X2, "Large display 2x"),
     ] {
         view.push(item(id, name, "", Some(sw.zoom == z), Action::Zoom(z)));
     }
     view.extend([
         item(
             "view.zoom_next",
-            "Next display under the face",
+            "Next large display",
             "Ctrl+Z",
             None,
             hk(Hotkey::CycleZoom),
@@ -413,17 +415,24 @@ fn every(s: &State) -> Vec<Menu> {
             Action::Tab(Tab::Monitors),
         ),
         item(
+            "tools.storage",
+            "Storage",
+            "",
+            Some(s.tab == Tab::Storage && s.panel),
+            Action::Tab(Tab::Storage),
+        ),
+        item(
             "tools.debugger",
             "Debugger",
             "Ctrl+E",
-            Some(s.tab == Tab::Debugger),
+            Some(s.tab == Tab::Debugger && s.panel),
             hk(Hotkey::Debugger),
         ),
         item(
             "tools.keys",
             "Key editor",
             "Ctrl+K",
-            Some(s.tab == Tab::Keys),
+            Some(s.tab == Tab::Keys && s.panel),
             hk(Hotkey::ToggleKeyEditor),
         ),
         Separator,
@@ -434,14 +443,27 @@ fn every(s: &State) -> Vec<Menu> {
             None,
             hk(Hotkey::Step),
         ),
+        Separator,
+        item(SETTINGS, "Settings", "", None, Action::Settings),
     ];
-    let help = vec![item(
-        "help.keys",
-        "Keys and hotkeys",
-        "Ctrl+H",
-        Some(sw.help),
-        hk(Hotkey::ToggleHelp),
-    )];
+    let help = vec![
+        item(
+            "help.keys",
+            "Keys and shortcuts",
+            "Ctrl+H",
+            Some(sw.help),
+            hk(Hotkey::ToggleHelp),
+        ),
+        item(
+            "help.updates",
+            "Check for updates",
+            "",
+            None,
+            Action::CheckUpdates,
+        ),
+        Separator,
+        item(ABOUT, "About emu-xy", "", None, Action::About),
+    ];
     vec![
         Menu {
             title: "Emulator",
@@ -496,6 +518,9 @@ pub fn events(a: Action, zoom: DisplayZoom) -> Vec<UiEvent> {
             UiEvent::Tab(Tab::Storage),
             UiEvent::Storage(StorageEvent::AskReset),
         ],
+        Action::Settings => one(UiEvent::OpenSettings),
+        Action::CheckUpdates => one(UiEvent::CheckUpdates),
+        Action::About => one(UiEvent::About(true)),
         Action::SaveSnapshotAs => pick(
             dialog::save_file(
                 rfd::FileDialog::new()
@@ -594,7 +619,7 @@ mod tests {
             Action::AudioView(AudioView::Waveform)
         );
         assert_eq!(find(&t2, "view.panel").checked, Some(false));
-        assert_eq!(find(&t, "view.storage").action, Action::Tab(Tab::Storage));
+        assert_eq!(find(&t, "tools.storage").action, Action::Tab(Tab::Storage));
         assert_eq!(
             events(Action::AddToStorage, DisplayZoom::X2),
             vec![

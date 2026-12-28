@@ -252,9 +252,8 @@ versions before 26, Intel Macs (not a target).
 What a new user meets, and what the window does about it ([frontend.md](frontend.md),
 "Settings"):
 
-- **No firmware.** The window opens on the test pattern with the Settings tab open on Setup, whose
-  page starts with two steps: get the firmware (the user's own; the folder to choose, with its
-  layout) and start the unit, with waffle-boot suggested. The unit starts when the second step's
+- **No firmware.** The window opens with the three devices and two steps under them: get the firmware (the user's own; the folder to choose, with its
+  layout) and start the device, with waffle-boot suggested. The device starts when the second step's
   button is pressed, or once the download it asked for is done. A wrong, partial or unreadable folder gets a message
   that says what is wrong and what to pick.
 - **Images on an external disk.** Observed: an app opened with `open` (its own privacy
@@ -262,20 +261,20 @@ What a new user meets, and what the window does about it ([frontend.md](frontend
   "Building the board" while the emulator process sat in `open()` on the first image, which is
   how macOS waits for the answer to its "access files on a removable volume" prompt (not seen:
   nobody was at the screen). An ad hoc signature changes with every build, so such a grant does
-  not carry over to the next release. Now the start-up card says, after 8 s, that the
+  not carry over to the next release. Now the start-up message says, after 8 s, that the
   emulator may be waiting for such a prompt, and a quit kills an emulator process that has not
   ended 10 s after it (before, both processes stayed until killed). Imported firmware is
   copied into the per-user folder, so only a bootloader file or flash image chosen elsewhere,
   or a `--board` file's images, can hit this.
 - **The code cache.** It looked empty in every run (the monitor showed "0 hit, 0 missed"). It
-  is not broken: the Settings tab's board turns it on (`code-cache/` in the per-user folder),
+  is not broken: the board the window writes turns it on (`code-cache/` in the per-user folder),
   but on Apple silicon the pinned-register tier runs nearly every block and its code is not
   cached. The monitor now says `not used`. Second launches
   are fast through the fast-start snapshot kept in the same folder (measured with a `release`
   build: restored in 0.7 s, the first frame 2.2 s after the start, at 10 s of guest time).
 - **Saves.** Ctrl+S and Ctrl+R wrote `emu-xy.snap` and `emu-xy.rec` into the working directory,
   `/` from Finder. They now go to `saves/` in the per-user folder.
-- **Where things are.** The Settings tab's Folders page names the per-user folder, the saves and the
+- **Where things are.** The Settings window's Folders page names the per-user folder, the saves and the
   screenshot and video folders, each with an Open button; its Advanced page has the path of the
   command-line runner inside the bundle, which is not on `PATH`.
 - A downloaded copy still has to be allowed once ([Opening a downloaded copy](#opening-a-downloaded-copy));

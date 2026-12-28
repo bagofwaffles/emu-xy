@@ -347,7 +347,7 @@ The OS board's master boots from its 1 MiB SPI flash. Where that flash comes fro
 
 **waffle-boot** (<https://github.com/bagofwaffles/waffle-boot>) is an open-source, clean-room
 bootloader for the OP-XY, GPL-2.0-or-later. emu-xy does not ship it: the user downloads it, and
-only when asked (`emu-xy fetch-waffle-boot`, or the window's Settings tab, `docs/frontend.md`
+only when asked (`emu-xy fetch-waffle-boot`, or the window, `docs/frontend.md`
 "Settings"). `cli::fetch` asks the GitHub API for the latest release, downloads its
 `waffle-boot.ldr`, checks it against the release's `SHA256SUMS` (else the asset's `sha256:`
 digest), checks that it is an LDR stream that fits a slot, and only then writes it, with a

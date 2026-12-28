@@ -1,4 +1,4 @@
-//! The file browser's page, drawn: the bar of waiting changes, the places, the path and the
+//! The file browser's page, drawn: why the last change failed, the places, the path and the
 //! search, the toolbar, the list and the line under it.
 
 use eframe::egui::{
@@ -12,13 +12,14 @@ use super::{
     count, date_text, dialogs, folder_name, place_name, Entry, Sort, StorageEvent, StorageView,
     PLACES,
 };
-use crate::gui::rgb;
+use crate::gui::controls::{field_ring, Look, Push};
+use crate::gui::{rgb, semibold, RADIUS};
 use crate::storage::size_text;
 use crate::ui::palette as pal;
 
 /// The interface's scale: the style's text against its size at 1x.
 pub(super) fn scale(ui: &Ui) -> f32 {
-    egui::TextStyle::Body.resolve(ui.style()).size / 11.5
+    egui::TextStyle::Body.resolve(ui.style()).size / crate::gui::TEXT
 }
 
 /// Rows being dragged.
@@ -31,7 +32,7 @@ pub fn show(ui: &mut Ui, v: &mut StorageView, out: &mut Vec<StorageEvent>) {
     keyboard(ui, v, area);
     v.keys(ui.ctx());
     let s = scale(ui);
-    bars(ui, v, s);
+    failed(ui, v, s);
     if ui.available_width() < 560.0 * s {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
@@ -51,7 +52,7 @@ pub fn show(ui: &mut Ui, v: &mut StorageView, out: &mut Vec<StorageEvent>) {
                 }
                 stored(ui, v, s);
             });
-            ui.add_space(4.0 * s);
+            ui.add_space(12.0 * s);
             ui.vertical(|ui| browser(ui, v, s));
         });
     }
@@ -76,118 +77,60 @@ fn keyboard(ui: &Ui, v: &mut StorageView, area: Rect) {
     }
 }
 
-/// What waits for the restart, and why the last change failed.
-fn bars(ui: &mut Ui, v: &mut StorageView, s: f32) {
-    let saving = v.saving.is_some_and(|t| t.elapsed() < super::SAVING_MAX);
-    if saving {
-        // to see the end of it
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(200));
-    }
-    if v.changed() || saving {
-        let what = if v.reset_waits() {
-            "The storage was reset to factory.".to_string()
-        } else {
-            match v.changes {
-                0 if saving => "Saving the change…".into(),
-                0 => "Changes saved.".into(),
-                n => format!("{} saved.", count(n as usize, "change", "changes")),
-            }
-        };
-        let text = if v.changed() {
-            format!("{what} The unit is stopped until you restart it.")
-        } else {
-            what
-        };
-        bar(ui, s, pal::AMBER, |ui| {
-            if ui
-                .add_enabled(v.changed(), egui::Button::new("Restart unit"))
-                .on_hover_text(
-                    "Start the unit on the changed storage, as after turning it off and on",
-                )
-                .clicked()
-            {
-                v.outbox.push(StorageEvent::Restart);
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(rgb(pal::WHITE))).truncate());
-            });
+/// Why the last change failed. (What waits for a restart is the window's to say:
+/// `crate::gui::strips`.)
+fn failed(ui: &mut Ui, v: &mut StorageView, s: f32) {
+    let Some(e) = v.error.clone() else { return };
+    let size = vec2(ui.available_width(), crate::gui::BUTTON_H * s);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(Push::new("Dismiss")).clicked() {
+            v.error = None;
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let t = RichText::new(format!("Nothing was changed: {e}")).color(rgb(pal::RED));
+            ui.add(egui::Label::new(t).truncate()).on_hover_text(e);
         });
-    }
-    if let Some(e) = v.error.clone() {
-        bar(ui, s, pal::RED, |ui| {
-            if ui.button("Dismiss").clicked() {
-                v.error = None;
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Nothing was changed: {e}")).color(rgb(pal::WHITE)),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(e);
-            });
-        });
-    }
-}
-
-/// A strip across the page with a coloured edge, filled from the right.
-fn bar(ui: &mut Ui, s: f32, edge: u32, add: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0 * s), Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, rgb(pal::TITLE_BG));
-    let mut e = rect;
-    e.set_width(3.0 * s);
-    ui.painter().rect_filled(e, 0.0, rgb(edge));
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(10.0 * s, 2.0 * s)))
-            .layout(Layout::right_to_left(Align::Center)),
-        add,
-    );
-    ui.add_space(4.0 * s);
+    });
+    ui.add_space(8.0 * s);
 }
 
 /// One of the two places.
 fn place(ui: &mut Ui, v: &mut StorageView, vol: Volume, w: f32, s: f32) {
-    let (rect, r) = ui.allocate_exact_size(vec2(w, 38.0 * s), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(w, 44.0 * s), Sense::click());
     let name = place_name(vol);
     let on = v.place() == vol;
     let hold = drop_here(ui, v, &r, &(vol, String::new()));
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     if on || r.hovered() {
-        let bg = if on { pal::TITLE_BG } else { pal::GROUP_BG };
-        ui.painter().rect_filled(rect, 3.0, rgb(bg));
+        ui.painter().rect_filled(rect, RADIUS, rgb(pal::PRESS));
     }
     outline(ui, rect, hold);
-    let (icon, col) = match vol {
-        Volume::Fat => (Icon::YourFiles, pal::GRAPH_LINE),
-        Volume::Yaffs => (Icon::SystemFiles, pal::GREY),
-    };
-    let c = pos2(rect.left() + 17.0 * s, rect.center().y);
-    icons::paint(ui.painter(), icon, c, 16.0 * s, rgb(col));
     let free = match v.trees.get(&vol) {
         Some(Ok(t)) => format!("{} free", size_text(t.free)),
         Some(Err(_)) => "Can't be read yet".into(),
         None => String::new(),
     };
-    let mut l = rect;
-    l.min.x += 34.0 * s;
-    l.min.y += 3.0 * s;
+    let mut l = rect.shrink2(vec2(10.0 * s, 0.0));
+    l.min.y += 5.0 * s;
     l.set_height(17.0 * s);
-    line(ui, l, name, rgb(pal::WHITE));
+    let px = egui::TextStyle::Body.resolve(ui.style()).size;
+    let mut t = RichText::new(name).color(rgb(pal::TEXT));
+    if on {
+        t = t.font(semibold(px));
+    }
+    text_in(ui, l, Layout::left_to_right(Align::Center), t);
     text_in(
         ui,
-        l.translate(vec2(0.0, 15.0 * s)),
+        l.translate(vec2(0.0, 17.0 * s)),
         Layout::left_to_right(Align::Center),
-        RichText::new(free).small().color(rgb(pal::GREY)),
+        RichText::new(free).small().color(rgb(pal::DIM)),
     );
     if r.clicked() {
         v.go((vol, String::new()));
     }
     let r = r.on_hover_text(match vol {
         Volume::Fat => "Samples, projects and presets: what you make and add",
-        Volume::Yaffs => "Used by the unit itself. Changes here can stop it from starting.",
+        Volume::Yaffs => "Used by the device itself. Changes here can stop it from starting.",
     });
     r.context_menu(|ui| {
         let groups = match vol {
@@ -210,8 +153,8 @@ fn stored(ui: &mut Ui, v: &StorageView, s: f32) {
     };
     ui.add_space(2.0 * s);
     ui.horizontal(|ui| {
-        ui.add_space(6.0 * s);
-        ui.add(egui::Label::new(RichText::new(t).small().color(rgb(pal::GREY))).wrap())
+        ui.add_space(10.0 * s);
+        ui.add(egui::Label::new(RichText::new(t).small().color(rgb(pal::DIM))).wrap())
             .on_hover_text(path.display().to_string());
     });
 }
@@ -219,15 +162,14 @@ fn stored(ui: &mut Ui, v: &StorageView, s: f32) {
 /// The right side: path and search, toolbar, list, the line under it.
 fn browser(ui: &mut Ui, v: &mut StorageView, s: f32) {
     path_and_search(ui, v, s);
-    ui.add_space(3.0 * s);
+    ui.add_space(6.0 * s);
     let rows = v.rows();
     toolbar(ui, v, rows.len());
-    ui.add_space(3.0 * s);
+    ui.add_space(6.0 * s);
     let foot = 20.0 * s;
     let h = (ui.available_height() - foot).max(60.0 * s);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, rgb(pal::GRAPH_BG));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(1.0)), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         list(ui, v, &rows, s);
     });
@@ -255,7 +197,7 @@ fn over(ui: &Ui, v: &StorageView, rect: Rect, s: f32) {
         egui::Align2::CENTER_CENTER,
         t,
         font,
-        rgb(pal::WHITE),
+        rgb(pal::TEXT),
     );
 }
 
@@ -292,12 +234,12 @@ fn path_and_search(ui: &mut Ui, v: &mut StorageView, s: f32) {
                 for (i, (name, dir)) in crumbs.into_iter().enumerate() {
                     if i > 0 && i < from {
                         if i == 1 {
-                            ui.label(RichText::new("› …").color(rgb(pal::GREY)));
+                            ui.label(RichText::new("› …").color(rgb(pal::DIM)));
                         }
                         continue;
                     }
                     if i > 0 {
-                        ui.label(RichText::new("›").color(rgb(pal::GREY)));
+                        ui.label(RichText::new("›").color(rgb(pal::DIM)));
                     }
                     let mut t = RichText::new(&name);
                     if i == last {
@@ -321,6 +263,7 @@ fn path_and_search(ui: &mut Ui, v: &mut StorageView, s: f32) {
                 .align(egui::Align2::LEFT_CENTER),
         );
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search"));
+        field_ring(ui, &r);
         if std::mem::take(&mut v.find) {
             r.request_focus();
         }
@@ -344,37 +287,42 @@ fn path_and_search(ui: &mut Ui, v: &mut StorageView, s: f32) {
 
 fn toolbar(ui: &mut Ui, v: &mut StorageView, rows: usize) {
     let f = v.facts(None, rows);
+    let here = v.here_name();
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        for (i, group) in actions::TOOLBAR.iter().enumerate() {
-            if i > 0 {
-                ui.add_space(6.0);
-            }
-            for &a in *group {
-                if item(ui, a, &f, &v.here_name(), false).clicked() {
-                    v.act(a, None, ui.ctx());
-                }
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for &a in actions::TOOLBAR {
+            let can = a.can(&f);
+            let look = if a == Action::AddFiles {
+                Look::Main
+            } else {
+                Look::Plain
+            };
+            let b = Push::new(a.label()).look(look).enabled(can.is_ok());
+            let hint = can.map_or_else(str::to_string, |()| a.hint(&here));
+            if ui.add(b).on_hover_text(hint).clicked() {
+                v.act(a, None, ui.ctx());
             }
         }
-        let more = ui.button("More");
+        let id = egui::Id::unique("storage-more");
+        let open = egui::Popup::is_id_open(ui.ctx(), id);
+        let more = ui.add(Push::new("More").look(Look::Quiet).menu(open));
         egui::Popup::menu(&more)
             .id(egui::Id::unique("storage-more"))
             .show(|ui| menu(ui, v, actions::MORE, None));
     });
 }
 
-/// A button (or a menu's item, with its shortcut) for `a`, greyed out when it can't be done, with
-/// a hover text that says what it does or why it can't.
-fn item(ui: &mut Ui, a: Action, f: &Facts, here: &str, in_menu: bool) -> Response {
+/// A menu's item for `a`, with its shortcut, greyed out when it can't be done, with a hover text
+/// that says why.
+fn item(ui: &mut Ui, a: Action, f: &Facts) -> Response {
     let can = a.can(f);
     let mut b = egui::Button::new(a.label()).wrap_mode(egui::TextWrapMode::Extend);
-    if in_menu && !a.keys().is_empty() {
+    if !a.keys().is_empty() {
         b = b.shortcut_text(a.keys());
     }
     let r = ui.add_enabled(can.is_ok(), b);
     match can {
-        Ok(()) if in_menu => r,
-        Ok(()) => r.on_hover_text(a.hint(here)),
+        Ok(()) => r,
         Err(why) => r.on_disabled_hover_text(why),
     }
 }
@@ -382,13 +330,12 @@ fn item(ui: &mut Ui, a: Action, f: &Facts, here: &str, in_menu: bool) -> Respons
 fn menu(ui: &mut Ui, v: &mut StorageView, groups: &[&[Action]], place: Option<Volume>) {
     ui.set_min_width(150.0 * scale(ui));
     let f = v.facts(place, v.rows().len());
-    let here = v.here_name();
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
             ui.separator();
         }
         for &a in *group {
-            if item(ui, a, &f, &here, true).clicked() {
+            if item(ui, a, &f).clicked() {
                 v.act(a, place, ui.ctx());
                 ui.close();
             }
@@ -442,7 +389,7 @@ fn list(ui: &mut Ui, v: &mut StorageView, rows: &[usize], s: f32) {
     let back = !searching && !v.dir.is_empty();
     let making = v.naming.as_ref().is_some_and(|n| n.path.is_none());
     let first = usize::from(back) + usize::from(making);
-    let h = 20.0 * s;
+    let h = 26.0 * s;
     let index = |v: &StorageView, p: &str| {
         let t = v.tree()?;
         rows.iter().position(|&i| t.paths[i] == p)
@@ -485,7 +432,7 @@ fn list(ui: &mut Ui, v: &mut StorageView, rows: &[usize], s: f32) {
                 if back && i == 0 {
                     back_row(ui, v, back_to, s);
                 } else if i < first {
-                    row_back(ui, back_to, true, false, false);
+                    row_back(ui, back_to, true, false);
                     icon(ui, rect, Icon::Folder, pal::AMBER, s);
                     name_field(ui, v, rect, &cols, s);
                 } else {
@@ -501,8 +448,10 @@ fn list(ui: &mut Ui, v: &mut StorageView, rows: &[usize], s: f32) {
 }
 
 fn headings(ui: &mut Ui, v: &mut StorageView, rect: Rect, cols: &Columns, s: f32) {
-    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 19.0 * s), Sense::hover());
-    ui.painter().rect_filled(strip, 0.0, rgb(pal::HEAD));
+    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0 * s), Sense::hover());
+    let hair = egui::Stroke::new(1.0, rgb(pal::LINE));
+    ui.painter()
+        .hline(rect.x_range(), strip.bottom() - 0.5, hair);
     let cell = |l: f32, r: f32| Rect::from_min_max(pos2(l, strip.top()), pos2(r, strip.bottom()));
     let name_to = cols.folder.unwrap_or(cols.size);
     let end = cols.date.unwrap_or(rect.right());
@@ -530,13 +479,13 @@ fn headings(ui: &mut Ui, v: &mut StorageView, rect: Rect, cols: &Columns, s: f32
         });
         let on = v.sort == sort;
         let col = rgb(if on || r.hovered() {
-            pal::WHITE
+            pal::TEXT
         } else {
-            pal::GREY
+            pal::DIM
         });
         let g = ui.painter().layout_no_wrap(
             name.into(),
-            egui::TextStyle::Small.resolve(ui.style()),
+            egui::TextStyle::Body.resolve(ui.style()),
             col,
         );
         let mark = if on { 11.0 * s } else { 0.0 };
@@ -567,13 +516,13 @@ fn headings(ui: &mut Ui, v: &mut StorageView, rect: Rect, cols: &Columns, s: f32
         }
     }
     if let Some(f) = cols.folder {
-        let font = egui::TextStyle::Small.resolve(ui.style());
+        let font = egui::TextStyle::Body.resolve(ui.style());
         ui.painter().text(
             pos2(f, strip.center().y),
             egui::Align2::LEFT_CENTER,
             "Folder",
             font,
-            rgb(pal::GREY),
+            rgb(pal::DIM),
         );
     }
 }
@@ -588,12 +537,12 @@ fn back_row(ui: &mut Ui, v: &mut StorageView, rect: Rect, s: f32) {
     let t = format!("Back to {name}");
     let r = ui.interact(rect, ui.scope_id().with("storage-back"), Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t.clone()));
-    row_back(ui, rect, false, r.hovered(), false);
+    row_back(ui, rect, false, r.hovered());
     outline(ui, rect, drop_here(ui, v, &r, &up));
-    icon(ui, rect, Icon::Up, pal::GREY, s);
+    icon(ui, rect, Icon::Up, pal::DIM, s);
     let mut l = rect;
     l.min.x += 26.0 * s;
-    line(ui, l, &t, rgb(pal::GREY));
+    line(ui, l, &t, rgb(pal::DIM));
     if r.clicked() {
         v.up();
     }
@@ -635,14 +584,15 @@ fn row(
         Sense::click_and_drag(),
     );
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));
-    row_back(ui, whole, sel, r.hovered(), at % 2 == 1);
+    row_back(ui, whole, sel, r.hovered());
     let (ic, col) = match kind {
         Kind::Dir => (Icon::Folder, pal::AMBER),
-        Kind::Link => (Icon::Link, pal::GREY),
+        Kind::Link => (Icon::Link, pal::DIM),
         Kind::File if is_audio(&name) => (Icon::Audio, pal::GRAPH_LINE),
-        Kind::File => (Icon::File, pal::GREY),
+        Kind::File => (Icon::File, pal::DIM),
     };
-    icon(ui, rect, ic, col, s);
+    let of = |c: u32| if sel { pal::ON_SEL } else { c };
+    icon(ui, rect, ic, of(col), s);
     let entry = (v.place(), path.clone());
     if kind == Kind::Dir {
         outline(ui, whole, drop_here(ui, v, &r, &entry));
@@ -659,8 +609,8 @@ fn row(
         pos2(rect.left() + 26.0 * s, rect.top()),
         pos2(right, rect.bottom()),
     );
-    let cut = line(ui, l, &name, rgb(pal::WHITE));
-    let grey = rgb(if sel { pal::WHITE } else { pal::GREY });
+    let cut = line(ui, l, &name, rgb(of(pal::TEXT)));
+    let grey = rgb(of(pal::DIM));
     if let Some(f) = cols.folder {
         let to_right = Layout::left_to_right(Align::Center);
         figure(ui, rect, (f, cols.size - 6.0 * s), to_right, &folder, grey);
@@ -753,6 +703,7 @@ fn name_field(ui: &mut Ui, v: &mut StorageView, rect: Rect, cols: &Columns, s: f
         edit = edit.text_color(rgb(pal::RED));
     }
     let r = ui.put(field, edit);
+    field_ring(ui, &r);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Name"));
     if n.start {
         n.start = false;
@@ -807,29 +758,29 @@ fn nothing(ui: &mut Ui, v: &mut StorageView, rect: Rect, searching: bool, s: f32
     let mut look = false;
     let (title, then) = if v.none {
         (
-            "This unit has no storage to show".to_string(),
-            "Choose the unit's flash image in the Settings tab, then restart the unit.".to_string(),
+            "This device has no storage to show".to_string(),
+            "Choose its flash image in Settings, then restart it.".to_string(),
         )
     } else if v.listing.is_none() {
         ("Reading the storage…".into(), String::new())
     } else if v.reset_waits() {
         (
             "The storage was reset to factory".into(),
-            "Restart the unit to see what is on it.".into(),
+            "Restart the device to see what is on it.".into(),
         )
     } else {
         match v.trees.get(&v.place()) {
             None => (
-                format!("{place} is not on this unit"),
-                "The storage image has no such part. Another image can be chosen in the \
-                 Settings tab."
+                format!("{place} is not on this device"),
+                "The storage image has no such part. Another image can be chosen in \
+                 Settings."
                     .into(),
             ),
             Some(Err(e)) if e.starts_with("not formatted") => {
                 look = true;
                 (
                     format!("{place} is not ready yet"),
-                    "The unit sets it up the first time it starts. Let it finish starting, then \
+                    "The device sets it up the first time it starts. Let it finish starting, then \
                      look again."
                         .into(),
                 )
@@ -839,7 +790,7 @@ fn nothing(ui: &mut Ui, v: &mut StorageView, rect: Rect, searching: bool, s: f32
                 (
                     format!("{place} can't be read"),
                     format!(
-                        "{e}. Restart the unit; if that doesn't help, More > Reset to factory \
+                        "{e}. Restart the device; if that doesn't help, More > Reset to factory \
                          makes the storage new."
                     ),
                 )
@@ -868,10 +819,12 @@ fn nothing(ui: &mut Ui, v: &mut StorageView, rect: Rect, searching: bool, s: f32
             .layout(Layout::top_down(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.y = 4.0 * s;
-            ui.add(egui::Label::new(RichText::new(title).size(13.0 * s)).selectable(false));
+            ui.add(
+                egui::Label::new(RichText::new(title).font(semibold(13.0 * s))).selectable(false),
+            );
             if !then.is_empty() {
                 ui.add(
-                    egui::Label::new(RichText::new(then).color(rgb(pal::GREY)))
+                    egui::Label::new(RichText::new(then).color(rgb(pal::DIM)))
                         .selectable(false)
                         .wrap(),
                 );
@@ -893,7 +846,15 @@ fn footer(ui: &mut Ui, v: &StorageView, rows: &[usize], s: f32) {
         .told
         .as_ref()
         .filter(|t| t.1.elapsed() < std::time::Duration::from_secs(8));
-    let text = if let Some((t, _)) = told {
+    let saving = v.saving.is_some_and(|t| t.elapsed() < super::SAVING_MAX);
+    if saving {
+        // to see the end of it
+        let soon = std::time::Duration::from_millis(200);
+        ui.ctx().request_repaint_after(soon);
+    }
+    let text = if saving {
+        "Saving the change…".to_string()
+    } else if let Some((t, _)) = told {
         let mut c = t.chars();
         c.next().map_or(String::new(), |f| {
             f.to_uppercase().collect::<String>() + c.as_str()
@@ -919,28 +880,13 @@ fn footer(ui: &mut Ui, v: &StorageView, rows: &[usize], s: f32) {
             v.here_name()
         )
     };
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if v.has_keys() {
-            let t = if narrow {
-                "Typing goes here"
-            } else {
-                "Typing goes here, not to the unit"
-            };
-            ui.label(RichText::new(t).color(rgb(pal::GRAPH_LINE)))
-                .on_hover_text(
-                    "The computer's keys work this list. Press Escape, or click outside it, and \
-                     they play the unit again.",
-                );
-        }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            if v.place() == Volume::Yaffs && told.is_none() {
-                let t = "Used by the unit itself. Changes here can stop it from starting.";
-                ui.add(egui::Label::new(RichText::new(t).color(rgb(pal::AMBER))).truncate());
-            } else {
-                ui.add(egui::Label::new(RichText::new(text).color(rgb(pal::GREY))).truncate());
-            }
-        });
-    });
+    let (text, colour) = if v.place() == Volume::Yaffs && told.is_none() && !saving {
+        let t = "Used by the device itself. Changes here can stop it from starting.";
+        (t.to_string(), pal::AMBER)
+    } else {
+        (text, pal::DIM)
+    };
+    ui.add(egui::Label::new(RichText::new(text).color(rgb(colour))).truncate());
     ui.add_space(1.0 * s);
 }
 
@@ -982,10 +928,10 @@ fn ghost(ui: &Ui) {
     let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("storage-drag"));
     let paint = ctx.layer_painter(layer);
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let g = paint.layout_no_wrap(format!("Move {t}"), font, rgb(pal::WHITE));
+    let g = paint.layout_no_wrap(format!("Move {t}"), font, rgb(pal::TEXT));
     let back = Rect::from_min_size(p, g.size()).expand2(vec2(6.0, 3.0));
-    paint.rect_filled(back, 2.0, rgb(pal::TITLE_BG));
-    paint.galley(p, g, rgb(pal::WHITE));
+    paint.rect_filled(back, RADIUS, rgb(pal::PRESS));
+    paint.galley(p, g, rgb(pal::TEXT));
 }
 
 fn outline(ui: &Ui, rect: Rect, on: bool) {
@@ -999,18 +945,14 @@ fn outline(ui: &Ui, rect: Rect, on: bool) {
     }
 }
 
-/// A row's background: selected, under the pointer, or every other one.
-pub(super) fn row_back(ui: &Ui, rect: Rect, selected: bool, hovered: bool, odd: bool) {
-    let c = if selected {
-        ui.visuals().selection.bg_fill
-    } else if hovered {
-        rgb(pal::TITLE_BG)
-    } else if odd {
-        rgb(pal::GROUP_BG)
-    } else {
-        return;
+/// A row's background: selected, or under the pointer.
+pub(super) fn row_back(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
+    let c = match (selected, hovered) {
+        (true, _) => pal::SEL,
+        (_, true) => pal::PRESS,
+        _ => return,
     };
-    ui.painter().rect_filled(rect, 0.0, c);
+    ui.painter().rect_filled(rect, RADIUS - 1, rgb(c));
 }
 
 fn icon(ui: &Ui, row: Rect, icon: Icon, col: u32, s: f32) {

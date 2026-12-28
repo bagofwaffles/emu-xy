@@ -1,15 +1,17 @@
-//! What is plugged into the TX-6, at the top of the side panel's Monitors tab: which output is
+//! What is plugged into the TX-6, at the top of the panel's Connections tab: which output is
 //! heard, what is at each input, the USB-C socket, the battery, and the drawing's finish.
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Align, Layout, Ui};
 
+use super::controls::segmented;
+use super::panel::{self, Metric};
 use super::rgb;
 use crate::platform::Input;
 use crate::tx6::source::tone_hz;
 use crate::tx6::{self, Finish, Listen, Plug, Socket, State};
-use crate::ui::palette as pal;
+use crate::ui::{capital, palette as pal};
 
 /// What it shows.
 pub struct UnitPanel<'a> {
@@ -38,82 +40,95 @@ fn ctl(index: u8, value: usize) -> UnitEvent {
 /// What is at an input, in a word or two.
 fn plugged(track: usize, p: Plug, file: Option<&PathBuf>) -> String {
     match p {
-        Plug::Tone => format!("tone, {:.0} Hz", tone_hz(track)),
+        Plug::Tone => format!("Tone, {:.0} Hz", tone_hz(track)),
         Plug::File => file
             .and_then(|f| f.file_name())
-            .map_or("a sound file".into(), |n| n.to_string_lossy().into_owned()),
-        p => p.name().into(),
+            .map_or("A sound file".into(), |n| n.to_string_lossy().into_owned()),
+        p => capital(p.name()),
     }
 }
 
-/// One of a few: the number of the one that was clicked.
-fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
-    let mut chosen = None;
-    ui.horizontal(|ui| {
-        for (i, n) in names.iter().enumerate() {
-            if ui.selectable_label(i == now, *n).clicked() && i != now {
-                chosen = Some(i);
-            }
-        }
+/// A line: its name at the left, the control at the right (drawn with the name's id, which
+/// labels it).
+fn line(ui: &mut Ui, name: &str, control: impl FnOnce(&mut Ui, egui::Id)) {
+    let s = Metric::of(ui).s;
+    let size = egui::vec2(ui.available_width(), (super::BUTTON_H + 8.0) * s);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        let id = ui.label(name).id;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| control(ui, id));
     });
-    chosen
+}
+
+/// One of a few: the number of the one that was clicked, unless it is the one it was.
+fn choice(ui: &mut Ui, name: &str, names: &[String], now: usize) -> Option<usize> {
+    let options: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+    segmented(ui, name, &options, Some(&now), true).filter(|i| *i != now)
 }
 
 /// Draws it.
 pub fn show(ui: &mut Ui, u: &UnitPanel, out: &mut Vec<UnitEvent>) {
     let s = u.state;
-    let name = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).color(rgb(pal::GREY))).id;
-    ui.label(RichText::new("Connections").strong());
-    egui::Grid::new("unit-connections")
-        .num_columns(2)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            name(ui, "listen to");
-            let c = choice(ui, &Listen::ALL.map(Listen::name), s.listen as usize);
-            out.extend(c.map(|i| ctl(tx6::LISTEN, i)));
-            ui.end_row();
-            for track in 0..6 {
-                let label = name(ui, &format!("input {}", track + 1));
-                let now = plugged(track, s.plugs[track], u.files[track].as_ref());
-                egui::ComboBox::from_id_salt(("unit-input", track))
-                    .selected_text(now)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for p in [Plug::Nothing, Plug::Silence, Plug::Tone] {
-                            let on = s.plugs[track] == p;
-                            if ui.selectable_label(on, plugged(track, p, None)).clicked() {
-                                out.push(ctl(tx6::SOURCE + track as u8, p as usize));
-                            }
+    let m = Metric::of(ui).s;
+    panel::title(ui, "Connections");
+    let names = Listen::ALL.map(|l| capital(l.name()));
+    line(ui, "Listen to", |ui, _| {
+        let c = choice(ui, "Listen to", &names, s.listen as usize);
+        out.extend(c.map(|i| ctl(tx6::LISTEN, i)));
+    });
+    for track in 0..6 {
+        line(ui, &format!("Input {}", track + 1), |ui, label| {
+            let now = plugged(track, s.plugs[track], u.files[track].as_ref());
+            egui::ComboBox::from_id_salt(("unit-input", track))
+                .selected_text(now)
+                .icon(super::controls::list_arrow)
+                .width(190.0 * m)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for p in [Plug::Nothing, Plug::Silence, Plug::Tone] {
+                        let on = s.plugs[track] == p;
+                        if ui.selectable_label(on, plugged(track, p, None)).clicked() {
+                            out.push(ctl(tx6::SOURCE + track as u8, p as usize));
                         }
-                        let on = s.plugs[track] == Plug::File;
-                        if ui.selectable_label(on, "a sound file…").clicked() {
-                            out.push(UnitEvent::PickFile(track));
-                        }
-                    })
-                    .response
-                    .labelled_by(label);
-                ui.end_row();
-            }
-            name(ui, "USB-C");
-            let c = choice(ui, &Socket::ALL.map(Socket::name), s.socket as usize);
-            out.extend(c.map(|i| ctl(tx6::SOCKET, i)));
-            ui.end_row();
-            let label = name(ui, "battery");
-            let mut v = s.battery;
-            let r = ui
-                .add(egui::Slider::new(&mut v, 0..=100).suffix(" %"))
+                    }
+                    let on = s.plugs[track] == Plug::File;
+                    if ui.selectable_label(on, "A sound file…").clicked() {
+                        out.push(UnitEvent::PickFile(track));
+                    }
+                })
+                .response
                 .labelled_by(label);
-            if r.changed() {
-                out.push(ctl(tx6::BATTERY, v.into()));
-            }
-            ui.end_row();
-            name(ui, "finish");
-            let now = usize::from(u.finish == Finish::Black);
-            let c = choice(ui, &Finish::ALL.map(Finish::name), now);
-            out.extend(c.map(|i| UnitEvent::Finish(Finish::ALL[i])));
-            ui.end_row();
         });
-    ui.separator();
+    }
+    let names = Socket::ALL.map(|s| match s {
+        Socket::Empty => "Nothing".to_string(),
+        s => capital(s.name()),
+    });
+    line(ui, "USB-C", |ui, _| {
+        let c = choice(ui, "USB-C", &names, s.socket as usize);
+        out.extend(c.map(|i| ctl(tx6::SOCKET, i)));
+    });
+    line(ui, "Battery", |ui, label| {
+        let mut v = s.battery;
+        let (px, c) = (Metric::of(ui).px, rgb(pal::TEXT));
+        super::controls::slot(ui, &format!("{v} %"), "100 %", px, c);
+        ui.spacing_mut().slider_width = 150.0 * m;
+        // the rest of its way, which is as white as the panel otherwise
+        ui.visuals_mut().widgets.inactive.bg_fill = rgb(pal::TRACK);
+        let r = ui
+            .add(egui::Slider::new(&mut v, 0..=100).show_value(false))
+            .labelled_by(label);
+        if r.changed() {
+            out.push(ctl(tx6::BATTERY, v.into()));
+        }
+    });
+    let names = Finish::ALL.map(|f| capital(f.name()));
+    line(ui, "Finish", |ui, _| {
+        let now = usize::from(u.finish == Finish::Black);
+        let c = choice(ui, "Finish", &names, now);
+        out.extend(c.map(|i| UnitEvent::Finish(Finish::ALL[i])));
+    });
+    ui.add_space(18.0 * m);
 }
 
 #[cfg(test)]
@@ -139,7 +154,12 @@ mod tests {
             (false, Vec::new()),
         );
         h.run();
-        for l in ["cue", "computer", "black", "main"] {
+        for l in [
+            "Listen to: Cue",
+            "USB-C: Computer",
+            "Finish: Black",
+            "Listen to: Main",
+        ] {
             h.get_by_label(l).click();
             h.run();
         }
@@ -154,8 +174,8 @@ mod tests {
     #[test]
     fn an_input_says_what_is_there() {
         let f = PathBuf::from("/a/kick.wav");
-        assert_eq!(plugged(1, Plug::Tone, None), "tone, 440 Hz");
+        assert_eq!(plugged(1, Plug::Tone, None), "Tone, 440 Hz");
         assert_eq!(plugged(1, Plug::File, Some(&f)), "kick.wav");
-        assert_eq!(plugged(1, Plug::Nothing, Some(&f)), "nothing");
+        assert_eq!(plugged(1, Plug::Nothing, Some(&f)), "Nothing");
     }
 }

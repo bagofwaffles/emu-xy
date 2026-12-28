@@ -148,6 +148,12 @@ fn click(h: &mut Page, label: &str) {
     h.run_steps(3);
 }
 
+/// An item of the toolbar's More menu.
+fn more(h: &mut Page, label: &str) {
+    click(h, "More");
+    click(h, label);
+}
+
 fn click_with(h: &mut Page, label: &str, m: Modifiers) {
     at(h, label).click_modifiers(m);
     h.run_steps(3);
@@ -363,7 +369,6 @@ fn the_keyboard_is_taken_by_a_click_and_given_back() {
     assert!(h.state().v.picked().is_empty());
     click(&mut h, "samples");
     assert!(h.state().v.has_keys());
-    assert!(has(&h, "Typing goes here, not to the unit"));
     // Escape: first the selection, then the keyboard
     press(&mut h, Key::Escape);
     assert!(h.state().v.has_keys() && h.state().v.picked().is_empty());
@@ -457,12 +462,12 @@ fn a_right_click_selects_and_offers_what_the_toolbar_does() {
 fn the_stop_is_explained_once_for_a_batch() {
     let mut h = page();
     click(&mut h, "readme.txt");
-    click(&mut h, "Duplicate");
-    assert!(has(&h, "The unit will stop"));
+    more(&mut h, "Duplicate");
+    assert!(has(&h, "The device will stop"));
     assert!(h.state().events.is_empty(), "nothing yet");
     press(&mut h, Key::Escape);
-    assert!(!has(&h, "The unit will stop") && h.state().events.is_empty());
-    click(&mut h, "Duplicate");
+    assert!(!has(&h, "The device will stop") && h.state().events.is_empty());
+    more(&mut h, "Duplicate");
     click(&mut h, "Continue");
     let copy = Edit::Copy {
         from: (Fat, "readme.txt".into()),
@@ -472,37 +477,31 @@ fn the_stop_is_explained_once_for_a_batch() {
     assert_eq!(edits(&mut h), [copy]);
     // while it is saved nothing else can be changed
     assert!(has(&h, "Saving the change…"));
-    click(&mut h, "Duplicate");
+    more(&mut h, "Duplicate");
     assert!(h.state().events.is_empty());
     let mut now = YOURS.to_vec();
     now.push("readme 2.txt");
     done(&mut h, &now);
-    assert!(has(
-        &h,
-        "1 change saved. The unit is stopped until you restart it."
-    ));
+    assert!(h.state().v.changed() && !has(&h, "Saving the change…"));
     assert_eq!(
         h.state().v.picked(),
         ["readme 2.txt"],
         "the new one is shown"
     );
     // the next one does not ask
-    click(&mut h, "Duplicate");
+    more(&mut h, "Duplicate");
     assert_eq!(edits(&mut h).len(), 1);
     now.push("readme 3.txt");
     done(&mut h, &now);
-    assert!(has(&h, "2 changes saved."));
-    click(&mut h, "Restart unit");
-    assert_eq!(h.state().events, [StorageEvent::Restart]);
     // running again: the next batch asks again
     h.state_mut().v.restarted();
     h.state_mut().events.clear();
     h.state_mut().v.set_listing(listing_of(&now, false));
     h.run_steps(2);
-    assert!(!has(&h, "Restart unit"));
+    assert!(!h.state().v.changed());
     click(&mut h, "readme.txt");
-    click(&mut h, "Duplicate");
-    assert!(has(&h, "The unit will stop"));
+    more(&mut h, "Duplicate");
+    assert!(has(&h, "The device will stop"));
 }
 
 #[test]
@@ -547,8 +546,8 @@ fn a_reset_is_in_more_and_wants_a_click() {
     }
     h.state_mut().v.set_listing(l);
     h.run_steps(2);
-    assert!(has(&h, "The storage was reset to factory."));
-    assert!(has(&h, "Restart the unit to see what is on it."));
+    assert!(has(&h, "The storage was reset to factory"));
+    assert!(has(&h, "Restart the device to see what is on it."));
 }
 
 #[test]
@@ -667,7 +666,7 @@ fn a_taken_name_asks() {
 fn moving_by_the_dialog() {
     let mut h = changed_page();
     click(&mut h, "readme.txt");
-    click(&mut h, "Move to…");
+    more(&mut h, "Move to…");
     assert!(has(&h, "Move \u{201c}readme.txt\u{201d} to"));
     click(&mut h, "Open samples");
     click(&mut h, "Move to kit");
@@ -807,14 +806,14 @@ fn nothing_to_list_says_what_to_do() {
     assert!(has(&h, "Reading the storage"));
     h.state_mut().v.hear("storage: unsupported: no card");
     h.run_steps(2);
-    assert!(has(&h, "no storage to show") && has(&h, "Settings tab"));
+    assert!(has(&h, "no storage to show") && has(&h, "in Settings"));
     for (e, title, then) in [
         (
             "not formatted yet (x)",
             "not ready yet",
             "Let it finish starting",
         ),
-        ("bad sector", "can't be read", "Restart the unit"),
+        ("bad sector", "can't be read", "Restart the device"),
     ] {
         let mut l = listing_of(YOURS, false);
         l.volumes[1].listing = Err(e.into());
@@ -830,7 +829,7 @@ fn nothing_to_list_says_what_to_do() {
 fn a_failure_is_shown_and_ends_the_wait() {
     let mut h = changed_page();
     click(&mut h, "readme.txt");
-    click(&mut h, "Duplicate");
+    more(&mut h, "Duplicate");
     h.state_mut().events.clear();
     h.state_mut().v.hear("storage: failed: not enough space");
     h.run_steps(2);
@@ -862,7 +861,7 @@ fn a_new_listing_keeps_the_place_and_drops_what_is_gone() {
     assert_eq!(h.state().v.here().1, "", "the nearest folder still there");
 }
 
-/// The tab stays inside the width it is given: the side panel is resizable and grows to its
+/// The tab stays inside the width it is given: the panel is resizable and grows to its
 /// content, so a row a few points wider than the panel widened it on every frame until the
 /// window's display was pushed aside (seen in the window on the first click of the tab).
 #[test]
@@ -936,7 +935,7 @@ fn pictures_of_the_states() {
         let ctx = h.ctx.clone();
         let st = h.state_mut();
         let mut p = crate::gui::soft::Painter::new();
-        let (w, ht, px) = crate::gui::soft::render(&ctx, &mut p, size, 2.0, |ui| {
+        let (w, ht, px) = crate::gui::soft::render(&ctx, &mut p, size, 2.0, Vec::new(), |ui| {
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
                 show(ui, &mut st.v, &mut st.events);
             });
@@ -980,7 +979,7 @@ fn pictures_of_the_states() {
     });
     shot("first-change", wide, false, &|h| {
         click(h, "readme.txt");
-        click(h, "Duplicate");
+        more(h, "Duplicate");
     });
     shot("delete", wide, false, &|h| {
         click(h, "samples");
@@ -988,7 +987,7 @@ fn pictures_of_the_states() {
     });
     shot("move", wide, true, &|h| {
         click(h, "readme.txt");
-        click(h, "Move to…");
+        more(h, "Move to…");
         click(h, "Open samples");
         click(h, "Move to kit");
     });
