@@ -1624,7 +1624,15 @@ mod tests {
         std::fs::write(fw.join("ble/bin/ble.bin"), b"ble").unwrap();
         let mut k = desk(Mode::Setup, &d, None);
         assert_eq!(k.needs().as_deref(), Some("choose the firmware folder"));
-        k.imported(fw).unwrap();
+        k.imported(fw.clone()).unwrap();
+        if !tx6::runs_here() {
+            // it is kept for a build that has the TX-6, and the window stays as it was
+            assert_eq!(Setups::load(&d).of(Tx6).firmware, Some(fw));
+            assert_eq!((k.model(), k.chosen()), (Model::OpXy, Source::WaffleBoot));
+            assert_eq!(k.needs().as_deref(), Some("choose the firmware folder"));
+            std::fs::remove_dir_all(&d).ok();
+            return;
+        }
         // waffle-boot stays chosen for the other units
         assert_eq!((k.model(), k.chosen()), (Tx6, Source::Firmware));
         assert_eq!(k.needs(), None);
